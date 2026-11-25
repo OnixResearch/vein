@@ -1,7 +1,7 @@
 //! Thin CLI adapter for `vein-core`.
 //!
 //! Usage:
-//!   vein [--json] [--min-jaccard 0.30] [--max-matches 40] [--emit-mneme OUT.json --base-rev HEX --scope project:onix-engineering] <REPO_DIR>...
+//!   vein [--json] [--include-same-repo | --cross-repo-only] [--min-jaccard 0.30] [--max-matches 40] [--emit-mneme OUT.json --base-rev HEX --scope project:onix-engineering] <REPO_DIR>...
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -9,7 +9,7 @@ use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use vein_core::index::AnalysisConfig;
-use vein_core::{Analyzer, ExactMatchKind};
+use vein_core::{Analyzer, CrossRepoPolicy, ExactMatchKind};
 
 const SKIP_DIRS: &[&str] = &[
     ".git",
@@ -32,6 +32,7 @@ enum OutputFormat {
 struct CliArgs {
     repos: Vec<PathBuf>,
     format: OutputFormat,
+    cross_repo: Option<CrossRepoPolicy>,
     min_jaccard: f64,
     min_containment: f64,
     max_matches: usize,
@@ -41,11 +42,26 @@ struct CliArgs {
     idempotency_key: String,
 }
 
-fn parse_args() -> Result<CliArgs, String> {
-    let mut args = std::env::args().skip(1);
+impl CliArgs {
+    fn resolved_cross_repo_policy(&self) -> CrossRepoPolicy {
+        let default_policy = if self.repos.len() == 1 {
+            CrossRepoPolicy::IncludeSameRepo
+        } else {
+            CrossRepoPolicy::CrossRepoOnly
+        };
+        self.cross_repo.unwrap_or(default_policy)
+    }
+}
+
+fn parse_args_from<I>(args: I) -> Result<CliArgs, String>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut args = args.into_iter();
     let mut cli = CliArgs {
         repos: Vec::new(),
         format: OutputFormat::Human,
+        cross_repo: None,
         min_jaccard: 0.30,
         min_containment: 0.55,
         max_matches: 40,
@@ -59,11 +75,13 @@ fn parse_args() -> Result<CliArgs, String> {
         match arg.as_str() {
             "-h" | "--help" => {
                 return Err(
-                    "Usage: vein [--json] [--min-jaccard F] [--min-containment F] [--max-matches N] [--emit-mneme PATH --base-rev HEX --scope CLASS:LOCAL --idempotency-key KEY] <REPO_DIR>..."
+                    "Usage: vein [--json] [--include-same-repo | --cross-repo-only] [--min-jaccard F] [--min-containment F] [--max-matches N] [--emit-mneme PATH --base-rev HEX --scope CLASS:LOCAL --idempotency-key KEY] <REPO_DIR>..."
                         .to_owned(),
                 );
             }
             "--json" => cli.format = OutputFormat::Json,
+            "--include-same-repo" => cli.cross_repo = Some(CrossRepoPolicy::IncludeSameRepo),
+            "--cross-repo-only" => cli.cross_repo = Some(CrossRepoPolicy::CrossRepoOnly),
             "--min-jaccard" => {
                 let v = args.next().ok_or("--min-jaccard requires a float")?;
                 cli.min_jaccard = v.parse().map_err(|_| format!("invalid float: {v}"))?;
@@ -98,6 +116,22 @@ fn parse_args() -> Result<CliArgs, String> {
         return Err("provide at least one repository directory".to_owned());
     }
     Ok(cli)
+}
+
+fn parse_args() -> Result<CliArgs, String> {
+    parse_args_from(std::env::args().skip(1))
+}
+
+fn resolve_repo_name(repo_dir: &Path) -> String {
+    if let Some(name) = repo_dir.file_name().and_then(|n| n.to_str()) {
+        return name.to_owned();
+    }
+    if let Ok(canonical) = fs::canonicalize(repo_dir)
+        && let Some(name) = canonical.file_name().and_then(|n| n.to_str())
+    {
+        return name.to_owned();
+    }
+    "repo".to_owned()
 }
 
 fn walk_rs_files(repo_name: &str, root: &Path, dir: &Path, analyzer: &mut Analyzer) {
@@ -137,18 +171,18 @@ fn main() -> ExitCode {
         }
     };
 
-    let mut cfg = AnalysisConfig::default();
-    cfg.min_jaccard = cli.min_jaccard;
-    cfg.min_containment = cli.min_containment;
-    cfg.max_matches = cli.max_matches;
+    let cross_repo = cli.resolved_cross_repo_policy();
+    let cfg = AnalysisConfig {
+        cross_repo,
+        min_jaccard: cli.min_jaccard,
+        min_containment: cli.min_containment,
+        max_matches: cli.max_matches,
+        ..Default::default()
+    };
 
     let mut analyzer = Analyzer::new(cfg);
     for repo_dir in &cli.repos {
-        let repo_name = repo_dir
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("repo")
-            .to_owned();
+        let repo_name = resolve_repo_name(repo_dir);
         walk_rs_files(&repo_name, repo_dir, repo_dir, &mut analyzer);
     }
 
@@ -183,15 +217,23 @@ fn main() -> ExitCode {
             println!("{}", serde_json::to_string_pretty(&report).unwrap());
         }
         OutputFormat::Human => {
+            let (seam_kind, section_heading) = match cross_repo {
+                CrossRepoPolicy::CrossRepoOnly => {
+                    ("cross-repo seams", "=== TOP CROSS-REPO STRUCTURAL SEAMS ===")
+                }
+                CrossRepoPolicy::IncludeSameRepo => {
+                    ("structural seams", "=== TOP STRUCTURAL SEAMS ===")
+                }
+            };
             println!(
-                "vein: indexed {} files ({} parse-skipped), {} units -> {} cross-repo seams, {} repeated domain types",
+                "vein: indexed {} files ({} parse-skipped), {} units -> {} {seam_kind}, {} repeated domain types",
                 report.files_indexed,
                 report.files_skipped_parse_error,
                 report.units_indexed,
                 report.matches.len(),
                 report.repeated_types.len(),
             );
-            println!("\n=== TOP CROSS-REPO STRUCTURAL SEAMS ===");
+            println!("\n{section_heading}");
             for m in &report.matches {
                 let tag = match m.exact_ast_match {
                     ExactMatchKind::ExactNormalizedAst => "EXACT",
@@ -223,4 +265,34 @@ fn main() -> ExitCode {
         }
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> CliArgs {
+        parse_args_from(args.iter().map(|s| (*s).to_owned())).expect("valid CLI args")
+    }
+
+    #[test]
+    fn single_repo_defaults_to_include_same_repo() {
+        let cli = parse(&["/tmp/repo-a"]);
+        assert_eq!(cli.resolved_cross_repo_policy(), CrossRepoPolicy::IncludeSameRepo);
+    }
+
+    #[test]
+    fn multi_repo_defaults_to_cross_repo_only() {
+        let cli = parse(&["/tmp/repo-a", "/tmp/repo-b"]);
+        assert_eq!(cli.resolved_cross_repo_policy(), CrossRepoPolicy::CrossRepoOnly);
+    }
+
+    #[test]
+    fn explicit_flags_override_auto_policy() {
+        let single_cross = parse(&["--cross-repo-only", "/tmp/repo-a"]);
+        assert_eq!(single_cross.resolved_cross_repo_policy(), CrossRepoPolicy::CrossRepoOnly);
+
+        let multi_same = parse(&["--include-same-repo", "/tmp/repo-a", "/tmp/repo-b"]);
+        assert_eq!(multi_same.resolved_cross_repo_policy(), CrossRepoPolicy::IncludeSameRepo);
+    }
 }

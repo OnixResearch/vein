@@ -127,9 +127,11 @@ mod tests {
             }
         "#;
 
-        let mut cfg = AnalysisConfig::default();
-        cfg.min_fn_tokens = 20;
-        cfg.min_shared_shingles = 5;
+        let cfg = AnalysisConfig {
+            min_fn_tokens: 20,
+            min_shared_shingles: 5,
+            ..Default::default()
+        };
         let mut analyzer = Analyzer::new(cfg);
         analyzer.ingest_source("repo-a", "src/a.rs", src_a);
         analyzer.ingest_source("repo-b", "src/b.rs", src_b);
@@ -147,12 +149,43 @@ mod tests {
             pub fn dup_a(x: &[u8]) -> usize { let mut s = 0usize; for b in x { s += *b as usize; } s }
             pub fn dup_b(y: &[u8]) -> usize { let mut t = 0usize; for c in y { t += *c as usize; } t }
         "#;
-        let mut cfg = AnalysisConfig::default();
-        cfg.min_fn_tokens = 15;
-        cfg.min_shared_shingles = 4;
+        let cfg = AnalysisConfig {
+            min_fn_tokens: 15,
+            min_shared_shingles: 4,
+            ..Default::default()
+        };
         let mut analyzer = Analyzer::new(cfg);
         analyzer.ingest_source("only-repo", "src/lib.rs", src);
         let report = analyzer.finish();
         assert!(report.matches.is_empty());
+    }
+
+    #[test]
+    fn include_same_repo_policy_finds_same_repo_duplicates() {
+        let src_a = r#"
+            pub fn dup_a(x: &[u8]) -> usize { let mut s = 0usize; for b in x { s += *b as usize; } s }
+            pub fn dup_b(y: &[u8]) -> usize { let mut t = 0usize; for c in y { t += *c as usize; } t }
+        "#;
+        let src_b = r#"
+            pub fn dup_c(z: &[u8]) -> usize { let mut u = 0usize; for d in z { u += *d as usize; } u }
+        "#;
+        let cfg = AnalysisConfig {
+            min_fn_tokens: 15,
+            min_shared_shingles: 4,
+            cross_repo: CrossRepoPolicy::IncludeSameRepo,
+            ..Default::default()
+        };
+        let mut analyzer = Analyzer::new(cfg);
+        analyzer.ingest_source("only-repo", "src/a.rs", src_a);
+        analyzer.ingest_source("only-repo", "src/b.rs", src_b);
+        let report = analyzer.finish();
+
+        // 3 pairwise function matches: (dup_a, dup_b), (dup_a, dup_c), (dup_b, dup_c)
+        assert_eq!(report.matches.len(), 3);
+        assert!(report.matches.iter().all(|m| {
+            m.left.repo == "only-repo"
+                && m.right.repo == "only-repo"
+                && m.exact_ast_match == ExactMatchKind::ExactNormalizedAst
+        }));
     }
 }
