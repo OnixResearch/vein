@@ -1,0 +1,158 @@
+//! `seams-core`: pure, zero-I/O Rust structural similarity and earned-abstraction seam finder.
+//!
+//! Designed so static analyzers like `OnixResearch/octet` can import `seams-core` directly
+//! and feed already-parsed `syn::File` trees or `&str` sources with zero filesystem coupling.
+
+pub mod index;
+pub mod mneme;
+pub mod normalize;
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use crate::index::{AnalysisConfig, AnalysisReport, CodeUnitRef, compute_shingles, score_index};
+use crate::normalize::extract_syn_file;
+
+pub use crate::index::{CloneMatch, CrossRepoPolicy, ExactMatchKind, RepeatedType};
+pub use crate::normalize::{TypeDecl, TypeDeclKind, UnitKind};
+
+/// Stateful, pure in-memory analyzer for cross-repo Rust structural similarity.
+pub struct Analyzer {
+    config: AnalysisConfig,
+    files_indexed: usize,
+    files_skipped_parse_error: usize,
+    units: Vec<CodeUnitRef>,
+    shingles: Vec<HashSet<u64>>,
+    type_repos: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl Analyzer {
+    /// Construct a new analyzer with explicit configuration.
+    pub fn new(config: AnalysisConfig) -> Self {
+        Self {
+            config,
+            files_indexed: 0,
+            files_skipped_parse_error: 0,
+            units: Vec::new(),
+            shingles: Vec::new(),
+            type_repos: BTreeMap::new(),
+        }
+    }
+
+    /// Parse and ingest one Rust source string from `(repo, relative_path)`.
+    pub fn ingest_source(&mut self, repo: &str, path: &str, source: &str) {
+        let total_lines = source.lines().count();
+        match syn::parse_file(source) {
+            Ok(file) => self.ingest_syn_file(repo, path, &file, total_lines),
+            Err(_) => {
+                self.files_skipped_parse_error += 1;
+            }
+        }
+    }
+
+    /// Ingest an already-parsed `syn::File` (zero double-parsing when imported by `octet`).
+    pub fn ingest_syn_file(&mut self, repo: &str, path: &str, file: &syn::File, total_lines: usize) {
+        self.files_indexed += 1;
+        let extracted = extract_syn_file(
+            file,
+            total_lines,
+            self.config.min_fn_tokens,
+            self.config.min_file_tokens,
+        );
+        for td in extracted.type_decls {
+            self.type_repos
+                .entry(td.name)
+                .or_default()
+                .insert(repo.to_owned());
+        }
+        for unit in extracted.units {
+            let sh = compute_shingles(&unit.normalized_tokens, self.config.shingle_width);
+            if sh.len() < self.config.min_shared_shingles {
+                continue;
+            }
+            self.units.push(CodeUnitRef {
+                repo: repo.to_owned(),
+                path: path.to_owned(),
+                kind: unit.kind,
+                symbol: unit.symbol_name,
+                start_line: unit.start_line,
+                end_line: unit.end_line,
+                line_count: unit.line_count,
+                token_count: unit.normalized_tokens.len(),
+                blake3: unit.blake3_hex,
+            });
+            self.shingles.push(sh);
+        }
+    }
+
+    /// Finalize indexing and compute ranked cross-repo similarity seams and repeated domain types.
+    pub fn finish(self) -> AnalysisReport {
+        score_index(
+            &self.units,
+            &self.shingles,
+            &self.type_repos,
+            self.files_indexed,
+            self.files_skipped_parse_error,
+            &self.config,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alpha_normalized_functions_match_across_repos_with_renamed_vars() {
+        let src_a = r#"
+            pub fn verify_digest(input_bytes: &[u8], expected_hex: &str) -> Result<usize, String> {
+                let mut acc = 0usize;
+                for b in input_bytes {
+                    acc = acc.wrapping_add(*b as usize);
+                }
+                if expected_hex.is_empty() {
+                    return Err("empty".to_owned());
+                }
+                Ok(acc)
+            }
+        "#;
+        let src_b = r#"
+            pub fn check_hash(raw_data: &[u8], target_digest: &str) -> Result<usize, String> {
+                let mut total = 0usize;
+                for byte in raw_data {
+                    total = total.wrapping_add(*byte as usize);
+                }
+                if target_digest.is_empty() {
+                    return Err("missing".to_owned());
+                }
+                Ok(total)
+            }
+        "#;
+
+        let mut cfg = AnalysisConfig::default();
+        cfg.min_fn_tokens = 20;
+        cfg.min_shared_shingles = 5;
+        let mut analyzer = Analyzer::new(cfg);
+        analyzer.ingest_source("repo-a", "src/a.rs", src_a);
+        analyzer.ingest_source("repo-b", "src/b.rs", src_b);
+        let report = analyzer.finish();
+
+        assert_eq!(report.files_indexed, 2);
+        assert_eq!(report.matches.len(), 1);
+        assert_eq!(report.matches[0].exact_ast_match, ExactMatchKind::ExactNormalizedAst);
+        assert!((report.matches[0].jaccard - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn cross_repo_policy_skips_same_repo_duplicates() {
+        let src = r#"
+            pub fn dup_a(x: &[u8]) -> usize { let mut s = 0usize; for b in x { s += *b as usize; } s }
+            pub fn dup_b(y: &[u8]) -> usize { let mut t = 0usize; for c in y { t += *c as usize; } t }
+        "#;
+        let mut cfg = AnalysisConfig::default();
+        cfg.min_fn_tokens = 15;
+        cfg.min_shared_shingles = 4;
+        let mut analyzer = Analyzer::new(cfg);
+        analyzer.ingest_source("only-repo", "src/lib.rs", src);
+        let report = analyzer.finish();
+        assert!(report.matches.is_empty());
+    }
+}
