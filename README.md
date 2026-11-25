@@ -37,4 +37,14 @@ vein --include-same-repo /path/to/repo1 /path/to/repo2
 # Explicit cross-repo-only mode, JSON output, or Mneme workspace command emission
 vein --cross-repo-only --json --min-jaccard 0.35 /path/to/repo1 /path/to/repo2
 vein --emit-mneme vein-cmd.json --base-rev <REV_HEX> --scope project:onix-engineering /path/to/repo1 /path/to/repo2
+
+# Layered extraction / auto-fix (dry-run unified diff + manual plans by default)
+vein --extract /path/to/repo          # alias: --fix
+vein --extract --apply --verify /path/to/repo
+
+# Cross-file same-crate extraction into a shared module (with cargo check rollback)
+vein --extract --extract-to src/vein_shared.rs --apply --verify /path/to/repo
+
+# Custom verification command when applying edits
+vein --fix --apply --verify-cmd "cargo test" /path/to/repo
 ```

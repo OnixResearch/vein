@@ -3,6 +3,7 @@
 //! Designed so static analyzers like `OnixResearch/octet` can import `vein-core` directly
 //! and feed already-parsed `syn::File` trees or `&str` sources with zero filesystem coupling.
 
+pub mod extract;
 pub mod index;
 pub mod mneme;
 pub mod normalize;
