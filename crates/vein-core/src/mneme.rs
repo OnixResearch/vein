@@ -135,7 +135,7 @@ pub fn build_workspace_command(
         "format": "mneme.workspace-command",
         "version": 1,
         "baseRevision": base_revision,
-        "actor": "seams-analyzer",
+        "actor": "vein-analyzer",
         "scope": { "class": scope_class, "local": scope_local },
         "idempotencyKey": idempotency_key,
         "records": records,

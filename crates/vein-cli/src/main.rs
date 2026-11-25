@@ -1,15 +1,15 @@
-//! Thin CLI adapter for `seams-core`.
+//! Thin CLI adapter for `vein-core`.
 //!
 //! Usage:
-//!   seams [--json] [--min-jaccard 0.30] [--max-matches 40] [--emit-mneme OUT.json --base-rev HEX --scope project:onix-engineering] <REPO_DIR>...
+//!   vein [--json] [--min-jaccard 0.30] [--max-matches 40] [--emit-mneme OUT.json --base-rev HEX --scope project:onix-engineering] <REPO_DIR>...
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use seams_core::index::AnalysisConfig;
-use seams_core::{Analyzer, ExactMatchKind};
+use vein_core::index::AnalysisConfig;
+use vein_core::{Analyzer, ExactMatchKind};
 
 const SKIP_DIRS: &[&str] = &[
     ".git",
@@ -52,14 +52,14 @@ fn parse_args() -> Result<CliArgs, String> {
         emit_mneme: None,
         base_rev: String::new(),
         scope: "project:onix-engineering".to_owned(),
-        idempotency_key: "seams-scan-1".to_owned(),
+        idempotency_key: "vein-scan-1".to_owned(),
     };
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-h" | "--help" => {
                 return Err(
-                    "Usage: seams [--json] [--min-jaccard F] [--min-containment F] [--max-matches N] [--emit-mneme PATH --base-rev HEX --scope CLASS:LOCAL --idempotency-key KEY] <REPO_DIR>..."
+                    "Usage: vein [--json] [--min-jaccard F] [--min-containment F] [--max-matches N] [--emit-mneme PATH --base-rev HEX --scope CLASS:LOCAL --idempotency-key KEY] <REPO_DIR>..."
                         .to_owned(),
                 );
             }
@@ -163,7 +163,7 @@ fn main() -> ExitCode {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
             .unwrap_or(0);
-        let cmd = seams_core::mneme::build_workspace_command(
+        let cmd = vein_core::mneme::build_workspace_command(
             &report,
             &cli.base_rev,
             scope_class,
@@ -184,7 +184,7 @@ fn main() -> ExitCode {
         }
         OutputFormat::Human => {
             println!(
-                "seams: indexed {} files ({} parse-skipped), {} units -> {} cross-repo seams, {} repeated domain types",
+                "vein: indexed {} files ({} parse-skipped), {} units -> {} cross-repo seams, {} repeated domain types",
                 report.files_indexed,
                 report.files_skipped_parse_error,
                 report.units_indexed,

@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/seams-core", "crates/seams-cli"]
+members = ["crates/vein-core", "crates/vein-cli"]
 resolver = "2"
 
 [workspace.package]

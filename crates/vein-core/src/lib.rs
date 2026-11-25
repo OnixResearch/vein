@@ -1,6 +1,6 @@
-//! `seams-core`: pure, zero-I/O Rust structural similarity and earned-abstraction seam finder.
+//! `vein-core`: pure, zero-I/O Rust structural similarity and earned-abstraction seam finder.
 //!
-//! Designed so static analyzers like `OnixResearch/octet` can import `seams-core` directly
+//! Designed so static analyzers like `OnixResearch/octet` can import `vein-core` directly
 //! and feed already-parsed `syn::File` trees or `&str` sources with zero filesystem coupling.
 
 pub mod index;
@@ -83,7 +83,7 @@ impl Analyzer {
         }
     }
 
-    /// Finalize indexing and compute ranked cross-repo similarity seams and repeated domain types.
+    /// Finalize indexing and compute ranked cross-repo similarity vein and repeated domain types.
     pub fn finish(self) -> AnalysisReport {
         score_index(
             &self.units,

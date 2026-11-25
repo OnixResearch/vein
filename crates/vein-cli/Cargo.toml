@@ -1,0 +1,14 @@
+[package]
+name = "vein-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Thin CLI wrapper over vein-core for scanning local repo fleets and emitting Mneme workspace commands"
+
+[[bin]]
+name = "vein"
+path = "src/main.rs"
+
+[dependencies]
+vein-core = { path = "../vein-core" }
+serde_json.workspace = true

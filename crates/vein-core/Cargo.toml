@@ -1,5 +1,5 @@
 [package]
-name = "seams-core"
+name = "vein-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
