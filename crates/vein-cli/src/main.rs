@@ -18,6 +18,15 @@ use vein_core::{Analyzer, CrossRepoPolicy, ExactMatchKind};
 
 const SKIP_DIRS: &[&str] = &[
     ".git",
+    ".direnv",
+    ".pi",
+    ".agent",
+    ".worktrees",
+    ".claude",
+    ".hegel",
+    ".onix",
+    ".cargo",
+    ".cairn",
     "target",
     "vendor",
     "vendor-cargo-deps",
@@ -26,7 +35,15 @@ const SKIP_DIRS: &[&str] = &[
     "benches",
     "examples",
     "node_modules",
+    "result",
 ];
+
+fn should_skip_dir(name: &str) -> bool {
+    SKIP_DIRS.contains(&name)
+        || name.starts_with('.')
+        || name.starts_with("vendor")
+        || name.starts_with("result-")
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OutputFormat {
@@ -199,13 +216,19 @@ fn walk_rs_files(
     paths.sort();
 
     for path in paths {
-        if path.is_dir() {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if SKIP_DIRS.contains(&name) || name.starts_with("vendor") {
+            if should_skip_dir(name) {
                 continue;
             }
             walk_rs_files(repo_name, root, &path, analyzer, capture.as_deref_mut());
-        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+        } else if meta.is_file() && path.extension().and_then(|e| e.to_str()) == Some("rs") {
             let Ok(source) = fs::read_to_string(&path) else {
                 continue;
             };
@@ -806,5 +829,44 @@ mod tests {
             custom.verify_mode,
             VerifyMode::CustomCommand("cargo test".to_owned())
         );
+    }
+
+    #[test]
+    fn walk_rs_files_skips_hidden_worktrees_direnv_result_and_symlinks() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("vein-walk-skip-test-{nonce}"));
+        let src_dir = root.join("src");
+        let direnv_dir = root.join(".direnv/flake-inputs/abc-source/src");
+        let pi_dir = root.join(".pi/worktrees/feat/src");
+        let result_dir = root.join("result-check/src");
+        let external_dir = std::env::temp_dir().join(format!("vein-walk-ext-{nonce}"));
+
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&direnv_dir).unwrap();
+        fs::create_dir_all(&pi_dir).unwrap();
+        fs::create_dir_all(&result_dir).unwrap();
+        fs::create_dir_all(&external_dir).unwrap();
+
+        let sample = "pub fn compute(x: usize) -> usize { let a = x + 1; let b = a * 2; b + a }\n";
+        fs::write(src_dir.join("lib.rs"), sample).unwrap();
+        fs::write(direnv_dir.join("lib.rs"), sample).unwrap();
+        fs::write(pi_dir.join("lib.rs"), sample).unwrap();
+        fs::write(result_dir.join("lib.rs"), sample).unwrap();
+        fs::write(external_dir.join("lib.rs"), sample).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&external_dir, root.join("linked_dep")).unwrap();
+
+        let mut analyzer = Analyzer::new(AnalysisConfig::default());
+        walk_rs_files("demo", &root, &root, &mut analyzer, None);
+        let report = analyzer.finish();
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&external_dir);
+
+        assert_eq!(report.files_indexed, 1);
+        assert!(report.matches.is_empty());
     }
 }
