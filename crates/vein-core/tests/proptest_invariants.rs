@@ -15,8 +15,9 @@ use proptest::sample::subsequence;
 use proptest::test_runner::{Config as RunnerConfig, TestRunner};
 use vein_core::Analyzer;
 use vein_core::extract::{
-    AutoParameterize, ExtractConfig, ExtractionActionKind, FileEdit, FileEditKind,
-    MethodExtraction, PrivateInlinePolicy, SourceKey, apply_file_edits, plan_extractions,
+    AutoParameterize, CrossCrateExtraction, ExtractConfig, ExtractionActionKind, FileEdit,
+    FileEditKind, MethodExtraction, PrivateInlinePolicy, SourceKey, apply_file_edits,
+    plan_extractions,
 };
 use vein_core::index::{AnalysisConfig, BlockDetectionPolicy, CrossRepoPolicy};
 use vein_core::octet_api::{
@@ -460,10 +461,11 @@ impl DupCase {
                 MethodExtraction::Disabled
             },
             inline_private: if inline {
-                PrivateInlinePolicy::InlineSingleFilePrivate
+                PrivateInlinePolicy::InlineCrossFilePrivate
             } else {
                 PrivateInlinePolicy::KeepWrappers
             },
+            cross_crate: CrossCrateExtraction::Disabled,
         }
     }
 }

@@ -18,6 +18,8 @@ pub(super) const TARGET_MODULE_HEADER: &str =
 /// Module-level edits compose for any subset of actions: span edits are applied first,
 /// then appended items and ensured lines, then a single deduplicated `//!` header at the
 /// very top, then the deduplicated, sorted `use` lines directly below the header.
+/// Byte-identical span edits and appended items emitted by several actions (a reused
+/// shared helper, a shared `Cargo.toml` dependency line) are applied once.
 pub fn apply_file_edits(original: Option<&str>, edits: &[&FileEdit]) -> Result<String, String> {
     let mut content = original.unwrap_or("").to_owned();
     let mut span_edits: Vec<&FileEdit> = Vec::new();
@@ -25,11 +27,21 @@ pub fn apply_file_edits(original: Option<&str>, edits: &[&FileEdit]) -> Result<S
     let mut ensure_lines: Vec<&FileEdit> = Vec::new();
     let mut headers: BTreeSet<&str> = BTreeSet::new();
     let mut imports: BTreeSet<&str> = BTreeSet::new();
+    let mut seen_spans: BTreeSet<(usize, usize, &str)> = BTreeSet::new();
+    let mut seen_appends: BTreeSet<&str> = BTreeSet::new();
 
     for edit in edits {
         match edit.kind {
-            FileEditKind::ReplaceSpan => span_edits.push(*edit),
-            FileEditKind::CreateOrAppendFile => appends.push(*edit),
+            FileEditKind::ReplaceSpan => {
+                if seen_spans.insert((edit.start_byte, edit.end_byte, &edit.replacement)) {
+                    span_edits.push(*edit);
+                }
+            }
+            FileEditKind::CreateOrAppendFile => {
+                if seen_appends.insert(&edit.replacement) {
+                    appends.push(*edit);
+                }
+            }
             FileEditKind::EnsureLine => ensure_lines.push(*edit),
             FileEditKind::EnsureHeader => {
                 headers.insert(edit.replacement.trim());
@@ -341,13 +353,14 @@ pub(super) fn fn_item_start_byte(
 }
 
 /// Slice the exact original source of `func` (including its copyable outer attributes and
-/// doc comments) with its visibility replaced by `pub(crate)`.
+/// doc comments) with its visibility replaced by `vis` (`pub(crate)` or `pub`).
 ///
 /// Only attributes on [`COPYABLE_FN_ATTRS`] are carried over; linkage, `unsafe(..)`,
 /// `deprecated`, and unknown (procedural) attributes are dropped.
-pub(super) fn extract_fn_source_as_pub_crate(
+pub(super) fn extract_fn_source_with_vis(
     src: &str,
     func: &syn::ItemFn,
+    vis: &str,
 ) -> Result<String, String> {
     let sig_start = span_start_byte(src, first_sig_token_span(&func.sig), "function signature")?;
     let head_start = match &func.vis {
@@ -378,7 +391,7 @@ pub(super) fn extract_fn_source_as_pub_crate(
     let rest = src
         .get(sig_start..block_end)
         .ok_or_else(|| "function signature span is inconsistent".to_owned())?;
-    Ok(format!("{attrs}pub(crate) {rest}"))
+    Ok(format!("{attrs}{vis} {rest}"))
 }
 
 /// Kind of canonical single-leaf `use` statement emitted by [`collect_needed_uses`].
@@ -625,7 +638,7 @@ mod tests {
     fn extracted_source_keeps_doc_comments_and_attributes() {
         let src = "use std::fmt;\n\n/// Adds one.\n/// Twice documented.\n#[inline]\n#[cfg(feature = \"x\")]\npub const unsafe fn add_one(x: u8) -> u8 {\n    x + 1\n}\n";
         let file = syn::parse_file(src).unwrap();
-        let out = extract_fn_source_as_pub_crate(src, first_fn(&file)).unwrap();
+        let out = extract_fn_source_with_vis(src, first_fn(&file), "pub(crate)").unwrap();
         assert_eq!(
             out,
             "/// Adds one.\n/// Twice documented.\n#[inline]\n#[cfg(feature = \"x\")]\npub(crate) const unsafe fn add_one(x: u8) -> u8 {\n    x + 1\n}"
@@ -636,12 +649,12 @@ mod tests {
     fn extracted_source_handles_restricted_and_private_visibility() {
         let src = "#[must_use]\npub(super) fn a() -> u8 { 1 }\n";
         let file = syn::parse_file(src).unwrap();
-        let out = extract_fn_source_as_pub_crate(src, first_fn(&file)).unwrap();
+        let out = extract_fn_source_with_vis(src, first_fn(&file), "pub(crate)").unwrap();
         assert_eq!(out, "#[must_use]\npub(crate) fn a() -> u8 { 1 }");
 
         let src = "fn b() -> u8 {\n    #![allow(unused)]\n    2\n}\n";
         let file = syn::parse_file(src).unwrap();
-        let out = extract_fn_source_as_pub_crate(src, first_fn(&file)).unwrap();
+        let out = extract_fn_source_with_vis(src, first_fn(&file), "pub(crate)").unwrap();
         assert_eq!(
             out,
             "pub(crate) fn b() -> u8 {\n    #![allow(unused)]\n    2\n}"
@@ -766,7 +779,7 @@ mod tests {
         let out = apply_file_edits(Some(src), &[&edit]).unwrap();
         assert!(!out.contains("}}"), "{out}");
         assert!(syn::parse_file(&out).is_ok(), "{out}");
-        let extracted = extract_fn_source_as_pub_crate(src, f2).unwrap();
+        let extracted = extract_fn_source_with_vis(src, f2, "pub(crate)").unwrap();
         assert_eq!(extracted, "pub(crate) fn f2(y: u8) -> u8 { y + 1 }");
     }
 
@@ -774,7 +787,7 @@ mod tests {
     fn unsafe_and_unknown_attributes_are_not_copied() {
         let src = "/// Docs.\n#[deprecated]\n#[inline]\n#[some_proc::attr]\n#[cold]\npub fn a() -> u8 { 1 }\n";
         let file = syn::parse_file(src).unwrap();
-        let out = extract_fn_source_as_pub_crate(src, first_fn(&file)).unwrap();
+        let out = extract_fn_source_with_vis(src, first_fn(&file), "pub(crate)").unwrap();
         assert_eq!(
             out,
             "/// Docs.\n#[inline]\n#[cold]\npub(crate) fn a() -> u8 { 1 }"
