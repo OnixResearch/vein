@@ -2,37 +2,81 @@
 //!
 //! Parsing and alpha-normalizing every file dominates repeat scans of large repo fleets.
 //! [`FileExtraction`] is a pure function of the file contents and the extraction
-//! thresholds, so it is cached under `(config fingerprint, file BLAKE3)` in one JSON file
-//! (default `$XDG_CACHE_HOME/vein/extract-cache-v1.json`). The file also records the
-//! BLAKE3 of the running `vein` executable: a rebuilt binary may normalize differently,
-//! so its cache starts empty instead of serving stale extractions.
+//! thresholds, so it is cached under `(config fingerprint, file BLAKE3)` in one compact
+//! binary file (default `$XDG_CACHE_HOME/vein/extract-cache-v2.bin`). The file also
+//! records the BLAKE3 of the running `vein` executable: a rebuilt binary may normalize
+//! differently, so its cache starts empty instead of serving stale extractions.
 //!
-//! The cache never fails a scan: a missing, symlinked, or mismatched file loads as an
-//! empty cache, corrupt entry lines are dropped, and the file is rewritten (atomically,
-//! via a sibling temp file) whenever its entries change.
+//! On-disk layout (integers little-endian, `varint` = unsigned LEB128):
+//!
+//! ```text
+//! b"VEINCAC2"                      magic
+//! u32                              CACHE_SCHEMA_VERSION
+//! u32 len + bytes                  build id (UTF-8)
+//! u32                              entry count (<= MAX_CACHE_ENTRIES)
+//! varint count, (varint len + bytes)*  string table, shared by every entry
+//! u32 * entry count                encoded byte length of each entry
+//! entry*                           entries (string-table ids, raw 32-byte hashes)
+//! [u8; 32]                         BLAKE3 of every preceding byte
+//! ```
+//!
+//! Every string (tokens, symbols, signatures, fingerprints) is a string-table id, so the
+//! repeated Rust tokens that dominate an extraction cost one or two bytes each; 64-digit
+//! lowercase hex hashes are stored as their raw 32 bytes. The per-entry length table lets
+//! entries decode in parallel.
+//!
+//! The cache never fails a scan: a missing, symlinked (the file or any ancestor
+//! directory), oversized, truncated, corrupt, or mismatched file loads as an empty cache,
+//! and the file is rewritten (atomically, via a sibling temp file) whenever its entries
+//! change. Decoding validates every length against the remaining bytes and charges every
+//! allocation to a budget proportional to the file size, so a hostile file can neither
+//! panic nor exhaust memory.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, ErrorKind, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use rayon::prelude::*;
-use vein_core::Analyzer;
-use vein_core::normalize::FileExtraction;
+use vein_core::normalize::{ExtractedUnit, FileExtraction, TypeDecl};
+use vein_core::{Analyzer, TypeDeclKind, TypeShape, UnitKind};
 
 use crate::cli::{CacheMode, CacheOptions};
 use crate::walk::SourceFile;
 
 /// Bumped whenever the on-disk layout or the meaning of a cached entry changes.
-pub const CACHE_SCHEMA_VERSION: u32 = 1;
+pub const CACHE_SCHEMA_VERSION: u32 = 2;
 
 /// Cache file name under `<cache dir>/vein/`.
-const CACHE_FILE_NAME: &str = "extract-cache-v1.json";
+const CACHE_FILE_NAME: &str = "extract-cache-v2.bin";
 
 /// Upper bound on cached files so the cache never grows without limit.
 pub const MAX_CACHE_ENTRIES: usize = 50_000;
+
+const CACHE_MAGIC: [u8; 8] = *b"VEINCAC2";
+/// Larger cache files are neither read nor written.
+const MAX_CACHE_FILE_BYTES: u64 = 256 * 1024 * 1024;
+const CHECKSUM_BYTES: usize = 32;
+/// Decoded memory may be at most this multiple of the file size and never more than
+/// [`MAX_DECODED_BYTES`]. A one-byte token id decodes to a 24-byte `String` plus its
+/// text, so real caches expand by a few dozen times; a hostile file cannot go further.
+const DECODE_EXPANSION_LIMIT: u64 = 128;
+const MAX_DECODED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// Granularity at which parallel entry decoders draw from the shared budget.
+const DECODE_BUDGET_CHUNK: u64 = 64 * 1024;
+
+/// Hash field tags: raw 32 bytes of a lowercase hex digest, a string-table id, or (for
+/// `literal_blake3` only) equal to the unit's `blake3_hex`.
+const HASH_RAW: u8 = 0;
+const HASH_STRING: u8 = 1;
+const HASH_SAME_AS_UNIT: u8 = 2;
+
+/// `strict_tokens` tags: a full token list, or a patch of the positions where it differs
+/// from the equally long `normalized_tokens` (only literals do).
+const STRICT_FULL: u8 = 0;
+const STRICT_PATCH: u8 = 1;
 
 /// Extraction settings an entry depends on, besides the file contents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,16 +134,13 @@ pub struct CacheStats {
 }
 
 /// In-memory view of the cache file: `fingerprint -> file BLAKE3 -> extraction`.
-///
-/// On disk (JSON Lines): a header line `{"build_id":"<hex>","schema_version":N}`, then
-/// one `["<fingerprint>","<file blake3>",<extraction>]` line per entry, so a stale header
-/// is rejected before the body is parsed and entry lines deserialize in parallel.
 #[derive(Debug)]
 pub struct ExtractionCache {
     build_id: String,
     entries: Entries,
     len: usize,
-    /// Entries changed since load, so an unchanged cache is not rewritten.
+    /// Entries changed since load (or an invalid file was found), so an unchanged cache
+    /// is not rewritten.
     dirty: bool,
     hits: AtomicUsize,
     misses: AtomicUsize,
@@ -107,8 +148,8 @@ pub struct ExtractionCache {
 
 type Entries = BTreeMap<String, BTreeMap<String, FileExtraction>>;
 
-/// One on-disk entry line: `(fingerprint, file blake3, extraction)`.
-type CacheLine = (String, String, FileExtraction);
+/// One decoded entry: `(fingerprint, file blake3, extraction)`.
+type CacheEntry = (String, String, FileExtraction);
 
 impl ExtractionCache {
     pub fn empty(build_id: &str) -> Self {
@@ -123,22 +164,28 @@ impl ExtractionCache {
     }
 
     /// Load the cache written by the same `build_id`. A missing, symlinked, unreadable,
-    /// corrupt, or mismatched (schema or build) file yields an empty cache.
+    /// oversized, corrupt, or mismatched (schema, build, or checksum) file yields an
+    /// empty cache; an invalid regular file is marked for rewrite.
     pub fn load(path: &Path, build_id: &str) -> Self {
         let mut cache = Self::empty(build_id);
-        let is_regular_file = fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file());
-        let Some((line_count, entries)) = is_regular_file
-            .then(|| fs::read(path).ok())
-            .flatten()
-            .and_then(|bytes| parse_cache_file(&bytes, build_id))
-        else {
+        let bytes = match read_cache_file(path) {
+            CacheRead::Absent | CacheRead::Refused => return cache,
+            CacheRead::Invalid => {
+                cache.dirty = true;
+                return cache;
+            }
+            CacheRead::Bytes(bytes) => bytes,
+        };
+        let Some(entries) = decode_cache(&bytes, build_id) else {
+            cache.dirty = true;
             return cache;
         };
+        let stored = entries.len();
         for (fingerprint, hash, extraction) in entries {
             cache.insert(fingerprint, hash, extraction);
         }
-        // Rewrite on save if corrupt or duplicate lines were dropped or entries evicted.
-        cache.dirty = cache.len != line_count;
+        // Rewrite on save only if duplicate entries were dropped or entries evicted.
+        cache.dirty = cache.len != stored;
         cache
     }
 
@@ -220,16 +267,18 @@ impl ExtractionCache {
     }
 
     /// Write the cache to `path` via a sibling `*.tmp.<pid>` file and an atomic rename.
-    /// Refuses a symlinked cache directory or cache file.
+    /// Refuses a cache file or any ancestor directory that is a symlink, before creating
+    /// directories and again before writing.
     pub fn save_atomic(&self, path: &Path) -> Result<(), String> {
         let (dir, file_name) = match (path.parent(), path.file_name()) {
             (Some(dir), Some(name)) => (dir, name),
             _ => return Err(format!("invalid cache path {}", path.display())),
         };
+        reject_symlinks(dir)?;
         fs::create_dir_all(dir)
             .map_err(|e| format!("failed to create cache directory {}: {e}", dir.display()))?;
-        reject_symlink(dir)?;
-        reject_symlink(path)?;
+        reject_symlinks(path)?;
+        let bytes = encode_cache(&self.build_id, &self.entries)?;
 
         let mut tmp_name: OsString = file_name.to_owned();
         tmp_name.push(format!(".tmp.{}", std::process::id()));
@@ -239,12 +288,16 @@ impl ExtractionCache {
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) => return Err(format!("failed to remove stale {}: {e}", tmp.display())),
         }
+        let io_err = |e: std::io::Error| format!("failed to write {}: {e}", tmp.display());
         let written = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&tmp)
             .map_err(|e| format!("failed to create {}: {e}", tmp.display()))
-            .and_then(|file| self.write_json(file, &tmp))
+            .and_then(|mut file| {
+                file.write_all(&bytes).map_err(io_err)?;
+                file.sync_all().map_err(io_err)
+            })
             .and_then(|()| {
                 fs::rename(&tmp, path).map_err(|e| {
                     format!(
@@ -260,27 +313,6 @@ impl ExtractionCache {
         written
     }
 
-    fn write_json(&self, file: File, tmp: &Path) -> Result<(), String> {
-        let io_err = |e: std::io::Error| format!("failed to write {}: {e}", tmp.display());
-        let json_err = |e: serde_json::Error| format!("failed to write {}: {e}", tmp.display());
-        let mut out = BufWriter::new(file);
-        let header = serde_json::json!({
-            "schema_version": CACHE_SCHEMA_VERSION,
-            "build_id": self.build_id,
-        });
-        serde_json::to_writer(&mut out, &header).map_err(json_err)?;
-        for (fingerprint, files) in &self.entries {
-            for (hash, extraction) in files {
-                out.write_all(b"\n").map_err(io_err)?;
-                serde_json::to_writer(&mut out, &(fingerprint, hash, extraction))
-                    .map_err(json_err)?;
-            }
-        }
-        out.write_all(b"\n").map_err(io_err)?;
-        let file = out.into_inner().map_err(|e| io_err(e.into_error()))?;
-        file.sync_all().map_err(io_err)
-    }
-
     /// Delete the cache file at `path` (absent is fine).
     pub fn clear(path: &Path) -> Result<(), String> {
         match fs::remove_file(path) {
@@ -291,35 +323,682 @@ impl ExtractionCache {
     }
 }
 
-/// Parse a cache file whose header matches this schema and build into its entry-line
-/// count and every well-formed `(fingerprint, file blake3, extraction)` entry.
-fn parse_cache_file(bytes: &[u8], build_id: &str) -> Option<(usize, Vec<CacheLine>)> {
-    let mut lines = bytes.split(|&b| b == b'\n');
-    let header: serde_json::Value = serde_json::from_slice(lines.next()?).ok()?;
-    let matches = header
-        .get("schema_version")
-        .and_then(serde_json::Value::as_u64)
-        == Some(u64::from(CACHE_SCHEMA_VERSION))
-        && header.get("build_id").and_then(serde_json::Value::as_str) == Some(build_id);
-    if !matches {
-        return None;
-    }
-    let body: Vec<&[u8]> = lines.filter(|line| !line.is_empty()).collect();
-    let entries = body
-        .par_iter()
-        .filter_map(|line| serde_json::from_slice(line).ok())
-        .collect();
-    Some((body.len(), entries))
+/// Outcome of reading the cache file.
+enum CacheRead {
+    Absent,
+    /// A symlink (file or ancestor), non-regular file, or unopenable path: left alone.
+    Refused,
+    /// An oversized or unreadable regular file: replaced on the next save.
+    Invalid,
+    Bytes(Vec<u8>),
 }
 
-fn reject_symlink(path: &Path) -> Result<(), String> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => Err(format!(
-            "refusing to use symlinked cache path {}",
-            path.display()
-        )),
-        _ => Ok(()),
+fn read_cache_file(path: &Path) -> CacheRead {
+    if reject_symlinks(path).is_err() {
+        return CacheRead::Refused;
     }
+    let checked = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == ErrorKind::NotFound => return CacheRead::Absent,
+        Err(_) => return CacheRead::Refused,
+    };
+    if !checked.file_type().is_file() {
+        return CacheRead::Refused;
+    }
+    if checked.len() > MAX_CACHE_FILE_BYTES {
+        return CacheRead::Invalid;
+    }
+    let Ok(file) = File::open(path) else {
+        return CacheRead::Refused;
+    };
+    // The opened file must be the regular file just checked, not a swapped-in link.
+    if !file
+        .metadata()
+        .is_ok_and(|opened| same_file(&checked, &opened))
+    {
+        return CacheRead::Refused;
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(checked.len()).unwrap_or(0));
+    match file.take(MAX_CACHE_FILE_BYTES + 1).read_to_end(&mut bytes) {
+        Ok(read) if read as u64 <= MAX_CACHE_FILE_BYTES => CacheRead::Bytes(bytes),
+        _ => CacheRead::Invalid,
+    }
+}
+
+#[cfg(unix)]
+fn same_file(checked: &fs::Metadata, opened: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    checked.dev() == opened.dev() && checked.ino() == opened.ino()
+}
+
+#[cfg(not(unix))]
+fn same_file(_checked: &fs::Metadata, opened: &fs::Metadata) -> bool {
+    opened.file_type().is_file()
+}
+
+/// Refuse `path` when it or any existing ancestor is a symlink. Root-owned links (such
+/// as macOS `/var` -> `/private/var`) are system layout only root could have planted.
+fn reject_symlinks(path: &Path) -> Result<(), String> {
+    for candidate in path.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+        if let Ok(meta) = fs::symlink_metadata(candidate)
+            && meta.file_type().is_symlink()
+            && !is_root_owned(&meta)
+        {
+            return Err(format!(
+                "refusing to use symlinked cache path {}",
+                candidate.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn is_root_owned(meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.uid() == 0
+}
+
+#[cfg(not(unix))]
+fn is_root_owned(_meta: &fs::Metadata) -> bool {
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Binary encoding
+// ---------------------------------------------------------------------------
+
+/// First-occurrence-ordered string table, so encoding is deterministic.
+#[derive(Default)]
+struct StringTable<'a> {
+    strings: Vec<&'a str>,
+    ids: HashMap<&'a str, u64>,
+}
+
+impl<'a> StringTable<'a> {
+    fn id(&mut self, s: &'a str) -> u64 {
+        let next = self.strings.len() as u64;
+        *self.ids.entry(s).or_insert_with(|| {
+            self.strings.push(s);
+            next
+        })
+    }
+}
+
+fn put_varint(out: &mut Vec<u8>, mut value: u64) {
+    while value >= 0x80 {
+        out.push((value as u8) | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}
+
+fn put_u32(out: &mut Vec<u8>, value: usize, what: &str) -> Result<(), String> {
+    let value = u32::try_from(value).map_err(|_| format!("cache {what} {value} exceeds u32"))?;
+    out.extend_from_slice(&value.to_le_bytes());
+    Ok(())
+}
+
+fn put_len(out: &mut Vec<u8>, len: usize) {
+    put_varint(out, len as u64);
+}
+
+struct EntryEncoder<'a, 't> {
+    out: Vec<u8>,
+    table: &'t mut StringTable<'a>,
+}
+
+impl<'a> EntryEncoder<'a, '_> {
+    fn string(&mut self, s: &'a str) {
+        let id = self.table.id(s);
+        put_varint(&mut self.out, id);
+    }
+
+    fn strings(&mut self, items: &'a [String]) {
+        put_len(&mut self.out, items.len());
+        for item in items {
+            self.string(item);
+        }
+    }
+
+    fn hash(&mut self, hex: &'a str) {
+        match raw_hash(hex) {
+            Some(raw) => {
+                self.out.push(HASH_RAW);
+                self.out.extend_from_slice(&raw);
+            }
+            None => {
+                self.out.push(HASH_STRING);
+                self.string(hex);
+            }
+        }
+    }
+
+    fn usize(&mut self, value: usize) {
+        put_varint(&mut self.out, value as u64);
+    }
+
+    fn bool(&mut self, value: bool) {
+        self.out.push(u8::from(value));
+    }
+
+    fn entry(&mut self, fingerprint: &'a str, hash: &'a str, extraction: &'a FileExtraction) {
+        self.string(fingerprint);
+        self.hash(hash);
+        put_len(&mut self.out, extraction.units.len());
+        for unit in &extraction.units {
+            self.unit(unit);
+        }
+        put_len(&mut self.out, extraction.type_decls.len());
+        for decl in &extraction.type_decls {
+            self.out.push(type_kind_tag(decl.kind));
+            self.string(&decl.name);
+            self.usize(decl.line);
+        }
+        put_len(&mut self.out, extraction.type_shapes.len());
+        for shape in &extraction.type_shapes {
+            self.out.push(type_kind_tag(shape.kind));
+            self.string(&shape.name);
+            self.usize(shape.line);
+            self.bool(shape.is_test);
+            self.usize(shape.member_count);
+            self.strings(&shape.serde_attrs);
+            self.string(&shape.canonical_signature);
+            self.hash(&shape.shape_blake3);
+        }
+    }
+
+    fn unit(&mut self, unit: &'a ExtractedUnit) {
+        self.out.push(unit_kind_tag(unit.kind));
+        self.string(&unit.symbol_name);
+        self.usize(unit.start_line);
+        self.usize(unit.end_line);
+        self.usize(unit.line_count);
+        self.strings(&unit.normalized_tokens);
+        self.hash(&unit.blake3_hex);
+        self.strict_tokens(&unit.normalized_tokens, &unit.strict_tokens);
+        self.hash(&unit.strict_blake3);
+        if unit.literal_blake3 == unit.blake3_hex {
+            self.out.push(HASH_SAME_AS_UNIT);
+        } else {
+            self.hash(&unit.literal_blake3);
+        }
+        self.bool(unit.is_test);
+    }
+
+    fn strict_tokens(&mut self, normalized: &'a [String], strict: &'a [String]) {
+        if normalized.len() != strict.len() {
+            self.out.push(STRICT_FULL);
+            self.strings(strict);
+            return;
+        }
+        self.out.push(STRICT_PATCH);
+        let diffs: Vec<(usize, &'a str)> = normalized
+            .iter()
+            .zip(strict)
+            .enumerate()
+            .filter(|(_, (n, s))| n != s)
+            .map(|(i, (_, s))| (i, s.as_str()))
+            .collect();
+        put_len(&mut self.out, diffs.len());
+        let mut previous = 0;
+        for (index, token) in diffs {
+            self.usize(index - previous);
+            self.string(token);
+            previous = index;
+        }
+    }
+}
+
+/// The 32 bytes of a 64-digit lowercase hex digest; `None` for any other string, which
+/// is stored verbatim so every value round-trips exactly.
+fn raw_hash(hex: &str) -> Option<[u8; 32]> {
+    let digits = hex.as_bytes();
+    if digits.len() != 64 {
+        return None;
+    }
+    let nibble = |d: u8| match d {
+        b'0'..=b'9' => Some(d - b'0'),
+        b'a'..=b'f' => Some(d - b'a' + 10),
+        _ => None,
+    };
+    let mut raw = [0u8; 32];
+    for (byte, pair) in raw.iter_mut().zip(digits.chunks_exact(2)) {
+        if let [hi, lo] = pair {
+            *byte = (nibble(*hi)? << 4) | nibble(*lo)?;
+        }
+    }
+    Some(raw)
+}
+
+fn unit_kind_tag(kind: UnitKind) -> u8 {
+    match kind {
+        UnitKind::Function => 0,
+        UnitKind::Method => 1,
+        UnitKind::File => 2,
+        UnitKind::Block => 3,
+    }
+}
+
+fn unit_kind_from_tag(tag: u8) -> Option<UnitKind> {
+    match tag {
+        0 => Some(UnitKind::Function),
+        1 => Some(UnitKind::Method),
+        2 => Some(UnitKind::File),
+        3 => Some(UnitKind::Block),
+        _ => None,
+    }
+}
+
+fn type_kind_tag(kind: TypeDeclKind) -> u8 {
+    match kind {
+        TypeDeclKind::Struct => 0,
+        TypeDeclKind::Enum => 1,
+        TypeDeclKind::Trait => 2,
+    }
+}
+
+fn type_kind_from_tag(tag: u8) -> Option<TypeDeclKind> {
+    match tag {
+        0 => Some(TypeDeclKind::Struct),
+        1 => Some(TypeDeclKind::Enum),
+        2 => Some(TypeDeclKind::Trait),
+        _ => None,
+    }
+}
+
+/// Serialize the cache into the module-level binary layout.
+fn encode_cache(build_id: &str, entries: &Entries) -> Result<Vec<u8>, String> {
+    let flat: Vec<(&str, &str, &FileExtraction)> = entries
+        .iter()
+        .flat_map(|(fp, files)| files.iter().map(move |(hash, ex)| (fp.as_str(), hash.as_str(), ex)))
+        .collect();
+    // Each entry is encoded in parallel against its own first-occurrence string table.
+    let encoded: Vec<(Vec<&str>, Vec<u8>)> = flat
+        .par_iter()
+        .map(|&(fingerprint, hash, extraction)| {
+            let mut table = StringTable::default();
+            let mut encoder = EntryEncoder {
+                out: Vec::new(),
+                table: &mut table,
+            };
+            encoder.entry(fingerprint, hash, extraction);
+            let body = encoder.out;
+            (table.strings, body)
+        })
+        .collect();
+    // Merging the local tables in entry order keeps the global table deterministic;
+    // each entry is prefixed with the global ids of its local strings.
+    let mut global = StringTable::default();
+    let prefixes: Vec<Vec<u8>> = encoded
+        .iter()
+        .map(|(locals, _)| {
+            let mut prefix = Vec::with_capacity(locals.len() * 3 + 5);
+            put_len(&mut prefix, locals.len());
+            for s in locals {
+                put_varint(&mut prefix, global.id(s));
+            }
+            prefix
+        })
+        .collect();
+    let table_bytes: usize = global.strings.iter().map(|s| s.len() + 2).sum();
+    let body_bytes: usize = encoded.iter().map(|(_, b)| b.len() + 4).sum();
+    let prefix_bytes: usize = prefixes.iter().map(Vec::len).sum();
+    let mut out =
+        Vec::with_capacity(64 + build_id.len() + table_bytes + prefix_bytes + body_bytes);
+    out.extend_from_slice(&CACHE_MAGIC);
+    out.extend_from_slice(&CACHE_SCHEMA_VERSION.to_le_bytes());
+    put_u32(&mut out, build_id.len(), "build id length")?;
+    out.extend_from_slice(build_id.as_bytes());
+    put_u32(&mut out, encoded.len(), "entry count")?;
+    put_len(&mut out, global.strings.len());
+    for s in &global.strings {
+        put_len(&mut out, s.len());
+        out.extend_from_slice(s.as_bytes());
+    }
+    for (prefix, (_, body)) in prefixes.iter().zip(&encoded) {
+        put_u32(&mut out, prefix.len() + body.len(), "entry length")?;
+    }
+    for (prefix, (_, body)) in prefixes.iter().zip(&encoded) {
+        out.extend_from_slice(prefix);
+        out.extend_from_slice(body);
+    }
+    let checksum = blake3::hash(&out);
+    out.extend_from_slice(checksum.as_bytes());
+    if out.len() as u64 > MAX_CACHE_FILE_BYTES {
+        return Err(format!(
+            "cache would be {} bytes, over the {MAX_CACHE_FILE_BYTES}-byte limit",
+            out.len()
+        ));
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Binary decoding
+// ---------------------------------------------------------------------------
+
+/// Bounds-checked cursor; every read returns `None` instead of reading past the end.
+struct Reader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.bytes.len().saturating_sub(self.pos)
+    }
+
+    fn is_at_end(&self) -> bool {
+        self.remaining() == 0
+    }
+
+    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+        let end = self.pos.checked_add(n)?;
+        let slice = self.bytes.get(self.pos..end)?;
+        self.pos = end;
+        Some(slice)
+    }
+
+    fn u8(&mut self) -> Option<u8> {
+        self.take(1)?.first().copied()
+    }
+
+    fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+    }
+
+    fn u32_usize(&mut self) -> Option<usize> {
+        usize::try_from(self.u32()?).ok()
+    }
+
+    fn varint(&mut self) -> Option<u64> {
+        let mut value = 0u64;
+        for shift in (0..64).step_by(7) {
+            let byte = self.u8()?;
+            let part = u64::from(byte & 0x7f);
+            if shift == 63 && part > 1 {
+                return None;
+            }
+            value |= part << shift;
+            if byte & 0x80 == 0 {
+                return Some(value);
+            }
+        }
+        None
+    }
+
+    fn usize(&mut self) -> Option<usize> {
+        usize::try_from(self.varint()?).ok()
+    }
+
+    /// An element count; every element encodes to at least one byte, so a count beyond
+    /// the remaining bytes is corrupt.
+    fn count(&mut self) -> Option<usize> {
+        let n = self.usize()?;
+        (n <= self.remaining()).then_some(n)
+    }
+
+    fn bool(&mut self) -> Option<bool> {
+        match self.u8()? {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+}
+
+/// Decode budget shared by parallel entry decoders, in bytes of decoded memory.
+struct Budget(AtomicU64);
+
+impl Budget {
+    fn for_file(file_len: usize) -> Self {
+        let limit = (file_len as u64)
+            .saturating_mul(DECODE_EXPANSION_LIMIT)
+            .min(MAX_DECODED_BYTES);
+        Self(AtomicU64::new(limit))
+    }
+
+    fn refund(&self, amount: u64) {
+        self.0.fetch_add(amount, Ordering::Relaxed);
+    }
+
+    fn draw(&self, amount: u64) -> Option<()> {
+        self.0
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(amount)
+            })
+            .ok()
+            .map(|_| ())
+    }
+}
+
+struct EntryDecoder<'a, 'b> {
+    r: Reader<'a>,
+    global: &'b [&'a str],
+    /// This entry's strings, resolved from its prefix of global ids.
+    table: Vec<&'a str>,
+    budget: &'b Budget,
+    /// Bytes drawn from `budget` but not yet charged locally.
+    reserve: u64,
+}
+
+impl<'a> EntryDecoder<'a, '_> {
+    /// Account for `bytes` of decoded memory before allocating it.
+    fn charge(&mut self, bytes: usize) -> Option<()> {
+        let bytes = bytes as u64;
+        if bytes > self.reserve {
+            let shortfall = bytes - self.reserve;
+            let chunk = shortfall.max(DECODE_BUDGET_CHUNK);
+            let drawn = match self.budget.draw(chunk) {
+                Some(()) => chunk,
+                None => self.budget.draw(shortfall).map(|()| shortfall)?,
+            };
+            self.reserve += drawn;
+        }
+        self.reserve -= bytes;
+        Some(())
+    }
+
+    fn vec<T>(&mut self, mut item: impl FnMut(&mut Self) -> Option<T>) -> Option<Vec<T>> {
+        let n = self.r.count()?;
+        self.charge(n.checked_mul(size_of::<T>())?)?;
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            out.push(item(self)?);
+        }
+        Some(out)
+    }
+
+    fn string(&mut self) -> Option<String> {
+        let s = *self.table.get(self.r.usize()?)?;
+        self.charge(s.len())?;
+        Some(s.to_owned())
+    }
+
+    fn strings(&mut self) -> Option<Vec<String>> {
+        self.vec(Self::string)
+    }
+
+    fn hash(&mut self) -> Option<String> {
+        match self.r.u8()? {
+            HASH_RAW => {
+                let raw: [u8; 32] = self.r.take(32)?.try_into().ok()?;
+                self.charge(64)?;
+                Some(blake3::Hash::from_bytes(raw).to_hex().to_string())
+            }
+            HASH_STRING => self.string(),
+            _ => None,
+        }
+    }
+
+    fn strict_tokens(&mut self, normalized: &[String]) -> Option<Vec<String>> {
+        match self.r.u8()? {
+            STRICT_FULL => self.strings(),
+            STRICT_PATCH => {
+                let heap: usize = normalized.iter().map(String::len).sum();
+                self.charge(normalized.len().checked_mul(size_of::<String>())? + heap)?;
+                let mut tokens = normalized.to_vec();
+                let mut index = 0usize;
+                for _ in 0..self.r.count()? {
+                    index = index.checked_add(self.r.usize()?)?;
+                    let token = self.string()?;
+                    *tokens.get_mut(index)? = token;
+                }
+                Some(tokens)
+            }
+            _ => None,
+        }
+    }
+
+    fn type_kind(&mut self) -> Option<TypeDeclKind> {
+        type_kind_from_tag(self.r.u8()?)
+    }
+
+    fn unit(&mut self) -> Option<ExtractedUnit> {
+        let kind = unit_kind_from_tag(self.r.u8()?)?;
+        let symbol_name = self.string()?;
+        let start_line = self.r.usize()?;
+        let end_line = self.r.usize()?;
+        let line_count = self.r.usize()?;
+        let normalized_tokens = self.strings()?;
+        let blake3_hex = self.hash()?;
+        let strict_tokens = self.strict_tokens(&normalized_tokens)?;
+        let strict_blake3 = self.hash()?;
+        let literal_blake3 = if self.r.peek() == Some(HASH_SAME_AS_UNIT) {
+            self.r.u8()?;
+            self.charge(blake3_hex.len())?;
+            blake3_hex.clone()
+        } else {
+            self.hash()?
+        };
+        let is_test = self.r.bool()?;
+        Some(ExtractedUnit {
+            kind,
+            symbol_name,
+            start_line,
+            end_line,
+            line_count,
+            normalized_tokens,
+            blake3_hex,
+            strict_tokens,
+            strict_blake3,
+            literal_blake3,
+            is_test,
+        })
+    }
+
+    fn type_decl(&mut self) -> Option<TypeDecl> {
+        Some(TypeDecl {
+            kind: self.type_kind()?,
+            name: self.string()?,
+            line: self.r.usize()?,
+        })
+    }
+
+    fn type_shape(&mut self) -> Option<TypeShape> {
+        Some(TypeShape {
+            kind: self.type_kind()?,
+            name: self.string()?,
+            line: self.r.usize()?,
+            is_test: self.r.bool()?,
+            member_count: self.r.usize()?,
+            serde_attrs: self.strings()?,
+            canonical_signature: self.string()?,
+            shape_blake3: self.hash()?,
+        })
+    }
+
+    fn entry(mut self) -> Option<CacheEntry> {
+        let locals = self.r.count()?;
+        self.charge(locals.checked_mul(size_of::<&str>())?)?;
+        let mut table = Vec::with_capacity(locals);
+        for _ in 0..locals {
+            table.push(*self.global.get(self.r.usize()?)?);
+        }
+        self.table = table;
+        let fingerprint = self.string()?;
+        let hash = self.hash()?;
+        let extraction = FileExtraction {
+            units: self.vec(Self::unit)?,
+            type_decls: self.vec(Self::type_decl)?,
+            type_shapes: self.vec(Self::type_shape)?,
+        };
+        // Every entry must consume exactly its recorded length.
+        if !self.r.is_at_end() {
+            return None;
+        }
+        self.budget.refund(self.reserve);
+        Some((fingerprint, hash, extraction))
+    }
+}
+
+/// Decode a cache file written by this schema and `build_id`. The magic, schema, build id
+/// and trailing checksum are all verified before any entry is decoded; any mismatch,
+/// truncation, or malformed field yields `None`.
+fn decode_cache(bytes: &[u8], build_id: &str) -> Option<Vec<CacheEntry>> {
+    decode_cache_within(bytes, build_id, &Budget::for_file(bytes.len()))
+}
+
+fn decode_cache_within(bytes: &[u8], build_id: &str, budget: &Budget) -> Option<Vec<CacheEntry>> {
+    let body_len = bytes.len().checked_sub(CHECKSUM_BYTES)?;
+    let (body, checksum) = bytes.split_at(body_len);
+    let mut r = Reader::new(body);
+    if r.take(CACHE_MAGIC.len())? != CACHE_MAGIC || r.u32()? != CACHE_SCHEMA_VERSION {
+        return None;
+    }
+    let build_len = r.u32_usize()?;
+    if r.take(build_len)? != build_id.as_bytes() {
+        return None;
+    }
+    if blake3::hash(body).as_bytes()[..] != *checksum {
+        return None;
+    }
+    let entry_count = r.u32_usize()?;
+    if entry_count > MAX_CACHE_ENTRIES {
+        return None;
+    }
+
+    let string_count = r.count()?;
+    budget.draw((string_count as u64).checked_mul(size_of::<&str>() as u64)?)?;
+    let mut table: Vec<&str> = Vec::with_capacity(string_count);
+    for _ in 0..string_count {
+        let len = r.usize()?;
+        table.push(std::str::from_utf8(r.take(len)?).ok()?);
+    }
+
+    let mut lengths = Vec::with_capacity(entry_count);
+    for _ in 0..entry_count {
+        lengths.push(r.u32_usize()?);
+    }
+    let mut slices = Vec::with_capacity(entry_count);
+    for len in lengths {
+        slices.push(r.take(len)?);
+    }
+    if !r.is_at_end() {
+        return None;
+    }
+    slices
+        .into_par_iter()
+        .map(|slice| {
+            EntryDecoder {
+                r: Reader::new(slice),
+                global: &table,
+                table: Vec::new(),
+                budget,
+                reserve: 0,
+            }
+            .entry()
+        })
+        .collect()
 }
 
 /// `$XDG_CACHE_HOME/vein/<file>`, else `$HOME/.cache/vein/<file>`; relative or empty
@@ -440,7 +1119,7 @@ impl ScanCache {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
-    use vein_core::index::AnalysisConfig;
+    use vein_core::index::{AnalysisConfig, BlockDetectionPolicy};
 
     struct TempDir(PathBuf);
 
@@ -465,6 +1144,46 @@ mod tests {
 
     const SRC_A: &str = "pub fn digest(input: &[u8]) -> usize {\n    let mut acc = 0usize;\n    for b in input { acc = acc.wrapping_add(*b as usize); }\n    if acc > 10 { return acc - 1; }\n    acc\n}\n";
     const SRC_B: &str = "pub fn digest(input: &[u8]) -> usize {\n    let mut acc = 1usize;\n    for b in input { acc = acc.wrapping_mul(*b as usize); }\n    acc\n}\n";
+    /// Units of every kind (including tests and blocks), literals, and type shapes.
+    const SRC_RICH: &str = r#"
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct Job<'a, T> {
+    #[serde(default)]
+    pub id: String,
+    pub retries: u32,
+    pub payload: &'a T,
+}
+
+pub enum State { Idle, Busy(u32), Done { code: i32 } }
+
+pub trait Runner { fn run(&self, job: &str) -> Result<u32, String>; }
+
+impl State {
+    pub fn describe(&self, verbose: bool) -> String {
+        let mut out = String::new();
+        match self {
+            State::Idle => out.push_str("idle \u{1F600} \"quoted\""),
+            State::Busy(n) => { for i in 0..*n { out.push_str(&format!("{i}:{}", 3.5f64)); } }
+            State::Done { code } => { if *code != 0 && verbose { out.push('x'); } }
+        }
+        if verbose { out.push_str(&"suffix".repeat(2)); }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn checks_describe_output() {
+        let s = super::State::Busy(3).describe(true);
+        assert!(s.contains("0:3.5"), "{s}");
+        assert_eq!(s.len(), 20);
+    }
+}
+"#;
 
     fn analyzer(min_fn_tokens: usize) -> Analyzer {
         Analyzer::new(AnalysisConfig {
@@ -476,6 +1195,23 @@ mod tests {
 
     fn extraction(min_fn_tokens: usize, src: &str) -> FileExtraction {
         analyzer(min_fn_tokens).extract_source(src).unwrap()
+    }
+
+    fn rich_extraction(src: &str) -> FileExtraction {
+        Analyzer::new(AnalysisConfig {
+            min_fn_tokens: 1,
+            min_file_tokens: 1,
+            block_detection: BlockDetectionPolicy::Enabled {
+                min_block_tokens: 1,
+            },
+            ..Default::default()
+        })
+        .extract_source(src)
+        .unwrap()
+    }
+
+    fn json(extraction: &FileExtraction) -> String {
+        serde_json::to_string(extraction).unwrap()
     }
 
     fn enabled() -> CacheOptions {
@@ -494,6 +1230,38 @@ mod tests {
                 source: (*source).to_owned(),
             })
             .collect()
+    }
+
+    /// Replace the trailing checksum so tampered bodies pass the integrity check and
+    /// exercise the structural validation behind it.
+    fn reseal(mut bytes: Vec<u8>) -> Vec<u8> {
+        let body_len = bytes.len() - CHECKSUM_BYTES;
+        bytes.truncate(body_len);
+        let checksum = blake3::hash(&bytes);
+        bytes.extend_from_slice(checksum.as_bytes());
+        bytes
+    }
+
+    /// Header for a forged file with build id `b`, `entries` entries, and the given
+    /// string table, ready for an entry length table and bodies.
+    fn forged_header(entries: u32, strings: &[&[u8]]) -> Vec<u8> {
+        let mut out = CACHE_MAGIC.to_vec();
+        out.extend_from_slice(&CACHE_SCHEMA_VERSION.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.push(b'b');
+        out.extend_from_slice(&entries.to_le_bytes());
+        put_len(&mut out, strings.len());
+        for s in strings {
+            put_len(&mut out, s.len());
+            out.extend_from_slice(s);
+        }
+        out
+    }
+
+    fn sealed(mut body: Vec<u8>) -> Vec<u8> {
+        let checksum = blake3::hash(&body);
+        body.extend_from_slice(checksum.as_bytes());
+        body
     }
 
     #[test]
@@ -533,13 +1301,12 @@ mod tests {
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect();
         assert_eq!(leftovers, [CACHE_FILE_NAME]);
+        assert!(fs::read(&path).unwrap().starts_with(b"VEINCAC2"));
 
         let loaded = ExtractionCache::load(&path, "build-1");
+        assert!(!loaded.is_dirty());
         let restored = loaded.get(&key, &file_blake3(SRC_A)).unwrap();
-        assert_eq!(
-            serde_json::to_string(restored).unwrap(),
-            serde_json::to_string(&original).unwrap()
-        );
+        assert_eq!(json(restored), json(&original));
         // A different binary must not reuse entries.
         assert_eq!(ExtractionCache::load(&path, "build-2").stats().entries, 0);
 
@@ -549,69 +1316,257 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_or_mismatched_cache_loads_empty_and_is_overwritten() {
+    fn binary_round_trip_is_exact_for_every_field_and_deterministic() {
+        let dir = TempDir::new("exact");
+        let path = dir.0.join(CACHE_FILE_NAME);
+        let rich = rich_extraction(SRC_RICH);
+        let kinds: Vec<UnitKind> = rich.units.iter().map(|u| u.kind).collect();
+        for kind in [
+            UnitKind::Function,
+            UnitKind::Method,
+            UnitKind::File,
+            UnitKind::Block,
+        ] {
+            assert!(kinds.contains(&kind), "fixture lacks {kind:?}: {kinds:?}");
+        }
+        assert!(rich.units.iter().any(|u| u.is_test));
+        assert!(
+            rich.units
+                .iter()
+                .any(|u| u.strict_tokens != u.normalized_tokens)
+        );
+        assert!(rich.type_shapes.iter().any(|s| !s.serde_attrs.is_empty()));
+        assert_eq!(rich.type_decls.len(), 3);
+
+        // Hashes that are not 64-digit lowercase hex are kept verbatim, and a
+        // `literal_blake3` differing from `blake3_hex` is preserved.
+        let mut odd = rich.clone();
+        odd.units[0].blake3_hex = "ABCDEF".to_owned();
+        odd.units[0].literal_blake3 = String::new();
+        odd.units[1].strict_blake3 = "Z".repeat(64);
+        odd.type_shapes[0].shape_blake3 = "0".repeat(63);
+
+        let mut cache = ExtractionCache::empty("b");
+        cache.insert("fp-a".to_owned(), file_blake3(SRC_RICH), rich.clone());
+        cache.insert("fp-a".to_owned(), "not-a-hash".to_owned(), odd.clone());
+        cache.insert("fp-b".to_owned(), file_blake3(SRC_A), extraction(10, SRC_A));
+        cache.insert(
+            "fp-b".to_owned(),
+            "empty".to_owned(),
+            FileExtraction {
+                units: Vec::new(),
+                type_decls: Vec::new(),
+                type_shapes: Vec::new(),
+            },
+        );
+        cache.save_atomic(&path).unwrap();
+        let first = fs::read(&path).unwrap();
+
+        let loaded = ExtractionCache::load(&path, "b");
+        assert_eq!(loaded.stats().entries, 4);
+        assert!(!loaded.is_dirty());
+        for (fp, files) in &cache.entries {
+            for (hash, original) in files {
+                let restored = loaded.get(fp, hash).unwrap();
+                assert_eq!(json(restored), json(original), "{fp}/{hash}");
+            }
+        }
+        loaded.save_atomic(&path).unwrap();
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            first,
+            "re-encoding is byte-identical"
+        );
+    }
+
+    #[test]
+    fn binary_cache_is_much_smaller_than_json_lines() {
+        let fixtures = [
+            include_str!("cache.rs"),
+            include_str!("mcp.rs"),
+            include_str!("main.rs"),
+            include_str!("runner.rs"),
+            include_str!("render.rs"),
+            include_str!("walk.rs"),
+            include_str!("cli.rs"),
+        ];
+        let key = CacheKey::new(10, 150).fingerprint();
+        let mut cache = ExtractionCache::empty("b");
+        let mut json_lines = 0;
+        for src in fixtures {
+            let extracted = extraction(10, src);
+            let hash = file_blake3(src);
+            json_lines += serde_json::to_string(&(&key, &hash, &extracted))
+                .unwrap()
+                .len()
+                + 1;
+            cache.insert(key.clone(), hash, extracted);
+        }
+        let binary = encode_cache("b", &cache.entries).unwrap().len();
+        assert!(
+            binary * 5 < json_lines,
+            "binary {binary} bytes vs JSON Lines {json_lines} bytes"
+        );
+    }
+
+    #[test]
+    fn truncated_flipped_or_mismatched_files_load_empty_without_panicking() {
         let dir = TempDir::new("corrupt");
         let path = dir.0.join(CACHE_FILE_NAME);
         let mut valid = ExtractionCache::empty("b");
-        valid.insert("fp".to_owned(), "h".to_owned(), extraction(10, SRC_A));
-        valid.save_atomic(&path).unwrap();
-        let valid_bytes = fs::read(&path).unwrap();
-        assert_eq!(ExtractionCache::load(&path, "b").stats().entries, 1);
-
-        let truncated = valid_bytes[..valid_bytes.len() - 10].to_vec();
-        let wrong_schema = String::from_utf8(valid_bytes.clone()).unwrap().replacen(
-            "\"schema_version\":1",
-            "\"schema_version\":999",
-            1,
+        valid.insert(
+            "fp".to_owned(),
+            file_blake3(SRC_RICH),
+            rich_extraction(SRC_RICH),
         );
-        for garbage in [
-            b"{not json".to_vec(),
-            b"[]\n{}".to_vec(),
-            truncated,
-            wrong_schema.into_bytes(),
-            b"{\"build_id\":\"b\",\"schema_version\":1}\n{\"fp\":{\"h\":{\"units\":7}}}".to_vec(),
-        ] {
+        valid.insert("fp".to_owned(), "h".to_owned(), extraction(10, SRC_A));
+        let bytes = encode_cache("b", &valid.entries).unwrap();
+        assert_eq!(decode_cache(&bytes, "b").map(|e| e.len()), Some(2));
+
+        for len in 0..bytes.len() {
+            assert!(decode_cache(&bytes[..len], "b").is_none(), "prefix {len}");
+        }
+        for pos in (0..bytes.len()).step_by(7) {
+            let mut flipped = bytes.clone();
+            flipped[pos] ^= 0x5a;
+            assert!(decode_cache(&flipped, "b").is_none(), "flip at {pos}");
+        }
+        assert!(decode_cache(&bytes, "other-build").is_none());
+        let mut magic = bytes.clone();
+        magic[..8].copy_from_slice(b"VEINCAC1");
+        assert!(decode_cache(&reseal(magic), "b").is_none());
+        let mut schema = bytes.clone();
+        schema[8..12].copy_from_slice(&999u32.to_le_bytes());
+        assert!(decode_cache(&reseal(schema), "b").is_none());
+
+        // Resealed structural corruption anywhere past the header never panics.
+        let header = 8 + 4 + 4 + 1 + 4;
+        for pos in header..bytes.len() - CHECKSUM_BYTES {
+            for mask in [0x01, 0x80, 0xff] {
+                let mut tampered = bytes.clone();
+                tampered[pos] ^= mask;
+                let _ = decode_cache(&reseal(tampered), "b");
+            }
+        }
+
+        // An invalid file loads empty, is marked dirty, and a save replaces it.
+        for garbage in [b"{not json".to_vec(), bytes[..bytes.len() - 1].to_vec()] {
             fs::write(&path, &garbage).unwrap();
             let cache = ExtractionCache::load(&path, "b");
-            assert_eq!(
-                cache.stats().entries,
-                0,
-                "{}",
-                String::from_utf8_lossy(&garbage)
-            );
+            assert_eq!(cache.stats().entries, 0);
+            assert!(cache.is_dirty());
+            cache.save_atomic(&path).unwrap();
+            let healed = ExtractionCache::load(&path, "b");
+            assert!(!healed.is_dirty());
+            assert_eq!(healed.stats().entries, 0);
         }
-        let mut cache = ExtractionCache::load(&path, "b");
-        cache.insert("fp".to_owned(), "h".to_owned(), extraction(10, SRC_A));
-        cache.save_atomic(&path).unwrap();
-        assert_eq!(fs::read(&path).unwrap(), valid_bytes);
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(ExtractionCache::load(&path, "b").stats().entries, 2);
+    }
 
-        // One corrupt line drops only that entry and marks the cache for rewrite.
-        let mut mixed = valid_bytes.clone();
-        mixed.extend_from_slice(b"[\"fp\",\"h2\",{\"units\":\n");
-        fs::write(&path, &mixed).unwrap();
-        let healed = ExtractionCache::load(&path, "b");
-        assert!(healed.contains("fp", "h"));
-        assert_eq!(healed.stats().entries, 1);
-        assert!(healed.is_dirty());
-        healed.save_atomic(&path).unwrap();
-        assert_eq!(fs::read(&path).unwrap(), valid_bytes);
-        assert!(!ExtractionCache::load(&path, "b").is_dirty());
+    #[test]
+    fn hostile_files_with_valid_checksums_are_rejected_within_budget() {
+        // An entry count above the cap.
+        let over = sealed(forged_header(MAX_CACHE_ENTRIES as u32 + 1, &[]));
+        assert!(decode_cache(&over, "b").is_none());
+
+        // A string-table count far beyond the remaining bytes.
+        let mut huge_table = forged_header(0, &[]);
+        huge_table.truncate(huge_table.len() - 1);
+        put_varint(&mut huge_table, u64::MAX >> 1);
+        assert!(decode_cache(&sealed(huge_table), "b").is_none());
+
+        // A string id outside the table.
+        let mut bad_id = forged_header(1, &[b"fp"]);
+        let body = [1u8, 0, 9u8, HASH_STRING, 0, 0, 0, 0];
+        bad_id.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        bad_id.extend_from_slice(&body);
+        assert!(decode_cache(&sealed(bad_id), "b").is_none());
+
+        // One 1 MiB table string referenced by a million tokens would decode to 1 TiB;
+        // the decode budget stops it after a few dozen MiB.
+        let big = vec![b'x'; 1 << 20];
+        let mut bomb = forged_header(1, &[b"fp", &big]);
+        let mut body = vec![2u8, 0, 1, 0u8, HASH_STRING, 0];
+        put_len(&mut body, 1); // one unit
+        body.extend_from_slice(&[0, 0, 1, 1, 1]); // kind, symbol, lines
+        let tokens = 1_000_000;
+        put_len(&mut body, tokens);
+        body.extend(std::iter::repeat_n(1u8, tokens));
+        bomb.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        bomb.extend_from_slice(&body);
+        assert!(decode_cache(&sealed(bomb), "b").is_none());
+
+        // A well-formed forged entry decodes, proving the rejections above are targeted.
+        let mut ok = forged_header(1, &[b"fp", b"sym"]);
+        let mut body = vec![2u8, 0, 1, 0u8, HASH_STRING, 0, 0];
+        put_len(&mut body, 1); // one type decl
+        body.extend_from_slice(&[1, 1, 7]);
+        body.push(0); // no shapes
+        ok.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        ok.extend_from_slice(&body);
+        let decoded = decode_cache(&sealed(ok), "b").unwrap();
+        assert_eq!(decoded[0].2.type_decls[0].name, "sym");
+        assert_eq!(decoded[0].2.type_decls[0].kind, TypeDeclKind::Enum);
+    }
+
+    #[test]
+    fn real_cache_decodes_well_inside_the_budget() {
+        let mut cache = ExtractionCache::empty("b");
+        for src in [include_str!("mcp.rs"), include_str!("runner.rs")] {
+            cache.insert("fp".to_owned(), file_blake3(src), extraction(10, src));
+        }
+        let bytes = encode_cache("b", &cache.entries).unwrap();
+        let granted = bytes.len() as u64 * DECODE_EXPANSION_LIMIT / 2;
+        let budget = Budget(AtomicU64::new(granted));
+        let decoded = decode_cache_within(&bytes, "b", &budget).map(|e| e.len());
+        assert_eq!(decoded, Some(2), "real caches need under half the budget");
     }
 
     #[cfg(unix)]
     #[test]
     fn symlinked_cache_file_is_ignored_and_never_written_through() {
         let dir = TempDir::new("symlink");
-        let target = dir.0.join("elsewhere.json");
+        let target = dir.0.join("elsewhere.bin");
         fs::write(&target, "precious").unwrap();
         let path = dir.0.join(CACHE_FILE_NAME);
         std::os::unix::fs::symlink(&target, &path).unwrap();
 
         let cache = ExtractionCache::load(&path, "b");
         assert_eq!(cache.stats().entries, 0);
+        assert!(!cache.is_dirty());
         let err = cache.save_atomic(&path).unwrap_err();
         assert!(err.contains("symlinked"), "{err}");
         assert_eq!(fs::read_to_string(&target).unwrap(), "precious");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_ancestor_directory_is_refused_for_load_and_save() {
+        let dir = TempDir::new("ancestor");
+        let real = dir.0.join("real");
+        let mut cache = ExtractionCache::empty("b");
+        cache.insert("fp".to_owned(), "h".to_owned(), extraction(10, SRC_A));
+        cache
+            .save_atomic(&real.join("vein").join(CACHE_FILE_NAME))
+            .unwrap();
+        let before = fs::read(real.join("vein").join(CACHE_FILE_NAME)).unwrap();
+        std::os::unix::fs::symlink(&real, dir.0.join("link")).unwrap();
+
+        let through_link = dir.0.join("link").join("vein").join(CACHE_FILE_NAME);
+        assert_eq!(ExtractionCache::load(&through_link, "b").stats().entries, 0);
+        let err = ExtractionCache::empty("b")
+            .save_atomic(&through_link)
+            .unwrap_err();
+        assert!(err.contains("symlinked"), "{err}");
+        // Not even a missing directory is created beneath the link.
+        let nested = dir.0.join("link").join("new").join(CACHE_FILE_NAME);
+        assert!(ExtractionCache::empty("b").save_atomic(&nested).is_err());
+        assert!(!real.join("new").exists());
+        assert_eq!(
+            fs::read(real.join("vein").join(CACHE_FILE_NAME)).unwrap(),
+            before
+        );
     }
 
     #[test]
@@ -632,6 +1587,13 @@ mod tests {
         cache.insert("cur".to_owned(), "extra".to_owned(), sample);
         assert_eq!(cache.stats().entries, MAX_CACHE_ENTRIES);
         assert!(cache.contains("cur", "extra"));
+
+        // A full cache round-trips through the binary format.
+        let bytes = encode_cache("b", &cache.entries).unwrap();
+        assert_eq!(
+            decode_cache(&bytes, "b").map(|e| e.len()),
+            Some(MAX_CACHE_ENTRIES)
+        );
     }
 
     #[test]
@@ -705,5 +1667,56 @@ mod tests {
             !path.exists(),
             "--clear-cache removed it and --no-cache did not rewrite it"
         );
+    }
+
+    #[test]
+    #[ignore]
+    fn zz_bench_real_cache() {
+        let path = PathBuf::from(std::env::var("VEIN_BENCH_CACHE").unwrap());
+        let bytes = fs::read(&path).unwrap();
+        let mut r = Reader::new(&bytes);
+        r.take(12).unwrap();
+        let n = r.u32_usize().unwrap();
+        let build = std::str::from_utf8(r.take(n).unwrap()).unwrap().to_owned();
+        let t = std::time::Instant::now();
+        let entries = decode_cache(&bytes, &build).unwrap();
+        eprintln!("decode {} entries: {:?}", entries.len(), t.elapsed());
+        let t = std::time::Instant::now();
+        let h = blake3::hash(&bytes);
+        eprintln!("blake3 {:?} {}", t.elapsed(), h.as_bytes()[0]);
+        let t = std::time::Instant::now();
+        let mut r = Reader::new(&bytes);
+        r.take(12 + 4 + n + 4).unwrap();
+        let sc = r.count().unwrap();
+        let mut table = Vec::new();
+        for _ in 0..sc {
+            let len = r.usize().unwrap();
+            table.push(std::str::from_utf8(r.take(len).unwrap()).unwrap());
+        }
+        eprintln!("table {} strings {:?}", sc, t.elapsed());
+        let t = std::time::Instant::now();
+        drop(entries);
+        eprintln!("drop {:?}", t.elapsed());
+        let entries = decode_cache(&bytes, &build).unwrap();
+        let mut cache = ExtractionCache::empty(&build);
+        for (fp, h, e) in entries {
+            cache.insert(fp, h, e);
+        }
+        let t = std::time::Instant::now();
+        let out = encode_cache(&build, &cache.entries).unwrap();
+        eprintln!("encode {} bytes: {:?}", out.len(), t.elapsed());
+        let t = std::time::Instant::now();
+        let mut json = Vec::new();
+        for (fp, files) in &cache.entries {
+            for (h, e) in files {
+                serde_json::to_writer(&mut json, &(fp, h, e)).unwrap();
+                json.push(b'\n');
+            }
+        }
+        eprintln!("json encode {} bytes: {:?}", json.len(), t.elapsed());
+        let t = std::time::Instant::now();
+        let lines: Vec<&[u8]> = json.split(|&b| b == b'\n').filter(|l| !l.is_empty()).collect();
+        let parsed: Vec<CacheEntry> = lines.par_iter().map(|l| serde_json::from_slice(l).unwrap()).collect();
+        eprintln!("json decode {}: {:?}", parsed.len(), t.elapsed());
     }
 }

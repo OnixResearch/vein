@@ -5,25 +5,41 @@
 //! [`MAX_LINE_BYTES`]; batches are rejected. The server never writes files: tools only
 //! walk and read repositories.
 //!
+//! One [`McpServer`] serves the whole stdio session and keeps an in-memory index per
+//! repository: each walked file's `(mtime, len)` stamp, BLAKE3, contents, and the
+//! extraction-derived data the tools need. A repeat call re-reads only files whose stamp
+//! changed (or was too recent to trust), re-extracts only files whose content changed,
+//! and prunes deleted files. Least-recently-used repositories are evicted to keep the
+//! index within [`MAX_INDEXED_REPOS`], [`MAX_INDEXED_FILES`], and
+//! [`MAX_INDEXED_SOURCE_BYTES`].
+//!
 //! Tools:
 //! * `vein_find_similar`: search-before-write. Checks a snippet (items, a method, or a
 //!   function body) against the functions already in `repos`.
 //! * `vein_scan_summary`: top ROI seam clusters and structural type clusters.
 //! * `vein_recommend_crate`: where code shared by two crates of one workspace should live.
+//! * `vein_index_stats`: index size and cumulative hit/miss counts; `clear` drops it.
 
 use std::collections::BTreeMap;
+use std::fs;
 use std::io::{BufRead, ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use ignore::WalkBuilder;
+use rayon::prelude::*;
 use serde_json::{Map, Value, json};
-use vein_core::index::AnalysisConfig;
+use vein_core::index::{AnalysisConfig, BlockDetectionPolicy};
+use vein_core::intern::compute_shingles_tokens;
+use vein_core::normalize::FileExtraction;
 use vein_core::octet_api::{
     OctetSeamCheckConfig, check_candidate_against_corpus, snippet_has_top_level_receiver_fn,
 };
 use vein_core::workspace::WorkspaceGraph;
 use vein_core::{Analyzer, CrossRepoPolicy, TestPolicy};
 
-use crate::walk::{WalkOptions, resolve_repo_name, walk_cargo_manifests, walk_rs_files};
+use crate::cache::CacheKey;
+use crate::walk::resolve_repo_name;
 
 /// MCP protocol revision this server implements.
 const PROTOCOL_VERSION: &str = "2024-11-05";
@@ -42,6 +58,22 @@ const SNIPPET_REPO: &str = "<snippet>";
 const SNIPPET_PATH: &str = "snippet.rs";
 const SNIPPET_FN: &str = "__vein_snippet";
 const SNIPPET_IMPL: &str = "__VeinSnippet";
+
+/// Most repositories the session index retains.
+const MAX_INDEXED_REPOS: usize = 64;
+/// Most files (sources plus manifests) the session index retains.
+const MAX_INDEXED_FILES: usize = 50_000;
+/// Most file-content bytes the session index retains.
+const MAX_INDEXED_SOURCE_BYTES: u64 = 512 * 1024 * 1024;
+/// A file modified this recently may change again within the same timestamp tick, so
+/// its `(mtime, len)` stamp alone does not prove the contents unchanged.
+const RACY_WINDOW: Duration = Duration::from_secs(2);
+
+/// Directory names never descended into (in addition to hidden directories); kept in
+/// step with `walk.rs` so the index sees exactly the files a scan does.
+const SKIP_DIRS: &[&str] = &["target", "vendor", "node_modules", "result"];
+/// Directory names skipped unless tests are included.
+const TEST_DIRS: &[&str] = &["tests", "benches", "examples", "fixtures"];
 
 const PARSE_ERROR: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;
@@ -63,23 +95,10 @@ impl RpcError {
     }
 }
 
-/// Handle one request line; `None` for blank lines and notifications.
-pub fn handle_rpc_line(line: &str) -> Option<String> {
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if trimmed.len() > MAX_LINE_BYTES {
-        return Some(oversized_response());
-    }
-    let response = match serde_json::from_str::<Value>(trimmed) {
-        Ok(request) => handle_request(&request)?,
-        Err(e) => error_response(
-            Value::Null,
-            &RpcError::new(PARSE_ERROR, format!("parse error: {e}")),
-        ),
-    };
-    Some(encode(&response))
+/// Handle one request line with a fresh, empty index.
+#[cfg(test)]
+fn handle_rpc_line(line: &str) -> Option<String> {
+    McpServer::new().handle_line(line)
 }
 
 /// Serve requests from stdin until EOF.
@@ -90,6 +109,7 @@ pub fn run_mcp_stdio() -> Result<(), String> {
 }
 
 fn serve(reader: &mut impl BufRead, out: &mut impl Write) -> Result<(), String> {
+    let mut server = McpServer::new();
     let mut buf = Vec::new();
     loop {
         buf.clear();
@@ -100,7 +120,7 @@ fn serve(reader: &mut impl BufRead, out: &mut impl Write) -> Result<(), String> 
                 Some(oversized_response())
             }
             LineRead::Line => match std::str::from_utf8(&buf) {
-                Ok(line) => handle_rpc_line(line),
+                Ok(line) => server.handle_line(line),
                 Err(e) => {
                     eprintln!("vein mcp: request line is not UTF-8: {e}");
                     Some(encode(&error_response(
@@ -197,62 +217,805 @@ fn is_valid_rpc_id(id: &Value) -> bool {
     matches!(id, Value::Null | Value::String(_) | Value::Number(_))
 }
 
-/// Dispatch one parsed message; `None` for notifications (messages without `id`).
-fn handle_request(request: &Value) -> Option<Value> {
-    let Some(obj) = request.as_object() else {
-        return Some(error_response(
-            Value::Null,
-            &RpcError::new(
-                INVALID_REQUEST,
-                "request must be a JSON object (batches are not supported)",
-            ),
-        ));
-    };
-    let id = obj.get("id").cloned();
-    // JSON-RPC 2.0 §5: response `id` must be string, number, or null; sanitize any
-    // invalid request `id` to `null` before emitting an error response.
-    let error_id = id
-        .as_ref()
-        .filter(|v| is_valid_rpc_id(v))
-        .cloned()
-        .unwrap_or(Value::Null);
-    let invalid =
-        |message: &str| error_response(error_id.clone(), &RpcError::new(INVALID_REQUEST, message));
-    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-        return Some(invalid("`jsonrpc` must be \"2.0\""));
-    }
-    let Some(method) = obj.get("method").and_then(Value::as_str) else {
-        return Some(invalid("`method` must be a string"));
-    };
-    if let Some(ref raw_id) = id
-        && !is_valid_rpc_id(raw_id)
-    {
-        return Some(invalid("`id` must be a string, number, or null"));
-    }
-    // Notifications get no response, and every method here is side-effect free.
-    let id = id?;
-    let params = obj.get("params").unwrap_or(&Value::Null);
-    Some(match dispatch(method, params) {
-        Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-        Err(error) => error_response(id, &error),
-    })
+/// One MCP session: every request shares the session's [`McpServerState`] index.
+#[derive(Default)]
+pub struct McpServer {
+    index: McpServerState,
 }
 
-fn dispatch(method: &str, params: &Value) -> Result<Value, RpcError> {
-    match method {
-        "initialize" => Ok(json!({
-            "protocolVersion": PROTOCOL_VERSION,
-            "capabilities": { "tools": {} },
-            "serverInfo": { "name": "vein", "version": env!("CARGO_PKG_VERSION") },
-        })),
-        "notifications/initialized" | "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({ "tools": tool_definitions() })),
-        "tools/call" => call_tool(params),
-        other => Err(RpcError::new(
-            METHOD_NOT_FOUND,
-            format!("method not found: {other}"),
-        )),
+impl McpServer {
+    pub fn new() -> Self {
+        Self::default()
     }
+
+    /// Handle one request line; `None` for blank lines and notifications.
+    pub fn handle_line(&mut self, line: &str) -> Option<String> {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if trimmed.len() > MAX_LINE_BYTES {
+            return Some(oversized_response());
+        }
+        let response = match serde_json::from_str::<Value>(trimmed) {
+            Ok(request) => self.handle_request(&request)?,
+            Err(e) => error_response(
+                Value::Null,
+                &RpcError::new(PARSE_ERROR, format!("parse error: {e}")),
+            ),
+        };
+        Some(encode(&response))
+    }
+
+    /// Dispatch one parsed message; `None` for notifications (messages without `id`).
+    fn handle_request(&mut self, request: &Value) -> Option<Value> {
+        let Some(obj) = request.as_object() else {
+            return Some(error_response(
+                Value::Null,
+                &RpcError::new(
+                    INVALID_REQUEST,
+                    "request must be a JSON object (batches are not supported)",
+                ),
+            ));
+        };
+        let id = obj.get("id").cloned();
+        // JSON-RPC 2.0 §5: response `id` must be string, number, or null; sanitize any
+        // invalid request `id` to `null` before emitting an error response.
+        let error_id = id
+            .as_ref()
+            .filter(|v| is_valid_rpc_id(v))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let invalid = |message: &str| {
+            error_response(error_id.clone(), &RpcError::new(INVALID_REQUEST, message))
+        };
+        if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+            return Some(invalid("`jsonrpc` must be \"2.0\""));
+        }
+        let Some(method) = obj.get("method").and_then(Value::as_str) else {
+            return Some(invalid("`method` must be a string"));
+        };
+        if let Some(raw_id) = &id
+            && !is_valid_rpc_id(raw_id)
+        {
+            return Some(invalid("`id` must be a string, number, or null"));
+        }
+        // Notifications get no response, and no method here touches the filesystem
+        // beyond reading.
+        let id = id?;
+        let params = obj.get("params").unwrap_or(&Value::Null);
+        Some(match self.dispatch(method, params) {
+            Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+            Err(error) => error_response(id, &error),
+        })
+    }
+
+    fn dispatch(&mut self, method: &str, params: &Value) -> Result<Value, RpcError> {
+        match method {
+            "initialize" => Ok(json!({
+                "protocolVersion": PROTOCOL_VERSION,
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "vein", "version": env!("CARGO_PKG_VERSION") },
+            })),
+            "notifications/initialized" | "ping" => Ok(json!({})),
+            "tools/list" => Ok(json!({ "tools": tool_definitions() })),
+            "tools/call" => self.call_tool(params),
+            other => Err(RpcError::new(
+                METHOD_NOT_FOUND,
+                format!("method not found: {other}"),
+            )),
+        }
+    }
+
+    fn call_tool(&mut self, params: &Value) -> Result<Value, RpcError> {
+        let Some(name) = params.get("name").and_then(Value::as_str) else {
+            return Err(RpcError::new(
+                INVALID_PARAMS,
+                "`params.name` must be a string",
+            ));
+        };
+        let empty = Map::new();
+        let args = match params.get("arguments") {
+            None | Some(Value::Null) => &empty,
+            Some(Value::Object(args)) => args,
+            Some(_) => {
+                return Err(RpcError::new(
+                    INVALID_PARAMS,
+                    "`params.arguments` must be an object",
+                ));
+            }
+        };
+        let outcome = match name {
+            "vein_find_similar" => self.find_similar(args),
+            "vein_scan_summary" => self.scan_summary(args),
+            "vein_recommend_crate" => self.recommend_crate(args),
+            "vein_index_stats" => self.index_stats(args),
+            other => {
+                return Err(RpcError::new(
+                    INVALID_PARAMS,
+                    format!("unknown tool: {other}"),
+                ));
+            }
+        };
+        self.index.enforce_bounds();
+        let (text, is_error) = match outcome.and_then(|value| {
+            serde_json::to_string_pretty(&value)
+                .map_err(|e| format!("failed to encode result: {e}"))
+        }) {
+            Ok(text) => (text, false),
+            Err(message) => {
+                eprintln!("vein mcp: {name}: {message}");
+                (message, true)
+            }
+        };
+        Ok(json!({ "content": [{ "type": "text", "text": text }], "isError": is_error }))
+    }
+
+    fn find_similar(&mut self, args: &Args) -> Result<Value, String> {
+        let started = Instant::now();
+        check_keys(args, &["snippet", "repos", "min_tokens", "max_results"])?;
+        let snippet = str_arg(args, "snippet")?;
+        let repos = repos_arg(args)?;
+        let min_tokens = usize_arg(
+            args,
+            "min_tokens",
+            DEFAULT_SNIPPET_MIN_TOKENS,
+            MAX_SNIPPET_MIN_TOKENS,
+        )?;
+        let max_results = usize_arg(args, "max_results", DEFAULT_MAX_RESULTS, MAX_RESULTS_CAP)?;
+
+        let defaults = AnalysisConfig::default();
+        // A unit needs `min_shared_shingles` shingles to be indexed at all, so small
+        // `min_tokens` lowers it to what such a unit can have.
+        let reachable_shingles = min_tokens.saturating_sub(defaults.shingle_width - 1).max(1);
+        let config = OctetSeamCheckConfig {
+            analysis: AnalysisConfig {
+                min_fn_tokens: min_tokens,
+                min_file_tokens: usize::MAX,
+                min_shared_shingles: defaults.min_shared_shingles.min(reachable_shingles),
+                max_matches: max_results,
+                cross_repo: CrossRepoPolicy::CrossRepoOnly,
+                ..defaults
+            },
+            include_type_shapes: true,
+            ..OctetSeamCheckConfig::default()
+        };
+        let extractor = Analyzer::new(config.analysis.clone());
+        let (candidate, wrap) = virtual_candidate(snippet, &extractor)?;
+        let width = config.analysis.shingle_width;
+        let candidate_digest =
+            SimilarityDigest::of(extractor.extract_source(&candidate).as_ref(), width);
+
+        let views = self.index.refresh_sources(&repos, false)?;
+        let fingerprint = format!("{}:w{width}", extraction_fingerprint(&config.analysis));
+        let reparsed = self.index.ensure_derived(
+            &views,
+            |derived| &mut derived.similar,
+            &fingerprint,
+            |source| SimilarityDigest::of(extractor.extract_source(source).as_ref(), width),
+        );
+        // Only files sharing a shingle or type-shape hash with the snippet can produce a
+        // diagnostic, so the rest are left out of the (re-parsing) candidate check.
+        let mut files_scanned = 0;
+        let mut corpus: Vec<(String, String, String)> = Vec::new();
+        for view in &views {
+            let repo = self.index.repo(&view.key)?;
+            for rel in &view.paths {
+                files_scanned += 1;
+                let Some(file) = repo.files.get(rel) else {
+                    continue;
+                };
+                let relevant = match &file.derived.similar {
+                    Some((fp, digest)) if *fp == fingerprint => digest.overlaps(&candidate_digest),
+                    _ => true,
+                };
+                if relevant {
+                    corpus.push((view.name.clone(), rel.clone(), file.text.clone()));
+                }
+            }
+        }
+        let hits = files_scanned - reparsed.min(files_scanned);
+        self.index.record(hits, reparsed);
+        let mut diagnostics = check_candidate_against_corpus(
+            SNIPPET_REPO,
+            SNIPPET_PATH,
+            &candidate,
+            &corpus,
+            &config,
+        );
+        diagnostics.truncate(max_results);
+        Ok(json!({
+            "snippet_wrapped_as": wrap.as_str(),
+            "files_scanned": files_scanned,
+            "result_count": diagnostics.len(),
+            "results": diagnostics,
+            "corpus_files_checked": corpus.len(),
+            "index_cache_hits": hits,
+            "index_reparsed_files": reparsed,
+            "elapsed_ms": elapsed_ms(started),
+        }))
+    }
+
+    fn scan_summary(&mut self, args: &Args) -> Result<Value, String> {
+        let started = Instant::now();
+        check_keys(
+            args,
+            &[
+                "repos",
+                "include_same_repo",
+                "include_tests",
+                "max_clusters",
+            ],
+        )?;
+        let repos = repos_arg(args)?;
+        let include_same_repo = bool_arg(args, "include_same_repo")?;
+        let include_tests = bool_arg(args, "include_tests")?;
+        let max_clusters = usize_arg(args, "max_clusters", DEFAULT_MAX_CLUSTERS, MAX_CLUSTERS_CAP)?;
+
+        let config = AnalysisConfig {
+            cross_repo: if include_same_repo {
+                CrossRepoPolicy::IncludeSameRepo
+            } else {
+                CrossRepoPolicy::CrossRepoOnly
+            },
+            test_policy: if include_tests {
+                TestPolicy::IncludeTests
+            } else {
+                TestPolicy::ExcludeTests
+            },
+            ..AnalysisConfig::default()
+        };
+        let fingerprint = extraction_fingerprint(&config);
+        let mut analyzer = Analyzer::new(config);
+        let views = self.index.refresh_sources(&repos, include_tests)?;
+        let reparsed = self.index.ensure_derived(
+            &views,
+            |derived| &mut derived.scan,
+            &fingerprint,
+            |source| analyzer.extract_source(source),
+        );
+        let mut files = 0;
+        for view in &views {
+            let repo = self.index.repo(&view.key)?;
+            for rel in &view.paths {
+                let Some(file) = repo.files.get(rel) else {
+                    continue;
+                };
+                files += 1;
+                match &file.derived.scan {
+                    Some((fp, Some(extraction))) if *fp == fingerprint => {
+                        analyzer.ingest_extraction(&view.name, rel, extraction);
+                    }
+                    Some((fp, None)) if *fp == fingerprint => analyzer.record_parse_error(),
+                    _ => analyzer.ingest_source(&view.name, rel, &file.text),
+                }
+            }
+        }
+        let hits = files - reparsed.min(files);
+        self.index.record(hits, reparsed);
+        let report = analyzer.finish();
+        let seams: Vec<_> = report.clusters.iter().take(max_clusters).collect();
+        let types: Vec<_> = report
+            .structural_type_clusters
+            .iter()
+            .take(max_clusters)
+            .collect();
+        Ok(json!({
+            "files_indexed": report.files_indexed,
+            "files_skipped_parse_error": report.files_skipped_parse_error,
+            "units_indexed": report.units_indexed,
+            "match_count": report.matches.len(),
+            "seam_cluster_count": report.clusters.len(),
+            "structural_type_cluster_count": report.structural_type_clusters.len(),
+            "seam_clusters": seams,
+            "structural_type_clusters": types,
+            "index_cache_hits": hits,
+            "index_reparsed_files": reparsed,
+            "elapsed_ms": elapsed_ms(started),
+        }))
+    }
+
+    fn recommend_crate(&mut self, args: &Args) -> Result<Value, String> {
+        check_keys(args, &["repo_root", "left_path", "right_path"])?;
+        let root = Path::new(str_arg(args, "repo_root")?);
+        let left = normalize_rel_path(str_arg(args, "left_path")?);
+        let right = normalize_rel_path(str_arg(args, "right_path")?);
+        let repo = resolve_repo_name(root);
+        let manifests: BTreeMap<(String, String), String> = self
+            .index
+            .refresh_manifests(root)?
+            .into_iter()
+            .map(|(rel_path, text)| ((repo.clone(), rel_path), text))
+            .collect();
+        let graph = WorkspaceGraph::from_manifests(&manifests);
+        let crate_of = |path: &str| graph.crate_for_file(&repo, path).map(|c| c.name.clone());
+        let (left_crate, right_crate) = (crate_of(&left), crate_of(&right));
+        let recommendation = graph.recommend_shared_crate(&repo, &left, &right);
+        let note = match (&left_crate, &right_crate, &recommendation) {
+            (_, _, Some(_)) => None,
+            (None, _, None) => Some(format!("no crate in this workspace owns `{left}`")),
+            (_, None, None) => Some(format!("no crate in this workspace owns `{right}`")),
+            (Some(_), Some(_), None) => {
+                Some("both files belong to the same crate; extract within that crate".to_owned())
+            }
+        };
+        Ok(json!({
+            "repo": repo,
+            "manifests_scanned": manifests.len(),
+            "left_crate": left_crate,
+            "right_crate": right_crate,
+            "recommendation": recommendation,
+            "note": note,
+        }))
+    }
+
+    fn index_stats(&mut self, args: &Args) -> Result<Value, String> {
+        check_keys(args, &["clear"])?;
+        let clear = bool_arg(args, "clear")?;
+        if clear {
+            self.index = McpServerState::default();
+        }
+        let index = &self.index;
+        Ok(json!({
+            "cached_repos": index.repos.len(),
+            "cached_files": index.repos.values().map(|r| r.files.len()).sum::<usize>(),
+            "cached_manifests": index.repos.values().map(|r| r.manifests.len()).sum::<usize>(),
+            "cached_source_bytes": index.repos.values().map(IndexedRepo::text_bytes).sum::<u64>(),
+            "total_hits": index.total_hits,
+            "total_misses": index.total_misses,
+            "cleared": clear,
+        }))
+    }
+}
+
+fn elapsed_ms(started: Instant) -> f64 {
+    (started.elapsed().as_secs_f64() * 1_000_000.0).round() / 1000.0
+}
+
+/// Fingerprint of the settings a [`FileExtraction`] depends on besides the source.
+fn extraction_fingerprint(config: &AnalysisConfig) -> String {
+    let min_block_tokens = match config.block_detection {
+        BlockDetectionPolicy::Disabled => None,
+        BlockDetectionPolicy::Enabled { min_block_tokens } => Some(min_block_tokens),
+    };
+    CacheKey::with_blocks(
+        config.min_fn_tokens,
+        config.min_file_tokens,
+        min_block_tokens,
+    )
+    .fingerprint()
+}
+
+/// Session-wide incremental index of repository files, keyed by canonical repo path.
+#[derive(Default)]
+struct McpServerState {
+    repos: BTreeMap<PathBuf, IndexedRepo>,
+    /// Incremented per refresh; orders repositories for least-recently-used eviction.
+    clock: u64,
+    /// Files reused without extraction, summed over `vein_find_similar` and
+    /// `vein_scan_summary` calls.
+    total_hits: u64,
+    /// Files (re-)extracted, summed over the same calls.
+    total_misses: u64,
+}
+
+#[derive(Default)]
+struct IndexedRepo {
+    last_used: u64,
+    files: BTreeMap<String, CachedRepoFile>,
+    manifests: BTreeMap<String, CachedManifest>,
+}
+
+impl IndexedRepo {
+    fn text_bytes(&self) -> u64 {
+        let files = self.files.values().map(|f| f.text.len() as u64);
+        let manifests = self.manifests.values().map(|m| m.text.len() as u64);
+        files.chain(manifests).sum()
+    }
+}
+
+/// File identity checked before trusting cached contents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    mtime_secs: i64,
+    mtime_nanos: u32,
+    byte_len: u64,
+}
+
+/// One cached file: its stamp, content hash, contents, and data derived from them.
+struct CachedText<D> {
+    stamp: FileStamp,
+    /// The stamp was within [`RACY_WINDOW`] of the read, so the next lookup re-hashes.
+    racy: bool,
+    blake3: [u8; 32],
+    text: String,
+    derived: D,
+}
+
+type CachedRepoFile = CachedText<FileDerived>;
+type CachedManifest = CachedText<()>;
+
+/// Per-tool derived data, each tagged with the fingerprint of the settings it used.
+#[derive(Default)]
+struct FileDerived {
+    /// Extraction for `vein_scan_summary`; `None` inside when the file does not parse.
+    scan: Option<(String, Option<FileExtraction>)>,
+    /// Shingle and type-shape digest for `vein_find_similar`.
+    similar: Option<(String, SimilarityDigest)>,
+}
+
+/// Everything a file can match in `check_candidate_against_corpus`: the shingles of
+/// every unit and every type-shape hash, sorted and deduplicated. A corpus unit is only
+/// compared with a candidate unit sharing a shingle, and a type only with one sharing
+/// its shape hash, so a file overlapping the snippet in neither cannot yield a
+/// diagnostic.
+#[derive(Default)]
+struct SimilarityDigest {
+    shingles: Vec<u64>,
+    shape_hashes: Vec<String>,
+}
+
+impl SimilarityDigest {
+    fn of(extraction: Option<&FileExtraction>, shingle_width: usize) -> Self {
+        let Some(extraction) = extraction else {
+            return Self::default();
+        };
+        let mut shingles: Vec<u64> = extraction
+            .units
+            .iter()
+            .flat_map(|unit| compute_shingles_tokens(&unit.normalized_tokens, shingle_width))
+            .collect();
+        shingles.sort_unstable();
+        shingles.dedup();
+        let mut shape_hashes: Vec<String> = extraction
+            .type_shapes
+            .iter()
+            .map(|shape| shape.shape_blake3.clone())
+            .collect();
+        shape_hashes.sort_unstable();
+        shape_hashes.dedup();
+        Self {
+            shingles,
+            shape_hashes,
+        }
+    }
+
+    fn overlaps(&self, other: &Self) -> bool {
+        sorted_intersect(&self.shingles, &other.shingles)
+            || sorted_intersect(&self.shape_hashes, &other.shape_hashes)
+    }
+}
+
+fn sorted_intersect<T: Ord>(a: &[T], b: &[T]) -> bool {
+    let (mut i, mut j) = (0, 0);
+    while let (Some(x), Some(y)) = (a.get(i), b.get(j)) {
+        match x.cmp(y) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => return true,
+        }
+    }
+    false
+}
+
+/// One repository as walked by the current call.
+struct RepoView {
+    name: String,
+    key: PathBuf,
+    /// Sorted repo-relative paths of the walked files present in the index.
+    paths: Vec<String>,
+}
+
+impl McpServerState {
+    fn tick(&mut self) -> u64 {
+        self.clock += 1;
+        self.clock
+    }
+
+    fn repo(&self, key: &Path) -> Result<&IndexedRepo, String> {
+        self.repos
+            .get(key)
+            .ok_or_else(|| format!("index lost repository {}", key.display()))
+    }
+
+    fn record(&mut self, hits: usize, misses: usize) {
+        self.total_hits += hits as u64;
+        self.total_misses += misses as u64;
+    }
+
+    /// Walk `repos` (in order) and bring their `.rs` entries up to date.
+    fn refresh_sources(
+        &mut self,
+        repos: &[PathBuf],
+        include_tests: bool,
+    ) -> Result<Vec<RepoView>, String> {
+        let now = SystemTime::now();
+        let clock = self.tick();
+        let mut views = Vec::new();
+        for (name, dir) in crate::resolve_repo_names(repos)? {
+            let walked = walk_paths(dir, include_tests, is_rs_file)?;
+            let key = index_key(dir);
+            let repo = self.repos.entry(key.clone()).or_default();
+            repo.last_used = clock;
+            let paths = sync_texts(&mut repo.files, dir, walked, now)?;
+            views.push(RepoView { name, key, paths });
+        }
+        Ok(views)
+    }
+
+    /// Walk `root` and bring its `Cargo.toml` entries up to date, returning sorted
+    /// `(rel_path, contents)` pairs.
+    fn refresh_manifests(&mut self, root: &Path) -> Result<Vec<(String, String)>, String> {
+        let now = SystemTime::now();
+        let clock = self.tick();
+        let walked = walk_paths(root, false, is_cargo_manifest)?;
+        let repo = self.repos.entry(index_key(root)).or_default();
+        repo.last_used = clock;
+        let paths = sync_texts(&mut repo.manifests, root, walked, now)?;
+        Ok(paths
+            .into_iter()
+            .filter_map(|rel| {
+                let text = repo.manifests.get(&rel)?.text.clone();
+                Some((rel, text))
+            })
+            .collect())
+    }
+
+    /// Compute `derive(source)` in parallel for every walked file whose `slot` lacks a
+    /// value for `fingerprint`; returns how many files were (re-)extracted.
+    fn ensure_derived<T: Send>(
+        &mut self,
+        views: &[RepoView],
+        slot: fn(&mut FileDerived) -> &mut Option<(String, T)>,
+        fingerprint: &str,
+        derive: impl Fn(&str) -> T + Sync,
+    ) -> usize {
+        let mut pending: Vec<&mut CachedRepoFile> = Vec::new();
+        for (key, repo) in &mut self.repos {
+            let walked: Vec<&RepoView> = views.iter().filter(|v| v.key == *key).collect();
+            if walked.is_empty() {
+                continue;
+            }
+            for (rel, file) in &mut repo.files {
+                let current = slot(&mut file.derived)
+                    .as_ref()
+                    .is_some_and(|(fp, _)| fp == fingerprint);
+                if !current && walked.iter().any(|v| v.paths.binary_search(rel).is_ok()) {
+                    pending.push(file);
+                }
+            }
+        }
+        let computed = pending.len();
+        pending.into_par_iter().for_each(|file| {
+            let value = derive(&file.text);
+            *slot(&mut file.derived) = Some((fingerprint.to_owned(), value));
+        });
+        computed
+    }
+
+    /// Evict least-recently-used repositories until every index bound holds.
+    fn enforce_bounds(&mut self) {
+        loop {
+            let files: usize = self
+                .repos
+                .values()
+                .map(|r| r.files.len() + r.manifests.len())
+                .sum();
+            let bytes: u64 = self.repos.values().map(IndexedRepo::text_bytes).sum();
+            if self.repos.len() <= MAX_INDEXED_REPOS
+                && files <= MAX_INDEXED_FILES
+                && bytes <= MAX_INDEXED_SOURCE_BYTES
+            {
+                return;
+            }
+            let victim = self
+                .repos
+                .iter()
+                .min_by_key(|(key, repo)| (repo.last_used, *key))
+                .map(|(key, _)| key.clone());
+            match victim {
+                Some(victim) => {
+                    self.repos.remove(&victim);
+                }
+                None => return,
+            }
+        }
+    }
+}
+
+/// Index key of a repository directory: its canonical path when resolvable.
+fn index_key(dir: &Path) -> PathBuf {
+    fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())
+}
+
+fn stamp_of(meta: &fs::Metadata, now: SystemTime) -> (FileStamp, bool) {
+    let modified = meta.modified().ok();
+    let (mtime_secs, mtime_nanos) = match modified.map(|t| t.duration_since(UNIX_EPOCH)) {
+        Some(Ok(since)) => (
+            i64::try_from(since.as_secs()).unwrap_or(i64::MAX),
+            since.subsec_nanos(),
+        ),
+        Some(Err(before)) => {
+            let before = before.duration();
+            (
+                i64::try_from(before.as_secs()).map_or(i64::MIN, |s| -s),
+                before.subsec_nanos(),
+            )
+        }
+        None => (0, 0),
+    };
+    let racy = modified.is_none_or(|t| !now.duration_since(t).is_ok_and(|age| age >= RACY_WINDOW));
+    let stamp = FileStamp {
+        mtime_secs,
+        mtime_nanos,
+        byte_len: meta.len(),
+    };
+    (stamp, racy)
+}
+
+/// Bring `entries` in line with the walked `(rel_path, path)` pairs (sorted) and return
+/// the walked paths still present on disk.
+///
+/// An entry whose stamp is unchanged (and was not racy) is reused without reading the
+/// file. Changed or new files are read and hashed in parallel; when the hash matches the
+/// cached one only the stamp is refreshed, so derived data survives a touch. Entries not
+/// walked this time are pruned once their file is gone (they may belong to a walk with
+/// different options, such as included tests).
+fn sync_texts<D: Default + Send>(
+    entries: &mut BTreeMap<String, CachedText<D>>,
+    root: &Path,
+    walked: Vec<(String, PathBuf)>,
+    now: SystemTime,
+) -> Result<Vec<String>, String> {
+    let mut present = Vec::with_capacity(walked.len());
+    let mut to_read = Vec::new();
+    for (rel, path) in walked {
+        // Gone or replaced since the walk: skipped like a file never walked.
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let (stamp, racy) = stamp_of(&meta, now);
+        if !entries
+            .get(&rel)
+            .is_some_and(|entry| entry.stamp == stamp && !entry.racy)
+        {
+            to_read.push((rel.clone(), path, stamp, racy));
+        }
+        present.push(rel);
+    }
+
+    let reads: Vec<Result<_, String>> = to_read
+        .into_par_iter()
+        .map(|(rel, path, stamp, racy)| {
+            let text = fs::read_to_string(&path)
+                .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+            let blake3 = *blake3::hash(text.as_bytes()).as_bytes();
+            Ok((rel, stamp, racy, blake3, text))
+        })
+        .collect();
+    let mut errors = Vec::new();
+    for read in reads {
+        let (rel, stamp, racy, blake3, text) = match read {
+            Ok(read) => read,
+            Err(e) => {
+                errors.push(e);
+                continue;
+            }
+        };
+        match entries.get_mut(&rel) {
+            Some(entry) if entry.blake3 == blake3 => {
+                entry.stamp = stamp;
+                entry.racy = racy;
+            }
+            _ => {
+                let entry = CachedText {
+                    stamp,
+                    racy,
+                    blake3,
+                    text,
+                    derived: D::default(),
+                };
+                entries.insert(rel, entry);
+            }
+        }
+    }
+    entries.retain(|rel, _| {
+        present.binary_search(rel).is_ok()
+            || fs::symlink_metadata(root.join(rel)).is_ok_and(|m| m.file_type().is_file())
+    });
+    if errors.is_empty() {
+        return Ok(present);
+    }
+    errors.sort();
+    Err(format!(
+        "failed to scan repository {}:\n  {}",
+        root.display(),
+        errors.join("\n  ")
+    ))
+}
+
+fn is_rs_file(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()) == Some("rs")
+}
+
+fn is_cargo_manifest(path: &Path) -> bool {
+    path.file_name().and_then(|n| n.to_str()) == Some("Cargo.toml")
+}
+
+fn should_skip_dir(name: &str, include_tests: bool) -> bool {
+    SKIP_DIRS.contains(&name)
+        || (!include_tests && TEST_DIRS.contains(&name))
+        || name.starts_with('.')
+        || name.starts_with("vendor")
+        || name.starts_with("result-")
+}
+
+/// Sorted `(rel_path, path)` pairs of the regular files under `root` accepted by `keep`,
+/// with the same `.gitignore`, hidden-entry, symlink, and directory-skipping rules as
+/// `walk.rs`, but without reading any file.
+fn walk_paths(
+    root: &Path,
+    include_tests: bool,
+    keep: fn(&Path) -> bool,
+) -> Result<Vec<(String, PathBuf)>, String> {
+    if !fs::metadata(root).is_ok_and(|meta| meta.is_dir()) {
+        return Err(format!(
+            "repository path does not exist or is not a directory: {}",
+            root.display()
+        ));
+    }
+    let walker = WalkBuilder::new(root)
+        .hidden(true)
+        .follow_links(false)
+        .git_ignore(true)
+        .parents(false)
+        .git_exclude(true)
+        .git_global(false)
+        .require_git(false)
+        .filter_entry(move |entry| {
+            let is_dir = entry.file_type().is_some_and(|t| t.is_dir());
+            entry.depth() == 0
+                || !is_dir
+                || !entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| should_skip_dir(name, include_tests))
+        })
+        .build();
+    let mut errors = Vec::new();
+    let mut paths = Vec::new();
+    for entry in walker {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                errors.push(format!("failed to walk {}: {e}", root.display()));
+                continue;
+            }
+        };
+        if !(entry.file_type().is_some_and(|t| t.is_file()) && keep(entry.path())) {
+            continue;
+        }
+        let path = entry.into_path();
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        paths.push((rel, path));
+    }
+    if !errors.is_empty() {
+        errors.sort();
+        return Err(format!(
+            "failed to scan repository {}:\n  {}",
+            root.display(),
+            errors.join("\n  ")
+        ));
+    }
+    paths.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(paths)
 }
 
 fn tool_definitions() -> Value {
@@ -320,49 +1083,20 @@ fn tool_definitions() -> Value {
                 "required": ["repo_root", "left_path", "right_path"],
                 "additionalProperties": false
             }
+        },
+        {
+            "name": "vein_index_stats",
+            "description": "Report this session's in-memory repository index: cached repositories, files, manifests, and content bytes, plus cumulative cache hits and re-parsed files over vein_find_similar and vein_scan_summary calls. Pass `clear: true` to drop the index and counters first.",
+            "annotations": read_only,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "clear": { "type": "boolean", "description": "Drop the in-memory index and reset the counters (default false)." }
+                },
+                "additionalProperties": false
+            }
         }
     ])
-}
-
-fn call_tool(params: &Value) -> Result<Value, RpcError> {
-    let Some(name) = params.get("name").and_then(Value::as_str) else {
-        return Err(RpcError::new(
-            INVALID_PARAMS,
-            "`params.name` must be a string",
-        ));
-    };
-    let empty = Map::new();
-    let args = match params.get("arguments") {
-        None | Some(Value::Null) => &empty,
-        Some(Value::Object(args)) => args,
-        Some(_) => {
-            return Err(RpcError::new(
-                INVALID_PARAMS,
-                "`params.arguments` must be an object",
-            ));
-        }
-    };
-    let outcome = match name {
-        "vein_find_similar" => find_similar(args),
-        "vein_scan_summary" => scan_summary(args),
-        "vein_recommend_crate" => recommend_crate(args),
-        other => {
-            return Err(RpcError::new(
-                INVALID_PARAMS,
-                format!("unknown tool: {other}"),
-            ));
-        }
-    };
-    let (text, is_error) = match outcome.and_then(|value| {
-        serde_json::to_string_pretty(&value).map_err(|e| format!("failed to encode result: {e}"))
-    }) {
-        Ok(text) => (text, false),
-        Err(message) => {
-            eprintln!("vein mcp: {name}: {message}");
-            (message, true)
-        }
-    };
-    Ok(json!({ "content": [{ "type": "text", "text": text }], "isError": is_error }))
 }
 
 type Args = Map<String, Value>;
@@ -421,24 +1155,6 @@ fn repos_arg(args: &Args) -> Result<Vec<PathBuf>, String> {
         .collect()
 }
 
-/// Walk every repository, yielding `(repo_name, rel_path, source)` in input order.
-fn for_each_source(
-    repos: &[PathBuf],
-    include_tests: bool,
-    mut visit: impl FnMut(&str, String, String),
-) -> Result<(), String> {
-    let opts = WalkOptions {
-        include_tests,
-        excludes: Vec::new(),
-    };
-    for (name, dir) in crate::resolve_repo_names(repos)? {
-        for file in walk_rs_files(dir, &opts)? {
-            visit(&name, file.rel_path, file.source);
-        }
-    }
-    Ok(())
-}
-
 /// How a snippet became a parsable candidate file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SnippetWrap {
@@ -491,101 +1207,6 @@ fn virtual_candidate(snippet: &str, extractor: &Analyzer) -> Result<(String, Sni
         })
 }
 
-fn find_similar(args: &Args) -> Result<Value, String> {
-    check_keys(args, &["snippet", "repos", "min_tokens", "max_results"])?;
-    let snippet = str_arg(args, "snippet")?;
-    let repos = repos_arg(args)?;
-    let min_tokens = usize_arg(
-        args,
-        "min_tokens",
-        DEFAULT_SNIPPET_MIN_TOKENS,
-        MAX_SNIPPET_MIN_TOKENS,
-    )?;
-    let max_results = usize_arg(args, "max_results", DEFAULT_MAX_RESULTS, MAX_RESULTS_CAP)?;
-
-    let defaults = AnalysisConfig::default();
-    // A unit needs `min_shared_shingles` shingles to be indexed at all, so small
-    // `min_tokens` lowers it to what such a unit can have.
-    let reachable_shingles = min_tokens.saturating_sub(defaults.shingle_width - 1).max(1);
-    let config = OctetSeamCheckConfig {
-        analysis: AnalysisConfig {
-            min_fn_tokens: min_tokens,
-            min_file_tokens: usize::MAX,
-            min_shared_shingles: defaults.min_shared_shingles.min(reachable_shingles),
-            max_matches: max_results,
-            cross_repo: CrossRepoPolicy::CrossRepoOnly,
-            ..defaults
-        },
-        include_type_shapes: true,
-        ..OctetSeamCheckConfig::default()
-    };
-    let (candidate, wrap) = virtual_candidate(snippet, &Analyzer::new(config.analysis.clone()))?;
-
-    let mut corpus: Vec<(String, String, String)> = Vec::new();
-    for_each_source(&repos, false, |repo, path, source| {
-        corpus.push((repo.to_owned(), path, source));
-    })?;
-    let mut diagnostics =
-        check_candidate_against_corpus(SNIPPET_REPO, SNIPPET_PATH, &candidate, &corpus, &config);
-    diagnostics.truncate(max_results);
-    Ok(json!({
-        "snippet_wrapped_as": wrap.as_str(),
-        "files_scanned": corpus.len(),
-        "result_count": diagnostics.len(),
-        "results": diagnostics,
-    }))
-}
-
-fn scan_summary(args: &Args) -> Result<Value, String> {
-    check_keys(
-        args,
-        &[
-            "repos",
-            "include_same_repo",
-            "include_tests",
-            "max_clusters",
-        ],
-    )?;
-    let repos = repos_arg(args)?;
-    let include_same_repo = bool_arg(args, "include_same_repo")?;
-    let include_tests = bool_arg(args, "include_tests")?;
-    let max_clusters = usize_arg(args, "max_clusters", DEFAULT_MAX_CLUSTERS, MAX_CLUSTERS_CAP)?;
-
-    let mut analyzer = Analyzer::new(AnalysisConfig {
-        cross_repo: if include_same_repo {
-            CrossRepoPolicy::IncludeSameRepo
-        } else {
-            CrossRepoPolicy::CrossRepoOnly
-        },
-        test_policy: if include_tests {
-            TestPolicy::IncludeTests
-        } else {
-            TestPolicy::ExcludeTests
-        },
-        ..AnalysisConfig::default()
-    });
-    for_each_source(&repos, include_tests, |repo, path, source| {
-        analyzer.ingest_source(repo, &path, &source);
-    })?;
-    let report = analyzer.finish();
-    let seams: Vec<_> = report.clusters.iter().take(max_clusters).collect();
-    let types: Vec<_> = report
-        .structural_type_clusters
-        .iter()
-        .take(max_clusters)
-        .collect();
-    Ok(json!({
-        "files_indexed": report.files_indexed,
-        "files_skipped_parse_error": report.files_skipped_parse_error,
-        "units_indexed": report.units_indexed,
-        "match_count": report.matches.len(),
-        "seam_cluster_count": report.clusters.len(),
-        "structural_type_cluster_count": report.structural_type_clusters.len(),
-        "seam_clusters": seams,
-        "structural_type_clusters": types,
-    }))
-}
-
 /// Repo-relative `/`-separated form of a user-supplied path.
 fn normalize_rel_path(path: &str) -> String {
     let unified = path.replace('\\', "/");
@@ -596,39 +1217,6 @@ fn normalize_rel_path(path: &str) -> String {
     rest.to_owned()
 }
 
-fn recommend_crate(args: &Args) -> Result<Value, String> {
-    check_keys(args, &["repo_root", "left_path", "right_path"])?;
-    let root = Path::new(str_arg(args, "repo_root")?);
-    let left = normalize_rel_path(str_arg(args, "left_path")?);
-    let right = normalize_rel_path(str_arg(args, "right_path")?);
-    let repo = resolve_repo_name(root);
-    let manifests: BTreeMap<(String, String), String> =
-        walk_cargo_manifests(root, &WalkOptions::default())?
-            .into_iter()
-            .map(|(rel_path, text)| ((repo.clone(), rel_path), text))
-            .collect();
-    let graph = WorkspaceGraph::from_manifests(&manifests);
-    let crate_of = |path: &str| graph.crate_for_file(&repo, path).map(|c| c.name.clone());
-    let (left_crate, right_crate) = (crate_of(&left), crate_of(&right));
-    let recommendation = graph.recommend_shared_crate(&repo, &left, &right);
-    let note = match (&left_crate, &right_crate, &recommendation) {
-        (_, _, Some(_)) => None,
-        (None, _, None) => Some(format!("no crate in this workspace owns `{left}`")),
-        (_, None, None) => Some(format!("no crate in this workspace owns `{right}`")),
-        (Some(_), Some(_), None) => {
-            Some("both files belong to the same crate; extract within that crate".to_owned())
-        }
-    };
-    Ok(json!({
-        "repo": repo,
-        "manifests_scanned": manifests.len(),
-        "left_crate": left_crate,
-        "right_crate": right_crate,
-        "recommendation": recommendation,
-        "note": note,
-    }))
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -636,6 +1224,7 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::*;
+    use crate::walk::{WalkOptions, walk_rs_files};
 
     const FN_ALPHA: &str = "pub fn verify_digest(input_bytes: &[u8], expected_hex: &str) -> Result<usize, String> {\n    let mut acc = 0usize;\n    for b in input_bytes {\n        acc = acc.wrapping_add((*b as usize).wrapping_mul(31));\n    }\n    if expected_hex.is_empty() {\n        return Err(\"empty\".to_owned());\n    }\n    Ok(acc.wrapping_add(expected_hex.len()))\n}\n";
     const SNIPPET: &str = "pub fn check_hash(raw: &[u8], want: &str) -> Result<usize, String> {\n    let mut total = 0usize;\n    for byte in raw {\n        total = total.wrapping_add((*byte as usize).wrapping_mul(31));\n    }\n    if want.is_empty() {\n        return Err(\"empty\".to_owned());\n    }\n    Ok(total.wrapping_add(want.len()))\n}\n";
@@ -676,18 +1265,27 @@ mod tests {
         serde_json::from_str(&line).unwrap()
     }
 
-    /// Call a tool and return `(isError, parsed-or-raw text payload)`.
-    fn call(name: &str, arguments: Value) -> (bool, Value) {
-        let response = rpc(&json!({
+    /// Call a tool on `server` and return `(isError, parsed-or-raw text payload)`.
+    fn call_on(server: &mut McpServer, name: &str, arguments: Value) -> (bool, Value) {
+        let request = json!({
             "jsonrpc": "2.0", "id": 7, "method": "tools/call",
             "params": { "name": name, "arguments": arguments }
-        }));
+        });
+        let line = server
+            .handle_line(&request.to_string())
+            .expect("request expects a response");
+        let response: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(response["id"], 7, "{response}");
         let result = &response["result"];
         let text = result["content"][0]["text"].as_str().unwrap();
         assert_eq!(result["content"][0]["type"], "text");
         let payload = serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.to_owned()));
         (result["isError"].as_bool().unwrap(), payload)
+    }
+
+    /// Call a tool on a fresh, stateless server.
+    fn call(name: &str, arguments: Value) -> (bool, Value) {
+        call_on(&mut McpServer::new(), name, arguments)
     }
 
     #[test]
@@ -714,7 +1312,7 @@ mod tests {
     }
 
     #[test]
-    fn tools_list_exposes_three_schemas() {
+    fn tools_list_exposes_four_read_only_schemas() {
         let list = rpc(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}));
         let tools = list["result"]["tools"].as_array().unwrap();
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
@@ -723,7 +1321,8 @@ mod tests {
             [
                 "vein_find_similar",
                 "vein_scan_summary",
-                "vein_recommend_crate"
+                "vein_recommend_crate",
+                "vein_index_stats"
             ]
         );
         for tool in tools {
@@ -773,6 +1372,8 @@ mod tests {
             "vein_find_similar",
             json!({"snippet": "fn (", "repos": ["/nonexistent"]}),
         );
+        assert!(is_error, "{message}");
+        let (is_error, message) = call("vein_index_stats", json!({"clear": "yes"}));
         assert!(is_error, "{message}");
     }
 
@@ -1039,5 +1640,338 @@ mod tests {
             "/// Wraps fn helper(&self)\npub fn free_digest(x: u8) -> u8 { x }"
         ));
         assert!(!snippet_has_top_level_receiver_fn("let x = 1;"));
+    }
+
+    /// Backdate `rel` so its stamp is outside the racy window and trusted unread.
+    fn backdate(repo: &TempDir, rel: &str, seconds_ago: u64) {
+        let file = fs::File::options()
+            .write(true)
+            .open(repo.0.join(rel))
+            .unwrap();
+        file.set_modified(SystemTime::now() - Duration::from_secs(seconds_ago))
+            .unwrap();
+    }
+
+    fn counts(payload: &Value) -> (u64, u64) {
+        (
+            payload["index_cache_hits"].as_u64().unwrap(),
+            payload["index_reparsed_files"].as_u64().unwrap(),
+        )
+    }
+
+    #[test]
+    fn stateful_index_reuses_unchanged_files_and_tracks_edits_and_deletes() {
+        let repo = TempDir::new("stateful");
+        repo.write("src/lib.rs", FN_ALPHA);
+        repo.write("src/other.rs", "pub fn hello() -> u8 { 1 }\n");
+        repo.write("src/gone.rs", "pub fn gone() -> u8 { 2 }\n");
+        for rel in ["src/lib.rs", "src/other.rs", "src/gone.rs"] {
+            backdate(&repo, rel, 3600);
+        }
+        let mut server = McpServer::new();
+        let args = json!({"snippet": SNIPPET, "repos": [repo.path_str("")]});
+        let find = |server: &mut McpServer| {
+            let (is_error, payload) = call_on(server, "vein_find_similar", args.clone());
+            assert!(!is_error, "{payload}");
+            assert_eq!(payload["result_count"], 1, "{payload}");
+            assert_eq!(payload["results"][0]["counterpart_symbol"], "verify_digest");
+            assert!(payload["elapsed_ms"].as_f64().unwrap() >= 0.0);
+            payload
+        };
+
+        let cold = find(&mut server);
+        assert_eq!(counts(&cold), (0, 3));
+        assert_eq!(cold["files_scanned"], 3);
+        // Only the file sharing shingles with the snippet reaches the candidate check.
+        assert_eq!(cold["corpus_files_checked"], 1);
+
+        // Unchanged stamps are trusted without reading: an unreadable file still hits.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let other = repo.0.join("src/other.rs");
+            fs::set_permissions(&other, fs::Permissions::from_mode(0o000)).unwrap();
+            let readable = fs::read(&other).is_ok(); // root ignores permissions
+            let warm = find(&mut server);
+            fs::set_permissions(&other, fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(counts(&warm), (3, 0), "readable={readable}");
+        }
+        let warm = find(&mut server);
+        assert_eq!(counts(&warm), (3, 0));
+
+        // A touch without a content change re-hashes but does not re-extract.
+        backdate(&repo, "src/lib.rs", 1800);
+        assert_eq!(counts(&find(&mut server)), (3, 0));
+
+        // An edit re-extracts exactly that file.
+        repo.write("src/other.rs", "pub fn hello() -> u16 { 300 }\n");
+        backdate(&repo, "src/other.rs", 900);
+        assert_eq!(counts(&find(&mut server)), (2, 1));
+
+        // A deleted file is pruned from results and from the index.
+        fs::remove_file(repo.0.join("src/gone.rs")).unwrap();
+        let after_delete = find(&mut server);
+        assert_eq!(counts(&after_delete), (2, 0));
+        assert_eq!(after_delete["files_scanned"], 2);
+
+        // The scan summary derives its own extraction once, then reuses it.
+        let scan_args = json!({"repos": [repo.path_str("")]});
+        let (_, scan) = call_on(&mut server, "vein_scan_summary", scan_args.clone());
+        assert_eq!(counts(&scan), (0, 2), "{scan}");
+        let (_, scan) = call_on(&mut server, "vein_scan_summary", scan_args);
+        assert_eq!(counts(&scan), (2, 0), "{scan}");
+        assert_eq!(scan["files_indexed"], 2);
+
+        let (_, stats) = call_on(&mut server, "vein_index_stats", json!({}));
+        let find_calls_hits = if cfg!(unix) { 3 } else { 0 };
+        assert_eq!(stats["cached_repos"], 1, "{stats}");
+        assert_eq!(stats["cached_files"], 2, "{stats}");
+        assert_eq!(
+            stats["total_hits"],
+            find_calls_hits + 3 + 3 + 2 + 2 + 2,
+            "{stats}"
+        );
+        assert_eq!(stats["total_misses"], 3 + 1 + 2, "{stats}");
+        assert_eq!(stats["cleared"], false);
+
+        let (_, cleared) = call_on(&mut server, "vein_index_stats", json!({"clear": true}));
+        assert_eq!(cleared["cleared"], true);
+        assert_eq!(cleared["cached_repos"], 0);
+        assert_eq!(cleared["cached_files"], 0);
+        assert_eq!(cleared["total_hits"], 0);
+        assert_eq!(cleared["total_misses"], 0);
+        assert_eq!(counts(&find(&mut server)), (0, 2));
+    }
+
+    #[test]
+    fn recently_modified_files_are_rehashed_until_their_stamp_settles() {
+        let repo = TempDir::new("racy");
+        repo.write("src/lib.rs", FN_ALPHA);
+        let mut server = McpServer::new();
+        let args = json!({"snippet": SNIPPET, "repos": [repo.path_str("")]});
+        let (_, first) = call_on(&mut server, "vein_find_similar", args.clone());
+        assert_eq!(counts(&first), (0, 1));
+        // Same length, same (racy) mtime tick: only the content hash can tell.
+        repo.write("src/lib.rs", &FN_ALPHA.replace("31", "37"));
+        let (_, second) = call_on(&mut server, "vein_find_similar", args);
+        assert_eq!(counts(&second), (0, 1), "{second}");
+        assert_eq!(
+            second["results"][0]["rule_id"], "vein/literal-clone",
+            "{second}"
+        );
+    }
+
+    #[test]
+    fn prefiltered_corpus_matches_the_full_candidate_check() {
+        let root = TempDir::new("prefilter");
+        let near = FN_ALPHA.replace("verify_digest", "near_digest").replace(
+            "    if expected_hex.is_empty() {\n        return Err(\"empty\".to_owned());\n    }\n",
+            "",
+        );
+        root.write("alpha/src/lib.rs", FN_ALPHA);
+        root.write("alpha/src/near.rs", &near);
+        root.write(
+            "beta/src/types.rs",
+            "pub struct WireJob { pub id: String, pub retries: u32 }\npub fn unrelated(name: &str) -> String { let mut out = String::new(); out.push_str(name); out }\n",
+        );
+        root.write(
+            "beta/src/lit.rs",
+            &FN_ALPHA
+                .replace("\"empty\"", "\"none\"")
+                .replace("verify_digest", "lit_digest"),
+        );
+        root.write("beta/src/broken.rs", "fn (");
+        root.write(
+            "beta/src/render.rs",
+            "pub fn render(name: &str) -> String {\n    let mut out = String::new();\n    out.push_str(\"hello \");\n    out.push_str(name);\n    out\n}\n",
+        );
+        let repos = [root.path_str("alpha"), root.path_str("beta")];
+        let snippet = format!("{SNIPPET}\npub struct Job {{ pub id: String, pub retries: u32 }}\n");
+        for min_tokens in [5, 20, 45] {
+            let (is_error, payload) = call(
+                "vein_find_similar",
+                json!({"snippet": snippet, "repos": repos, "min_tokens": min_tokens, "max_results": 200}),
+            );
+            assert!(!is_error, "{payload}");
+
+            let defaults = AnalysisConfig::default();
+            let config = OctetSeamCheckConfig {
+                analysis: AnalysisConfig {
+                    min_fn_tokens: min_tokens,
+                    min_file_tokens: usize::MAX,
+                    min_shared_shingles: defaults
+                        .min_shared_shingles
+                        .min(min_tokens.saturating_sub(4).max(1)),
+                    max_matches: 200,
+                    cross_repo: CrossRepoPolicy::CrossRepoOnly,
+                    ..defaults
+                },
+                include_type_shapes: true,
+                ..OctetSeamCheckConfig::default()
+            };
+            let mut corpus = Vec::new();
+            for dir in &repos {
+                let dir = PathBuf::from(dir);
+                for file in walk_rs_files(&dir, &WalkOptions::default()).unwrap() {
+                    corpus.push((resolve_repo_name(&dir), file.rel_path, file.source));
+                }
+            }
+            let full = check_candidate_against_corpus(
+                SNIPPET_REPO,
+                SNIPPET_PATH,
+                &snippet,
+                &corpus,
+                &config,
+            );
+            assert!(!full.is_empty());
+            assert_eq!(payload["results"], json!(full), "min_tokens {min_tokens}");
+            assert!(
+                payload["corpus_files_checked"].as_u64().unwrap() < corpus.len() as u64,
+                "{payload}"
+            );
+        }
+    }
+
+    #[test]
+    fn index_walk_matches_the_scan_walker() {
+        let root = TempDir::new("walk");
+        for rel in [
+            "src/lib.rs",
+            "src/nested/mod.rs",
+            "tests/t.rs",
+            "benches/b.rs",
+            "target/debug/gen.rs",
+            "vendor-x/v.rs",
+            "result-1/r.rs",
+            ".hidden/h.rs",
+            "ignored/i.rs",
+            "src/notes.txt",
+            "Cargo.toml",
+            "crates/a/Cargo.toml",
+        ] {
+            root.write(rel, "pub fn f() {}\n");
+        }
+        root.write(".gitignore", "ignored/\n");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.0.join("src/lib.rs"), root.0.join("src/link.rs")).unwrap();
+        for include_tests in [false, true] {
+            let opts = WalkOptions {
+                include_tests,
+                excludes: Vec::new(),
+            };
+            let expected: Vec<String> = walk_rs_files(&root.0, &opts)
+                .unwrap()
+                .into_iter()
+                .map(|f| f.rel_path)
+                .collect();
+            let actual: Vec<String> = walk_paths(&root.0, include_tests, is_rs_file)
+                .unwrap()
+                .into_iter()
+                .map(|(rel, _)| rel)
+                .collect();
+            assert_eq!(actual, expected, "include_tests={include_tests}");
+        }
+        let manifests: Vec<String> = walk_paths(&root.0, false, is_cargo_manifest)
+            .unwrap()
+            .into_iter()
+            .map(|(rel, _)| rel)
+            .collect();
+        let expected: Vec<String> =
+            crate::walk::walk_cargo_manifests(&root.0, &WalkOptions::default())
+                .unwrap()
+                .into_iter()
+                .map(|(rel, _)| rel)
+                .collect();
+        assert_eq!(manifests, expected);
+    }
+
+    #[test]
+    fn eviction_drops_least_recently_used_repos_first() {
+        let mut state = McpServerState::default();
+        for i in 0..(MAX_INDEXED_REPOS as u64 + 3) {
+            let repo = IndexedRepo {
+                last_used: 1000 - i,
+                ..IndexedRepo::default()
+            };
+            state.repos.insert(PathBuf::from(format!("/r{i:03}")), repo);
+        }
+        state.enforce_bounds();
+        assert_eq!(state.repos.len(), MAX_INDEXED_REPOS);
+        // The three highest indices were used least recently.
+        for i in 0..MAX_INDEXED_REPOS as u64 {
+            assert!(
+                state
+                    .repos
+                    .contains_key(&PathBuf::from(format!("/r{i:03}")))
+            );
+        }
+
+        let mut state = McpServerState::default();
+        for (i, files) in [
+            (1u64, MAX_INDEXED_FILES / 2 + 1),
+            (2, MAX_INDEXED_FILES / 2),
+        ] {
+            let mut repo = IndexedRepo {
+                last_used: i,
+                ..IndexedRepo::default()
+            };
+            for n in 0..files {
+                repo.manifests.insert(
+                    format!("{n}/Cargo.toml"),
+                    CachedText {
+                        stamp: FileStamp {
+                            mtime_secs: 0,
+                            mtime_nanos: 0,
+                            byte_len: 0,
+                        },
+                        racy: false,
+                        blake3: [0; 32],
+                        text: String::new(),
+                        derived: (),
+                    },
+                );
+            }
+            state.repos.insert(PathBuf::from(format!("/f{i}")), repo);
+        }
+        state.enforce_bounds();
+        let kept: Vec<&PathBuf> = state.repos.keys().collect();
+        assert_eq!(kept, [&PathBuf::from("/f2")]);
+    }
+
+    #[test]
+    fn stateful_manifest_index_serves_repeat_recommendations() {
+        let root = TempDir::new("ws-state");
+        root.write("Cargo.toml", "[workspace]\nmembers = [\"crates/*\"]\n");
+        root.write(
+            "crates/core/Cargo.toml",
+            "[package]\nname = \"core\"\nversion = \"0.1.0\"\n",
+        );
+        for name in ["api", "cli"] {
+            root.write(
+                &format!("crates/{name}/Cargo.toml"),
+                &format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n"),
+            );
+        }
+        let mut server = McpServer::new();
+        let args = json!({
+            "repo_root": root.path_str(""),
+            "left_path": "crates/api/src/lib.rs",
+            "right_path": "crates/cli/src/lib.rs"
+        });
+        let (_, before) = call_on(&mut server, "vein_recommend_crate", args.clone());
+        assert_eq!(before["manifests_scanned"], 4);
+        assert_ne!(before["recommendation"]["target_crate"], "core", "{before}");
+
+        // Both crates gain a dependency on `core`; the cached manifests must refresh.
+        for name in ["api", "cli"] {
+            root.write(
+                &format!("crates/{name}/Cargo.toml"),
+                &format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n\n[dependencies]\ncore = {{ path = \"../core\" }}\n"),
+            );
+        }
+        let (_, after) = call_on(&mut server, "vein_recommend_crate", args);
+        assert_eq!(after["recommendation"]["target_crate"], "core", "{after}");
+        let (_, stats) = call_on(&mut server, "vein_index_stats", json!({}));
+        assert_eq!(stats["cached_manifests"], 4);
     }
 }
