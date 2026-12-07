@@ -21,7 +21,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use vein_core::Analyzer;
+use vein_core::{Analyzer, TestPolicy};
 use vein_core::extract::{ExtractConfig, SourceKey, plan_extractions};
 use vein_core::index::{AnalysisConfig, AnalysisReport};
 
@@ -50,6 +50,11 @@ struct Scan {
 fn scan(cli: &CliArgs) -> Result<Scan, String> {
     let mut cfg = AnalysisConfig {
         cross_repo: cli.resolved_cross_repo_policy(),
+        test_policy: if cli.include_tests {
+            TestPolicy::IncludeTests
+        } else {
+            TestPolicy::ExcludeTests
+        },
         min_jaccard: cli.min_jaccard,
         min_containment: cli.min_containment,
         max_matches: cli.max_matches,

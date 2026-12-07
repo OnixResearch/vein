@@ -409,6 +409,9 @@ mod tests {
             line_count: 1,
             token_count: 1,
             blake3: String::new(),
+            strict_blake3: String::new(),
+            literal_blake3: String::new(),
+            is_test: false,
         }
     }
 

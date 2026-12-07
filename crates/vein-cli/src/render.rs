@@ -92,18 +92,47 @@ pub fn human_scan(
     };
     writeln!(
         out,
-        "vein: indexed {} files ({} parse-skipped), {} units -> {} {seam_kind}, {} repeated domain types",
+        "vein: indexed {} files ({} parse-skipped), {} units -> {} {seam_kind} ({} clusters), {} structural type clusters, {} repeated domain types",
         report.files_indexed,
         report.files_skipped_parse_error,
         report.units_indexed,
         report.matches.len(),
+        report.clusters.len(),
+        report.structural_type_clusters.len(),
         report.repeated_types.len(),
     )
     .map_err(io_err)?;
+    if !report.clusters.is_empty() {
+        writeln!(out, "\n=== TOP SEAM CLUSTERS (ROI RANKED) ===").map_err(io_err)?;
+        for c in report.clusters.iter().take(15) {
+            let tag = match c.exact_kind {
+                ExactMatchKind::ExactNormalizedAst => "EXACT",
+                ExactMatchKind::LiteralParameterized => "LIT  ",
+                ExactMatchKind::NearClone => "NEAR ",
+            };
+            let lead = c
+                .members
+                .first()
+                .map(|m| format!("{}/{}::{}", m.repo, m.path, m.symbol))
+                .unwrap_or_default();
+            writeln!(
+                out,
+                "  [{} {tag} ROI={:.1} copies={} repos={} crates={} dup_loc={}] {lead}",
+                c.id,
+                c.roi_score,
+                c.member_count,
+                c.repo_count,
+                c.crate_count,
+                c.duplicated_lines,
+            )
+            .map_err(io_err)?;
+        }
+    }
     writeln!(out, "\n{section_heading}").map_err(io_err)?;
     for m in &report.matches {
         let tag = match m.exact_ast_match {
             ExactMatchKind::ExactNormalizedAst => "EXACT",
+            ExactMatchKind::LiteralParameterized => "LIT  ",
             ExactMatchKind::NearClone => "NEAR ",
         };
         writeln!(
@@ -124,6 +153,25 @@ pub fn human_scan(
             m.right.end_line,
         )
         .map_err(io_err)?;
+    }
+    if !report.structural_type_clusters.is_empty() {
+        writeln!(out, "\n=== STRUCTURAL TYPE CLUSTERS ===").map_err(io_err)?;
+        for tc in report.structural_type_clusters.iter().take(20) {
+            let names: Vec<String> = tc
+                .members
+                .iter()
+                .map(|m| format!("{}/{}::{}", m.repo, m.path, m.name))
+                .collect();
+            writeln!(
+                out,
+                "  [{:?} copies={} repos={}] {}",
+                tc.kind,
+                tc.member_count,
+                tc.repo_count,
+                names.join(" | "),
+            )
+            .map_err(io_err)?;
+        }
     }
     if !report.repeated_types.is_empty() {
         writeln!(out, "\n=== REPEATED DOMAIN TYPES ===").map_err(io_err)?;

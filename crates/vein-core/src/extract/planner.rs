@@ -161,10 +161,24 @@ impl<'a> Planner<'a> {
                     "Extract shared method logic into a trait default method or free helper function taking shared fields.".to_owned(),
                 );
             }
+            UnitKind::Block => {
+                return self.manual(
+                    m,
+                    ManualPlanReason::NotAutoExtractable {
+                        detail: "sub-function block clone requires extracting a shared helper block"
+                            .to_owned(),
+                    },
+                    None,
+                    "Extract the shared inner block into a private helper function taking the captured locals.".to_owned(),
+                );
+            }
             UnitKind::Function => {}
         }
 
-        if m.exact_ast_match != ExactMatchKind::ExactNormalizedAst {
+        if !matches!(
+            m.exact_ast_match,
+            ExactMatchKind::ExactNormalizedAst | ExactMatchKind::LiteralParameterized
+        ) {
             let sig = self.lookup_fn(&m.left).map(format_signature_scaffold);
             return self.manual(
                 m,

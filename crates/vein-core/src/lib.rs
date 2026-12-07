@@ -9,22 +9,30 @@ pub mod index;
 pub mod intern;
 pub mod mneme;
 pub mod normalize;
+pub mod types;
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
-use crate::index::{AnalysisConfig, AnalysisReport, CodeUnitRef, compute_shingles, score_index};
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::cluster::TypeShape as IndexedTypeShape;
+use crate::index::{AnalysisConfig, AnalysisReport, CodeUnitRef, score_index_fast};
+use crate::intern::{TokenInterner, compute_shingles_u32};
 use crate::normalize::extract_syn_file;
 
-pub use crate::index::{CloneMatch, CrossRepoPolicy, ExactMatchKind, RepeatedType};
+pub use crate::cluster::{SeamCluster, StructuralTypeCluster, TypeMemberRef};
+pub use crate::index::{CloneMatch, CrossRepoPolicy, ExactMatchKind, RepeatedType, TestPolicy};
 pub use crate::normalize::{TypeDecl, TypeDeclKind, UnitKind};
+pub use crate::types::TypeShape;
 
 /// Stateful, pure in-memory analyzer for cross-repo Rust structural similarity.
 pub struct Analyzer {
     config: AnalysisConfig,
     files_indexed: usize,
     files_skipped_parse_error: usize,
+    interner: TokenInterner,
     units: Vec<CodeUnitRef>,
-    shingles: Vec<HashSet<u64>>,
+    shingles: Vec<Vec<u64>>,
     type_repos: BTreeMap<String, BTreeSet<String>>,
+    type_shapes: Vec<IndexedTypeShape>,
 }
 
 impl Analyzer {
@@ -34,9 +42,11 @@ impl Analyzer {
             config,
             files_indexed: 0,
             files_skipped_parse_error: 0,
+            interner: TokenInterner::new(),
             units: Vec::new(),
             shingles: Vec::new(),
             type_repos: BTreeMap::new(),
+            type_shapes: Vec::new(),
         }
     }
 
@@ -66,8 +76,29 @@ impl Analyzer {
                 .or_default()
                 .insert(repo.to_owned());
         }
+        for ts in extracted.type_shapes {
+            let admitted = match self.config.test_policy {
+                TestPolicy::ExcludeTests => !ts.is_test,
+                TestPolicy::IncludeTests => true,
+                TestPolicy::TestsOnly => ts.is_test,
+            };
+            if admitted {
+                self.type_shapes.push(IndexedTypeShape {
+                    repo: repo.to_owned(),
+                    path: path.to_owned(),
+                    name: ts.name,
+                    line: ts.line,
+                    kind: ts.kind,
+                    shape_blake3: ts.shape_blake3,
+                    canonical_signature: ts.canonical_signature,
+                    field_count: ts.member_count,
+                    serde_attrs: ts.serde_attrs,
+                });
+            }
+        }
         for unit in extracted.units {
-            let sh = compute_shingles(&unit.normalized_tokens, self.config.shingle_width);
+            let token_ids = self.interner.intern_slice(&unit.normalized_tokens);
+            let sh = compute_shingles_u32(&token_ids, self.config.shingle_width);
             if sh.len() < self.config.min_shared_shingles {
                 continue;
             }
@@ -81,20 +112,22 @@ impl Analyzer {
                 line_count: unit.line_count,
                 token_count: unit.normalized_tokens.len(),
                 blake3: unit.blake3_hex,
-                strict_blake3: String::new(),
-                literal_blake3: String::new(),
-                is_test: false,
+                strict_blake3: unit.strict_blake3,
+                literal_blake3: unit.literal_blake3,
+                is_test: unit.is_test,
             });
             self.shingles.push(sh);
         }
     }
 
-    /// Finalize indexing and compute ranked cross-repo similarity vein and repeated domain types.
+    /// Finalize indexing and compute ranked cross-repo similarity seams, clusters,
+    /// repeated domain types, and structural type clusters.
     pub fn finish(self) -> AnalysisReport {
-        score_index(
+        score_index_fast(
             &self.units,
             &self.shingles,
             &self.type_repos,
+            &self.type_shapes,
             self.files_indexed,
             self.files_skipped_parse_error,
             &self.config,
@@ -145,8 +178,40 @@ mod tests {
 
         assert_eq!(report.files_indexed, 2);
         assert_eq!(report.matches.len(), 1);
-        assert_eq!(report.matches[0].exact_ast_match, ExactMatchKind::ExactNormalizedAst);
+        assert_eq!(
+            report.matches[0].exact_ast_match,
+            ExactMatchKind::LiteralParameterized
+        );
         assert!((report.matches[0].jaccard - 1.0).abs() < 1e-9);
+        assert_eq!(report.clusters.len(), 1);
+        assert_eq!(report.clusters[0].member_count, 2);
+    }
+
+    #[test]
+    fn renamed_struct_with_same_shape_forms_structural_type_cluster() {
+        let src_a = r#"
+            #[derive(serde::Serialize)]
+            #[serde(rename_all = "kebab-case")]
+            pub struct WireJobA {
+                pub id: String,
+                pub retries: u32,
+            }
+        "#;
+        let src_b = r#"
+            #[derive(serde::Serialize)]
+            #[serde(rename_all = "kebab-case")]
+            pub struct WireJobB {
+                pub retries: u32,
+                pub id: String,
+            }
+        "#;
+        let mut analyzer = Analyzer::new(AnalysisConfig::default());
+        analyzer.ingest_source("repo-a", "src/a.rs", src_a);
+        analyzer.ingest_source("repo-b", "src/b.rs", src_b);
+        let report = analyzer.finish();
+        assert_eq!(report.structural_type_clusters.len(), 1);
+        assert_eq!(report.structural_type_clusters[0].member_count, 2);
+        assert_eq!(report.structural_type_clusters[0].repo_count, 2);
     }
 
     #[test]

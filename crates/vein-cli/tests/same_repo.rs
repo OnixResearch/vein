@@ -116,7 +116,7 @@ fn single_repo_auto_enables_same_repo_and_dot_resolves_repo_name() {
     assert_eq!(matches.len(), 1);
     assert_eq!(matches[0]["left"]["repo"], "my-solo-repo");
     assert_eq!(matches[0]["right"]["repo"], "my-solo-repo");
-    assert_eq!(matches[0]["exact_ast_match"], "exact-normalized-ast");
+    assert_eq!(matches[0]["exact_ast_match"], "literal-parameterized");
 
     let suppressed = run_vein_json(Some(&repo), &["--cross-repo-only", "."]);
     assert!(suppressed["matches"].as_array().unwrap().is_empty());

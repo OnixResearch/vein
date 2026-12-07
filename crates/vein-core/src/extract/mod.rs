@@ -251,7 +251,7 @@ pub fn sub_all(raw: &[u8]) -> usize {
         assert_eq!(plan.manual_plans.len(), 1);
         assert!(matches!(
             plan.manual_plans[0].reason,
-            ManualPlanReason::NotAutoExtractable { .. }
+            ManualPlanReason::NearCloneDivergence
         ));
     }
 
