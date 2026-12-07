@@ -100,6 +100,7 @@ fn write_file(path: &Path, content: &str) {
 
 fn run_vein(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_vein"))
+        .arg("--no-cache")
         .args(args)
         .output()
         .unwrap()

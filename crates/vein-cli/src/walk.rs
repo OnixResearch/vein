@@ -57,6 +57,31 @@ pub fn resolve_repo_name(repo_dir: &Path) -> String {
 /// Fails if `root` is not an existing directory, and reports every traversal or read
 /// error (sorted) instead of silently skipping unreadable entries.
 pub fn walk_rs_files(root: &Path, opts: &WalkOptions) -> Result<Vec<SourceFile>, String> {
+    let files = walk_and_read(root, opts, |path| {
+        path.extension().and_then(|e| e.to_str()) == Some("rs")
+    })?;
+    Ok(files
+        .into_iter()
+        .map(|(rel_path, source)| SourceFile { rel_path, source })
+        .collect())
+}
+
+/// Collect every `Cargo.toml` under `root` as sorted `(rel_path, contents)` pairs, with
+/// the same skipping rules as [`walk_rs_files`] under default options (hidden, build,
+/// vendor, result, and test-only directories, symlinks, and `.gitignore`d paths).
+pub fn walk_cargo_manifests(root: &Path) -> Result<Vec<(String, String)>, String> {
+    walk_and_read(root, &WalkOptions::default(), |path| {
+        path.file_name().and_then(|n| n.to_str()) == Some("Cargo.toml")
+    })
+}
+
+/// Walk `root`, keep regular files accepted by `keep`, and read them in parallel into
+/// sorted `(rel_path, contents)` pairs.
+fn walk_and_read(
+    root: &Path,
+    opts: &WalkOptions,
+    keep: impl Fn(&Path) -> bool,
+) -> Result<Vec<(String, String)>, String> {
     if !fs::metadata(root).is_ok_and(|meta| meta.is_dir()) {
         return Err(format!(
             "repository path does not exist or is not a directory: {}",
@@ -104,9 +129,8 @@ pub fn walk_rs_files(root: &Path, opts: &WalkOptions) -> Result<Vec<SourceFile>,
                 continue;
             }
         };
-        let is_rs_file = entry.file_type().is_some_and(|t| t.is_file())
-            && entry.path().extension().and_then(|e| e.to_str()) == Some("rs");
-        if !is_rs_file {
+        let is_kept_file = entry.file_type().is_some_and(|t| t.is_file()) && keep(entry.path());
+        if !is_kept_file {
             continue;
         }
         let path = entry.into_path();
@@ -119,11 +143,11 @@ pub fn walk_rs_files(root: &Path, opts: &WalkOptions) -> Result<Vec<SourceFile>,
     }
     paths.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let files: Vec<Result<SourceFile, String>> = paths
+    let files: Vec<Result<(String, String), String>> = paths
         .into_par_iter()
         .map(|(rel_path, path)| {
             fs::read_to_string(&path)
-                .map(|source| SourceFile { rel_path, source })
+                .map(|source| (rel_path, source))
                 .map_err(|e| format!("failed to read {}: {e}", path.display()))
         })
         .collect();
@@ -287,5 +311,32 @@ mod tests {
                 "tests/it.rs".to_owned(),
             ]
         );
+    }
+
+    #[test]
+    fn cargo_manifest_walk_reads_members_and_skips_ignored_dirs() {
+        let root = TempDir::new("manifests");
+        let external = TempDir::new("manifests-ext");
+        let manifest = |path: &str, name: &str| {
+            let full = root.0.join(path);
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            fs::write(full, format!("[package]\nname = \"{name}\"\n")).unwrap();
+        };
+        manifest("Cargo.toml", "root");
+        manifest("crates/a/Cargo.toml", "a");
+        manifest("target/package/a-0.1.0/Cargo.toml", "stale");
+        manifest("vendor/dep/Cargo.toml", "vendored");
+        manifest(".worktrees/feat/Cargo.toml", "worktree");
+        manifest("tests/fixtures/fake/Cargo.toml", "fixture");
+        manifest("result/Cargo.toml", "nix-out");
+        write(&root.0.join("crates/a/src/lib.rs"));
+        fs::write(external.0.join("Cargo.toml"), "[package]\nname = \"ext\"\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&external.0, root.0.join("crates/linked")).unwrap();
+
+        let found = walk_cargo_manifests(&root.0).unwrap();
+        let paths: Vec<&str> = found.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(paths, ["Cargo.toml", "crates/a/Cargo.toml"]);
+        assert!(found[1].1.contains("name = \"a\""));
     }
 }

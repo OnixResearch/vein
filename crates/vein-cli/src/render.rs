@@ -1,6 +1,7 @@
 //! Human and JSON report formatters. All output goes through a `Write` sink so broken
 //! pipes and serialization failures surface as errors instead of panics.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::Path;
@@ -8,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use vein_core::extract::{ExtractionPlan, ManualPlanReason};
 use vein_core::index::AnalysisReport;
+use vein_core::workspace::SharedCrateRecommendation;
 use vein_core::{CrossRepoPolicy, ExactMatchKind};
 
 use crate::cli::{CliArgs, ExtractMode};
@@ -180,6 +182,50 @@ pub fn human_scan(
             )
             .map_err(io_err)?;
         }
+    }
+    Ok(())
+}
+
+/// Same-repo crate pairs `(repo, crate, crate)` sharing clones, with where to extract.
+pub type CratePlacements = BTreeMap<(String, String, String), SharedCrateRecommendation>;
+
+/// Shared-crate placement advice for clones spanning two crates of one repository;
+/// prints nothing when there are none.
+pub fn human_workspace_placement(
+    out: &mut impl Write,
+    placements: &CratePlacements,
+) -> Result<(), String> {
+    if placements.is_empty() {
+        return Ok(());
+    }
+    writeln!(out, "\n=== SHARED-CRATE PLACEMENT ===").map_err(io_err)?;
+    for ((repo, left, right), rec) in placements {
+        let advice = match rec {
+            SharedCrateRecommendation::ExistingCommonDependency {
+                target_crate,
+                target_root,
+            } => format!("extract into common dependency `{target_crate}` ({target_root})"),
+            SharedCrateRecommendation::SafeDependencyAddition {
+                target_crate,
+                target_root,
+                crates_needing_dep,
+            } if crates_needing_dep.is_empty() => {
+                format!("extract into existing dependency `{target_crate}` ({target_root})")
+            }
+            SharedCrateRecommendation::SafeDependencyAddition {
+                target_crate,
+                target_root,
+                crates_needing_dep,
+            } => format!(
+                "extract into `{target_crate}` ({target_root}); add it as a dependency of {}",
+                crates_needing_dep.join(", ")
+            ),
+            SharedCrateRecommendation::NewSharedCrateNeeded {
+                suggested_name,
+                reason,
+            } => format!("create new shared crate `{suggested_name}`: {reason}"),
+        };
+        writeln!(out, "  {repo}: {left} <-> {right} -> {advice}").map_err(io_err)?;
     }
     Ok(())
 }

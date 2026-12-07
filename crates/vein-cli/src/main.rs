@@ -4,13 +4,15 @@
 //!   vein [--json] [--include-same-repo | --cross-repo-only] [--extract | --fix] [--apply]
 //!        [--verify] [--verify-cmd CMD] [--extract-to REL_PATH] [--min-jaccard F]
 //!        [--min-containment F] [--max-matches N] [--min-tokens N] [--include-tests]
-//!        [--exclude GLOB]... [--jobs N]
+//!        [--exclude GLOB]... [--jobs N] [--no-cache] [--cache-stats] [--clear-cache]
 //!        [--emit-mneme PATH --base-rev HEX --scope CLASS:LOCAL --idempotency-key KEY]
 //!        <REPO_DIR>...
 //!
-//! Modules: [`cli`] (argument parsing), [`walk`] (repository traversal), [`runner`]
-//! (apply/verify/rollback), [`render`] (human & JSON output).
+//! Modules: [`cli`] (argument parsing), [`walk`] (repository traversal), [`cache`]
+//! (incremental extraction cache), [`runner`] (apply/verify/rollback), [`render`]
+//! (human & JSON output).
 
+mod cache;
 mod cli;
 mod render;
 mod runner;
@@ -23,11 +25,14 @@ use std::process::ExitCode;
 
 use vein_core::extract::{ExtractConfig, SourceKey, plan_extractions};
 use vein_core::index::{AnalysisConfig, AnalysisReport};
+use vein_core::workspace::WorkspaceGraph;
 use vein_core::{Analyzer, TestPolicy};
 
+use crate::cache::{CacheKey, ScanCache};
 use crate::cli::{CliArgs, ExtractMode, OutputFormat};
+use crate::render::CratePlacements;
 use crate::runner::{ActionOutcome, ActionStatus, ApplyCtx, execute_plan};
-use crate::walk::{WalkOptions, resolve_repo_name, walk_rs_files};
+use crate::walk::{WalkOptions, resolve_repo_name, walk_cargo_manifests, walk_rs_files};
 
 fn main() -> ExitCode {
     let cli = cli::parse_env();
@@ -70,23 +75,87 @@ fn scan(cli: &CliArgs) -> Result<Scan, String> {
     let capture_sources = cli.extract_mode != ExtractMode::Off;
 
     let repos = resolve_repo_names(&cli.repos)?;
+    let mut cache = ScanCache::open(
+        &cli.cache,
+        CacheKey::new(cfg.min_fn_tokens, cfg.min_file_tokens),
+    )?;
     let mut analyzer = Analyzer::new(cfg);
     let mut repo_roots = BTreeMap::new();
     let mut sources = BTreeMap::new();
     for (repo_name, repo_dir) in repos {
-        for file in walk_rs_files(repo_dir, &walk_opts)? {
-            analyzer.ingest_source(&repo_name, &file.rel_path, &file.source);
-            if capture_sources {
+        let files = walk_rs_files(repo_dir, &walk_opts)?;
+        cache.ingest_files(&mut analyzer, &repo_name, &files);
+        if capture_sources {
+            for file in files {
                 sources.insert((repo_name.clone(), file.rel_path), file.source);
             }
         }
         repo_roots.insert(repo_name, repo_dir.clone());
+    }
+    let (stats, save_error) = cache.finish();
+    if let Some(e) = save_error {
+        eprintln!("vein: warning: extraction cache not saved: {e}");
+    }
+    if cli.cache.print_stats {
+        eprintln!(
+            "vein: extraction cache: {} entries, {} hits, {} misses",
+            stats.entries, stats.hits, stats.misses
+        );
     }
     Ok(Scan {
         report: analyzer.finish(),
         repo_roots,
         sources,
     })
+}
+
+/// Where to extract clones spanning two crates of one repository, keyed by
+/// `(repo, crate, crate)` with crate names ordered. Manifests are read only for repos
+/// that have such clones.
+fn crate_placements(
+    report: &AnalysisReport,
+    repo_roots: &BTreeMap<String, PathBuf>,
+) -> Result<CratePlacements, String> {
+    let same_repo: Vec<_> = report
+        .matches
+        .iter()
+        .filter(|m| m.left.repo == m.right.repo && m.left.path != m.right.path)
+        .collect();
+    let mut manifests = BTreeMap::new();
+    let repos: BTreeSet<&str> = same_repo.iter().map(|m| m.left.repo.as_str()).collect();
+    for repo in repos {
+        let Some(root) = repo_roots.get(repo) else {
+            continue;
+        };
+        for (rel_path, text) in walk_cargo_manifests(root)? {
+            manifests.insert((repo.to_owned(), rel_path), text);
+        }
+    }
+    let graph = WorkspaceGraph::from_manifests(&manifests);
+
+    let mut placements = CratePlacements::new();
+    for m in same_repo {
+        let repo = m.left.repo.as_str();
+        let (Some(left), Some(right)) = (
+            graph.crate_for_file(repo, &m.left.path),
+            graph.crate_for_file(repo, &m.right.path),
+        ) else {
+            continue;
+        };
+        let ((left, left_path), (right, right_path)) = if left.name <= right.name {
+            ((left, &m.left.path), (right, &m.right.path))
+        } else {
+            ((right, &m.right.path), (left, &m.left.path))
+        };
+        let key = (repo.to_owned(), left.name.clone(), right.name.clone());
+        if left.name == right.name || placements.contains_key(&key) {
+            continue;
+        }
+        if let Some(rec) = graph.recommend_shared_crate(repo, left_path, right_path) {
+            placements.insert(key, rec);
+        }
+    }
+    Ok(placements)
 }
 
 /// Pair each input path with its repository name (in input order), refusing names shared
@@ -146,6 +215,13 @@ fn run(cli: &CliArgs) -> Result<(), String> {
             .build_global()
             .map_err(|e| format!("failed to configure {jobs} worker threads: {e}"))?;
     }
+    let unavailable = cli.features.requested_flags();
+    if !unavailable.is_empty() {
+        return Err(format!(
+            "requested features are not available in this build: {}",
+            unavailable.join(", ")
+        ));
+    }
 
     let Scan {
         report,
@@ -161,7 +237,13 @@ fn run(cli: &CliArgs) -> Result<(), String> {
     if cli.extract_mode == ExtractMode::Off {
         match cli.format {
             OutputFormat::Json => render::report_json(&mut out, &report)?,
-            OutputFormat::Human => render::human_scan(&mut out, &report, cross_repo)?,
+            OutputFormat::Human => {
+                render::human_scan(&mut out, &report, cross_repo)?;
+                render::human_workspace_placement(
+                    &mut out,
+                    &crate_placements(&report, &repo_roots)?,
+                )?;
+            }
         }
         return out
             .flush()
@@ -185,6 +267,7 @@ fn run(cli: &CliArgs) -> Result<(), String> {
         }
         OutputFormat::Human => {
             render::human_scan(&mut out, &report, cross_repo)?;
+            render::human_workspace_placement(&mut out, &crate_placements(&report, &repo_roots)?)?;
             render::human_extraction(&mut out, &plan, &outcomes, cli.extract_mode)?;
         }
     }

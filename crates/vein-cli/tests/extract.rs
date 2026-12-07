@@ -133,7 +133,7 @@ fn write_file(path: &Path, content: &str) {
 
 fn run_vein_json(args: &[&str]) -> serde_json::Value {
     let output = Command::new(env!("CARGO_BIN_EXE_vein"))
-        .arg("--json")
+        .args(["--json", "--no-cache"])
         .args(args)
         .output()
         .unwrap();
