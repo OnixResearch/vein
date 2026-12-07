@@ -353,18 +353,23 @@ pub(super) fn check_cross_file_resolution(
 }
 
 /// Differing trait imports are harmless when every call is a guaranteed std inherent or
-/// prelude method, no glob import can bring an unknown trait into scope, and neither file
-/// declares or implements a trait method with a called name.
+/// prelude method, no glob import can bring an unknown trait into scope, neither file
+/// declares or implements a trait method with a called name, and every import in the
+/// symmetric difference is an allowlisted std/core/alloc item whose method names are
+/// disjoint from the called methods.
 fn check_prelude_only_methods(
     canon: (&str, &FileImportEnv),
     dup: (&str, &FileImportEnv),
     needs: &BodyNeeds<'_>,
 ) -> Result<(), String> {
     let (canon_path, dup_path) = (canon.0, dup.0);
-    let Some(func) = needs.prelude_only_body else {
-        return Err(format!(
+    let differ = || {
+        format!(
             "method calls may depend on trait imports that differ between `{canon_path}` and `{dup_path}`"
-        ));
+        )
+    };
+    let Some(func) = needs.prelude_only_body else {
+        return Err(differ());
     };
     for (path, env) in [canon, dup] {
         if !env.globs.is_empty() {
@@ -381,7 +386,30 @@ fn check_prelude_only_methods(
             ));
         }
     }
+    let differing = canon
+        .1
+        .trait_candidates
+        .symmetric_difference(&dup.1.trait_candidates);
+    for key in differing {
+        let Some(methods) = semantic::known_std_import_methods(trait_candidate_path(key)) else {
+            return Err(format!(
+                "{}: `{key}` is not an allowlisted std trait import",
+                differ()
+            ));
+        };
+        if let Some(name) = methods.iter().find(|m| called.contains(**m)) {
+            return Err(format!(
+                "{}: `{key}` provides called method `{name}`",
+                differ()
+            ));
+        }
+    }
     Ok(())
+}
+
+/// Import path of a trait-candidate key, without any `as` rename.
+fn trait_candidate_path(key: &str) -> &str {
+    key.split_once(" as ").map_or(key, |(path, _)| path)
 }
 
 /// Names and globs the extraction adds to a target module, accumulated across actions.
@@ -635,5 +663,42 @@ mod tests {
 
         // Equal trait imports keep the pre-existing behavior.
         assert_eq!(check_methods(shadowing, shadowing, safe), Ok(()));
+    }
+
+    #[test]
+    fn differing_user_trait_imports_are_rejected_even_for_prelude_only_calls() {
+        // Both traits may define `len(&self) -> usize` for `[u8]` (e.g. on `&[u8]`, which
+        // method probing reaches before the inherent `[u8]::len`).
+        let safe = "fn f(v: &[u8]) -> usize { v.len() }";
+        let err = check_methods(
+            "use crate::trait_a::ExtA;\n",
+            "use crate::trait_b::ExtB;\n",
+            safe,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("trait imports that differ") && err.contains("crate::trait_a::ExtA"),
+            "{err}"
+        );
+        let err = check_methods("", "use crate::ext::LenExt as _;\n", safe).unwrap_err();
+        assert!(err.contains("crate::ext::LenExt as _"), "{err}");
+
+        // Allowlisted std traits (any root, renamed or `as _`) stay waived when their
+        // methods are disjoint from the calls...
+        assert_eq!(
+            check_methods(
+                "use core::fmt::Write as _;\nuse ::std::hash::Hash;\n",
+                "use std::io::BufRead as Br;\n",
+                safe
+            ),
+            Ok(())
+        );
+        // ...but not when the body calls one of their methods.
+        let bytes = "fn f(v: &[u8]) -> usize { v.bytes().len() }";
+        let err = check_methods("use std::io::Read;\n", "", bytes).unwrap_err();
+        assert!(
+            err.contains("`std::io::Read` provides called method `bytes`"),
+            "{err}"
+        );
     }
 }

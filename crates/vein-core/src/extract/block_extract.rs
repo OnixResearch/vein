@@ -628,6 +628,40 @@ fn classify_type(ty: &syn::Type, forbidden: &BTreeSet<String>) -> TypeKind {
     ))
 }
 
+/// Description of the first non-`'static` reference or `'_` lifetime in a capture type.
+///
+/// Behind `&mut`, such a borrow is invariant: the helper's elided parameter lifetimes are
+/// independent, so writes like `*cur = other` or `(*buf).push(item)` fail to borrow-check.
+fn non_static_borrow(canon: &str) -> Result<Option<String>, String> {
+    #[derive(Default)]
+    struct BorrowScan {
+        found: Option<String>,
+    }
+    impl<'ast> Visit<'ast> for BorrowScan {
+        fn visit_type_reference(&mut self, node: &'ast syn::TypeReference) {
+            if node.lifetime.as_ref().is_none_or(|l| l.ident != "static") {
+                self.found.get_or_insert_with(|| {
+                    format!("the non-`'static` reference `{}`", node.to_token_stream())
+                });
+            }
+            syn::visit::visit_type_reference(self, node);
+        }
+
+        fn visit_lifetime(&mut self, node: &'ast syn::Lifetime) {
+            if node.ident == "_" {
+                self.found
+                    .get_or_insert_with(|| "an elided `'_` lifetime".to_owned());
+            }
+        }
+    }
+
+    let ty: syn::Type = syn::parse_str(canon)
+        .map_err(|e| format!("capture type `{canon}` does not reparse: {e}"))?;
+    let mut scan = BorrowScan::default();
+    scan.visit_type(&ty);
+    Ok(scan.found)
+}
+
 /// Type of a literal initializer whose type is fully determined by the literal itself.
 fn literal_type(expr: &syn::Expr) -> Option<String> {
     match expr {
@@ -979,6 +1013,14 @@ pub fn analyze_block_dataflow(
             (false, TypeKind::Copy) => CaptureMode::ByValue,
             (false, _) => CaptureMode::SharedRef,
         };
+        if mode == CaptureMode::MutRef
+            && let Some(why) = non_static_borrow(&ty.canon)?
+        {
+            return Err(format!(
+                "free variable `{}` cannot be captured by `&mut`: its type `{}` contains {why}, which the helper's elided lifetimes cannot relate to the values written into it",
+                occ.name, ty.canon
+            ));
+        }
         captures.push((
             CapturedVar {
                 name: occ.name.clone(),
@@ -1580,6 +1622,39 @@ fn count_all(v: &Vec<String>) -> usize { v.len() }
 
         let question = "fn a(v: Option<u64>) -> Option<u64> { let mut s: u64 = 0; if s == 0 { s += v?; } Some(s) }\nfn b(w: Option<u64>) -> Option<u64> { let mut t: u64 = 0; if t == 0 { t += w?; } Some(t) }\n";
         reject(question, "a", "b", "if ", "`?`");
+    }
+
+    #[test]
+    fn mut_captures_of_borrowed_types_are_rejected() {
+        // `fn h(cur: &mut &str, second: &str) { *cur = second; }` does not borrow-check.
+        let reassigned = "fn a(first: &str, second: &str, on: bool) -> usize { let mut cur: &str = first; if on { cur = second; } cur.len() }\nfn b(head: &str, tail: &str, on: bool) -> usize { let mut pick: &str = head; if on { pick = tail; } pick.len() }\n";
+        let err = plan(reassigned, "a", "b", "if on").unwrap_err();
+        assert!(
+            err.contains("`cur` cannot be captured by `&mut`")
+                && err.contains("non-`'static` reference `& str`"),
+            "{err}"
+        );
+
+        // `fn h(buf: &mut Vec<&str>, item: &str) { (*buf).push(item); }` does not either.
+        let pushed = "fn a(items: &[u64], item: &str) -> usize { let mut buf: Vec<&str> = Vec::new(); for x in items { if *x > 3 { buf.push(item); } } buf.len() }\nfn b(vals: &[u64], name: &str) -> usize { let mut out: Vec<&str> = Vec::new(); for v in vals { if *v > 3 { out.push(name); } } out.len() }\n";
+        reject(
+            pushed,
+            "a",
+            "b",
+            "for ",
+            "`buf` cannot be captured by `&mut`: its type `Vec < & str >`",
+        );
+
+        // `'_` lifetimes are rejected too; `'static` borrows stay extractable.
+        let elided = "fn a(items: &[u64], item: &'static str) -> usize { let mut buf: Vec<std::borrow::Cow<'_, str>> = Vec::new(); for x in items { if *x > 3 { buf.push(item.into()); } } buf.len() }\nfn b(vals: &[u64], name: &'static str) -> usize { let mut out: Vec<std::borrow::Cow<'_, str>> = Vec::new(); for v in vals { if *v > 3 { out.push(name.into()); } } out.len() }\n";
+        reject(elided, "a", "b", "for ", "an elided `'_` lifetime");
+        let fixed = "fn a(first: &'static str, second: &'static str, on: bool) -> usize { let mut cur: &'static str = first; if on { cur = second; } cur.len() }\nfn b(head: &'static str, tail: &'static str, on: bool) -> usize { let mut pick: &'static str = head; if on { pick = tail; } pick.len() }\n";
+        let ex = plan(fixed, "a", "b", "if on").unwrap();
+        assert!(
+            ex.helper.contains("cur: &mut &'static str"),
+            "{}",
+            ex.helper
+        );
     }
 
     #[test]

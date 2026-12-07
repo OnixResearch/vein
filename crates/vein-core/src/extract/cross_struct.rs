@@ -45,6 +45,146 @@ const PRIMITIVES: &[&str] = &[
     "u64", "u128", "usize",
 ];
 
+/// Prefixes of primitive method families that take `self` by value (or `&self`) and
+/// never mutate the receiver.
+const PRIMITIVE_READ_ONLY_PREFIXES: &[&str] = &[
+    "checked_",
+    "ilog",
+    "is_ascii",
+    "overflowing_",
+    "saturating_",
+    "wrapping_",
+];
+
+/// Primitive (and by-value std operator) methods known not to mutate the receiver. Any
+/// other method under `&mut self` (`add_assign`, `clone_from`, `make_ascii_*`, ...) is
+/// treated as potentially mutating.
+const PRIMITIVE_READ_ONLY_METHODS: &[&str] = &[
+    "abs",
+    "abs_diff",
+    "acos",
+    "acosh",
+    "add",
+    "asin",
+    "asinh",
+    "atan",
+    "atan2",
+    "atanh",
+    "bitand",
+    "bitor",
+    "bitxor",
+    "cbrt",
+    "ceil",
+    "clamp",
+    "classify",
+    "clone",
+    "cmp",
+    "copied",
+    "copysign",
+    "cos",
+    "cosh",
+    "count_ones",
+    "count_zeros",
+    "div",
+    "div_ceil",
+    "div_euclid",
+    "eq",
+    "eq_ignore_ascii_case",
+    "exp",
+    "exp2",
+    "exp_m1",
+    "floor",
+    "fract",
+    "ge",
+    "gt",
+    "hypot",
+    "is_alphabetic",
+    "is_alphanumeric",
+    "is_control",
+    "is_digit",
+    "is_finite",
+    "is_infinite",
+    "is_lowercase",
+    "is_nan",
+    "is_negative",
+    "is_normal",
+    "is_numeric",
+    "is_positive",
+    "is_power_of_two",
+    "is_sign_negative",
+    "is_sign_positive",
+    "is_subnormal",
+    "is_uppercase",
+    "is_whitespace",
+    "isqrt",
+    "le",
+    "leading_ones",
+    "leading_zeros",
+    "len_utf16",
+    "len_utf8",
+    "ln",
+    "ln_1p",
+    "log",
+    "log10",
+    "log2",
+    "lt",
+    "max",
+    "midpoint",
+    "min",
+    "mul",
+    "mul_add",
+    "ne",
+    "neg",
+    "next_multiple_of",
+    "next_power_of_two",
+    "not",
+    "partial_cmp",
+    "pow",
+    "powf",
+    "powi",
+    "recip",
+    "rem",
+    "rem_euclid",
+    "reverse_bits",
+    "rotate_left",
+    "rotate_right",
+    "round",
+    "round_ties_even",
+    "shl",
+    "shr",
+    "signum",
+    "sin",
+    "sin_cos",
+    "sinh",
+    "sqrt",
+    "sub",
+    "swap_bytes",
+    "tan",
+    "tanh",
+    "then",
+    "then_some",
+    "to_ascii_lowercase",
+    "to_ascii_uppercase",
+    "to_be",
+    "to_be_bytes",
+    "to_bits",
+    "to_degrees",
+    "to_digit",
+    "to_le",
+    "to_le_bytes",
+    "to_lowercase",
+    "to_ne_bytes",
+    "to_owned",
+    "to_radians",
+    "to_string",
+    "to_uppercase",
+    "total_cmp",
+    "trailing_ones",
+    "trailing_zeros",
+    "trunc",
+    "unsigned_abs",
+];
+
 /// Owned std containers whose listed methods are known `&self` methods.
 const CONTAINERS: &[&str] = &[
     "BTreeMap", "BTreeSet", "HashMap", "HashSet", "Option", "String", "Vec", "VecDeque",
@@ -526,7 +666,10 @@ fn head_in(ty: &syn::Type, names: &[&str]) -> bool {
 
 fn method_is_read_only(ty: &syn::Type, method: &str) -> bool {
     if head_in(ty, PRIMITIVES) {
-        !method.starts_with("make_")
+        PRIMITIVE_READ_ONLY_METHODS.contains(&method)
+            || PRIMITIVE_READ_ONLY_PREFIXES
+                .iter()
+                .any(|prefix| method.starts_with(prefix))
     } else {
         head_in(ty, CONTAINERS) && READ_ONLY_METHODS.contains(&method)
     }
@@ -1762,6 +1905,31 @@ impl WalkerB {
             out.contains("enter_shared(&mut self.prefix, &mut self.depth, part)"),
             "{out}"
         );
+    }
+
+    #[test]
+    fn unknown_primitive_methods_under_unique_self_are_treated_as_mutating() {
+        let src = "use std::ops::AddAssign;\n\nstruct A { count: u64, id: u32 }\nstruct B { id: u32, count: u64 }\nimpl A {\n    fn bump(&mut self, by: u64) -> u64 {\n        self.count.add_assign(by);\n        self.count.wrapping_mul(2)\n    }\n}\nimpl B {\n    fn bump(&mut self, step: u64) -> u64 {\n        self.count.add_assign(step);\n        self.count.wrapping_mul(2)\n    }\n}\n";
+        let access = analyze_self_field_access(
+            &impl_method(src, "A", "bump"),
+            &item_struct(src, "A"),
+            &item_struct(src, "B"),
+        )
+        .unwrap();
+        let shape: Vec<(String, bool)> = access
+            .fields
+            .iter()
+            .map(|f| (f.name(), f.mutable))
+            .collect();
+        assert_eq!(shape, vec![("count".to_owned(), true)]);
+
+        let plan = plan_cross_struct_field_helper(&target(src, "A", "B"), "bump", "bump").unwrap();
+        let out = &plan.rewritten;
+        assert!(
+            out.contains("fn bump_shared(count: &mut u64, by: u64) -> u64 {"),
+            "{out}"
+        );
+        assert!(out.contains("bump_shared(&mut self.count, step)"), "{out}");
     }
 
     #[test]

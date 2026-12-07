@@ -139,7 +139,7 @@ let emit_mneme = 4 in
       shell_config scan_and_sarif 1800 m%"
         set -eu
         mkdir -p "$VEIN_OUT"
-        "$VEIN_BIN" --sarif --semantic %{scan_flags} $VEIN_REPOS > "$VEIN_OUT/vein.sarif"
+        "$VEIN_BIN" --sarif %{scan_flags} $VEIN_REPOS > "$VEIN_OUT/vein.sarif"
         printf 'sarif=%s\n' "$VEIN_OUT/vein.sarif"
       "%,
       # The first run records the baseline; later runs fail on any clone regression.

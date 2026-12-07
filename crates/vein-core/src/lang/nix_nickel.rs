@@ -1480,19 +1480,3 @@ let rec count = fun n => if n == 0 then 0 else count (n - 1) in
         assert_eq!(a.strict_blake3, b.strict_blake3);
     }
 }
-#[cfg(test)]
-mod perf_tmp {
-    use super::*;
-    #[test]
-    fn perf_parts() {
-        for (label, s) in [("b+f", "{".repeat(5000) + &"fun {a = ".repeat(300)), ("f+i", "fun {a = ".repeat(300) + &"\"${".repeat(2000)), ("b+i", "{".repeat(5000) + &"\"${".repeat(2000)), ("f600+i", "fun {a = ".repeat(600) + &"\"${".repeat(2000))] {
-            for d in [Dialect::Nix, Dialect::Nickel] {
-                let t = std::time::Instant::now();
-                let toks = lex(&s, d);
-                let lexed = t.elapsed();
-                let ex = extract(&s, d, 0, 0);
-                eprintln!("{label} {d:?} toks={} lex={lexed:?} total={:?} units={}", toks.len(), t.elapsed(), ex.units.len());
-            }
-        }
-    }
-}

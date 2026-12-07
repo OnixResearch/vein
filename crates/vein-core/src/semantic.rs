@@ -372,6 +372,139 @@ pub fn is_safe_inherent_or_prelude_method(name: &str) -> bool {
     SAFE_METHODS.binary_search(&name).is_ok()
 }
 
+const FMT_METHODS: &[&str] = &["fmt"];
+const NO_METHODS: &[&str] = &[];
+
+/// Explicitly allowlisted std imports and every method name each may bring into scope.
+///
+/// Traits list all of their (stable and unstable) method names; the listed non-trait std
+/// types bring no methods into scope at all. Keys use the `std::` root.
+const KNOWN_STD_IMPORTS: &[(&str, &[&str])] = &[
+    ("std::borrow::Cow", NO_METHODS),
+    ("std::cell::Cell", NO_METHODS),
+    ("std::cell::RefCell", NO_METHODS),
+    ("std::collections::BTreeMap", NO_METHODS),
+    ("std::collections::BTreeSet", NO_METHODS),
+    ("std::collections::BinaryHeap", NO_METHODS),
+    ("std::collections::HashMap", NO_METHODS),
+    ("std::collections::HashSet", NO_METHODS),
+    ("std::collections::VecDeque", NO_METHODS),
+    (
+        "std::error::Error",
+        &["cause", "description", "provide", "source", "type_id"],
+    ),
+    ("std::fmt::Binary", FMT_METHODS),
+    ("std::fmt::Debug", FMT_METHODS),
+    ("std::fmt::Display", FMT_METHODS),
+    ("std::fmt::LowerExp", FMT_METHODS),
+    ("std::fmt::LowerHex", FMT_METHODS),
+    ("std::fmt::Octal", FMT_METHODS),
+    ("std::fmt::Pointer", FMT_METHODS),
+    ("std::fmt::UpperExp", FMT_METHODS),
+    ("std::fmt::UpperHex", FMT_METHODS),
+    ("std::fmt::Write", &["write_char", "write_fmt", "write_str"]),
+    ("std::hash::Hash", &["hash", "hash_slice"]),
+    (
+        "std::hash::Hasher",
+        &[
+            "finish",
+            "write",
+            "write_i128",
+            "write_i16",
+            "write_i32",
+            "write_i64",
+            "write_i8",
+            "write_isize",
+            "write_length_prefix",
+            "write_str",
+            "write_u128",
+            "write_u16",
+            "write_u32",
+            "write_u64",
+            "write_u8",
+            "write_usize",
+        ],
+    ),
+    (
+        "std::io::BufRead",
+        &[
+            "consume",
+            "fill_buf",
+            "has_data_left",
+            "lines",
+            "read_line",
+            "read_until",
+            "skip_until",
+            "split",
+        ],
+    ),
+    (
+        "std::io::Read",
+        &[
+            "by_ref",
+            "bytes",
+            "chain",
+            "is_read_vectored",
+            "read",
+            "read_buf",
+            "read_buf_exact",
+            "read_exact",
+            "read_to_end",
+            "read_to_string",
+            "read_vectored",
+            "take",
+        ],
+    ),
+    (
+        "std::io::Seek",
+        &[
+            "rewind",
+            "seek",
+            "seek_relative",
+            "stream_len",
+            "stream_position",
+        ],
+    ),
+    (
+        "std::io::Write",
+        &[
+            "by_ref",
+            "flush",
+            "is_write_vectored",
+            "write",
+            "write_all",
+            "write_all_vectored",
+            "write_fmt",
+            "write_vectored",
+        ],
+    ),
+    ("std::path::Path", NO_METHODS),
+    ("std::path::PathBuf", NO_METHODS),
+    ("std::rc::Rc", NO_METHODS),
+    ("std::str::FromStr", &["from_str"]),
+    ("std::sync::Arc", NO_METHODS),
+    ("std::sync::Mutex", NO_METHODS),
+    ("std::sync::RwLock", NO_METHODS),
+];
+
+/// Every method name an allowlisted std/core/alloc import may bring into scope, or `None`
+/// when `path` (a plain `a::b::C` path, optionally `::`-rooted) is not allowlisted.
+///
+/// `core::`/`alloc::` paths are looked up under their `std::` re-export; anything else
+/// (user-defined traits, third-party crates, attributed imports) is unknown.
+pub fn known_std_import_methods(path: &str) -> Option<&'static [&'static str]> {
+    let path = path.strip_prefix("::").unwrap_or(path);
+    let rest = ["std::", "core::", "alloc::"]
+        .iter()
+        .find_map(|root| path.strip_prefix(root))?;
+    let key = format!("std::{rest}");
+    KNOWN_STD_IMPORTS
+        .binary_search_by(|(known, _)| (*known).cmp(key.as_str()))
+        .ok()
+        .and_then(|idx| KNOWN_STD_IMPORTS.get(idx))
+        .map(|(_, methods)| *methods)
+}
+
 /// Method-call profile of a function body.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CallProfile {
@@ -1081,6 +1214,27 @@ mod tests {
                 !all_called_methods_are_safe(&func(unsafe_src)),
                 "{unsafe_src}"
             );
+        }
+    }
+
+    #[test]
+    fn known_std_imports_resolve_across_roots_and_reject_unknown_paths() {
+        // Every entry must be reachable by the binary search.
+        for (path, methods) in KNOWN_STD_IMPORTS {
+            assert_eq!(known_std_import_methods(path), Some(*methods), "{path}");
+        }
+        assert_eq!(
+            known_std_import_methods("core::fmt::Write"),
+            known_std_import_methods("std::fmt::Write")
+        );
+        assert!(known_std_import_methods("::alloc::fmt::Write").is_some());
+        for unknown in [
+            "crate::trait_a::ExtA",
+            "std::ops::AddAssign",
+            "itertools::Itertools",
+            "#[cfg(test)] std::io::Read",
+        ] {
+            assert_eq!(known_std_import_methods(unknown), None, "{unknown}");
         }
     }
 

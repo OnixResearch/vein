@@ -117,7 +117,7 @@ incremental per-session index.
 `workflows/fleet-seam-audit.ncl` is a typed Lattice Nickel DAG of four chained shell nodes,
 all scanning with `--blocks --lang all`:
 
-1. `scan-and-sarif` — `vein --sarif --semantic` → `$VEIN_OUT/vein.sarif`
+1. `scan-and-sarif` — `vein --sarif` → `$VEIN_OUT/vein.sarif`
 2. `ratchet-gate` — `vein --json --baseline $VEIN_BASELINE` (records the baseline on the first run); a regression fails the run and stops later nodes
 3. `emit-cairn` — `vein --emit-cairn $VEIN_OUT/cairn --max-cairn-proposals 5`
 4. `emit-mneme` — `vein --emit-mneme $VEIN_OUT/mneme-command.json --base-rev $VEIN_BASE_REV`

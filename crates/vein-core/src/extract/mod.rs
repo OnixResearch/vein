@@ -736,6 +736,34 @@ pub fn sum_b(raw: &[u8]) -> usize {
     }
 
     #[test]
+    fn cross_file_distinct_user_trait_imports_reject_prelude_only_extraction() {
+        // `ExtA::len` and `ExtB::len` are both reachable through `&[u8]` before the inherent
+        // `[u8]::len`, so the two bodies may call different methods.
+        let lib_rs = "pub mod a;\npub mod b;\npub mod trait_a {\n    pub trait ExtA { fn len(&self) -> usize; }\n    impl ExtA for &[u8] { fn len(&self) -> usize { 1 } }\n}\npub mod trait_b {\n    pub trait ExtB { fn len(&self) -> usize; }\n    impl ExtB for &[u8] { fn len(&self) -> usize { 2 } }\n}\n";
+        let body = |trait_path: &str, name: &str, v: &str, n: &str| {
+            format!(
+                "use {trait_path};\n\npub fn {name}({v}: &[u8]) -> usize {{\n    let mut {n} = {v}.len();\n    {n} = {n}.wrapping_add({v}.len());\n    {n}.wrapping_mul(3)\n}}\n"
+            )
+        };
+        let a_rs = body("crate::trait_a::ExtA", "count_a", "data", "total");
+        let b_rs = body("crate::trait_b::ExtB", "count_b", "raw", "sum");
+        let (_, plan, _) = analyze_and_plan(
+            &[
+                ("demo", "src/lib.rs", lib_rs),
+                ("demo", "src/a.rs", &a_rs),
+                ("demo", "src/b.rs", &b_rs),
+            ],
+            shared_cfg(),
+        );
+        let detail = not_auto_detail(&plan);
+        assert!(
+            detail.contains("trait imports that differ")
+                && detail.contains("is not an allowlisted std trait import"),
+            "{detail}"
+        );
+    }
+
+    #[test]
     fn parameter_shadowing_canonical_name_delegates_through_self_path() {
         let src = "pub fn a(x: u8) -> u8 {\n    let mut y = x;\n    y = y.wrapping_add(1);\n    y = y.wrapping_mul(3);\n    y\n}\n\npub fn b(a: u8) -> u8 {\n    let mut z = a;\n    z = z.wrapping_add(1);\n    z = z.wrapping_mul(3);\n    z\n}\n";
         let (_, plan, _) =
