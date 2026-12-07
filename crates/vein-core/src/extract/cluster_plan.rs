@@ -9,6 +9,7 @@
 //! a duplicate definition. Pairwise cross-file and cross-crate extractions are groups of
 //! two built by the same code.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::diff::render_unified_diff;
@@ -71,7 +72,7 @@ impl HelperVis {
 pub(super) enum CallStyle {
     /// `crate::<module>::<helper>` from every member.
     SameCrate,
-    /// `crate::...` from members of the target crate, `<dep ident>::...` from the others.
+    /// `crate::...` from members of the target crate, `::<dep ident>::...` from the others.
     CrossCrate {
         /// Crate directory prefix of the target crate.
         target_prefix: String,
@@ -117,7 +118,7 @@ impl GroupTarget {
     /// Path through which a function in `member_path` calls helper `name`.
     fn call_path(&self, member_path: &str, name: &str) -> Result<String, String> {
         let root = match &self.calls {
-            CallStyle::SameCrate => "crate",
+            CallStyle::SameCrate => Cow::Borrowed("crate"),
             CallStyle::CrossCrate {
                 target_prefix,
                 dep_idents,
@@ -128,11 +129,14 @@ impl GroupTarget {
                         format!("`{member_path}` is not under a crate `src/` directory")
                     })?;
                 if prefix == target_prefix {
-                    "crate"
+                    Cow::Borrowed("crate")
                 } else {
-                    dep_idents.get(prefix).map(String::as_str).ok_or_else(|| {
+                    let dep = dep_idents.get(prefix).map(String::as_str).ok_or_else(|| {
                         format!("no dependency path from `{member_path}` to the target crate")
-                    })?
+                    })?;
+                    // Leading `::` forces extern-prelude lookup (Rust >= 2018) so a local
+                    // `mod <dep>` in the consumer module can never silently shadow the crate.
+                    Cow::Owned(format!("::{dep}"))
                 }
             }
         };
@@ -296,17 +300,28 @@ impl<'a> Planner<'a> {
                 Err(_) => {}
             }
         }
-        let rewrite: Vec<&FnSite<'_>> = std::iter::once(&reference)
-            .chain(&valid)
+        let all_sites: Vec<&FnSite<'_>> = std::iter::once(&reference).chain(&valid).collect();
+        if all_sites.iter().any(|s| is_delegation_to_target(s, target))
+            && all_sites
+                .iter()
+                .all(|s| s.unit.path == target.path || is_delegation_to_target(s, target))
+        {
+            return Ok(());
+        }
+        let rewrite: Vec<&FnSite<'_>> = all_sites
+            .iter()
+            .copied()
             .filter(|s| {
                 s.unit.path != target.path
+                    && !is_delegation_to_target(s, target)
                     && !self.rewritten.contains(&UnitIdentity::from_ref(s.unit))
             })
             .collect();
         // Equivalent copies already inside the target module are left untouched but join
         // the group, so pairwise planning never re-pairs them.
-        let in_target: Vec<UnitIdentity> = std::iter::once(&reference)
-            .chain(&valid)
+        let in_target: Vec<UnitIdentity> = all_sites
+            .iter()
+            .copied()
             .filter(|s| s.unit.path == target.path)
             .map(|s| UnitIdentity::from_ref(s.unit))
             .collect();
@@ -777,6 +792,73 @@ impl<'a> Planner<'a> {
     }
 }
 
+/// Unwrap a function body that consists solely of a single delegation call (with optional
+/// `unsafe { ... }`, `.await`, `return`, or grouping parentheses) and return its callee path.
+fn single_call_path(block: &syn::Block) -> Option<&syn::Path> {
+    let [syn::Stmt::Expr(first, _)] = block.stmts.as_slice() else {
+        return None;
+    };
+    let mut expr = first;
+    loop {
+        match expr {
+            syn::Expr::Await(e) => expr = e.base.as_ref(),
+            syn::Expr::Paren(e) => expr = e.expr.as_ref(),
+            syn::Expr::Return(e) => expr = e.expr.as_deref()?,
+            syn::Expr::Unsafe(e) => {
+                let [syn::Stmt::Expr(inner, _)] = e.block.stmts.as_slice() else {
+                    return None;
+                };
+                expr = inner;
+            }
+            syn::Expr::Call(call) => {
+                let syn::Expr::Path(ep) = call.func.as_ref() else {
+                    return None;
+                };
+                return ep.qself.is_none().then_some(&ep.path);
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// Whether `site`'s body is already a single delegation call targeting `target`
+/// (`crate::<segments>::<fn>(...)`, `::<dep>::<segments>::<fn>(...)`, or `self::<fn>(...)`
+/// when `site` lives inside `target`).
+fn is_delegation_to_target(site: &FnSite<'_>, target: &GroupTarget) -> bool {
+    let Some(path) = single_call_path(&site.func.block) else {
+        return false;
+    };
+    let segs: Vec<String> = path.segments.iter().map(|s| s.ident.to_string()).collect();
+    let has_leading = path.leading_colon.is_some();
+    if site.unit.path == target.path && !has_leading && segs.len() == 2 && segs[0] == "self" {
+        return true;
+    }
+    if segs.len() != target.segments.len() + 2 {
+        return false;
+    }
+    if segs[1..1 + target.segments.len()] != target.segments[..] {
+        return false;
+    }
+    match &target.calls {
+        CallStyle::SameCrate => !has_leading && segs[0] == "crate",
+        CallStyle::CrossCrate {
+            target_prefix,
+            dep_idents,
+        } => {
+            let Some((prefix, _)) = split_crate_src_prefix(&site.unit.path) else {
+                return false;
+            };
+            if prefix == target_prefix {
+                !has_leading && segs[0] == "crate"
+            } else {
+                dep_idents
+                    .get(prefix)
+                    .is_some_and(|dep| segs[0] == dep.as_str())
+            }
+        }
+    }
+}
+
 /// Prove `member` is a strict alpha-equivalent clone of `reference` whose free names
 /// resolve identically in both files.
 fn check_member(reference: &FnSite<'_>, member: &FnSite<'_>) -> Result<(), String> {
@@ -1164,5 +1246,88 @@ mod tests {
             "vein_shared"
         );
         assert_eq!(mod_decl_name("pub mod x;"), "x");
+    }
+
+    #[test]
+    fn repeated_extract_to_on_generic_cluster_is_strictly_idempotent() {
+        // Generic signature with enough tokens that even the delegating wrapper stays above
+        // `min_fn_tokens` on Run 2; repeated `--extract-to` must emit 0 actions and 0 manual plans.
+        let generic_fn = |name: &str, lhs: &str, rhs: &str| {
+            format!(
+                "use std::collections::BTreeMap;\n\npub fn {name}<K: Ord + Clone, V: Clone>({lhs}: &BTreeMap<K, V>, {rhs}: &BTreeMap<K, V>) -> BTreeMap<K, V> {{\n    let mut out = {lhs}.clone();\n    for (k, v) in {rhs} {{\n        out.insert(k.clone(), v.clone());\n    }}\n    out\n}}\n"
+            )
+        };
+        let files = vec![
+            ("src/lib.rs", LIB.to_owned()),
+            ("src/a.rs", generic_fn("merge_a", "a1", "a2")),
+            ("src/b.rs", generic_fn("merge_b", "b1", "b2")),
+            ("src/c.rs", generic_fn("merge_c", "c1", "c2")),
+            ("src/d.rs", generic_fn("merge_d", "d1", "d2")),
+        ];
+        let cfg = shared(PrivateInlinePolicy::KeepWrappers);
+        let (plan1, sources1) = run_plan(&files, &cfg);
+        assert_eq!(plan1.actions.len(), 1, "{:#?}", plan1.manual_plans);
+        assert!(plan1.manual_plans.is_empty(), "{:#?}", plan1.manual_plans);
+        let updated = apply_all(&plan1, &sources1);
+        assert_eq!(
+            updated["src/vein_shared.rs"].matches("fn ").count(),
+            1,
+            "{}",
+            updated["src/vein_shared.rs"]
+        );
+
+        // Feed the post-Run-1 files into Run 2 with the exact same config.
+        let mut round2_files: Vec<(&str, String)> = Vec::new();
+        for (path, orig) in &files {
+            let text = updated
+                .get(*path)
+                .cloned()
+                .unwrap_or_else(|| orig.clone());
+            round2_files.push((*path, text));
+        }
+        round2_files.push((
+            "src/vein_shared.rs",
+            updated["src/vein_shared.rs"].clone(),
+        ));
+        let (plan2, _) = run_plan(&round2_files, &cfg);
+        assert!(plan2.actions.is_empty(), "{:#?}", plan2.actions);
+        assert!(
+            plan2
+                .manual_plans
+                .iter()
+                .all(|m| m.exact_ast_match == ExactMatchKind::NearClone),
+            "{:#?}",
+            plan2.manual_plans
+        );
+    }
+
+    #[test]
+    fn cluster_leftover_under_inline_cross_file_still_produces_manual_plan() {
+        let private = |name: &str, x: &str, acc: &str, caller: &str| {
+            format!(
+                "{}\npub fn {caller}() -> usize {{\n    {name}(&[1, 2])\n}}\n",
+                body(name, x, acc).replace("pub fn", "fn")
+            )
+        };
+        let bad_c = private("count_c", "zs", "p", "use_c").replace(
+            "use std::collections::HashMap;",
+            "use std::collections::BTreeMap as HashMap;",
+        );
+        let files = vec![
+            ("src/lib.rs", "pub mod a;\npub mod b;\npub mod c;\n".to_owned()),
+            ("src/a.rs", private("count_a", "xs", "m", "use_a")),
+            ("src/b.rs", private("count_b", "ys", "n", "use_b")),
+            ("src/c.rs", bad_c),
+        ];
+        let (plan, sources) =
+            run_plan(&files, &shared(PrivateInlinePolicy::InlineCrossFilePrivate));
+        assert_eq!(plan.actions.len(), 1, "{:#?}", plan.manual_plans);
+        let out = apply_all(&plan, &sources);
+        assert!(!out["src/a.rs"].contains("fn count_a"), "{}", out["src/a.rs"]);
+        assert!(!out["src/b.rs"].contains("fn count_b"), "{}", out["src/b.rs"]);
+        assert!(
+            !plan.manual_plans.is_empty(),
+            "incompatible member `c` must still get a manual plan even when `a` was inlined"
+        );
     }
 }

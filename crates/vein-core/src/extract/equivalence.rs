@@ -128,7 +128,7 @@ const PURE_MACROS: &[&str] = &[
     "panic",
 ];
 
-fn check_macro_path(path: &syn::Path) -> Result<(), String> {
+pub(super) fn check_macro_path(path: &syn::Path) -> Result<(), String> {
     let segments: Vec<String> = path.segments.iter().map(|s| s.ident.to_string()).collect();
     let name = segments.last().map(String::as_str).unwrap_or_default();
     let std_qualified = match segments.as_slice() {
@@ -182,7 +182,7 @@ fn reconstruct_macro_path(trees: &[TokenTree], idx: usize, tail: &Ident) -> syn:
 }
 
 /// Reject nested macro invocations hidden inside unparsed macro token trees.
-fn check_macro_tokens(stream: TokenStream) -> Result<(), String> {
+pub(super) fn check_macro_tokens(stream: TokenStream) -> Result<(), String> {
     let trees: Vec<TokenTree> = stream.into_iter().collect();
     for (idx, tree) in trees.iter().enumerate() {
         match tree {

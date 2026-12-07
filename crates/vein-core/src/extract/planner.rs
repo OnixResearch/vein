@@ -290,8 +290,7 @@ impl<'a> Planner<'a> {
     }
 
     /// Resolve transitive canonical roots and pick the canonical/duplicate pair, or `None`
-    /// when both sides already share a root, a root was deleted by an earlier action, or
-    /// the duplicate was already rewritten.
+    /// when both sides already share a root or the chosen duplicate was already delegated.
     fn roots(&self, m: &CloneMatch) -> Option<(CodeUnitRef, CodeUnitRef)> {
         let left_root = resolve_root(&m.left, &self.delegated_to);
         let right_root = resolve_root(&m.right, &self.delegated_to);
@@ -299,12 +298,19 @@ impl<'a> Planner<'a> {
             UnitIdentity::from_ref(&left_root),
             UnitIdentity::from_ref(&right_root),
         );
-        if left_id == right_id || self.removed.contains(&left_id) || self.removed.contains(&right_id)
-        {
+        if left_id == right_id {
             return None;
         }
-        let (canonical_ref, duplicate_ref) =
-            choose_canonical_and_duplicate(&left_root, &right_root, self.parsed_files);
+        // When one root was already extracted (and possibly removed via `--inline-cross-file`),
+        // keep it as the canonical anchor so the remaining un-extracted member can reuse its
+        // planned helper (or receive a manual plan) rather than being silently dropped.
+        let left_rewritten = self.rewritten.contains(&left_id);
+        let right_rewritten = self.rewritten.contains(&right_id);
+        let (canonical_ref, duplicate_ref) = match (left_rewritten, right_rewritten) {
+            (true, false) => (left_root, right_root),
+            (false, true) => (right_root, left_root),
+            _ => choose_canonical_and_duplicate(&left_root, &right_root, self.parsed_files),
+        };
         if self
             .delegated_to
             .contains_key(&UnitIdentity::from_ref(&duplicate_ref))
@@ -425,6 +431,19 @@ impl<'a> Planner<'a> {
         let Some((canonical_ref, duplicate_ref)) = self.roots(m) else {
             return;
         };
+        if self
+            .removed
+            .contains(&UnitIdentity::from_ref(&canonical_ref))
+        {
+            return self.not_auto(
+                m,
+                format!(
+                    "canonical method `{}` was removed by an earlier inlining action",
+                    canonical_ref.symbol
+                ),
+                None,
+            );
+        }
         let key = (canonical_ref.repo.clone(), canonical_ref.path.clone());
         let parsed: &'a BTreeMap<SourceKey, syn::File> = self.parsed_files;
         let sources: &'a BTreeMap<SourceKey, String> = self.sources;
@@ -531,6 +550,12 @@ impl<'a> Planner<'a> {
     /// Same-module strict clone: inline the private duplicate when the policy allows and it
     /// is provably safe, otherwise delegate the duplicate's body.
     fn rewrite_same_file(&mut self, canon: &FnSite<'_>, dup: &FnSite<'_>) -> Result<(), String> {
+        if self.removed.contains(&UnitIdentity::from_ref(canon.unit)) {
+            return Err(format!(
+                "canonical function `{}` was removed by an earlier inlining action",
+                canon.unit.symbol
+            ));
+        }
         let seq = self.actions.len() + 1;
         let mut result = Err(String::new());
         if self.config.inline_private.inlines_same_file() && !self.is_delegation_target(dup.unit)

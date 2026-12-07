@@ -771,3 +771,291 @@ fn exclude_glob_skips_unreadable_cargo_manifests_in_cross_crate_scan() {
         "{stdout}"
     );
 }
+
+#[test]
+fn wave4_cross_crate_shadowing_safety_passes_cargo_test() {
+    let root = TempRoot::new("w4-shadow");
+    let repo = root.0.join("ws");
+    let cache_home = root.0.join("xdg-cache");
+    write_file(
+        &repo.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n",
+    );
+    write_file(
+        &repo.join("crates/core/Cargo.toml"),
+        "[package]\nname = \"demo-core\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_file(&repo.join("crates/core/src/lib.rs"), "pub mod stats;\n");
+    write_file(
+        &repo.join("crates/core/src/stats.rs"),
+        r#"use std::collections::HashMap;
+
+pub fn tally(xs: &[u8]) -> usize {
+    let mut m: HashMap<u8, usize> = HashMap::new();
+    for b in xs {
+        *m.entry(*b).or_insert(0) += 1;
+    }
+    m.len()
+}
+"#,
+    );
+    write_file(
+        &repo.join("crates/app/Cargo.toml"),
+        "[package]\nname = \"demo-app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_file(
+        &repo.join("crates/app/src/lib.rs"),
+        r#"pub mod report;
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn report_count_calls_external_crate_not_shadow_mod() {
+        assert_eq!(crate::report::count(&[1, 2, 3]), 3);
+    }
+}
+"#,
+    );
+    write_file(
+        &repo.join("crates/app/src/report.rs"),
+        r#"use std::collections::HashMap;
+
+#[allow(dead_code)]
+mod demo_core {
+    pub mod vein_shared {
+        pub fn count(_: &[u8]) -> usize {
+            9999
+        }
+        pub fn tally(_: &[u8]) -> usize {
+            9999
+        }
+    }
+}
+
+pub fn count(ys: &[u8]) -> usize {
+    let mut n: HashMap<u8, usize> = HashMap::new();
+    for b in ys {
+        *n.entry(*b).or_insert(0) += 1;
+    }
+    n.len()
+}
+"#,
+    );
+
+    let out = run_vein(
+        &cache_home,
+        &[
+            "--no-cache",
+            "--json",
+            "--min-tokens",
+            "15",
+            "--cross-crate",
+            "--extract",
+            "--apply",
+            "--verify",
+            repo.to_str().unwrap(),
+        ],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let payload: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let outcomes = payload["outcomes"].as_array().unwrap();
+    assert_eq!(outcomes.len(), 1, "{payload}");
+    assert_eq!(outcomes[0]["status"], "applied", "{payload}");
+    assert_eq!(outcomes[0]["verified"], true, "{payload}");
+    let report_rs = fs::read_to_string(repo.join("crates/app/src/report.rs")).unwrap();
+    assert!(
+        report_rs.contains("::demo_core::vein_shared::"),
+        "{report_rs}"
+    );
+
+    // Run `cargo test` in the modified workspace to prove no silent shadowing occurred.
+    let cargo_test = Command::new("cargo")
+        .arg("test")
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert!(
+        cargo_test.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&cargo_test.stdout),
+        String::from_utf8_lossy(&cargo_test.stderr)
+    );
+}
+
+#[test]
+fn wave4_inline_cross_file_preserves_private_fn_called_by_hidden_macro() {
+    let root = TempRoot::new("w4-macro-inline");
+    let repo = root.0.join("mac_crate");
+    let cache_home = root.0.join("xdg-cache");
+    write_file(
+        &repo.join("Cargo.toml"),
+        "[package]\nname = \"mac_crate\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_file(
+        &repo.join("src/lib.rs"),
+        r#"#[macro_export]
+macro_rules! call_hidden {
+    () => {
+        count_a(&[1, 2, 3])
+    };
+}
+
+pub mod a;
+pub mod b;
+"#,
+    );
+    write_file(
+        &repo.join("src/a.rs"),
+        r#"use std::collections::HashMap;
+
+fn count_a(xs: &[u8]) -> usize {
+    let mut m: HashMap<u8, usize> = HashMap::new();
+    for b in xs {
+        *m.entry(*b).or_insert(0) += 1;
+    }
+    m.len()
+}
+
+pub fn caller() -> usize {
+    crate::call_hidden!()
+}
+"#,
+    );
+    write_file(
+        &repo.join("src/b.rs"),
+        r#"use std::collections::HashMap;
+
+fn count_b(ys: &[u8]) -> usize {
+    let mut n: HashMap<u8, usize> = HashMap::new();
+    for b in ys {
+        *n.entry(*b).or_insert(0) += 1;
+    }
+    n.len()
+}
+
+pub fn use_b() -> usize {
+    count_b(&[1, 2])
+}
+"#,
+    );
+
+    let out = run_vein(
+        &cache_home,
+        &[
+            "--no-cache",
+            "--json",
+            "--min-tokens",
+            "15",
+            "--extract-to",
+            "src/vein_shared.rs",
+            "--inline-cross-file",
+            "--extract",
+            "--apply",
+            "--verify",
+            repo.to_str().unwrap(),
+        ],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let payload: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let outcomes = payload["outcomes"].as_array().unwrap();
+    assert_eq!(outcomes.len(), 1, "{payload}");
+    assert_eq!(outcomes[0]["status"], "applied", "{payload}");
+    assert_eq!(outcomes[0]["verified"], true, "{payload}");
+    // `count_a` must be delegated (not deleted) because `caller` invokes `crate::call_hidden!()`.
+    let a_rs = fs::read_to_string(repo.join("src/a.rs")).unwrap();
+    assert!(a_rs.contains("fn count_a("), "{a_rs}");
+    // `count_b` has no opaque macro and was cleanly inlined/deleted.
+    let b_rs = fs::read_to_string(repo.join("src/b.rs")).unwrap();
+    assert!(!b_rs.contains("fn count_b("), "{b_rs}");
+}
+
+#[cfg(unix)]
+#[test]
+fn wave4_clear_cache_refuses_symlinked_cache_dir() {
+    let root = TempRoot::new("w4-clear-symlink");
+    let repo = workspace_repo(&root.0);
+    let victim_dir = root.0.join("victim_dir");
+    fs::create_dir_all(&victim_dir).unwrap();
+    let victim_file = victim_dir.join("extract-cache-v2.bin");
+    fs::write(&victim_file, "precious-victim").unwrap();
+
+    let cache_home = root.0.join("xdg-cache");
+    fs::create_dir_all(&cache_home).unwrap();
+    std::os::unix::fs::symlink(&victim_dir, cache_home.join("vein")).unwrap();
+
+    let out = run_vein(
+        &cache_home,
+        &["--clear-cache", "--no-cache", repo.to_str().unwrap()],
+    );
+    assert!(!out.status.success(), "expected refusal on symlinked cache dir");
+    assert_eq!(
+        fs::read_to_string(&victim_file).unwrap(),
+        "precious-victim"
+    );
+}
+
+#[test]
+fn wave4_repeated_extract_to_is_idempotent() {
+    let root = TempRoot::new("w4-idempotent");
+    let repo = root.0.join("idem_crate");
+    let cache_home = root.0.join("xdg-cache");
+    write_file(
+        &repo.join("Cargo.toml"),
+        "[package]\nname = \"idem_crate\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write_file(
+        &repo.join("src/lib.rs"),
+        "pub mod a;\npub mod b;\npub mod c;\npub mod d;\n",
+    );
+    for (file, name, lhs, rhs) in [
+        ("src/a.rs", "merge_a", "a1", "a2"),
+        ("src/b.rs", "merge_b", "b1", "b2"),
+        ("src/c.rs", "merge_c", "c1", "c2"),
+        ("src/d.rs", "merge_d", "d1", "d2"),
+    ] {
+        write_file(
+            &repo.join(file),
+            &format!(
+                "use std::collections::BTreeMap;\n\npub fn {name}<K: Ord + Clone, V: Clone>({lhs}: &BTreeMap<K, V>, {rhs}: &BTreeMap<K, V>) -> BTreeMap<K, V> {{\n    let mut out = {lhs}.clone();\n    for (k, v) in {rhs} {{\n        out.insert(k.clone(), v.clone());\n    }}\n    out\n}}\n"
+            ),
+        );
+    }
+
+    let args = [
+        "--no-cache",
+        "--json",
+        "--min-tokens",
+        "15",
+        "--extract-to",
+        "src/vein_shared.rs",
+        "--extract",
+        "--apply",
+        "--verify",
+        repo.to_str().unwrap(),
+    ];
+    let run1 = run_vein(&cache_home, &args);
+    assert!(run1.status.success(), "{}", stderr(&run1));
+    let p1: serde_json::Value = serde_json::from_slice(&run1.stdout).unwrap();
+    assert_eq!(p1["plan"]["actions"].as_array().unwrap().len(), 1, "{p1}");
+    assert_eq!(p1["outcomes"][0]["verified"], true, "{p1}");
+    let shared_after_1 = fs::read_to_string(repo.join("src/vein_shared.rs")).unwrap();
+    assert_eq!(shared_after_1.matches("fn ").count(), 1, "{shared_after_1}");
+
+    let run2 = run_vein(&cache_home, &args);
+    assert!(run2.status.success(), "{}", stderr(&run2));
+    let p2: serde_json::Value = serde_json::from_slice(&run2.stdout).unwrap();
+    assert!(
+        p2["plan"]["actions"].as_array().unwrap().is_empty(),
+        "Run 2 must be strictly idempotent, got: {p2}"
+    );
+    assert!(
+        p2["plan"]["manual_plans"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m["exact_ast_match"] == "near-clone"),
+        "Run 2 must emit no exact-clone manual plans for delegating stubs, got: {p2}"
+    );
+    let shared_after_2 = fs::read_to_string(repo.join("src/vein_shared.rs")).unwrap();
+    assert_eq!(shared_after_1, shared_after_2);
+}

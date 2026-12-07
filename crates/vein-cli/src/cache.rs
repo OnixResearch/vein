@@ -274,7 +274,7 @@ impl ExtractionCache {
             (Some(dir), Some(name)) => (dir, name),
             _ => return Err(format!("invalid cache path {}", path.display())),
         };
-        reject_symlinks(dir)?;
+        reject_symlinks(path)?;
         fs::create_dir_all(dir)
             .map_err(|e| format!("failed to create cache directory {}: {e}", dir.display()))?;
         reject_symlinks(path)?;
@@ -313,8 +313,10 @@ impl ExtractionCache {
         written
     }
 
-    /// Delete the cache file at `path` (absent is fine).
+    /// Delete the cache file at `path` (absent is fine). Refuses a symlinked cache file
+    /// or ancestor directory so `--clear-cache` can never delete through a symlink.
     pub fn clear(path: &Path) -> Result<(), String> {
+        reject_symlinks(path)?;
         match fs::remove_file(path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
@@ -376,13 +378,21 @@ fn same_file(_checked: &fs::Metadata, opened: &fs::Metadata) -> bool {
     opened.file_type().is_file()
 }
 
-/// Refuse `path` when it or any existing ancestor is a symlink. Root-owned links (such
-/// as macOS `/var` -> `/private/var`) are system layout only root could have planted.
+/// Whether a symlink at `candidate` must be refused: a leaf symlink (`is_leaf`) is ALWAYS
+/// refused even when owned by root; ancestor symlinks are exempt only when root-owned
+/// (such as macOS `/var` -> `/private/var`).
+fn should_refuse_symlink(is_leaf: bool, root_owned: bool) -> bool {
+    is_leaf || !root_owned
+}
+
+/// Refuse `path` when it or any existing ancestor is a symlink. Root-owned ancestor links
+/// (such as macOS `/var` -> `/private/var`) are system layout only root could have planted;
+/// the leaf `path` itself is always refused when it is a symlink.
 fn reject_symlinks(path: &Path) -> Result<(), String> {
     for candidate in path.ancestors().filter(|p| !p.as_os_str().is_empty()) {
         if let Ok(meta) = fs::symlink_metadata(candidate)
             && meta.file_type().is_symlink()
-            && !is_root_owned(&meta)
+            && should_refuse_symlink(candidate == path, is_root_owned(&meta))
         {
             return Err(format!(
                 "refusing to use symlinked cache path {}",
@@ -1567,6 +1577,43 @@ mod tests {
             fs::read(real.join("vein").join(CACHE_FILE_NAME)).unwrap(),
             before
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clear_refuses_symlinked_file_and_symlinked_ancestor_directory() {
+        let dir = TempDir::new("clear-symlink");
+        // 1. Leaf symlink to a victim file must be refused without deleting the victim.
+        let victim = dir.0.join("victim.bin");
+        fs::write(&victim, "keep-me").unwrap();
+        let leaf_link = dir.0.join(CACHE_FILE_NAME);
+        std::os::unix::fs::symlink(&victim, &leaf_link).unwrap();
+        let err = ExtractionCache::clear(&leaf_link).unwrap_err();
+        assert!(err.contains("symlinked"), "{err}");
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep-me");
+        assert!(leaf_link.symlink_metadata().is_ok());
+
+        // 2. Ancestor directory symlink (`vein -> victim_dir`) must be refused without
+        // deleting `victim_dir/extract-cache-v2.bin`.
+        let victim_dir = dir.0.join("victim_dir");
+        fs::create_dir_all(&victim_dir).unwrap();
+        let victim_cache = victim_dir.join(CACHE_FILE_NAME);
+        fs::write(&victim_cache, "do-not-delete").unwrap();
+        let xdg = dir.0.join("xdg");
+        fs::create_dir_all(&xdg).unwrap();
+        std::os::unix::fs::symlink(&victim_dir, xdg.join("vein")).unwrap();
+        let through_link = xdg.join("vein").join(CACHE_FILE_NAME);
+        let err = ExtractionCache::clear(&through_link).unwrap_err();
+        assert!(err.contains("symlinked"), "{err}");
+        assert_eq!(fs::read_to_string(&victim_cache).unwrap(), "do-not-delete");
+    }
+
+    #[test]
+    fn should_refuse_symlink_always_refuses_leaf_even_when_root_owned() {
+        assert!(should_refuse_symlink(true, true));
+        assert!(should_refuse_symlink(true, false));
+        assert!(!should_refuse_symlink(false, true));
+        assert!(should_refuse_symlink(false, false));
     }
 
     #[test]

@@ -9,6 +9,7 @@ use syn::ext::IdentExt;
 use syn::visit::Visit;
 
 use super::edits::{block_byte_span, fn_item_start_byte, line_col_to_byte_offset};
+use super::equivalence::{check_macro_path, check_macro_tokens};
 use crate::index::CodeUnitRef;
 
 /// Placeholder name given to both sides of a method comparison so a bare call to a free
@@ -330,13 +331,13 @@ fn direct_calls_only(
 
 /// Scan a module's item tree for opaque constructs whose expansion or external files may
 /// reference private items of the module: out-of-line child modules (`mod name;`),
-/// item-level macros (`syn::Item::Macro`), or any `include!` macro invocation anywhere in
-/// the module.
+/// item-level macros (`syn::Item::Macro`), or any macro invocation outside the known std
+/// pure-macro allowlist anywhere in the module.
 #[derive(Default)]
 struct OpaqueScopeScan {
     out_of_line_mod: bool,
     item_macro: bool,
-    include_macro: bool,
+    opaque_macro: Option<String>,
 }
 
 impl OpaqueScopeScan {
@@ -351,16 +352,15 @@ impl OpaqueScopeScan {
                     .to_owned(),
             );
         }
-        if scan.include_macro {
-            return Err(
-                "module contains an `include!` macro invocation that may call the duplicate"
-                    .to_owned(),
-            );
-        }
         if scan.item_macro {
             return Err(
                 "module contains an item-level macro that may call the duplicate".to_owned(),
             );
+        }
+        if let Some(detail) = scan.opaque_macro {
+            return Err(format!(
+                "module contains an opaque macro invocation that may call the duplicate ({detail})"
+            ));
         }
         Ok(())
     }
@@ -380,13 +380,11 @@ impl<'ast> Visit<'ast> for OpaqueScopeScan {
     }
 
     fn visit_macro(&mut self, node: &'ast syn::Macro) {
-        if node
-            .path
-            .segments
-            .last()
-            .is_some_and(|seg| seg.ident.unraw() == "include")
+        if self.opaque_macro.is_none()
+            && let Err(detail) =
+                check_macro_path(&node.path).and_then(|()| check_macro_tokens(node.tokens.clone()))
         {
-            self.include_macro = true;
+            self.opaque_macro = Some(detail);
         }
         syn::visit::visit_macro(self, node);
     }
@@ -548,11 +546,20 @@ mod tests {
             "my_item_macro!();\n",
             "fn inc_expr() -> u8 { include!(\"expr.rs\") }\n",
             "fn inc_stmt() { std::include!(\"stmt.rs\"); }\n",
+            "fn hidden_expr() -> u8 { crate::call_hidden!() }\n",
+            "fn hidden_stmt() { crate::call_hidden!(); }\n",
+            "fn hidden_nested() -> Vec<u8> { vec![crate::call_hidden!()] }\n",
+            "fn hidden_type() -> my_ty!() { todo!() }\n",
+            "fn hidden_pat(x: u8) -> u8 { match x { my_pat!() => 1, _ => 0 } }\n",
             "fn m() -> Vec<u8> { vec![b(1)] }\n",
             "fn sh() -> u8 { let b = |x: u8| x; b(1) }\n",
         ] {
             assert!(plan(&format!("{base}{extra}")).is_err(), "{extra}");
         }
+
+        // Pure std macros that do not mention `b` remain allowed.
+        let with_pure = format!("{base}fn pure_user() -> Vec<u8> {{ vec![1, 2] }}\n");
+        assert!(plan(&with_pure).is_ok());
 
         // A shadowed canonical name is reached through `self::`.
         let shadow = format!("{base}fn s(a: u8) -> u8 {{ b(a) }}\n");

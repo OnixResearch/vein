@@ -20,7 +20,7 @@
 //! * `vein_recommend_crate`: where code shared by two crates of one workspace should live.
 //! * `vein_index_stats`: index size and cumulative hit/miss counts; `clear` drops it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufRead, ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -723,7 +723,8 @@ impl McpServerState {
         self.total_misses += misses as u64;
     }
 
-    /// Walk `repos` (in order) and bring their `.rs` entries up to date.
+    /// Walk `repos` (in order) and bring their `.rs` entries up to date, deduplicating
+    /// paths that resolve to the same canonical `index_key` (e.g. symlink aliases).
     fn refresh_sources(
         &mut self,
         repos: &[PathBuf],
@@ -731,10 +732,14 @@ impl McpServerState {
     ) -> Result<Vec<RepoView>, String> {
         let now = SystemTime::now();
         let clock = self.tick();
+        let mut seen_keys = BTreeSet::new();
         let mut views = Vec::new();
         for (name, dir) in crate::resolve_repo_names(repos)? {
-            let walked = walk_paths(dir, include_tests, is_rs_file)?;
             let key = index_key(dir);
+            if !seen_keys.insert(key.clone()) {
+                continue;
+            }
+            let walked = walk_paths(dir, include_tests, is_rs_file)?;
             let repo = self.repos.entry(key.clone()).or_default();
             repo.last_used = clock;
             let paths = sync_texts(&mut repo.files, dir, walked, now)?;
@@ -1973,5 +1978,42 @@ mod tests {
         assert_eq!(after["recommendation"]["target_crate"], "core", "{after}");
         let (_, stats) = call_on(&mut server, "vein_index_stats", json!({}));
         assert_eq!(stats["cached_manifests"], 4);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_alias_repo_is_deduplicated_and_does_not_inflate_cache_hits() {
+        let root = TempDir::new("symlink-alias");
+        let real = root.0.join("real");
+        fs::create_dir_all(real.join("src")).unwrap();
+        fs::write(real.join("src/lib.rs"), FN_ALPHA).unwrap();
+        let alias = root.0.join("alias");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+
+        let repos = json!([
+            real.to_string_lossy().into_owned(),
+            alias.to_string_lossy().into_owned()
+        ]);
+        let mut server = McpServer::new();
+        let (err, similar) = call_on(
+            &mut server,
+            "vein_find_similar",
+            json!({ "snippet": SNIPPET, "repos": repos, "min_tokens": 15 }),
+        );
+        assert!(!err, "{similar}");
+        assert_eq!(similar["files_scanned"], 1, "{similar}");
+        assert_eq!(similar["index_reparsed_files"], 1, "{similar}");
+        assert_eq!(similar["index_cache_hits"], 0, "{similar}");
+
+        let (err, summary) = call_on(
+            &mut server,
+            "vein_scan_summary",
+            json!({ "repos": repos }),
+        );
+        assert!(!err, "{summary}");
+        assert_eq!(summary["files_indexed"], 1, "{summary}");
+        assert_eq!(summary["match_count"], 0, "{summary}");
+        assert_eq!(summary["index_reparsed_files"], 1, "{summary}");
+        assert_eq!(summary["index_cache_hits"], 0, "{summary}");
     }
 }
