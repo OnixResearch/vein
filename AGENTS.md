@@ -16,26 +16,42 @@ Cross-repo Rust structural similarity and earned-abstraction seam finder.
 
 ```
 crates/vein-core/src/
-  lib.rs            Analyzer (ingest_source / ingest_syn_file / finish)
-  normalize.rs      syn -> normalized token units + type decls
-  index.rs          shingling, scoring, AnalysisConfig/AnalysisReport
-  mneme.rs          Mneme workspace-command emission
-  workspace.rs      Cargo manifest crate-DAG: file ownership, cycles, shared-crate advice
+  lib.rs            Analyzer (ingest_source / ingest_syn_file / extract_source / finish)
+  normalize.rs      scope-aware syn -> normalized token units + type decls + shapes
+  macro_ast.rs      shared AST parser for allowed macros (vec!, matches!, format! family)
+  types.rs          structural type-shape fingerprinting (structs, enums, traits, serde)
+  blocks.rs         sub-function AST block hashing & redundant inner-block filtering
+  diff_explain.rs   deterministic LCS line/token divergence explainer for near-clones
+  intern.rs         content-addressed 64-bit shingling + MinHash/LSH band keys
+  index.rs          two-tier exact + LSH scoring, AnalysisConfig/AnalysisReport (schema v2)
+  cluster.rs        DisjointSet, ROI-ranked SeamCluster, StructuralTypeCluster
+  workspace.rs      pure Cargo workspace crate-DAG & shared-crate placement resolver
+  config.rs         pure `.vein.toml` config parser, overrides, and report allowlisting
+  ratchet.rs        BaselineSnapshot & CI regression ratchet diffing
+  sarif.rs          SARIF 2.1.0 report renderer
+  cairn.rs          `.cairn/changes/` proposal & task generator
+  mneme.rs          Mneme workspace-command v1 & v2 lifecycle emission
+  octet_api.rs      public zero-I/O seam-lint entry point for OnixResearch/octet
   extract/
-    mod.rs          public extraction types + re-exports + planner tests
+    mod.rs          public extraction types + policies + re-exports + planner tests
     equivalence.rs  scope-aware strict alpha-equivalence (shadowing-correct)
-    edits.rs        apply_file_edits, span->byte helpers, fn slicing, needed `use`s
+    resolve.rs      per-file import & item resolution environment
+    anti_unify.rs   syntactic literal anti-unification & lifetime/borrow safety guards
+    methods.rs      same-impl method UFCS delegation, nested-mod & private call-site inlining
+    edits.rs        apply_file_edits, BOM-safe span->byte helpers, canonical single-leaf `use`s
     planner.rs      plan_extractions, canonical root selection, delegation calls
     diff.rs         render_unified_diff
 crates/vein-cli/src/
-  main.rs           orchestration only
-  cli.rs            clap parser -> resolved CliArgs (ExtractMode, VerifyMode, ...)
+  main.rs           orchestration + `vein mcp` dispatch
+  cli.rs            clap parser -> resolved CliArgs (ExtractMode, VerifyMode, OutputFormat, ...)
   walk.rs           ignore::WalkBuilder walk (.gitignore, hidden, symlinks, skips) + rayon reads;
                     `.rs` sources and `Cargo.toml` manifests
   cache.rs          content-addressed FileExtraction cache (JSON Lines, atomic save)
   runner.rs         apply with optimistic batch verify + bisection rollback
-  render.rs         human / JSON / Mneme output (Result-returning, no panics)
-crates/vein-cli/tests/   end-to-end binary tests (extract.rs, same_repo.rs)
+  render.rs         human / JSON / SARIF / ratchet / Cairn / Mneme output (Result-returning)
+  mcp.rs            read-only JSON-RPC 2.0 stdio MCP server (`vein mcp`)
+crates/vein-core/tests/  proptest invariants (proptest_invariants.rs)
+crates/vein-cli/tests/   end-to-end binary tests (extract, apply_safety, cache_workspace, same_repo, wave3)
 ```
 
 ## Commands

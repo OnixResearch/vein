@@ -9,6 +9,7 @@ use vein_core::CrossRepoPolicy;
 pub enum OutputFormat {
     Human,
     Json,
+    Sarif,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,8 +132,11 @@ pub struct CacheOptions {
 )]
 struct RawArgs {
     /// Emit machine-readable JSON instead of the human report.
-    #[arg(long)]
+    #[arg(long, overrides_with = "sarif")]
     json: bool,
+    /// Emit SARIF 2.1.0 JSON instead of the human report.
+    #[arg(long, overrides_with = "json")]
+    sarif: bool,
     /// Match clones inside the same repository (default for a single repo).
     #[arg(long, overrides_with = "cross_repo_only")]
     include_same_repo: bool,
@@ -154,12 +158,12 @@ struct RawArgs {
     /// Crate-relative module path for cross-file same-crate extractions.
     #[arg(long, value_name = "REL_PATH")]
     extract_to: Option<String>,
-    #[arg(long, value_name = "F", default_value_t = 0.30)]
-    min_jaccard: f64,
-    #[arg(long, value_name = "F", default_value_t = 0.55)]
-    min_containment: f64,
-    #[arg(long, value_name = "N", default_value_t = 40)]
-    max_matches: usize,
+    #[arg(long, value_name = "F")]
+    min_jaccard: Option<f64>,
+    #[arg(long, value_name = "F")]
+    min_containment: Option<f64>,
+    #[arg(long, value_name = "N")]
+    max_matches: Option<usize>,
     /// Minimum normalized tokens for a function to be indexed.
     #[arg(long, value_name = "N")]
     min_tokens: Option<usize>,
@@ -218,6 +222,26 @@ struct RawArgs {
     /// Delete the extraction cache file before scanning.
     #[arg(long)]
     clear_cache: bool,
+    /// Load repository configuration from a `.vein.toml` file.
+    #[arg(long, value_name = "PATH")]
+    config: Option<PathBuf>,
+    /// Write a ratchet baseline snapshot JSON to PATH.
+    #[arg(long, value_name = "PATH")]
+    save_baseline: Option<PathBuf>,
+    /// Compare scan results against a baseline snapshot JSON and exit non-zero on regression.
+    #[arg(long, value_name = "PATH")]
+    baseline: Option<PathBuf>,
+    /// Emit ready-to-claim `.cairn/changes/` proposals under DIR.
+    #[arg(long, value_name = "DIR")]
+    emit_cairn: Option<PathBuf>,
+    /// Maximum Cairn proposals written by `--emit-cairn`.
+    #[arg(
+        long,
+        value_name = "N",
+        default_value_t = 5,
+        value_parser = clap::value_parser!(u16).range(1..)
+    )]
+    max_cairn_proposals: u16,
     /// Repository directories to scan.
     #[arg(value_name = "REPO_DIR", required = true)]
     repos: Vec<PathBuf>,
@@ -235,6 +259,9 @@ pub struct CliArgs {
     pub min_jaccard: f64,
     pub min_containment: f64,
     pub max_matches: usize,
+    pub explicit_min_jaccard: Option<f64>,
+    pub explicit_min_containment: Option<f64>,
+    pub explicit_max_matches: Option<usize>,
     pub min_tokens: Option<usize>,
     pub include_tests: bool,
     pub excludes: Vec<String>,
@@ -245,6 +272,11 @@ pub struct CliArgs {
     pub idempotency_key: String,
     pub features: FeatureRequests,
     pub cache: CacheOptions,
+    pub config: Option<PathBuf>,
+    pub save_baseline: Option<PathBuf>,
+    pub baseline: Option<PathBuf>,
+    pub emit_cairn: Option<PathBuf>,
+    pub max_cairn_proposals: usize,
 }
 
 impl CliArgs {
@@ -281,7 +313,9 @@ impl From<RawArgs> for CliArgs {
         };
         Self {
             repos: raw.repos,
-            format: if raw.json {
+            format: if raw.sarif {
+                OutputFormat::Sarif
+            } else if raw.json {
                 OutputFormat::Json
             } else {
                 OutputFormat::Human
@@ -290,9 +324,12 @@ impl From<RawArgs> for CliArgs {
             extract_mode,
             verify_mode,
             extract_to: raw.extract_to,
-            min_jaccard: raw.min_jaccard,
-            min_containment: raw.min_containment,
-            max_matches: raw.max_matches,
+            min_jaccard: raw.min_jaccard.unwrap_or(0.30),
+            min_containment: raw.min_containment.unwrap_or(0.55),
+            max_matches: raw.max_matches.unwrap_or(40),
+            explicit_min_jaccard: raw.min_jaccard,
+            explicit_min_containment: raw.min_containment,
+            explicit_max_matches: raw.max_matches,
             min_tokens: raw.min_tokens,
             include_tests: raw.include_tests,
             excludes: raw.exclude,
@@ -339,6 +376,11 @@ impl From<RawArgs> for CliArgs {
                 print_stats: raw.cache_stats,
                 clear_first: raw.clear_cache,
             },
+            config: raw.config,
+            save_baseline: raw.save_baseline,
+            baseline: raw.baseline,
+            emit_cairn: raw.emit_cairn,
+            max_cairn_proposals: usize::from(raw.max_cairn_proposals),
         }
     }
 }

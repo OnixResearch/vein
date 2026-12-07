@@ -21,17 +21,21 @@ mod runner;
 mod walk;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use vein_core::cairn::emit_cairn_proposals;
+use vein_core::config::VeinFileConfig;
 use vein_core::extract::{
     AutoParameterize, ExtractConfig, MethodExtraction, PrivateInlinePolicy, SourceKey,
     plan_extractions,
 };
 use vein_core::index::{AnalysisConfig, AnalysisReport, BlockDetectionPolicy};
+use vein_core::ratchet::{BaselineSnapshot, diff_against_baseline};
 use vein_core::workspace::WorkspaceGraph;
-use vein_core::{Analyzer, TestPolicy};
+use vein_core::{Analyzer, CrossRepoPolicy, TestPolicy};
 
 use crate::cache::{CacheKey, ScanCache};
 use crate::cli::{
@@ -68,39 +72,75 @@ fn main() -> ExitCode {
 /// Indexed repositories: report plus the inputs the extraction runner needs.
 struct Scan {
     report: AnalysisReport,
+    cross_repo: CrossRepoPolicy,
+    excludes: Vec<String>,
     repo_roots: BTreeMap<String, PathBuf>,
     sources: BTreeMap<SourceKey, String>,
 }
 
-fn scan(cli: &CliArgs) -> Result<Scan, String> {
-    let mut cfg = AnalysisConfig {
+fn validate_unit_interval(name: &str, value: f64) -> Result<(), String> {
+    if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+        return Err(format!("{name} must be finite and within 0.0..=1.0"));
+    }
+    Ok(())
+}
+
+fn load_file_config(cli: &CliArgs) -> Result<VeinFileConfig, String> {
+    let Some(path) = &cli.config else {
+        return Ok(VeinFileConfig::default());
+    };
+    let text = fs::read_to_string(path)
+        .map_err(|e| format!("failed to read config {}: {e}", path.display()))?;
+    VeinFileConfig::parse_toml(&text)
+        .map_err(|e| format!("invalid config {}: {e}", path.display()))
+}
+
+fn scan(cli: &CliArgs, file_cfg: &VeinFileConfig) -> Result<Scan, String> {
+    let base = AnalysisConfig {
         cross_repo: cli.resolved_cross_repo_policy(),
-        test_policy: if cli.include_tests {
-            TestPolicy::IncludeTests
-        } else {
-            TestPolicy::ExcludeTests
-        },
+        test_policy: TestPolicy::ExcludeTests,
         min_jaccard: cli.min_jaccard,
         min_containment: cli.min_containment,
         max_matches: cli.max_matches,
         ..Default::default()
     };
+    let mut cfg = file_cfg.apply_to_analysis_config(base);
+    if let Some(policy) = cli.cross_repo {
+        cfg.cross_repo = policy;
+    }
+    if cli.include_tests {
+        cfg.test_policy = TestPolicy::IncludeTests;
+    }
+    if let Some(j) = cli.explicit_min_jaccard {
+        cfg.min_jaccard = j;
+    }
+    if let Some(c) = cli.explicit_min_containment {
+        cfg.min_containment = c;
+    }
+    if let Some(m) = cli.explicit_max_matches {
+        cfg.max_matches = m;
+    }
     if let Some(min_tokens) = cli.min_tokens {
         cfg.min_fn_tokens = min_tokens;
     }
-    let min_block_tokens = match cli.features.blocks {
-        BlockDetection::Off => None,
-        BlockDetection::SubFunctionBlocks => {
-            let threshold = cli.min_tokens.unwrap_or(20);
-            cfg.block_detection = BlockDetectionPolicy::Enabled {
-                min_block_tokens: threshold,
-            };
-            Some(threshold)
-        }
+    if cli.features.blocks == BlockDetection::SubFunctionBlocks {
+        let threshold = cli.min_tokens.unwrap_or(20);
+        cfg.block_detection = BlockDetectionPolicy::Enabled {
+            min_block_tokens: threshold,
+        };
+    }
+    validate_unit_interval("--min-jaccard", cfg.min_jaccard)?;
+    validate_unit_interval("--min-containment", cfg.min_containment)?;
+
+    let min_block_tokens = match cfg.block_detection {
+        BlockDetectionPolicy::Disabled => None,
+        BlockDetectionPolicy::Enabled { min_block_tokens } => Some(min_block_tokens),
     };
+    let mut excludes = file_cfg.exclude.clone();
+    excludes.extend(cli.excludes.iter().cloned());
     let walk_opts = WalkOptions {
-        include_tests: cli.include_tests,
-        excludes: cli.excludes.clone(),
+        include_tests: cfg.test_policy != TestPolicy::ExcludeTests,
+        excludes: excludes.clone(),
     };
     let capture_sources = cli.extract_mode != ExtractMode::Off
         || cli.features.explain_diffs == DiffExplanation::Hunks;
@@ -110,6 +150,7 @@ fn scan(cli: &CliArgs) -> Result<Scan, String> {
         &cli.cache,
         CacheKey::with_blocks(cfg.min_fn_tokens, cfg.min_file_tokens, min_block_tokens),
     )?;
+    let cross_repo = cfg.cross_repo;
     let mut analyzer = Analyzer::new(cfg);
     let mut repo_roots = BTreeMap::new();
     let mut sources = BTreeMap::new();
@@ -133,11 +174,35 @@ fn scan(cli: &CliArgs) -> Result<Scan, String> {
             stats.entries, stats.hits, stats.misses
         );
     }
+    let report = file_cfg.filter_report(analyzer.finish());
     Ok(Scan {
-        report: analyzer.finish(),
+        report,
+        cross_repo,
+        excludes,
         repo_roots,
         sources,
     })
+}
+
+fn build_workspace_graph(
+    repos: &BTreeSet<&str>,
+    repo_roots: &BTreeMap<String, PathBuf>,
+    excludes: &[String],
+) -> Result<WorkspaceGraph, String> {
+    let mut manifests = BTreeMap::new();
+    let walk_opts = WalkOptions {
+        include_tests: false,
+        excludes: excludes.to_vec(),
+    };
+    for repo in repos {
+        let Some(root) = repo_roots.get(*repo) else {
+            continue;
+        };
+        for (rel_path, text) in walk_cargo_manifests(root, &walk_opts)? {
+            manifests.insert(((*repo).to_owned(), rel_path), text);
+        }
+    }
+    Ok(WorkspaceGraph::from_manifests(&manifests))
 }
 
 /// Where to extract clones spanning two crates of one repository, keyed by
@@ -153,21 +218,8 @@ fn crate_placements(
         .iter()
         .filter(|m| m.left.repo == m.right.repo && m.left.path != m.right.path)
         .collect();
-    let mut manifests = BTreeMap::new();
-    let walk_opts = WalkOptions {
-        include_tests: false,
-        excludes: excludes.to_vec(),
-    };
     let repos: BTreeSet<&str> = same_repo.iter().map(|m| m.left.repo.as_str()).collect();
-    for repo in repos {
-        let Some(root) = repo_roots.get(repo) else {
-            continue;
-        };
-        for (rel_path, text) in walk_cargo_manifests(root, &walk_opts)? {
-            manifests.insert((repo.to_owned(), rel_path), text);
-        }
-    }
-    let graph = WorkspaceGraph::from_manifests(&manifests);
+    let graph = build_workspace_graph(&repos, repo_roots, excludes)?;
 
     let mut placements = CratePlacements::new();
     for m in same_repo {
@@ -266,6 +318,9 @@ fn build_extract_config(cli: &CliArgs) -> ExtractConfig {
 }
 
 fn run(cli: &CliArgs) -> Result<(), String> {
+    if cli.format == OutputFormat::Sarif && cli.extract_mode != ExtractMode::Off {
+        return Err("--sarif cannot be combined with --extract/--apply".to_owned());
+    }
     if let Some(jobs) = cli.jobs {
         rayon::ThreadPoolBuilder::new()
             .num_threads(jobs)
@@ -273,20 +328,54 @@ fn run(cli: &CliArgs) -> Result<(), String> {
             .map_err(|e| format!("failed to configure {jobs} worker threads: {e}"))?;
     }
 
+    let file_cfg = load_file_config(cli)?;
     let Scan {
         report,
+        cross_repo,
+        excludes,
         repo_roots,
         sources,
-    } = scan(cli)?;
+    } = scan(cli, &file_cfg)?;
+
     if let Some(out_path) = &cli.emit_mneme {
         render::emit_mneme(cli, &report, out_path)?;
     }
+    if let Some(baseline_out) = &cli.save_baseline {
+        let snapshot = BaselineSnapshot::from_report(&report);
+        render::save_baseline(baseline_out, &snapshot)?;
+    }
+    if let Some(cairn_dir) = &cli.emit_cairn {
+        let all_repos: BTreeSet<&str> = repo_roots.keys().map(String::as_str).collect();
+        let graph = build_workspace_graph(&all_repos, &repo_roots, &excludes)?;
+        let proposals = emit_cairn_proposals(&report, Some(&graph), cli.max_cairn_proposals);
+        render::emit_cairn_dir(cairn_dir, &proposals)?;
+    }
 
-    let cross_repo = cli.resolved_cross_repo_policy();
+    let ratchet = if let Some(baseline_path) = &cli.baseline {
+        let text = fs::read_to_string(baseline_path).map_err(|e| {
+            format!(
+                "failed to read baseline {}: {e}",
+                baseline_path.display()
+            )
+        })?;
+        let baseline = BaselineSnapshot::from_json(&text)
+            .map_err(|e| format!("invalid baseline {}: {e}", baseline_path.display()))?;
+        Some(diff_against_baseline(&baseline, &report, &file_cfg.ratchet))
+    } else {
+        None
+    };
+
     let mut out = std::io::stdout().lock();
     if cli.extract_mode == ExtractMode::Off {
         match cli.format {
-            OutputFormat::Json => render::report_json(&mut out, &report)?,
+            OutputFormat::Sarif => render::sarif_json(&mut out, &report)?,
+            OutputFormat::Json => {
+                if let Some(diff) = &ratchet {
+                    render::ratchet_json(&mut out, &report, diff)?;
+                } else {
+                    render::report_json(&mut out, &report)?;
+                }
+            }
             OutputFormat::Human => {
                 render::human_scan(&mut out, &report, cross_repo)?;
                 if cli.features.explain_diffs == DiffExplanation::Hunks {
@@ -294,13 +383,21 @@ fn run(cli: &CliArgs) -> Result<(), String> {
                 }
                 render::human_workspace_placement(
                     &mut out,
-                    &crate_placements(&report, &repo_roots, &cli.excludes)?,
+                    &crate_placements(&report, &repo_roots, &excludes)?,
                 )?;
+                if let Some(diff) = &ratchet {
+                    render::human_ratchet(&mut out, diff)?;
+                }
             }
         }
-        return out
-            .flush()
-            .map_err(|e| format!("failed to flush output: {e}"));
+        out.flush()
+            .map_err(|e| format!("failed to flush output: {e}"))?;
+        if let Some(diff) = &ratchet
+            && !diff.passed
+        {
+            return Err(format!("baseline ratchet failed: {}", diff.summary));
+        }
+        return Ok(());
     }
 
     let extract_cfg = build_extract_config(cli);
@@ -312,6 +409,9 @@ fn run(cli: &CliArgs) -> Result<(), String> {
     let outcomes = execute_plan(&plan, cli.extract_mode, &cli.verify_mode, &ctx);
 
     match cli.format {
+        OutputFormat::Sarif => {
+            return Err("--sarif cannot be combined with --extract/--apply".to_owned());
+        }
         OutputFormat::Json => {
             render::extraction_json(&mut out, cli.extract_mode, &report, &plan, &outcomes)?
         }
@@ -322,12 +422,23 @@ fn run(cli: &CliArgs) -> Result<(), String> {
             }
             render::human_workspace_placement(
                 &mut out,
-                &crate_placements(&report, &repo_roots, &cli.excludes)?,
+                &crate_placements(&report, &repo_roots, &excludes)?,
             )?;
+            if let Some(diff) = &ratchet {
+                render::human_ratchet(&mut out, diff)?;
+            }
             render::human_extraction(&mut out, &plan, &outcomes, cli.extract_mode)?;
         }
     }
     out.flush()
         .map_err(|e| format!("failed to flush output: {e}"))?;
-    rollback_failure(&outcomes).map_or(Ok(()), Err)
+    if let Some(err) = rollback_failure(&outcomes) {
+        return Err(err);
+    }
+    if let Some(diff) = &ratchet
+        && !diff.passed
+    {
+        return Err(format!("baseline ratchet failed: {}", diff.summary));
+    }
+    Ok(())
 }

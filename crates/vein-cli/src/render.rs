@@ -2,14 +2,16 @@
 //! pipes and serialization failures surface as errors instead of panics.
 
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use vein_core::cairn::CairnProposal;
 use vein_core::diff_explain::{DivergenceKind, explain_divergence};
 use vein_core::extract::{ExtractionPlan, ManualPlanReason, SourceKey};
 use vein_core::index::AnalysisReport;
+use vein_core::ratchet::{BaselineSnapshot, RatchetDiff};
 use vein_core::workspace::SharedCrateRecommendation;
 use vein_core::{CrossRepoPolicy, ExactMatchKind};
 
@@ -28,6 +30,163 @@ fn write_json(out: &mut impl Write, text: serde_json::Result<String>) -> Result<
 /// Pretty JSON for a plain scan report.
 pub fn report_json(out: &mut impl Write, report: &AnalysisReport) -> Result<(), String> {
     write_json(out, serde_json::to_string_pretty(report))
+}
+
+/// SARIF 2.1.0 JSON for a scan report.
+pub fn sarif_json(out: &mut impl Write, report: &AnalysisReport) -> Result<(), String> {
+    let text = vein_core::sarif::render_sarif(report)?;
+    writeln!(out, "{text}").map_err(io_err)
+}
+
+/// JSON payload for baseline ratchet comparison runs.
+pub fn ratchet_json(
+    out: &mut impl Write,
+    report: &AnalysisReport,
+    diff: &RatchetDiff,
+) -> Result<(), String> {
+    let to_value = |v: serde_json::Result<serde_json::Value>| {
+        v.map_err(|e| format!("failed to serialize JSON output: {e}"))
+    };
+    let mut payload = serde_json::Map::new();
+    payload.insert("report".to_owned(), to_value(serde_json::to_value(report))?);
+    payload.insert("ratchet".to_owned(), to_value(serde_json::to_value(diff))?);
+    write_json(out, serde_json::to_string_pretty(&payload))
+}
+
+/// Human summary for a baseline ratchet comparison.
+pub fn human_ratchet(out: &mut impl Write, diff: &RatchetDiff) -> Result<(), String> {
+    let status = if diff.passed { "PASS" } else { "FAIL" };
+    writeln!(out, "\n=== BASELINE RATCHET ({status}) ===").map_err(io_err)?;
+    writeln!(out, "  {}", diff.summary).map_err(io_err)?;
+    for m in diff.new_matches.iter().take(20) {
+        writeln!(
+            out,
+            "  [NEW-SEAM] {}/{}::{} <-> {}/{}::{}",
+            m.left.repo, m.left.path, m.left.symbol, m.right.repo, m.right.path, m.right.symbol
+        )
+        .map_err(io_err)?;
+    }
+    for g in diff.grown_clusters.iter().take(20) {
+        writeln!(
+            out,
+            "  [GROWN-CLUSTER] {} ({} -> {} members)",
+            g.representative, g.baseline_members, g.current_members
+        )
+        .map_err(io_err)?;
+    }
+    Ok(())
+}
+
+fn reject_symlink(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(format!(
+            "refusing to write through symlink: {}",
+            path.display()
+        )),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("failed to inspect {}: {e}", path.display())),
+    }
+}
+
+fn write_atomic_no_symlink(path: &Path, content: &str) -> Result<(), String> {
+    reject_symlink(path)?;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "failed to create parent directory {}: {e}",
+                parent.display()
+            )
+        })?;
+        reject_symlink(parent)?;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("invalid output file path: {}", path.display()))?;
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let pid = std::process::id();
+    let mut temp_path: Option<PathBuf> = None;
+    let mut file = None;
+    for attempt in 0u32..32 {
+        let candidate = parent.join(format!(".{file_name}.tmp.{pid}.{attempt}"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => {
+                temp_path = Some(candidate);
+                file = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "failed to create temp file for {}: {e}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    let (Some(tmp), Some(mut f)) = (temp_path, file) else {
+        return Err(format!(
+            "failed to allocate temp file for {}",
+            path.display()
+        ));
+    };
+    if let Err(e) = f.write_all(content.as_bytes()).and_then(|()| f.flush()) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("failed to write {}: {e}", path.display()));
+    }
+    drop(f);
+    reject_symlink(path)?;
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("failed to rename into {}: {e}", path.display()));
+    }
+    Ok(())
+}
+
+/// Atomically persist a baseline snapshot JSON file.
+pub fn save_baseline(path: &Path, snapshot: &BaselineSnapshot) -> Result<(), String> {
+    let json = snapshot.to_json_pretty()?;
+    write_atomic_no_symlink(path, &format!("{json}\n"))
+}
+
+fn is_safe_slug(slug: &str) -> bool {
+    if slug.is_empty() || slug.len() > 80 {
+        return false;
+    }
+    let mut comps = Path::new(slug).components();
+    matches!(comps.next(), Some(Component::Normal(_)))
+        && comps.next().is_none()
+        && slug
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// Write Cairn proposals under `dir/<slug>/{proposal.md,tasks.md}`.
+pub fn emit_cairn_dir(dir: &Path, proposals: &[CairnProposal]) -> Result<(), String> {
+    reject_symlink(dir)?;
+    fs::create_dir_all(dir)
+        .map_err(|e| format!("failed to create Cairn output dir {}: {e}", dir.display()))?;
+    reject_symlink(dir)?;
+    for p in proposals {
+        if !is_safe_slug(&p.slug) {
+            return Err(format!("unsafe Cairn proposal slug `{}`", p.slug));
+        }
+        let change_dir = dir.join(&p.slug);
+        reject_symlink(&change_dir)?;
+        fs::create_dir_all(&change_dir)
+            .map_err(|e| format!("failed to create {}: {e}", change_dir.display()))?;
+        reject_symlink(&change_dir)?;
+        write_atomic_no_symlink(&change_dir.join("proposal.md"), &p.proposal_markdown)?;
+        write_atomic_no_symlink(&change_dir.join("tasks.md"), &p.tasks_markdown)?;
+    }
+    Ok(())
 }
 
 /// JSON payload for extraction runs.
