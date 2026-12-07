@@ -40,12 +40,15 @@
 //! - [`planner`]: match triage, canonical root selection, and action construction.
 //! - [`cluster_plan`]: cluster-first shared-helper groups and helper reuse.
 //! - [`cross_crate`]: workspace-aware cross-crate extraction and `Cargo.toml` wiring.
+//! - [`cross_struct`]: same-module method clones on two structs -> shared field helper or
+//!   shared trait with default methods.
 //! - [`diff`]: unified diff previews.
 
 mod anti_unify;
 mod block_extract;
 mod cluster_plan;
 mod cross_crate;
+mod cross_struct;
 mod diff;
 mod edits;
 mod equivalence;
@@ -59,6 +62,10 @@ pub use anti_unify::{ClosureUnification, LiftedOp, anti_unify_with_closures};
 pub use block_extract::{
     BlockDataflow, BlockExtraction, CaptureMode, CapturedVar, analyze_block_dataflow,
     plan_same_file_block_extraction,
+};
+pub use cross_struct::{
+    CrossStructPlan, CrossStructTarget, plan_cross_struct_field_helper,
+    plan_cross_struct_trait_extract,
 };
 pub use diff::render_unified_diff;
 pub use edits::apply_file_edits;
