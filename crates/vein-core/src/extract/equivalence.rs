@@ -1177,6 +1177,13 @@ pub(super) fn uses_method_calls(func: &syn::ItemFn) -> bool {
     scan(func.block.to_token_stream())
 }
 
+/// Whether `func` makes a call whose resolution may depend on a non-prelude trait import:
+/// it calls methods ([`uses_method_calls`]) and at least one call or macro falls outside
+/// the guaranteed inherent/prelude set ([`crate::semantic::all_called_methods_are_safe`]).
+pub(super) fn uses_potentially_ambiguous_trait_calls(func: &syn::ItemFn) -> bool {
+    uses_method_calls(func) && !crate::semantic::all_called_methods_are_safe(func)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1341,6 +1348,22 @@ mod tests {
 
         let plain: syn::ItemFn = syn::parse_str("fn g(a: u8) -> u8 { a + 1 }").unwrap();
         assert!(!uses_method_calls(&plain));
+    }
+
+    #[test]
+    fn only_non_prelude_calls_are_potentially_ambiguous() {
+        let parse = |src: &str| -> syn::ItemFn { syn::parse_str(src).unwrap() };
+        let safe = parse("fn f(v: &[u8]) -> usize { v.len().wrapping_add(v.iter().count()) }");
+        assert!(uses_method_calls(&safe));
+        assert!(!uses_potentially_ambiguous_trait_calls(&safe));
+        assert!(!uses_potentially_ambiguous_trait_calls(&parse("fn g(a: u8) -> u8 { a + 1 }")));
+        for src in [
+            "fn f(x: &S) { x.helper(); }",
+            "fn f(o: &mut String) { let _ = write!(o, \"x\"); }",
+            "fn f(x: &S) { Trait::helper(x); }",
+        ] {
+            assert!(uses_potentially_ambiguous_trait_calls(&parse(src)), "{src}");
+        }
     }
 
     #[test]
