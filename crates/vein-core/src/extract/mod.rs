@@ -7,13 +7,21 @@
 //! - Cross-file same-crate exact alpha-equivalent top-level `Item::Fn` clones when an
 //!   explicit `extract_to` target module is configured -> extract shared `pub(crate) fn`
 //!   into the target module, wire `mod <name>;` in the crate root if needed, and delegate
-//!   both call sites.
+//!   every call site. Exact clusters are planned first so an N-file cluster yields ONE
+//!   helper; an equivalent helper already in (or planned into) the target is reused.
+//! - Opt-in ([`CrossCrateExtraction::Enabled`], via [`plan_extractions_with_workspace`]):
+//!   exact clones in two crates of one workspace -> extract a `pub fn` into the
+//!   recommended shared crate's `vein_shared` module, declare it, add the `Cargo.toml`
+//!   path dependency where missing, and delegate both call sites.
 //! - Opt-in ([`AutoParameterize::Enabled`]): same-file literal-only divergences ->
 //!   private parameterized helper plus two delegating wrappers.
 //! - Opt-in ([`MethodExtraction::SameImplDelegate`]): same inherent-`impl` method clones
 //!   -> delegate the duplicate method to the canonical method.
 //! - Opt-in ([`PrivateInlinePolicy::InlineSingleFilePrivate`]): a private same-file
 //!   duplicate referenced only by direct calls -> redirect the calls and delete it.
+//! - Opt-in ([`PrivateInlinePolicy::InlineCrossFilePrivate`]): additionally, a private
+//!   function delegated to a cross-file shared helper -> redirect its direct calls to the
+//!   helper path and delete it.
 //!
 //! Tier 2 (Structured manual plans & scaffolds):
 //! - Literal-only divergences (suggesting concrete parameterization), near-clones,
@@ -27,11 +35,14 @@
 //!   identically across files and in the extraction target module.
 //! - [`edits`]: byte-addressed edit application and source slicing helpers.
 //! - [`anti_unify`]: literal hole discovery, type inference, and helper synthesis.
-//! - [`methods`]: module/`impl` item lookup, method views, and private-call analysis.
 //! - [`planner`]: match triage, canonical root selection, and action construction.
+//! - [`cluster_plan`]: cluster-first shared-helper groups and helper reuse.
+//! - [`cross_crate`]: workspace-aware cross-crate extraction and `Cargo.toml` wiring.
 //! - [`diff`]: unified diff previews.
 
 mod anti_unify;
+mod cluster_plan;
+mod cross_crate;
 mod diff;
 mod edits;
 mod equivalence;
@@ -43,7 +54,7 @@ use crate::index::{CodeUnitRef, ExactMatchKind};
 
 pub use diff::render_unified_diff;
 pub use edits::apply_file_edits;
-pub use planner::plan_extractions;
+pub use planner::{plan_extractions, plan_extractions_with_workspace};
 
 /// Whether literal-only divergent same-file clones are anti-unified into a parameterized
 /// helper.
@@ -78,6 +89,37 @@ pub enum PrivateInlinePolicy {
     /// Redirect direct calls to the canonical function and delete the duplicate when it is
     /// private and referenced only by direct calls in its own module.
     InlineSingleFilePrivate,
+    /// [`Self::InlineSingleFilePrivate`], plus: when a cross-file extraction delegates a
+    /// private function to the shared helper, redirect its direct same-module calls to
+    /// the helper path and delete it (keeping the delegating stub when not provably safe).
+    InlineCrossFilePrivate,
+}
+
+impl PrivateInlinePolicy {
+    /// Whether private same-file duplicates are inlined.
+    pub(super) fn inlines_same_file(self) -> bool {
+        matches!(
+            self,
+            Self::InlineSingleFilePrivate | Self::InlineCrossFilePrivate
+        )
+    }
+
+    /// Whether private functions delegated to a cross-file helper are inlined.
+    pub(super) fn inlines_cross_file(self) -> bool {
+        self == Self::InlineCrossFilePrivate
+    }
+}
+
+/// Whether exact clones spanning two crates of one workspace are auto-extracted into a
+/// shared crate (requires `Cargo.toml` manifests, see [`plan_extractions_with_workspace`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CrossCrateExtraction {
+    /// Emit a Tier 2 plan for cross-crate clones (default).
+    #[default]
+    Disabled,
+    /// Extract into the recommended shared crate and wire the path dependency.
+    Enabled,
 }
 
 /// Configuration for the layered extraction planner (no bare booleans).
@@ -92,6 +134,8 @@ pub struct ExtractConfig {
     pub method_extraction: MethodExtraction,
     #[serde(default)]
     pub inline_private: PrivateInlinePolicy,
+    #[serde(default)]
+    pub cross_crate: CrossCrateExtraction,
 }
 
 /// Kind of automatic extraction action.
@@ -106,6 +150,8 @@ pub enum ExtractionActionKind {
     SameImplMethodDelegate,
     /// Private duplicate whose direct calls are redirected and whose definition is deleted.
     InlineAndRemovePrivate,
+    /// Cross-crate extraction of a `pub fn` into a shared workspace crate.
+    CrossCrateExtract,
 }
 
 /// How a single file edit should be applied.
@@ -911,5 +957,77 @@ where
         );
         let detail = not_auto_detail(&plan);
         assert!(detail.contains("`Tag`"), "{detail}");
+    }
+
+    #[test]
+    fn legacy_extract_config_json_still_parses_and_new_policies_use_kebab_names() {
+        let legacy: ExtractConfig =
+            serde_json::from_str(r#"{"extract_to":"src/vein_shared.rs","inline_private":"inline-single-file-private"}"#)
+                .unwrap();
+        assert_eq!(legacy.cross_crate, CrossCrateExtraction::Disabled);
+        assert_eq!(legacy.inline_private, PrivateInlinePolicy::InlineSingleFilePrivate);
+
+        let opted_in: ExtractConfig = serde_json::from_str(
+            r#"{"extract_to":null,"inline_private":"inline-cross-file-private","cross_crate":"enabled"}"#,
+        )
+        .unwrap();
+        assert_eq!(opted_in.cross_crate, CrossCrateExtraction::Enabled);
+        assert_eq!(opted_in.inline_private, PrivateInlinePolicy::InlineCrossFilePrivate);
+    }
+
+    #[test]
+    fn cross_file_inline_policy_also_inlines_same_file_private_duplicates() {
+        let src = "fn sum_a(bytes: &[u8]) -> usize {\n    let mut acc = 0usize;\n    for b in bytes {\n        acc = acc.wrapping_add(*b as usize);\n    }\n    acc\n}\n\nfn sum_b(raw: &[u8]) -> usize {\n    let mut total = 0usize;\n    for item in raw {\n        total = total.wrapping_add(*item as usize);\n    }\n    total\n}\n\npub fn caller() -> usize {\n    sum_b(&[1, 2, 3])\n}\n";
+        let cfg = ExtractConfig {
+            inline_private: PrivateInlinePolicy::InlineCrossFilePrivate,
+            ..ExtractConfig::default()
+        };
+        let (_, plan, _) = analyze_and_plan(&[("demo", "src/lib.rs", src)], cfg);
+        assert_eq!(plan.actions.len(), 1, "{:?}", plan.manual_plans);
+        assert_eq!(plan.actions[0].kind, ExtractionActionKind::InlineAndRemovePrivate);
+        let edits: Vec<&FileEdit> = plan.actions[0].edits.iter().collect();
+        let rewritten = apply_file_edits(Some(src), &edits).unwrap();
+        assert!(!rewritten.contains("fn sum_b"), "{rewritten}");
+        assert!(rewritten.contains("sum_a(&[1, 2, 3])"), "{rewritten}");
+    }
+
+    #[test]
+    fn cross_file_cluster_and_inline_policy_compose_through_the_public_entry_point() {
+        let lib_rs = "pub mod a;\npub mod b;\npub mod c;\n";
+        let file = |name: &str, x: &str, caller: &str| {
+            format!(
+                "fn {name}({x}: &[u8]) -> usize {{\n    let mut acc = 0usize;\n    for b in {x} {{\n        acc = acc.wrapping_add(*b as usize);\n    }}\n    acc\n}}\n\npub fn {caller}() -> usize {{\n    {name}(&[7])\n}}\n"
+            )
+        };
+        let (a, b, c) = (file("sum_a", "xs", "ca"), file("sum_b", "ys", "cb"), file("sum_c", "zs", "cc"));
+        let cfg = ExtractConfig {
+            inline_private: PrivateInlinePolicy::InlineCrossFilePrivate,
+            ..shared_cfg()
+        };
+        let (_, plan, sources) = analyze_and_plan(
+            &[
+                ("demo", "src/lib.rs", lib_rs),
+                ("demo", "src/a.rs", &a),
+                ("demo", "src/b.rs", &b),
+                ("demo", "src/c.rs", &c),
+            ],
+            cfg,
+        );
+        assert_eq!(plan.actions.len(), 1, "{:?}", plan.manual_plans);
+        assert!(
+            plan.manual_plans.iter().all(|p| !p.left.symbol.starts_with("sum_")),
+            "{:?}",
+            plan.manual_plans
+        );
+        for path in ["src/a.rs", "src/b.rs", "src/c.rs"] {
+            let edits: Vec<&FileEdit> =
+                plan.actions[0].edits.iter().filter(|e| e.path == path).collect();
+            let original = sources.get(&("demo".to_owned(), path.to_owned())).map(String::as_str);
+            let out = apply_file_edits(original, &edits).unwrap();
+            assert!(out.contains("crate::vein_shared::sum_a(&[7])"), "{out}");
+            assert!(!out.contains("fn sum_"), "{out}");
+            assert!(syn::parse_file(&out).is_ok());
+        }
+        assert_eq!(target_module_chunk(&plan).matches("fn ").count(), 1);
     }
 }

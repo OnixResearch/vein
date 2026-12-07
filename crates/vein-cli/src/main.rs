@@ -29,8 +29,8 @@ use std::process::ExitCode;
 use vein_core::cairn::emit_cairn_proposals;
 use vein_core::config::VeinFileConfig;
 use vein_core::extract::{
-    AutoParameterize, ExtractConfig, MethodExtraction, PrivateInlinePolicy, SourceKey,
-    plan_extractions,
+    AutoParameterize, CrossCrateExtraction, ExtractConfig, MethodExtraction, PrivateInlinePolicy,
+    SourceKey, plan_extractions,
 };
 use vein_core::index::{AnalysisConfig, AnalysisReport, BlockDetectionPolicy};
 use vein_core::ratchet::{BaselineSnapshot, diff_against_baseline};
@@ -314,6 +314,7 @@ fn build_extract_config(cli: &CliArgs) -> ExtractConfig {
         auto_parameterize,
         method_extraction,
         inline_private,
+        cross_crate: CrossCrateExtraction::Disabled,
     }
 }
 

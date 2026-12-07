@@ -6,37 +6,50 @@ use std::collections::{BTreeMap, BTreeSet};
 use quote::ToTokens;
 
 use super::anti_unify::{AntiUnification, anti_unify, helper_name, idents_in, render_helper};
+use super::cluster_plan::{GroupMode, GroupTarget, PlannedHelper};
 use super::diff::render_unified_diff;
-use super::edits::{
-    FlattenedUseKind, TARGET_MODULE_HEADER, apply_file_edits, block_byte_span, collect_needed_uses,
-    extract_fn_source_as_pub_crate, fn_item_start_byte, line_indent_at_offset,
-};
+use super::edits::{apply_file_edits, block_byte_span, fn_item_start_byte, line_indent_at_offset};
 use super::equivalence::{
-    EquivalenceCheck, check_strict_alpha_equivalence, extract_simple_params, free_identifiers,
-    has_impl_trait_in_inputs, uses_method_calls,
+    EquivalenceCheck, check_strict_alpha_equivalence, extract_simple_params,
+    has_impl_trait_in_inputs,
 };
 use super::methods::{
     ImplMethod, MethodRejection, check_same_impl_pair, find_impl_method, find_module_fn,
     method_call_target, method_view, module_items, plan_private_inline, unit_visibility,
 };
-use super::resolve::{
-    BodyNeeds, ExistingTarget, FileImportEnv, TargetModuleState, check_cross_file_resolution,
-    check_target_module, file_idents,
-};
+use super::resolve::{FileImportEnv, TargetModuleState};
 use super::{
-    AutoParameterize, ExtractConfig, ExtractionAction, ExtractionActionKind, ExtractionPlan,
-    FileEdit, FileEditKind, ManualExtractionPlan, ManualPlanReason, MethodExtraction,
-    PrivateInlinePolicy, SourceKey,
+    AutoParameterize, CrossCrateExtraction, ExtractConfig, ExtractionAction,
+    ExtractionActionKind, ExtractionPlan, FileEdit, FileEditKind, ManualExtractionPlan,
+    ManualPlanReason, MethodExtraction, SourceKey,
 };
 use crate::index::{AnalysisReport, CloneMatch, CodeUnitRef, ExactMatchKind};
 use crate::normalize::UnitKind;
+use crate::workspace::WorkspaceGraph;
 
 /// Plan safe Tier 1 mechanical extractions and Tier 2 manual refactoring plans.
 ///
-/// `sources` maps `(repo, relative_path)` to UTF-8 file contents.
+/// `sources` maps `(repo, relative_path)` to UTF-8 file contents. Equivalent to
+/// [`plan_extractions_with_workspace`] without any `Cargo.toml` manifests, so cross-crate
+/// clones always yield Tier 2 plans.
 pub fn plan_extractions(
     report: &AnalysisReport,
     sources: &BTreeMap<SourceKey, String>,
+    config: &ExtractConfig,
+) -> ExtractionPlan {
+    plan_extractions_with_workspace(report, sources, &BTreeMap::new(), config)
+}
+
+/// [`plan_extractions`] with the repositories' `Cargo.toml` contents, keyed by
+/// `(repo, relative_manifest_path)`.
+///
+/// With [`CrossCrateExtraction::Enabled`] and non-empty `manifests`, exact clones spanning
+/// two crates of one workspace are extracted into the crate recommended by
+/// [`WorkspaceGraph::recommend_shared_crate`], wiring `pub mod` and path dependencies.
+pub fn plan_extractions_with_workspace(
+    report: &AnalysisReport,
+    sources: &BTreeMap<SourceKey, String>,
+    manifests: &BTreeMap<SourceKey, String>,
     config: &ExtractConfig,
 ) -> ExtractionPlan {
     let parsed_files: BTreeMap<SourceKey, syn::File> = sources
@@ -47,20 +60,29 @@ pub fn plan_extractions(
         .iter()
         .map(|(key, file)| (key.clone(), FileImportEnv::from_file(file)))
         .collect();
+    let workspace = (config.cross_crate == CrossCrateExtraction::Enabled && !manifests.is_empty())
+        .then(|| WorkspaceGraph::from_manifests(manifests));
 
     let mut planner = Planner {
         sources,
+        manifests,
         parsed_files: &parsed_files,
         file_envs: &file_envs,
         config,
+        workspace: workspace.as_ref(),
         actions: Vec::new(),
         manual_plans: Vec::new(),
         delegated_to: BTreeMap::new(),
         target_modules: BTreeMap::new(),
+        planned_helpers: BTreeMap::new(),
+        planned_mod_decls: BTreeMap::new(),
+        reused_helpers: BTreeSet::new(),
         rewritten: BTreeSet::new(),
+        removed: BTreeSet::new(),
         claimed: BTreeMap::new(),
         helper_names: BTreeMap::new(),
     };
+    planner.plan_clusters(report);
     for idx in earliest_site_order(report) {
         planner.plan_match(&report.matches[idx]);
     }
@@ -89,53 +111,61 @@ fn earliest_site_order(report: &AnalysisReport) -> Vec<usize> {
 }
 
 /// Mutable planning state threaded across all matches.
-struct Planner<'a> {
-    sources: &'a BTreeMap<SourceKey, String>,
-    parsed_files: &'a BTreeMap<SourceKey, syn::File>,
-    file_envs: &'a BTreeMap<SourceKey, FileImportEnv>,
-    config: &'a ExtractConfig,
+pub(super) struct Planner<'a> {
+    pub(super) sources: &'a BTreeMap<SourceKey, String>,
+    /// `Cargo.toml` contents keyed like `sources` (empty unless cross-crate planning).
+    pub(super) manifests: &'a BTreeMap<SourceKey, String>,
+    pub(super) parsed_files: &'a BTreeMap<SourceKey, syn::File>,
+    pub(super) file_envs: &'a BTreeMap<SourceKey, FileImportEnv>,
+    pub(super) config: &'a ExtractConfig,
+    /// Crate graph, present only when cross-crate extraction is enabled.
+    pub(super) workspace: Option<&'a WorkspaceGraph>,
     actions: Vec<ExtractionAction>,
     manual_plans: Vec<ManualExtractionPlan>,
     /// Units already rewritten to delegate to a canonical root, so clusters produce a
     /// clean star topology without overlapping byte spans.
-    delegated_to: BTreeMap<UnitIdentity, CodeUnitRef>,
+    pub(super) delegated_to: BTreeMap<UnitIdentity, CodeUnitRef>,
     /// Names, imports, and globs already planned into each extraction target module, to
     /// avoid duplicate definitions and conflicting or shadowing imports.
-    target_modules: BTreeMap<SourceKey, TargetModuleState>,
+    pub(super) target_modules: BTreeMap<SourceKey, TargetModuleState>,
+    /// Shared helpers planned into each target module, reusable by later groups.
+    pub(super) planned_helpers: BTreeMap<SourceKey, Vec<PlannedHelper>>,
+    /// `mod` declaration lines planned per crate root file, keyed by module name.
+    pub(super) planned_mod_decls: BTreeMap<SourceKey, BTreeMap<String, String>>,
+    /// `(repo, target path, name)` of existing target-module helpers an action reuses.
+    pub(super) reused_helpers: BTreeSet<(String, String, String)>,
     /// Units whose body (or whole definition) an earlier action already rewrites.
-    rewritten: BTreeSet<UnitIdentity>,
-    /// Byte spans of every planned `ReplaceSpan` edit per file; later actions must not
-    /// overlap them so any subset of actions composes.
-    claimed: BTreeMap<SourceKey, Vec<(usize, usize)>>,
+    pub(super) rewritten: BTreeSet<UnitIdentity>,
+    /// Units an earlier action deletes; nothing may delegate to them afterwards.
+    pub(super) removed: BTreeSet<UnitIdentity>,
+    /// Byte spans (with replacement text) of every planned `ReplaceSpan` edit per file;
+    /// later actions must not overlap them, except with a byte-identical edit, so any
+    /// subset of actions composes.
+    pub(super) claimed: BTreeMap<SourceKey, Vec<ClaimedSpan>>,
     /// Parameterized helper names already planned per file.
     helper_names: BTreeMap<SourceKey, BTreeSet<String>>,
 }
 
-/// One side of a candidate extraction: the parsed function, its module, and its file.
-struct FnSite<'a> {
-    unit: &'a CodeUnitRef,
-    func: &'a syn::ItemFn,
-    /// Inline module path of the function within its file (empty at the file root).
-    module: Vec<String>,
-    file: &'a syn::File,
-    /// Import environment of the function's module.
-    env: Cow<'a, FileImportEnv>,
-    src: &'a str,
-}
+/// A planned `ReplaceSpan` edit: its byte span and replacement text.
+pub(super) type ClaimedSpan = ((usize, usize), String);
 
-/// Everything needed to extract a strict clone pair into a shared same-crate module.
-struct SameCrateExtractCtx<'a> {
-    canonical: FnSite<'a>,
-    duplicate: FnSite<'a>,
-    crate_prefix: &'a str,
-    extract_to: &'a str,
+/// One side of a candidate extraction: the parsed function, its module, and its file.
+pub(super) struct FnSite<'a> {
+    pub(super) unit: &'a CodeUnitRef,
+    pub(super) func: &'a syn::ItemFn,
+    /// Inline module path of the function within its file (empty at the file root).
+    pub(super) module: Vec<String>,
+    pub(super) file: &'a syn::File,
+    /// Import environment of the function's module.
+    pub(super) env: Cow<'a, FileImportEnv>,
+    pub(super) src: &'a str,
 }
 
 fn identity_pair(a: &CodeUnitRef, b: &CodeUnitRef) -> [UnitIdentity; 2] {
     [UnitIdentity::from_ref(a), UnitIdentity::from_ref(b)]
 }
 
-fn spans_overlap(a: (usize, usize), b: (usize, usize)) -> bool {
+pub(super) fn spans_overlap(a: (usize, usize), b: (usize, usize)) -> bool {
     (a.0 < b.1 && b.0 < a.1) || a.0 == b.0
 }
 
@@ -182,7 +212,7 @@ impl<'a> Planner<'a> {
         find_module_fn(file, u).map(|f| f.func)
     }
 
-    fn site<'u>(&self, unit: &'u CodeUnitRef) -> Option<FnSite<'u>>
+    pub(super) fn site<'u>(&self, unit: &'u CodeUnitRef) -> Option<FnSite<'u>>
     where
         'a: 'u,
     {
@@ -205,46 +235,72 @@ impl<'a> Planner<'a> {
     }
 
     /// Whether an earlier action delegates some unit to `unit` (so `unit` must survive).
-    fn is_delegation_target(&self, unit: &CodeUnitRef) -> bool {
+    pub(super) fn is_delegation_target(&self, unit: &CodeUnitRef) -> bool {
         let id = UnitIdentity::from_ref(unit);
         self.delegated_to
             .values()
             .any(|v| UnitIdentity::from_ref(v) == id)
     }
 
+    /// Sequence number of the next action.
+    pub(super) fn next_seq(&self) -> usize {
+        self.actions.len() + 1
+    }
+
+    /// Whether `span` in `key` overlaps an earlier action's span edit (byte-identical
+    /// edits shared by several actions do not count as overlapping).
+    pub(super) fn span_claimed(&self, key: &SourceKey, span: (usize, usize), replacement: &str) -> bool {
+        self.claimed.get(key).is_some_and(|taken| {
+            taken.iter().any(|(t, r)| {
+                spans_overlap(*t, span) && !(*t == span && r == replacement)
+            })
+        })
+    }
+
     /// Record `action` unless one of its span edits overlaps an earlier action's.
-    fn commit(&mut self, action: ExtractionAction) -> Result<(), String> {
-        let spans: Vec<(SourceKey, (usize, usize))> = action
+    pub(super) fn commit(&mut self, action: ExtractionAction) -> Result<(), String> {
+        let spans: Vec<(SourceKey, (usize, usize), &str)> = action
             .edits
             .iter()
             .filter(|e| e.kind == FileEditKind::ReplaceSpan)
-            .map(|e| ((e.repo.clone(), e.path.clone()), (e.start_byte, e.end_byte)))
+            .map(|e| {
+                (
+                    (e.repo.clone(), e.path.clone()),
+                    (e.start_byte, e.end_byte),
+                    e.replacement.as_str(),
+                )
+            })
             .collect();
-        for (key, span) in &spans {
-            let clash = self
-                .claimed
-                .get(key)
-                .is_some_and(|taken| taken.iter().any(|t| spans_overlap(*t, *span)));
-            if clash {
+        for (key, span, replacement) in &spans {
+            if self.span_claimed(key, *span, replacement) {
                 return Err(format!(
                     "edit {}..{} in `{}` overlaps an earlier planned extraction",
                     span.0, span.1, key.1
                 ));
             }
         }
-        for (key, span) in spans {
-            self.claimed.entry(key).or_default().push(span);
+        for (key, span, replacement) in spans {
+            let taken = self.claimed.entry(key).or_default();
+            if !taken.iter().any(|(t, r)| *t == span && r == replacement) {
+                taken.push((span, replacement.to_owned()));
+            }
         }
         self.actions.push(action);
         Ok(())
     }
 
     /// Resolve transitive canonical roots and pick the canonical/duplicate pair, or `None`
-    /// when both sides already share a root or the duplicate was already rewritten.
+    /// when both sides already share a root, a root was deleted by an earlier action, or
+    /// the duplicate was already rewritten.
     fn roots(&self, m: &CloneMatch) -> Option<(CodeUnitRef, CodeUnitRef)> {
         let left_root = resolve_root(&m.left, &self.delegated_to);
         let right_root = resolve_root(&m.right, &self.delegated_to);
-        if UnitIdentity::from_ref(&left_root) == UnitIdentity::from_ref(&right_root) {
+        let (left_id, right_id) = (
+            UnitIdentity::from_ref(&left_root),
+            UnitIdentity::from_ref(&right_root),
+        );
+        if left_id == right_id || self.removed.contains(&left_id) || self.removed.contains(&right_id)
+        {
             return None;
         }
         let (canonical_ref, duplicate_ref) =
@@ -258,7 +314,18 @@ impl<'a> Planner<'a> {
         Some((canonical_ref, duplicate_ref))
     }
 
+    /// Whether `helper` is an existing shared helper an action already delegates the
+    /// (rewritten) `other` to.
+    fn already_served(&self, helper: &CodeUnitRef, other: &CodeUnitRef) -> bool {
+        self.reused_helpers
+            .contains(&(helper.repo.clone(), helper.path.clone(), helper.symbol.clone()))
+            && self.rewritten.contains(&UnitIdentity::from_ref(other))
+    }
+
     fn plan_match(&mut self, m: &CloneMatch) {
+        if self.already_served(&m.left, &m.right) || self.already_served(&m.right, &m.left) {
+            return;
+        }
         match m.kind {
             UnitKind::File => {
                 return self.manual(
@@ -466,8 +533,7 @@ impl<'a> Planner<'a> {
     fn rewrite_same_file(&mut self, canon: &FnSite<'_>, dup: &FnSite<'_>) -> Result<(), String> {
         let seq = self.actions.len() + 1;
         let mut result = Err(String::new());
-        if self.config.inline_private == PrivateInlinePolicy::InlineSingleFilePrivate
-            && !self.is_delegation_target(dup.unit)
+        if self.config.inline_private.inlines_same_file() && !self.is_delegation_target(dup.unit)
         {
             result = build_inline_action(seq, canon, dup).and_then(|a| self.commit(a));
         }
@@ -600,6 +666,19 @@ impl<'a> Planner<'a> {
             );
         };
         if prefix_a != prefix_b {
+            if self.workspace.is_some() {
+                if let Err(detail) = self.plan_cross_crate_pair(canonical_ref, duplicate_ref) {
+                    self.manual(
+                        m,
+                        ManualPlanReason::NotAutoExtractable {
+                            detail: detail.clone(),
+                        },
+                        Some(scaffold),
+                        format!("Skipped cross-crate auto-extract ({detail})."),
+                    );
+                }
+                return;
+            }
             return self.manual(
                 m,
                 ManualPlanReason::CrossCrateOrCrossRepo,
@@ -625,72 +704,24 @@ impl<'a> Planner<'a> {
         };
 
         let extract_to = resolve_extract_target(prefix_a, extract_to_raw);
-        let ctx = SameCrateExtractCtx {
-            canonical: canon,
-            duplicate: dup,
-            crate_prefix: prefix_a,
-            extract_to: &extract_to,
-        };
-        let target_key = (canonical_ref.repo.clone(), extract_to.clone());
-        let existing_env = self.file_envs.get(&target_key);
-        let existing_idents = self.parsed_files.get(&target_key).map(file_idents);
-        let existing = match (existing_env, existing_idents.as_ref()) {
-            (Some(env), Some(idents)) => Some(ExistingTarget { env, idents }),
-            _ => None,
-        };
-        if existing.is_none() && self.sources.contains_key(&target_key) {
-            return self.manual(
-                m,
-                ManualPlanReason::NotAutoExtractable {
-                    detail: format!("existing target module `{extract_to}` failed to parse"),
-                },
-                Some(scaffold),
-                "Fix the target module before extracting into it.".to_owned(),
-            );
-        }
-        let empty_state = TargetModuleState::default();
-        let target_state = self
-            .target_modules
-            .get(&target_key)
-            .unwrap_or(&empty_state);
-        let result = build_same_crate_module_action(
-            self.actions.len() + 1,
-            &ctx,
-            self.sources,
-            existing.as_ref(),
-            target_state,
-        )
-        .and_then(|(action, shared_fn_name, added)| {
-            self.commit(action)?;
-            Ok((shared_fn_name, added))
-        });
-        match result {
-            Ok((shared_fn_name, added)) => {
-                self.target_modules
-                    .entry(target_key)
-                    .or_default()
-                    .merge(shared_fn_name, added);
-                self.delegated_to
-                    .insert(UnitIdentity::from_ref(canonical_ref), canonical_ref.clone());
-                self.delegated_to
-                    .insert(UnitIdentity::from_ref(duplicate_ref), canonical_ref.clone());
-                self.rewritten
-                    .extend(identity_pair(canonical_ref, duplicate_ref));
-            }
-            Err(detail) => self.manual(
+        let members = [canonical_ref.clone(), duplicate_ref.clone()];
+        let result = GroupTarget::same_crate(&canonical_ref.repo, prefix_a, &extract_to)
+            .and_then(|target| self.extract_group(&members, &target, GroupMode::Pair));
+        if let Err(detail) = result {
+            self.manual(
                 m,
                 ManualPlanReason::NotAutoExtractable {
                     detail: detail.clone(),
                 },
                 Some(scaffold),
                 format!("Skipped cross-file auto-extract ({detail})."),
-            ),
+            );
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct UnitIdentity {
+pub(super) struct UnitIdentity {
     repo: String,
     path: String,
     symbol: String,
@@ -698,7 +729,7 @@ struct UnitIdentity {
 }
 
 impl UnitIdentity {
-    fn from_ref(u: &CodeUnitRef) -> Self {
+    pub(super) fn from_ref(u: &CodeUnitRef) -> Self {
         Self {
             repo: u.repo.clone(),
             path: u.path.clone(),
@@ -745,7 +776,7 @@ fn choose_canonical_and_duplicate(
     }
 }
 
-fn visibility_rank(u: &CodeUnitRef, parsed_files: &BTreeMap<SourceKey, syn::File>) -> u8 {
+pub(super) fn visibility_rank(u: &CodeUnitRef, parsed_files: &BTreeMap<SourceKey, syn::File>) -> u8 {
     let vis = parsed_files
         .get(&(u.repo.clone(), u.path.clone()))
         .and_then(|file| unit_visibility(file, u));
@@ -762,7 +793,7 @@ fn format_signature_scaffold(func: &syn::ItemFn) -> String {
 
 /// Call `target_path` with `leading_args`, forwarding every parameter of `sig`, followed
 /// by `extra_args`.
-fn build_delegation_call(
+pub(super) fn build_delegation_call(
     target_path: &str,
     sig: &syn::Signature,
     leading_args: &[&str],
@@ -809,7 +840,7 @@ fn build_delegation_call(
 }
 
 /// Build an edit replacing `block` (the body of `unit` in `src`) with a single call.
-fn delegate_body_edit(
+pub(super) fn delegate_body_edit(
     unit: &CodeUnitRef,
     src: &str,
     block: &syn::Block,
@@ -1053,219 +1084,7 @@ fn build_method_delegate_action(
     })
 }
 
-fn build_same_crate_module_action(
-    seq: usize,
-    ctx: &SameCrateExtractCtx<'_>,
-    sources: &BTreeMap<SourceKey, String>,
-    existing: Option<&ExistingTarget<'_>>,
-    target_state: &TargetModuleState,
-) -> Result<(ExtractionAction, String, TargetModuleState), String> {
-    let (canonical, duplicate, extract_to) =
-        (ctx.canonical.unit, ctx.duplicate.unit, ctx.extract_to);
-    if extract_to == canonical.path || extract_to == duplicate.path {
-        return Err("target module path matches one of the source files".to_owned());
-    }
-
-    let Some(module_segments) = module_path_from_crate_file(ctx.crate_prefix, extract_to) else {
-        return Err(format!(
-            "target `{extract_to}` is not a valid `.rs` module under `{}src/`",
-            ctx.crate_prefix
-        ));
-    };
-
-    let shared_fn_name = canonical.symbol.clone();
-    let target_key = (canonical.repo.clone(), extract_to.to_owned());
-    let existing_target_src = sources.get(&target_key).map(String::as_str);
-
-    // Avoid name collisions in the target module.
-    let name_taken = target_state.fn_names.contains(&shared_fn_name)
-        || target_state.imports.contains_key(&shared_fn_name)
-        || target_state.unimported_free.contains(&shared_fn_name)
-        || existing.is_some_and(|e| e.idents.contains(&shared_fn_name))
-        || existing_target_src.is_some_and(|s| s.contains(&format!("fn {shared_fn_name}(")));
-    if name_taken {
-        return Err(format!(
-            "target module `{extract_to}` already defines or uses `{shared_fn_name}`"
-        ));
-    }
-
-    // Every free name of the body must resolve identically in both source files and in
-    // the target module (no local items, no differing imports/globs/trait imports).
-    let canon_env = ctx.canonical.env.pattern_env();
-    let dup_env = ctx.duplicate.env.pattern_env();
-    let mut free_idents = free_identifiers(ctx.canonical.func, &canon_env);
-    free_idents.extend(free_identifiers(ctx.duplicate.func, &dup_env));
-    let needs = BodyNeeds {
-        free_idents: &free_idents,
-        uses_methods: uses_method_calls(ctx.canonical.func),
-    };
-    check_cross_file_resolution(
-        (&canonical.path, &*ctx.canonical.env),
-        (&duplicate.path, &*ctx.duplicate.env),
-        &needs,
-    )?;
-    let mut added = check_target_module(&ctx.canonical.env, &needs, existing, target_state)?;
-
-    let target_call_path = format!("crate::{}::{shared_fn_name}", module_segments.join("::"));
-    let canon_call = build_delegation_call(&target_call_path, &ctx.canonical.func.sig, &[], &[])?;
-    let dup_call = build_delegation_call(&target_call_path, &ctx.duplicate.func.sig, &[], &[])?;
-
-    // Slice exact original source of canonical function (with copyable attributes) and
-    // promote visibility to `pub(crate)`; carry over only the canonical single-leaf imports
-    // it needs, omitting leaves already imported in `existing.env` and failing safely on
-    // any conflicting binding.
-    let mut fn_source = extract_fn_source_as_pub_crate(ctx.canonical.src, ctx.canonical.func)?;
-    if !fn_source.ends_with('\n') {
-        fn_source.push('\n');
-    }
-    let needed_uses =
-        collect_needed_uses(ctx.canonical.file, ctx.canonical.func, needs.uses_methods)?;
-    let mut emit_uses = Vec::new();
-    for leaf in needed_uses {
-        match leaf.kind {
-            FlattenedUseKind::Binding => {
-                if let Some(name) = &leaf.binding {
-                    if let Some(existing_target) = existing {
-                        if existing_target.env.local_items.contains(name) {
-                            return Err(format!(
-                                "target module `{extract_to}` already defines `{name}`, conflicting with `{}`",
-                                leaf.statement
-                            ));
-                        }
-                        if let Some(existing_keys) = existing_target.env.imports.get(name) {
-                            if existing_keys.contains(&leaf.env_key) {
-                                continue;
-                            }
-                            return Err(format!(
-                                "target module `{extract_to}` already imports `{name}` from a different path than `{}`",
-                                leaf.statement
-                            ));
-                        }
-                    }
-                    if target_state.fn_names.contains(name) {
-                        return Err(format!(
-                            "target module `{extract_to}` already defines `{name}`, conflicting with `{}`",
-                            leaf.statement
-                        ));
-                    }
-                    if let Some(planned_keys) = target_state.imports.get(name)
-                        && !planned_keys.contains(&leaf.env_key)
-                    {
-                        return Err(format!(
-                            "target module `{extract_to}` already plans to import `{name}` from a different path than `{}`",
-                            leaf.statement
-                        ));
-                    }
-                    added
-                        .imports
-                        .entry(name.clone())
-                        .or_default()
-                        .insert(leaf.env_key);
-                }
-                emit_uses.push(leaf.statement);
-            }
-            FlattenedUseKind::AnonymousTrait => {
-                if existing.is_some_and(|e| e.env.trait_candidates.contains(&leaf.env_key)) {
-                    continue;
-                }
-                emit_uses.push(leaf.statement);
-            }
-            FlattenedUseKind::Glob => {
-                if existing.is_some_and(|e| e.env.globs.contains(&leaf.env_key)) {
-                    continue;
-                }
-                emit_uses.push(leaf.statement);
-            }
-        }
-    }
-
-    let target_edit = |kind: FileEditKind, replacement: String, description: String| FileEdit {
-        repo: canonical.repo.clone(),
-        path: extract_to.to_owned(),
-        kind,
-        start_byte: 0,
-        end_byte: 0,
-        replacement,
-        description,
-    };
-
-    // 1. Structured, composable target-module edits: one `//!` header for a new module,
-    //    deduplicated imports below it, and the extracted function appended.
-    let mut edits = Vec::new();
-    if existing_target_src.is_none() {
-        edits.push(target_edit(
-            FileEditKind::EnsureHeader,
-            TARGET_MODULE_HEADER.to_owned(),
-            format!("Ensure module header in `{extract_to}`"),
-        ));
-    }
-    for u in emit_uses {
-        let description = format!("Ensure `{u}` in `{extract_to}`");
-        edits.push(target_edit(FileEditKind::EnsureImport, u, description));
-    }
-    edits.push(target_edit(
-        FileEditKind::CreateOrAppendFile,
-        fn_source,
-        format!("Extract `pub(crate) fn {shared_fn_name}` into `{extract_to}`"),
-    ));
-    let mut diffs = vec![preview(
-        extract_to,
-        existing_target_src,
-        &edits.iter().collect::<Vec<_>>(),
-    )?];
-
-    // 2. Wire `pub(crate) mod <top_mod>;` in crate root if this is a single-level module
-    //    under `<crate_prefix>src/<name>.rs` and not already declared.
-    if let [top_mod] = module_segments.as_slice()
-        && let Some((root_path, root_src)) =
-            find_crate_root_file(&canonical.repo, ctx.crate_prefix, sources)
-        && !file_declares_mod(root_src, top_mod)
-    {
-        let decl_edit = FileEdit {
-            repo: canonical.repo.clone(),
-            path: root_path.clone(),
-            kind: FileEditKind::EnsureLine,
-            start_byte: 0,
-            end_byte: 0,
-            replacement: format!("pub(crate) mod {top_mod};\n"),
-            description: format!("Declare `pub(crate) mod {top_mod};` in `{root_path}`"),
-        };
-        diffs.push(preview(&root_path, Some(root_src), &[&decl_edit])?);
-        edits.push(decl_edit);
-    }
-
-    // 3-4. Rewrite canonical and duplicate function bodies to delegate.
-    for (site, call) in [(&ctx.canonical, &canon_call), (&ctx.duplicate, &dup_call)] {
-        let edit = delegate_body_edit(
-            site.unit,
-            site.src,
-            &site.func.block,
-            call,
-            format!("Delegate `{}` to `{target_call_path}`", site.unit.symbol),
-        )?;
-        diffs.push(preview(&site.unit.path, Some(site.src), &[&edit])?);
-        edits.push(edit);
-    }
-
-    Ok((
-        ExtractionAction {
-            id: format!("extract-{seq}"),
-            kind: ExtractionActionKind::SameCrateExtractToModule,
-            canonical: canonical.clone(),
-            duplicate: duplicate.clone(),
-            summary: format!(
-                "Extract {}::{} & {}::{} -> {target_call_path}",
-                canonical.path, canonical.symbol, duplicate.path, duplicate.symbol
-            ),
-            edits,
-            preview_diff: diffs.join("\n"),
-        },
-        shared_fn_name,
-        added,
-    ))
-}
-
-fn split_crate_src_prefix(rel_path: &str) -> Option<(&str, &str)> {
+pub(super) fn split_crate_src_prefix(rel_path: &str) -> Option<(&str, &str)> {
     if let Some(rest) = rel_path.strip_prefix("src/") {
         return Some(("", rest));
     }
@@ -1273,7 +1092,7 @@ fn split_crate_src_prefix(rel_path: &str) -> Option<(&str, &str)> {
     Some((&rel_path[..=idx], &rel_path[idx + 5..]))
 }
 
-fn resolve_extract_target(crate_prefix: &str, extract_to: &str) -> String {
+pub(super) fn resolve_extract_target(crate_prefix: &str, extract_to: &str) -> String {
     let cleaned = extract_to.trim_start_matches("./").replace('\\', "/");
     if cleaned.starts_with(crate_prefix) {
         cleaned
@@ -1284,7 +1103,7 @@ fn resolve_extract_target(crate_prefix: &str, extract_to: &str) -> String {
     }
 }
 
-fn module_path_from_crate_file(crate_prefix: &str, target_path: &str) -> Option<Vec<String>> {
+pub(super) fn module_path_from_crate_file(crate_prefix: &str, target_path: &str) -> Option<Vec<String>> {
     let expected_src = format!("{crate_prefix}src/");
     let rel = target_path.strip_prefix(&expected_src)?;
     let no_ext = rel.strip_suffix(".rs")?;
@@ -1306,7 +1125,7 @@ fn module_path_from_crate_file(crate_prefix: &str, target_path: &str) -> Option<
     Some(parts)
 }
 
-fn find_crate_root_file<'a>(
+pub(super) fn find_crate_root_file<'a>(
     repo: &str,
     crate_prefix: &str,
     sources: &'a BTreeMap<SourceKey, String>,
@@ -1319,13 +1138,4 @@ fn find_crate_root_file<'a>(
                 .get(&(repo.to_owned(), path.clone()))
                 .map(|src| (path, src.as_str()))
         })
-}
-
-fn file_declares_mod(src: &str, mod_name: &str) -> bool {
-    syn::parse_file(src).is_ok_and(|parsed| {
-        parsed
-            .items
-            .iter()
-            .any(|item| matches!(item, syn::Item::Mod(m) if m.ident == mod_name))
-    })
 }
