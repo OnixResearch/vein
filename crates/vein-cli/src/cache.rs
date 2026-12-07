@@ -40,23 +40,40 @@ pub struct CacheKey {
     pub schema_version: u32,
     pub min_fn_tokens: usize,
     pub min_file_tokens: usize,
+    pub min_block_tokens: Option<usize>,
 }
 
 impl CacheKey {
+    #[cfg(test)]
     pub fn new(min_fn_tokens: usize, min_file_tokens: usize) -> Self {
+        Self::with_blocks(min_fn_tokens, min_file_tokens, None)
+    }
+
+    pub fn with_blocks(
+        min_fn_tokens: usize,
+        min_file_tokens: usize,
+        min_block_tokens: Option<usize>,
+    ) -> Self {
         Self {
             schema_version: CACHE_SCHEMA_VERSION,
             min_fn_tokens,
             min_file_tokens,
+            min_block_tokens,
         }
     }
 
     /// Stable string form used as the outer cache key.
     pub fn fingerprint(&self) -> String {
-        format!(
-            "v{}:fn{}:file{}",
-            self.schema_version, self.min_fn_tokens, self.min_file_tokens
-        )
+        match self.min_block_tokens {
+            Some(blk) => format!(
+                "v{}:fn{}:file{}:blk{}",
+                self.schema_version, self.min_fn_tokens, self.min_file_tokens, blk
+            ),
+            None => format!(
+                "v{}:fn{}:file{}",
+                self.schema_version, self.min_fn_tokens, self.min_file_tokens
+            ),
+        }
     }
 }
 

@@ -82,6 +82,7 @@ pub struct FeatureRequests {
 
 impl FeatureRequests {
     /// Command-line spelling of every requested (non-default) capability.
+    #[cfg(test)]
     pub fn requested_flags(&self) -> Vec<String> {
         let mut flags = Vec::new();
         if let ParameterizeMode::Enabled { max_params } = self.parameterize {

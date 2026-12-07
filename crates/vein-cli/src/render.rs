@@ -7,7 +7,8 @@ use std::io::Write;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use vein_core::extract::{ExtractionPlan, ManualPlanReason};
+use vein_core::diff_explain::{DivergenceKind, explain_divergence};
+use vein_core::extract::{ExtractionPlan, ManualPlanReason, SourceKey};
 use vein_core::index::AnalysisReport;
 use vein_core::workspace::SharedCrateRecommendation;
 use vein_core::{CrossRepoPolicy, ExactMatchKind};
@@ -179,6 +180,66 @@ pub fn human_scan(
                 t.repo_count,
                 t.name,
                 t.repos.join(", ")
+            )
+            .map_err(io_err)?;
+        }
+    }
+    Ok(())
+}
+
+/// Diverging-hunk explanations for non-exact matches (`--explain-diffs`).
+pub fn human_diff_explanations(
+    out: &mut impl Write,
+    report: &AnalysisReport,
+    sources: &BTreeMap<SourceKey, String>,
+) -> Result<(), String> {
+    let mut printed_heading = false;
+    for m in &report.matches {
+        if m.exact_ast_match == ExactMatchKind::ExactNormalizedAst {
+            continue;
+        }
+        let left_key = (m.left.repo.clone(), m.left.path.clone());
+        let right_key = (m.right.repo.clone(), m.right.path.clone());
+        let (Some(left_src), Some(right_src)) = (sources.get(&left_key), sources.get(&right_key))
+        else {
+            continue;
+        };
+        let Some(diff) = explain_divergence(left_src, &m.left, right_src, &m.right) else {
+            continue;
+        };
+        if diff.differing_hunks.is_empty() {
+            continue;
+        }
+        if !printed_heading {
+            writeln!(out, "\n=== NEAR-CLONE DIVERGENCE EXPLANATIONS ===").map_err(io_err)?;
+            printed_heading = true;
+        }
+        writeln!(
+            out,
+            "  {}/{}::{} <-> {}/{}::{}: {}",
+            m.left.repo,
+            m.left.path,
+            m.left.symbol,
+            m.right.repo,
+            m.right.path,
+            m.right.symbol,
+            diff.summary,
+        )
+        .map_err(io_err)?;
+        for hunk in &diff.differing_hunks {
+            let kind = match hunk.kind {
+                DivergenceKind::LiteralDiff => "literal",
+                DivergenceKind::IdentifierOrCallDiff => "call/ident",
+                DivergenceKind::ControlFlowDiff => "control-flow",
+                DivergenceKind::InsertedOrDeleted => "insert/delete",
+            };
+            writeln!(
+                out,
+                "    [{kind}] L{}: `{}`  vs  L{}: `{}`",
+                hunk.left_line,
+                hunk.left_snippet.replace('\n', " \\n "),
+                hunk.right_line,
+                hunk.right_snippet.replace('\n', " \\n "),
             )
             .map_err(io_err)?;
         }

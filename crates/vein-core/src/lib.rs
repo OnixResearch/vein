@@ -28,7 +28,8 @@ use crate::normalize::{FileExtraction, extract_syn_file};
 
 pub use crate::cluster::{SeamCluster, StructuralTypeCluster, TypeMemberRef};
 pub use crate::index::{
-    CloneMatch, CrossRepoPolicy, ExactMatchKind, REPORT_SCHEMA_VERSION, RepeatedType, TestPolicy,
+    BlockDetectionPolicy, CloneMatch, CrossRepoPolicy, ExactMatchKind, REPORT_SCHEMA_VERSION,
+    RepeatedType, TestPolicy,
 };
 pub use crate::normalize::{TypeDecl, TypeDeclKind, UnitKind};
 pub use crate::types::TypeShape;
@@ -68,26 +69,32 @@ impl Analyzer {
 
     /// Ingest an already-parsed `syn::File` (zero double-parsing when imported by `octet`).
     pub fn ingest_syn_file(&mut self, repo: &str, path: &str, file: &syn::File, total_lines: usize) {
-        let extracted = extract_syn_file(
-            file,
-            total_lines,
-            self.config.min_fn_tokens,
-            self.config.min_file_tokens,
-        );
+        let extracted = self.extract_syn_file_with_config(file, total_lines);
         self.ingest_extraction(repo, path, &extracted);
     }
 
     /// Parse and extract one source with this analyzer's configuration without ingesting
     /// it; `None` when the source does not parse. The result depends only on `source`,
-    /// `min_fn_tokens`, and `min_file_tokens`, so callers may cache it by content hash.
+    /// `min_fn_tokens`, `min_file_tokens`, and `block_detection`, so callers may cache it
+    /// by content hash.
     pub fn extract_source(&self, source: &str) -> Option<FileExtraction> {
         let file = syn::parse_file(source).ok()?;
-        Some(extract_syn_file(
-            &file,
-            source.lines().count(),
+        Some(self.extract_syn_file_with_config(&file, source.lines().count()))
+    }
+
+    fn extract_syn_file_with_config(&self, file: &syn::File, total_lines: usize) -> FileExtraction {
+        let mut extracted = extract_syn_file(
+            file,
+            total_lines,
             self.config.min_fn_tokens,
             self.config.min_file_tokens,
-        ))
+        );
+        if let BlockDetectionPolicy::Enabled { min_block_tokens } = self.config.block_detection {
+            extracted
+                .units
+                .extend(crate::blocks::extract_sub_blocks(file, min_block_tokens));
+        }
+        extracted
     }
 
     /// Count one file skipped because it failed to parse.

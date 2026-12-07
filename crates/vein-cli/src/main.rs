@@ -23,13 +23,19 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use vein_core::extract::{ExtractConfig, SourceKey, plan_extractions};
-use vein_core::index::{AnalysisConfig, AnalysisReport};
+use vein_core::extract::{
+    AutoParameterize, ExtractConfig, MethodExtraction, PrivateInlinePolicy, SourceKey,
+    plan_extractions,
+};
+use vein_core::index::{AnalysisConfig, AnalysisReport, BlockDetectionPolicy};
 use vein_core::workspace::WorkspaceGraph;
 use vein_core::{Analyzer, TestPolicy};
 
 use crate::cache::{CacheKey, ScanCache};
-use crate::cli::{CliArgs, ExtractMode, OutputFormat};
+use crate::cli::{
+    BlockDetection, CliArgs, DiffExplanation, ExtractMode, MethodExtractionMode, OutputFormat,
+    ParameterizeMode, PrivateInlineMode,
+};
 use crate::render::CratePlacements;
 use crate::runner::{ActionOutcome, ActionStatus, ApplyCtx, execute_plan};
 use crate::walk::{WalkOptions, resolve_repo_name, walk_cargo_manifests, walk_rs_files};
@@ -68,16 +74,27 @@ fn scan(cli: &CliArgs) -> Result<Scan, String> {
     if let Some(min_tokens) = cli.min_tokens {
         cfg.min_fn_tokens = min_tokens;
     }
+    let min_block_tokens = match cli.features.blocks {
+        BlockDetection::Off => None,
+        BlockDetection::SubFunctionBlocks => {
+            let threshold = cli.min_tokens.unwrap_or(20);
+            cfg.block_detection = BlockDetectionPolicy::Enabled {
+                min_block_tokens: threshold,
+            };
+            Some(threshold)
+        }
+    };
     let walk_opts = WalkOptions {
         include_tests: cli.include_tests,
         excludes: cli.excludes.clone(),
     };
-    let capture_sources = cli.extract_mode != ExtractMode::Off;
+    let capture_sources = cli.extract_mode != ExtractMode::Off
+        || cli.features.explain_diffs == DiffExplanation::Hunks;
 
     let repos = resolve_repo_names(&cli.repos)?;
     let mut cache = ScanCache::open(
         &cli.cache,
-        CacheKey::new(cfg.min_fn_tokens, cfg.min_file_tokens),
+        CacheKey::with_blocks(cfg.min_fn_tokens, cfg.min_file_tokens, min_block_tokens),
     )?;
     let mut analyzer = Analyzer::new(cfg);
     let mut repo_roots = BTreeMap::new();
@@ -208,19 +225,33 @@ fn rollback_failure(outcomes: &[ActionOutcome]) -> Option<String> {
     })
 }
 
+fn build_extract_config(cli: &CliArgs) -> ExtractConfig {
+    let auto_parameterize = match cli.features.parameterize {
+        ParameterizeMode::Off => AutoParameterize::Disabled,
+        ParameterizeMode::Enabled { max_params } => AutoParameterize::Enabled { max_params },
+    };
+    let method_extraction = match cli.features.method_extraction {
+        MethodExtractionMode::Off => MethodExtraction::Disabled,
+        MethodExtractionMode::SameImplDelegate => MethodExtraction::SameImplDelegate,
+    };
+    let inline_private = match cli.features.inline_private {
+        PrivateInlineMode::KeepWrappers => PrivateInlinePolicy::KeepWrappers,
+        PrivateInlineMode::InlineSingleFilePrivate => PrivateInlinePolicy::InlineSingleFilePrivate,
+    };
+    ExtractConfig {
+        extract_to: cli.extract_to.clone(),
+        auto_parameterize,
+        method_extraction,
+        inline_private,
+    }
+}
+
 fn run(cli: &CliArgs) -> Result<(), String> {
     if let Some(jobs) = cli.jobs {
         rayon::ThreadPoolBuilder::new()
             .num_threads(jobs)
             .build_global()
             .map_err(|e| format!("failed to configure {jobs} worker threads: {e}"))?;
-    }
-    let unavailable = cli.features.requested_flags();
-    if !unavailable.is_empty() {
-        return Err(format!(
-            "requested features are not available in this build: {}",
-            unavailable.join(", ")
-        ));
     }
 
     let Scan {
@@ -239,6 +270,9 @@ fn run(cli: &CliArgs) -> Result<(), String> {
             OutputFormat::Json => render::report_json(&mut out, &report)?,
             OutputFormat::Human => {
                 render::human_scan(&mut out, &report, cross_repo)?;
+                if cli.features.explain_diffs == DiffExplanation::Hunks {
+                    render::human_diff_explanations(&mut out, &report, &sources)?;
+                }
                 render::human_workspace_placement(
                     &mut out,
                     &crate_placements(&report, &repo_roots)?,
@@ -250,10 +284,7 @@ fn run(cli: &CliArgs) -> Result<(), String> {
             .map_err(|e| format!("failed to flush output: {e}"));
     }
 
-    let extract_cfg = ExtractConfig {
-        extract_to: cli.extract_to.clone(),
-        ..ExtractConfig::default()
-    };
+    let extract_cfg = build_extract_config(cli);
     let plan = plan_extractions(&report, &sources, &extract_cfg);
     let ctx = ApplyCtx {
         repo_roots: &repo_roots,
@@ -267,6 +298,9 @@ fn run(cli: &CliArgs) -> Result<(), String> {
         }
         OutputFormat::Human => {
             render::human_scan(&mut out, &report, cross_repo)?;
+            if cli.features.explain_diffs == DiffExplanation::Hunks {
+                render::human_diff_explanations(&mut out, &report, &sources)?;
+            }
             render::human_workspace_placement(&mut out, &crate_placements(&report, &repo_roots)?)?;
             render::human_extraction(&mut out, &plan, &outcomes, cli.extract_mode)?;
         }

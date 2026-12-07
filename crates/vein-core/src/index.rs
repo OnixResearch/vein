@@ -52,6 +52,17 @@ impl TestPolicy {
     }
 }
 
+/// Controls whether sub-function AST blocks are extracted and matched.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BlockDetectionPolicy {
+    #[default]
+    Disabled,
+    Enabled {
+        min_block_tokens: usize,
+    },
+}
+
 /// Configuration for the structural similarity analyzer (no bare booleans).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct AnalysisConfig {
@@ -72,6 +83,9 @@ pub struct AnalysisConfig {
     /// Above this many units, Tier 2 switches from the exact inverted index to MinHash/LSH.
     #[serde(default = "default_lsh_threshold_units")]
     pub lsh_threshold_units: usize,
+    /// Sub-function AST block clone detection policy.
+    #[serde(default)]
+    pub block_detection: BlockDetectionPolicy,
 }
 
 fn default_lsh_threshold_units() -> usize {
@@ -93,6 +107,7 @@ impl Default for AnalysisConfig {
             cross_repo: CrossRepoPolicy::CrossRepoOnly,
             test_policy: TestPolicy::ExcludeTests,
             lsh_threshold_units: default_lsh_threshold_units(),
+            block_detection: BlockDetectionPolicy::Disabled,
         }
     }
 }
@@ -324,8 +339,11 @@ pub fn score_index_fast(
     }
 
     ranked.sort_by(match_order);
-    ranked.truncate(config.max_matches);
-    let matches = ranked.into_iter().map(|(_, m)| m).collect();
+    let mut matches: Vec<CloneMatch> = ranked.into_iter().map(|(_, m)| m).collect();
+    if matches!(config.block_detection, BlockDetectionPolicy::Enabled { .. }) {
+        matches = crate::blocks::filter_redundant_block_matches(matches);
+    }
+    matches.truncate(config.max_matches);
 
     AnalysisReport {
         schema_version: REPORT_SCHEMA_VERSION,

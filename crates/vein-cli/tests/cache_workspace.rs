@@ -201,22 +201,205 @@ fn human_report_recommends_the_common_core_crate_for_cross_crate_clones() {
 }
 
 #[test]
-fn unavailable_capability_flags_are_refused_not_ignored() {
-    let root = TempRoot::new("features");
-    let repo = workspace_repo(&root.0);
-    let output = run_vein(
-        &root.0.join("xdg-cache"),
+fn blocks_and_explain_diffs_flags_work_end_to_end() {
+    let root = TempRoot::new("wave2-scan");
+    let repo = root.0.join("sample");
+    let cache_home = root.0.join("xdg-cache");
+    write_file(
+        &repo.join("Cargo.toml"),
+        "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_file(
+        &repo.join("src/lib.rs"),
+        r#"
+pub fn process_left(items: &[u64], bias: u64) -> u64 {
+    let mut sum = bias.wrapping_add(11);
+    let mut extra = items.len() as u64;
+    extra = extra.wrapping_mul(3).wrapping_add(7);
+    for v in items {
+        let step = v.wrapping_mul(31).wrapping_add(7);
+        sum = sum.wrapping_add(step ^ (step >> 3));
+        if sum % 2 == 0 {
+            sum = sum.wrapping_add(1);
+        }
+    }
+    sum.wrapping_add(extra)
+}
+
+pub fn process_right(values: &[u64], label: &str) -> u64 {
+    let mut total = label.len() as u64;
+    if label.starts_with("fast") {
+        total = total.wrapping_mul(17);
+    } else if label.starts_with("slow") {
+        total = total.wrapping_add(99);
+    }
+    for x in values {
+        let step = x.wrapping_mul(31).wrapping_add(7);
+        total = total.wrapping_add(step ^ (step >> 3));
+        if total % 2 == 0 {
+            total = total.wrapping_add(1);
+        }
+    }
+    total.rotate_left(2)
+}
+
+pub fn diff_alpha(xs: &[u8], tag: &str) -> Result<usize, String> {
+    let mut acc = 0usize;
+    for b in xs {
+        acc = acc.wrapping_add((*b as usize).wrapping_mul(31));
+    }
+    if tag.is_empty() {
+        return Err("alpha-empty".to_owned());
+    }
+    Ok(acc.wrapping_add(tag.len()))
+}
+
+pub fn diff_beta(ys: &[u8], name: &str) -> Result<usize, String> {
+    let mut total = 0usize;
+    for b in ys {
+        total = total.wrapping_add((*b as usize).wrapping_mul(31));
+    }
+    if name.is_empty() {
+        return Err("beta-empty".to_owned());
+    }
+    Ok(total.wrapping_add(name.len()))
+}
+"#,
+    );
+
+    let out = run_vein(
+        &cache_home,
         &[
             "--blocks",
-            "--parameterize",
-            "--max-params",
-            "2",
+            "--explain-diffs",
+            "--min-tokens",
+            "15",
             repo.to_str().unwrap(),
         ],
     );
-    assert!(!output.status.success());
-    let err = stderr(&output);
-    assert!(err.contains("not available in this build"), "{err}");
-    assert!(err.contains("--parameterize --max-params 2"), "{err}");
-    assert!(err.contains("--blocks"), "{err}");
+    assert!(out.status.success(), "{}", stderr(&out));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Block]"), "expected Block match: {stdout}");
+    assert!(
+        stdout.contains("=== NEAR-CLONE DIVERGENCE EXPLANATIONS ==="),
+        "expected divergence explanations: {stdout}"
+    );
+    assert!(stdout.contains("alpha-empty"), "{stdout}");
+    assert!(stdout.contains("beta-empty"), "{stdout}");
+}
+
+#[test]
+fn wave2_extraction_flags_apply_and_verify_with_cargo_check() {
+    let root = TempRoot::new("wave2-extract");
+    let repo = root.0.join("crate_w2");
+    let cache_home = root.0.join("xdg-cache");
+    write_file(
+        &repo.join("Cargo.toml"),
+        "[package]\nname = \"crate_w2\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_file(
+        &repo.join("src/lib.rs"),
+        r#"
+pub fn lit_alpha(xs: &[u8], tag: &str) -> Result<usize, String> {
+    let mut acc = 0usize;
+    for b in xs {
+        acc = acc.wrapping_add((*b as usize).wrapping_mul(31));
+    }
+    if tag.is_empty() {
+        return Err("alpha".to_owned());
+    }
+    Ok(acc.wrapping_add(tag.len()))
+}
+
+pub fn lit_beta(ys: &[u8], name: &str) -> Result<usize, String> {
+    let mut total = 0usize;
+    for b in ys {
+        total = total.wrapping_add((*b as usize).wrapping_mul(31));
+    }
+    if name.is_empty() {
+        return Err("beta".to_owned());
+    }
+    Ok(total.wrapping_add(name.len()))
+}
+
+pub struct Calc {
+    pub scale: usize,
+}
+
+impl Calc {
+    pub fn score_a(&self, xs: &[u8]) -> usize {
+        let mut acc = self.scale;
+        for b in xs {
+            acc = acc.wrapping_add((*b as usize).wrapping_mul(17));
+        }
+        acc.wrapping_add(xs.len())
+    }
+
+    pub fn score_b(&self, ys: &[u8]) -> usize {
+        let mut total = self.scale;
+        for c in ys {
+            total = total.wrapping_add((*c as usize).wrapping_mul(17));
+        }
+        total.wrapping_add(ys.len())
+    }
+}
+
+fn priv_a(xs: &[u8]) -> usize {
+    let mut s = 1usize;
+    for b in xs {
+        s = s.wrapping_mul(13).wrapping_add(*b as usize);
+    }
+    s
+}
+
+fn priv_b(ys: &[u8]) -> usize {
+    let mut t = 1usize;
+    for c in ys {
+        t = t.wrapping_mul(13).wrapping_add(*c as usize);
+    }
+    t
+}
+
+pub fn caller(xs: &[u8]) -> usize {
+    priv_a(xs) + priv_b(xs)
+}
+"#,
+    );
+
+    let out = run_vein(
+        &cache_home,
+        &[
+            "--no-cache",
+            "--json",
+            "--min-tokens",
+            "15",
+            "--extract",
+            "--parameterize",
+            "--max-params",
+            "2",
+            "--extract-methods",
+            "--inline-private",
+            "--apply",
+            "--verify",
+            repo.to_str().unwrap(),
+        ],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let payload: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let actions = payload["plan"]["actions"].as_array().unwrap();
+    assert!(
+        actions.len() >= 3,
+        "expected parameterized, method, and inline actions, got: {payload}"
+    );
+    let outcomes = payload["outcomes"].as_array().unwrap();
+    assert!(
+        outcomes
+            .iter()
+            .all(|o| o["status"] == "applied" && o["verified"] == true),
+        "expected all actions applied+verified, got: {outcomes:?}"
+    );
+    let rewritten = fs::read_to_string(repo.join("src/lib.rs")).unwrap();
+    assert!(rewritten.contains("_shared("), "{rewritten}");
+    assert!(rewritten.contains("self.score_a("), "{rewritten}");
+    assert!(!rewritten.contains("fn priv_b("), "{rewritten}");
 }
