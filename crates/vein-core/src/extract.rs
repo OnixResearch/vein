@@ -181,7 +181,7 @@ pub fn plan_extractions(
                 ));
                 continue;
             }
-            UnitKind::Function => {}
+            UnitKind::Function | UnitKind::Block => {}
         }
 
         if m.exact_ast_match != ExactMatchKind::ExactNormalizedAst {
@@ -1504,10 +1504,9 @@ pub fn sub_all(raw: &[u8]) -> usize {
         );
         assert!(plan.actions.is_empty());
         assert_eq!(plan.manual_plans.len(), 1);
-        assert!(matches!(
-            plan.manual_plans[0].reason,
-            ManualPlanReason::NotAutoExtractable { .. }
-        ));
+        // Scope-aware normalization keeps method names, so these are near-clones,
+        // not exact matches.
+        assert_eq!(plan.manual_plans[0].reason, ManualPlanReason::NearCloneDivergence);
     }
 
     #[test]

@@ -7,6 +7,7 @@ pub mod extract;
 pub mod index;
 pub mod mneme;
 pub mod normalize;
+pub mod types;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use crate::index::{AnalysisConfig, AnalysisReport, CodeUnitRef, compute_shingles, score_index};
