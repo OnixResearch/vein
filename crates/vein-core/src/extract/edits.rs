@@ -553,7 +553,12 @@ impl UseFilter {
             syn::UseTree::Rename(r) => {
                 let orig = r.ident.to_string();
                 let rename = r.rename.to_string();
-                if rename != "_" && !self.needs_name(&rename) {
+                let needed = if rename == "_" {
+                    self.include_trait_candidates
+                } else {
+                    self.needs_name(&rename)
+                };
+                if !needed {
                     return Ok(());
                 }
                 let (target_path, relative) = if orig == "self" {
@@ -657,7 +662,6 @@ mod tests {
             vec![
                 "use std::collections::HashMap;".to_owned(),
                 "use std::collections::hash_map;".to_owned(),
-                "use std::io::Write as _;".to_owned(),
                 "use ::serde::Serialize as Ser;".to_owned(),
             ]
         );
@@ -665,7 +669,7 @@ mod tests {
 
     #[test]
     fn trait_candidate_imports_are_kept_only_when_methods_are_called() {
-        let src = "use std::io::Read;\nuse std::mem;\nfn f(r: &mut std::fs::File) -> usize { let mut buf = Vec::new(); r.read_to_end(&mut buf).unwrap_or(0) }\n";
+        let src = "use std::io::Read;\nuse std::io::Write as _;\nuse std::mem;\nfn f(r: &mut std::fs::File) -> usize { let mut buf = Vec::new(); r.read_to_end(&mut buf).unwrap_or(0) }\n";
         let file = syn::parse_file(src).unwrap();
         assert!(
             collect_needed_uses(&file, first_fn(&file), false)
@@ -677,7 +681,13 @@ mod tests {
             .into_iter()
             .map(|u| u.statement)
             .collect();
-        assert_eq!(uses, vec!["use std::io::Read;".to_owned()]);
+        assert_eq!(
+            uses,
+            vec![
+                "use std::io::Read;".to_owned(),
+                "use std::io::Write as _;".to_owned(),
+            ]
+        );
     }
 
     fn module_edit(kind: FileEditKind, replacement: &str) -> FileEdit {
