@@ -34,13 +34,16 @@
 //! - [`resolve`]: per-file import/item environments proving that free names resolve
 //!   identically across files and in the extraction target module.
 //! - [`edits`]: byte-addressed edit application and source slicing helpers.
-//! - [`anti_unify`]: literal hole discovery, type inference, and helper synthesis.
+//! - [`anti_unify`]: literal hole discovery, type inference, closure lifting, and helper
+//!   synthesis.
+//! - [`block_extract`]: sub-function block dataflow analysis and helper extraction.
 //! - [`planner`]: match triage, canonical root selection, and action construction.
 //! - [`cluster_plan`]: cluster-first shared-helper groups and helper reuse.
 //! - [`cross_crate`]: workspace-aware cross-crate extraction and `Cargo.toml` wiring.
 //! - [`diff`]: unified diff previews.
 
 mod anti_unify;
+mod block_extract;
 mod cluster_plan;
 mod cross_crate;
 mod diff;
@@ -52,6 +55,11 @@ mod resolve;
 
 use crate::index::{CodeUnitRef, ExactMatchKind};
 
+pub use anti_unify::{ClosureUnification, LiftedOp, anti_unify_with_closures};
+pub use block_extract::{
+    BlockDataflow, BlockExtraction, CaptureMode, CapturedVar, analyze_block_dataflow,
+    plan_same_file_block_extraction,
+};
 pub use diff::render_unified_diff;
 pub use edits::apply_file_edits;
 pub use planner::{plan_extractions, plan_extractions_with_workspace};

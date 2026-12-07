@@ -1,0 +1,1674 @@
+//! Pure sub-function block auto-extraction.
+//!
+//! [`crate::blocks`] reports identical inner blocks (`{}`, `for`, `while`, `loop`, `if`,
+//! `match`) of two otherwise unrelated functions as [`crate::UnitKind::Block`] matches.
+//! [`plan_same_file_block_extraction`] turns such a same-file pair into one private helper
+//! `fn <canon>_block_shared(..)` inserted before the canonical function, and replaces both
+//! blocks with calls to it.
+//!
+//! A plan is only produced when a conservative intra-procedural dataflow analysis
+//! ([`analyze_block_dataflow`]) proves the rewrite behavior-preserving:
+//!
+//! - each block is a statement whose value is discarded or unit, and no control flow
+//!   escapes it (`return`, `?`, `.await`, `yield`, and `break`/`continue` that leave the
+//!   block are rejected; those targeting loops inside the block are kept);
+//! - it contains no `unsafe` block, `async` block or closure, macro invocation (whose input
+//!   is opaque to the analysis), nested item (including local `static`s), `self`/`Self`,
+//!   enclosing generic parameter, enclosing named lifetime, or fn-local item name;
+//! - every free variable resolves to exactly one visible binding of the enclosing function
+//!   whose type is written down (a simple parameter, `let x: T = ..`, or
+//!   `let x = <suffixed literal>`);
+//! - each capture is passed as `T` (Copy primitives and shared references, when never
+//!   mutated), `&T` (read-only standard containers used only through known `&self`
+//!   methods, indexing, or `&x`), or `&mut T` (mutated by assignment, `&mut x`, or a known
+//!   mutating method), never moved;
+//! - both blocks are strictly alpha-equivalent with their captures as positional
+//!   parameters, with matching capture modes and types;
+//! - the rewritten file parses.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use quote::ToTokens;
+use syn::ext::IdentExt;
+use syn::visit::Visit;
+
+use super::anti_unify::{
+    Pos, apply_byte_edits, direct_ident, idents_in, is_compound_assign, node_byte_span,
+    node_pos_span, path_ident, pos_byte, primitive_type_name,
+};
+use super::edits::{fn_item_start_byte, line_indent_at_offset};
+use super::equivalence::{EquivalenceCheck, attr_name, check_strict_alpha_equivalence};
+use super::resolve::{FileImportEnv, file_idents};
+
+/// `(first token start, last token end)` of a syntax node.
+type PosSpan = (Pos, Pos);
+
+/// Methods that mutate their receiver (`&mut self`).
+const MUTATING_METHODS: &[&str] = &[
+    "append",
+    "clear",
+    "dedup",
+    "drain",
+    "entry",
+    "extend",
+    "get_mut",
+    "insert",
+    "iter_mut",
+    "pop",
+    "pop_back",
+    "pop_front",
+    "push",
+    "push_back",
+    "push_front",
+    "push_str",
+    "remove",
+    "retain",
+    "reverse",
+    "sort",
+    "sort_unstable",
+    "truncate",
+];
+
+/// Standard-container methods taking `&self` that resolve identically through `&T`.
+const READ_METHODS: &[&str] = &[
+    "as_bytes",
+    "as_slice",
+    "as_str",
+    "bytes",
+    "chars",
+    "clone",
+    "contains",
+    "contains_key",
+    "ends_with",
+    "first",
+    "get",
+    "is_empty",
+    "iter",
+    "keys",
+    "last",
+    "len",
+    "starts_with",
+    "to_owned",
+    "to_string",
+    "to_vec",
+    "values",
+];
+
+/// Owned standard containers whose `&self` / `&mut self` methods are known.
+const STD_OWNED_CONTAINERS: &[&str] = &[
+    "BTreeMap",
+    "BTreeSet",
+    "BinaryHeap",
+    "HashMap",
+    "HashSet",
+    "String",
+    "Vec",
+    "VecDeque",
+];
+
+/// How a captured variable is passed to the extracted helper.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureMode {
+    /// `x: T` — a never-mutated Copy primitive or shared reference.
+    ByValue,
+    /// `x: &T` — a never-mutated, never-moved owned standard container.
+    SharedRef,
+    /// `x: &mut T` — a mutated variable; uses inside the helper go through `*x`.
+    MutRef,
+}
+
+/// One free variable of an extracted block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapturedVar {
+    /// Variable name in the analyzed block.
+    pub name: String,
+    /// Canonical token string of the binding's declared type.
+    pub ty: String,
+    pub mode: CaptureMode,
+    /// Source span of the written type (absent for literal-suffix types).
+    ty_span: Option<PosSpan>,
+}
+
+impl CapturedVar {
+    /// The declared type as written in `src` (falls back to its token string).
+    fn ty_text(&self, src: &str) -> String {
+        self.ty_span
+            .and_then(|(start, end)| {
+                let (s, e) = (pos_byte(src, start).ok()?, pos_byte(src, end).ok()?);
+                src.get(s..e)
+            })
+            .map_or_else(|| self.ty.clone(), str::to_owned)
+    }
+
+    fn param(&self, src: &str) -> String {
+        let ty = self.ty_text(src);
+        match self.mode {
+            CaptureMode::ByValue => format!("{}: {ty}", self.name),
+            CaptureMode::SharedRef => format!("{}: &{ty}", self.name),
+            CaptureMode::MutRef => format!("{}: &mut {ty}", self.name),
+        }
+    }
+
+    fn arg(&self) -> String {
+        match self.mode {
+            CaptureMode::ByValue => self.name.clone(),
+            CaptureMode::SharedRef => format!("&{}", self.name),
+            CaptureMode::MutRef => format!("&mut {}", self.name),
+        }
+    }
+}
+
+/// Result of [`analyze_block_dataflow`].
+#[derive(Debug, Clone)]
+pub struct BlockDataflow {
+    /// Captured free variables in first-use order.
+    pub captures: Vec<CapturedVar>,
+    /// Source rewrites turning the block into the helper body (`x` -> `(*x)` for `&mut`
+    /// captures, `&x` -> `x` for `&T` captures).
+    rewrites: Vec<(PosSpan, String)>,
+}
+
+/// A planned same-file block extraction.
+#[derive(Debug, Clone)]
+pub struct BlockExtraction {
+    pub helper_name: String,
+    /// Rendered helper item (inserted before the canonical function).
+    pub helper: String,
+    /// Call replacing the canonical block.
+    pub left_call: String,
+    /// Call replacing the duplicate block.
+    pub right_call: String,
+    /// Captures of the canonical block (the helper's parameters).
+    pub captures: Vec<CapturedVar>,
+    /// `(start_byte, end_byte, replacement)` edits of the file source.
+    pub edits: Vec<(usize, usize, String)>,
+    /// The file source with `edits` applied (verified to parse).
+    pub rewritten: String,
+}
+
+// ---------------------------------------------------------------------------
+// Block scan: control flow, bindings, and capture use contexts
+// ---------------------------------------------------------------------------
+
+/// Syntactic context of one use of a variable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UseCtx {
+    /// Plain value use (copy or move).
+    Value,
+    ReadMethod,
+    MutMethod,
+    OtherMethod,
+    IndexBase,
+    FieldBase,
+    RefShared,
+    RefMut,
+    /// Direct left-hand side of `=` or a compound assignment.
+    AssignTarget,
+    /// Struct literal field shorthand `S { x }`.
+    Shorthand,
+}
+
+struct Occurrence {
+    name: String,
+    span: PosSpan,
+    ctx: UseCtx,
+    in_move_closure: bool,
+}
+
+/// Loop/label frame; closures start a fresh frame.
+#[derive(Default)]
+struct JumpFrame {
+    loops: usize,
+    labels: Vec<String>,
+}
+
+struct BlockScan {
+    violation: Option<String>,
+    frames: Vec<JumpFrame>,
+    closure_depth: usize,
+    move_depth: usize,
+    labels: BTreeSet<String>,
+    lifetimes: BTreeSet<String>,
+    bound: BTreeSet<String>,
+    occurrences: Vec<Occurrence>,
+    ctx: BTreeMap<Pos, UseCtx>,
+    ref_spans: BTreeMap<Pos, PosSpan>,
+    /// Roots of assignment targets and `&mut` borrows.
+    assigned: BTreeSet<String>,
+    /// Receivers (roots) of known mutating method calls.
+    method_mutated: BTreeSet<String>,
+}
+
+impl Default for BlockScan {
+    fn default() -> Self {
+        Self {
+            violation: None,
+            frames: vec![JumpFrame::default()],
+            closure_depth: 0,
+            move_depth: 0,
+            labels: BTreeSet::new(),
+            lifetimes: BTreeSet::new(),
+            bound: BTreeSet::new(),
+            occurrences: Vec::new(),
+            ctx: BTreeMap::new(),
+            ref_spans: BTreeMap::new(),
+            assigned: BTreeSet::new(),
+            method_mutated: BTreeSet::new(),
+        }
+    }
+}
+
+fn ident_pos(ident: &syn::Ident) -> Pos {
+    let lc = ident.span().start();
+    (lc.line, lc.column)
+}
+
+/// Root variable of a place expression (`x`, `x.f`, `x[i]`, `*x`, `(x)`).
+fn place_root(expr: &syn::Expr) -> Option<String> {
+    match expr {
+        syn::Expr::Path(_) => direct_ident(expr).map(|id| id.unraw().to_string()),
+        syn::Expr::Paren(p) => place_root(&p.expr),
+        syn::Expr::Group(g) => place_root(&g.expr),
+        syn::Expr::Field(f) => place_root(&f.base),
+        syn::Expr::Index(i) => place_root(&i.expr),
+        syn::Expr::Unary(u) if matches!(u.op, syn::UnOp::Deref(_)) => place_root(&u.expr),
+        _ => None,
+    }
+}
+
+impl BlockScan {
+    fn reject(&mut self, reason: String) {
+        self.violation.get_or_insert(reason);
+    }
+
+    fn mark(&mut self, expr: &syn::Expr, ctx: UseCtx) {
+        if let Some(id) = direct_ident(expr) {
+            self.ctx.insert(ident_pos(id), ctx);
+        }
+    }
+
+    fn frame(&mut self) -> &mut JumpFrame {
+        if self.frames.is_empty() {
+            self.frames.push(JumpFrame::default());
+        }
+        let last = self.frames.len() - 1;
+        &mut self.frames[last]
+    }
+
+    fn check_jump(&mut self, label: Option<&syn::Lifetime>, what: &str) {
+        let frame = self.frame();
+        let escapes = match label {
+            Some(l) => !frame.labels.contains(&l.ident.to_string()),
+            None => frame.loops == 0,
+        };
+        if escapes {
+            self.reject(format!("block contains a `{what}` that leaves the block"));
+        }
+    }
+
+    fn in_loop(&mut self, label: Option<&syn::Label>, f: impl FnOnce(&mut Self)) {
+        let frame = self.frame();
+        frame.loops += 1;
+        if let Some(l) = label {
+            frame.labels.push(l.name.ident.to_string());
+        }
+        f(self);
+        let frame = self.frame();
+        frame.loops -= 1;
+        if label.is_some() {
+            frame.labels.pop();
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for BlockScan {
+    fn visit_expr(&mut self, node: &'ast syn::Expr) {
+        if self.violation.is_some() {
+            return;
+        }
+        let bad = match node {
+            syn::Expr::Await(_) => Some("`.await`"),
+            syn::Expr::Yield(_) => Some("`yield`"),
+            syn::Expr::Async(_) => Some("an `async` block"),
+            syn::Expr::Unsafe(_) => Some("an `unsafe` block"),
+            syn::Expr::TryBlock(_) => Some("a `try` block"),
+            syn::Expr::Verbatim(_) => Some("unparsed syntax"),
+            _ => None,
+        };
+        if let Some(bad) = bad {
+            self.reject(format!("block contains {bad}"));
+            return;
+        }
+        syn::visit::visit_expr(self, node);
+    }
+
+    fn visit_expr_path(&mut self, node: &'ast syn::ExprPath) {
+        if let Some(id) = path_ident(node) {
+            let pos = ident_pos(id);
+            let end = id.span().end();
+            self.occurrences.push(Occurrence {
+                name: id.unraw().to_string(),
+                span: (pos, (end.line, end.column)),
+                ctx: self.ctx.get(&pos).copied().unwrap_or(UseCtx::Value),
+                in_move_closure: self.move_depth > 0,
+            });
+        }
+        syn::visit::visit_expr_path(self, node);
+    }
+
+    fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+        let method = node.method.unraw().to_string();
+        let ctx = if READ_METHODS.contains(&method.as_str()) {
+            UseCtx::ReadMethod
+        } else if MUTATING_METHODS.contains(&method.as_str()) {
+            if let Some(root) = place_root(&node.receiver) {
+                self.method_mutated.insert(root);
+            }
+            UseCtx::MutMethod
+        } else {
+            UseCtx::OtherMethod
+        };
+        self.mark(&node.receiver, ctx);
+        syn::visit::visit_expr_method_call(self, node);
+    }
+
+    fn visit_expr_index(&mut self, node: &'ast syn::ExprIndex) {
+        self.mark(&node.expr, UseCtx::IndexBase);
+        syn::visit::visit_expr_index(self, node);
+    }
+
+    fn visit_expr_field(&mut self, node: &'ast syn::ExprField) {
+        self.mark(&node.base, UseCtx::FieldBase);
+        syn::visit::visit_expr_field(self, node);
+    }
+
+    fn visit_expr_reference(&mut self, node: &'ast syn::ExprReference) {
+        if node.mutability.is_some() {
+            self.mark(&node.expr, UseCtx::RefMut);
+            if let Some(root) = place_root(&node.expr) {
+                self.assigned.insert(root);
+            }
+        } else if let Some(id) = direct_ident(&node.expr) {
+            let pos = ident_pos(id);
+            self.ctx.insert(pos, UseCtx::RefShared);
+            if let Some(span) = node_pos_span(node) {
+                self.ref_spans.insert(pos, span);
+            }
+        }
+        syn::visit::visit_expr_reference(self, node);
+    }
+
+    fn visit_expr_assign(&mut self, node: &'ast syn::ExprAssign) {
+        self.mark(&node.left, UseCtx::AssignTarget);
+        if let Some(root) = place_root(&node.left) {
+            self.assigned.insert(root);
+        }
+        syn::visit::visit_expr_assign(self, node);
+    }
+
+    fn visit_expr_binary(&mut self, node: &'ast syn::ExprBinary) {
+        if is_compound_assign(&node.op) {
+            self.mark(&node.left, UseCtx::AssignTarget);
+            if let Some(root) = place_root(&node.left) {
+                self.assigned.insert(root);
+            }
+        }
+        syn::visit::visit_expr_binary(self, node);
+    }
+
+    fn visit_expr_struct(&mut self, node: &'ast syn::ExprStruct) {
+        for field in &node.fields {
+            if field.colon_token.is_none() && matches!(field.member, syn::Member::Named(_)) {
+                self.mark(&field.expr, UseCtx::Shorthand);
+            }
+        }
+        syn::visit::visit_expr_struct(self, node);
+    }
+
+    fn visit_pat_ident(&mut self, node: &'ast syn::PatIdent) {
+        self.bound.insert(node.ident.unraw().to_string());
+        syn::visit::visit_pat_ident(self, node);
+    }
+
+    fn visit_expr_closure(&mut self, node: &'ast syn::ExprClosure) {
+        if node.asyncness.is_some() {
+            self.reject("block contains an `async` closure".to_owned());
+            return;
+        }
+        let moves = node.capture.is_some();
+        self.frames.push(JumpFrame::default());
+        self.closure_depth += 1;
+        if moves {
+            self.move_depth += 1;
+        }
+        syn::visit::visit_expr_closure(self, node);
+        if moves {
+            self.move_depth -= 1;
+        }
+        self.closure_depth -= 1;
+        self.frames.pop();
+    }
+
+    fn visit_expr_return(&mut self, node: &'ast syn::ExprReturn) {
+        if self.closure_depth == 0 {
+            self.reject("block contains a `return`".to_owned());
+        }
+        syn::visit::visit_expr_return(self, node);
+    }
+
+    fn visit_expr_try(&mut self, node: &'ast syn::ExprTry) {
+        if self.closure_depth == 0 {
+            self.reject("block contains a `?` early exit".to_owned());
+        }
+        syn::visit::visit_expr_try(self, node);
+    }
+
+    fn visit_expr_break(&mut self, node: &'ast syn::ExprBreak) {
+        self.check_jump(node.label.as_ref(), "break");
+        syn::visit::visit_expr_break(self, node);
+    }
+
+    fn visit_expr_continue(&mut self, node: &'ast syn::ExprContinue) {
+        self.check_jump(node.label.as_ref(), "continue");
+        syn::visit::visit_expr_continue(self, node);
+    }
+
+    fn visit_expr_for_loop(&mut self, node: &'ast syn::ExprForLoop) {
+        if let Some(label) = &node.label {
+            self.visit_label(label);
+        }
+        self.visit_pat(&node.pat);
+        // The iterator is evaluated outside the loop.
+        self.visit_expr(&node.expr);
+        self.in_loop(node.label.as_ref(), |s| s.visit_block(&node.body));
+    }
+
+    fn visit_expr_while(&mut self, node: &'ast syn::ExprWhile) {
+        self.in_loop(node.label.as_ref(), |s| {
+            syn::visit::visit_expr_while(s, node)
+        });
+    }
+
+    fn visit_expr_loop(&mut self, node: &'ast syn::ExprLoop) {
+        self.in_loop(node.label.as_ref(), |s| {
+            syn::visit::visit_expr_loop(s, node)
+        });
+    }
+
+    fn visit_expr_block(&mut self, node: &'ast syn::ExprBlock) {
+        match &node.label {
+            Some(label) => {
+                self.frame().labels.push(label.name.ident.to_string());
+                syn::visit::visit_expr_block(self, node);
+                self.frame().labels.pop();
+            }
+            None => syn::visit::visit_expr_block(self, node),
+        }
+    }
+
+    fn visit_label(&mut self, node: &'ast syn::Label) {
+        self.labels.insert(node.name.ident.to_string());
+        syn::visit::visit_label(self, node);
+    }
+
+    fn visit_lifetime(&mut self, node: &'ast syn::Lifetime) {
+        self.lifetimes.insert(node.ident.to_string());
+    }
+
+    fn visit_macro(&mut self, node: &'ast syn::Macro) {
+        let name = node
+            .path
+            .segments
+            .last()
+            .map_or_else(String::new, |s| s.ident.to_string());
+        self.reject(format!(
+            "block invokes macro `{name}!`, whose input is opaque to dataflow analysis"
+        ));
+    }
+
+    fn visit_item(&mut self, _: &'ast syn::Item) {
+        self.reject("block declares a nested item (fn, `static`, type, ...)".to_owned());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Enclosing-function bindings
+// ---------------------------------------------------------------------------
+
+/// Declared type of a binding and how it may be captured.
+#[derive(Debug, Clone)]
+struct BindingType {
+    canon: String,
+    span: Option<PosSpan>,
+    kind: TypeKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TypeKind {
+    Copy,
+    OwnedStd,
+    Unsupported(String),
+}
+
+#[derive(Debug, Clone)]
+struct Binding {
+    name: String,
+    /// Position from which the binding is in scope.
+    visible_from: Pos,
+    /// Region containing every use the binding may resolve.
+    scope: PosSpan,
+    ty: Option<BindingType>,
+}
+
+const WHOLE_FN: PosSpan = ((0, 0), (usize::MAX, usize::MAX));
+
+/// Shape-only classification of a capture type.
+fn classify_type(ty: &syn::Type, forbidden: &BTreeSet<String>) -> TypeKind {
+    #[derive(Default)]
+    struct TypeScan {
+        bad: Option<String>,
+    }
+    impl<'ast> Visit<'ast> for TypeScan {
+        fn visit_type(&mut self, node: &'ast syn::Type) {
+            let bad = match node {
+                syn::Type::ImplTrait(_) => Some("`impl Trait`"),
+                syn::Type::Infer(_) => Some("`_`"),
+                syn::Type::Macro(_) => Some("a type macro"),
+                syn::Type::Verbatim(_) => Some("unparsed type syntax"),
+                syn::Type::Reference(r) if r.mutability.is_some() => Some("a `&mut` reference"),
+                _ => None,
+            };
+            if let Some(bad) = bad {
+                self.bad.get_or_insert_with(|| bad.to_owned());
+            }
+            syn::visit::visit_type(self, node);
+        }
+
+        fn visit_lifetime(&mut self, node: &'ast syn::Lifetime) {
+            if node.ident != "static" && node.ident != "_" {
+                self.bad
+                    .get_or_insert_with(|| format!("named lifetime `'{}`", node.ident));
+            }
+        }
+    }
+
+    let mut scan = TypeScan::default();
+    scan.visit_type(ty);
+    let mut idents = BTreeSet::new();
+    idents_in(ty.to_token_stream(), &mut idents);
+    if let Some(bad) = idents
+        .iter()
+        .find(|i| *i == "Self" || forbidden.contains(*i))
+    {
+        scan.bad
+            .get_or_insert_with(|| format!("generic or `Self` type `{bad}`"));
+    }
+    if let Some(bad) = scan.bad {
+        return TypeKind::Unsupported(bad);
+    }
+    let mut inner = ty;
+    while let syn::Type::Paren(syn::TypeParen { elem, .. })
+    | syn::Type::Group(syn::TypeGroup { elem, .. }) = inner
+    {
+        inner = elem;
+    }
+    if primitive_type_name(inner).is_some() || matches!(inner, syn::Type::Reference(_)) {
+        return TypeKind::Copy;
+    }
+    if let syn::Type::Path(p) = inner
+        && p.qself.is_none()
+        && let Some(last) = p.path.segments.last()
+        && STD_OWNED_CONTAINERS.contains(&last.ident.to_string().as_str())
+    {
+        return TypeKind::OwnedStd;
+    }
+    TypeKind::Unsupported(format!(
+        "type `{}` has unknown copy/move semantics",
+        ty.to_token_stream()
+    ))
+}
+
+/// Type of a literal initializer whose type is fully determined by the literal itself.
+fn literal_type(expr: &syn::Expr) -> Option<String> {
+    match expr {
+        syn::Expr::Lit(l) => match &l.lit {
+            syn::Lit::Int(i) if !i.suffix().is_empty() => Some(i.suffix().to_owned()),
+            syn::Lit::Float(f) if matches!(f.suffix(), "f32" | "f64") => {
+                Some(f.suffix().to_owned())
+            }
+            syn::Lit::Bool(_) => Some("bool".to_owned()),
+            syn::Lit::Char(_) => Some("char".to_owned()),
+            syn::Lit::Byte(_) => Some("u8".to_owned()),
+            syn::Lit::Str(s) if s.suffix().is_empty() => Some("&'static str".to_owned()),
+            _ => None,
+        },
+        syn::Expr::Unary(u) if matches!(u.op, syn::UnOp::Neg(_)) => literal_type(&u.expr),
+        syn::Expr::Paren(p) => literal_type(&p.expr),
+        _ => None,
+    }
+}
+
+/// Every binding of the enclosing function outside the target block.
+struct OuterBindings<'t> {
+    target: &'t syn::Expr,
+    forbidden: &'t BTreeSet<String>,
+    regions: Vec<PosSpan>,
+    pending_from: Option<Pos>,
+    typed_sites: BTreeMap<Pos, BindingType>,
+    bindings: Vec<Binding>,
+}
+
+impl OuterBindings<'_> {
+    fn region(&mut self, span: Option<PosSpan>, f: impl FnOnce(&mut Self)) {
+        match span {
+            Some(span) => {
+                self.regions.push(span);
+                f(self);
+                self.regions.pop();
+            }
+            None => f(self),
+        }
+    }
+
+    /// Visit a `let` / `if let` pattern whose bindings are only visible after `node`.
+    fn pattern_after(&mut self, pat: &syn::Pat, after: Option<PosSpan>) {
+        self.pending_from = after.map(|(_, end)| end);
+        self.visit_pat(pat);
+        self.pending_from = None;
+    }
+}
+
+impl<'ast> Visit<'ast> for OuterBindings<'_> {
+    fn visit_expr(&mut self, node: &'ast syn::Expr) {
+        if std::ptr::eq(node, self.target) {
+            return;
+        }
+        syn::visit::visit_expr(self, node);
+    }
+
+    fn visit_item(&mut self, _: &'ast syn::Item) {}
+
+    fn visit_block(&mut self, node: &'ast syn::Block) {
+        self.region(node_pos_span(node), |s| syn::visit::visit_block(s, node));
+    }
+
+    fn visit_arm(&mut self, node: &'ast syn::Arm) {
+        self.region(node_pos_span(node), |s| syn::visit::visit_arm(s, node));
+    }
+
+    fn visit_expr_if(&mut self, node: &'ast syn::ExprIf) {
+        self.region(node_pos_span(node), |s| syn::visit::visit_expr_if(s, node));
+    }
+
+    fn visit_expr_while(&mut self, node: &'ast syn::ExprWhile) {
+        self.region(node_pos_span(node), |s| {
+            syn::visit::visit_expr_while(s, node)
+        });
+    }
+
+    fn visit_expr_for_loop(&mut self, node: &'ast syn::ExprForLoop) {
+        self.region(node_pos_span(&node.body), |s| s.visit_pat(&node.pat));
+        self.visit_expr(&node.expr);
+        self.visit_block(&node.body);
+    }
+
+    fn visit_expr_closure(&mut self, node: &'ast syn::ExprClosure) {
+        self.region(node_pos_span(&node.body), |s| {
+            for input in &node.inputs {
+                s.visit_pat(input);
+            }
+        });
+        self.visit_expr(&node.body);
+    }
+
+    fn visit_local(&mut self, node: &'ast syn::Local) {
+        let typed = match &node.pat {
+            syn::Pat::Type(pt) => match pt.pat.as_ref() {
+                syn::Pat::Ident(pi) if pi.by_ref.is_none() && pi.subpat.is_none() => Some((
+                    ident_pos(&pi.ident),
+                    BindingType {
+                        canon: pt.ty.to_token_stream().to_string(),
+                        span: node_pos_span(&*pt.ty),
+                        kind: classify_type(&pt.ty, self.forbidden),
+                    },
+                )),
+                _ => None,
+            },
+            syn::Pat::Ident(pi) if pi.by_ref.is_none() && pi.subpat.is_none() => node
+                .init
+                .as_ref()
+                .filter(|init| init.diverge.is_none())
+                .and_then(|init| literal_type(&init.expr))
+                .map(|canon| {
+                    (
+                        ident_pos(&pi.ident),
+                        BindingType {
+                            canon,
+                            span: None,
+                            kind: TypeKind::Copy,
+                        },
+                    )
+                }),
+            _ => None,
+        };
+        if let Some((pos, ty)) = typed {
+            self.typed_sites.insert(pos, ty);
+        }
+        if let Some(init) = &node.init {
+            self.visit_expr(&init.expr);
+            if let Some((_, diverge)) = &init.diverge {
+                self.visit_expr(diverge);
+            }
+        }
+        self.pattern_after(&node.pat, node_pos_span(node));
+    }
+
+    fn visit_expr_let(&mut self, node: &'ast syn::ExprLet) {
+        self.visit_expr(&node.expr);
+        self.pattern_after(&node.pat, node_pos_span(node));
+    }
+
+    fn visit_pat_ident(&mut self, node: &'ast syn::PatIdent) {
+        let pos = ident_pos(&node.ident);
+        let scope = self.regions.last().copied().unwrap_or(WHOLE_FN);
+        self.bindings.push(Binding {
+            name: node.ident.unraw().to_string(),
+            visible_from: self.pending_from.unwrap_or(pos),
+            scope,
+            ty: self.typed_sites.get(&pos).cloned(),
+        });
+        syn::visit::visit_pat_ident(self, node);
+    }
+}
+
+/// Names of items declared anywhere inside `block` (fn-local items and `use` leaves).
+fn nested_item_names(block: &syn::Block) -> BTreeSet<String> {
+    #[derive(Default)]
+    struct Items {
+        names: BTreeSet<String>,
+    }
+    fn use_leaves(tree: &syn::UseTree, out: &mut BTreeSet<String>) {
+        match tree {
+            syn::UseTree::Path(p) => use_leaves(&p.tree, out),
+            syn::UseTree::Name(n) => {
+                out.insert(n.ident.unraw().to_string());
+            }
+            syn::UseTree::Rename(r) => {
+                out.insert(r.rename.unraw().to_string());
+            }
+            syn::UseTree::Group(g) => g.items.iter().for_each(|t| use_leaves(t, out)),
+            syn::UseTree::Glob(_) => {
+                out.insert("*".to_owned());
+            }
+        }
+    }
+    impl<'ast> Visit<'ast> for Items {
+        fn visit_item(&mut self, node: &'ast syn::Item) {
+            let ident = match node {
+                syn::Item::Fn(i) => Some(&i.sig.ident),
+                syn::Item::Const(i) => Some(&i.ident),
+                syn::Item::Static(i) => Some(&i.ident),
+                syn::Item::Struct(i) => Some(&i.ident),
+                syn::Item::Enum(i) => Some(&i.ident),
+                syn::Item::Union(i) => Some(&i.ident),
+                syn::Item::Type(i) => Some(&i.ident),
+                syn::Item::Trait(i) => Some(&i.ident),
+                syn::Item::Mod(i) => Some(&i.ident),
+                syn::Item::Macro(i) => i.ident.as_ref(),
+                syn::Item::Use(u) => {
+                    use_leaves(&u.tree, &mut self.names);
+                    None
+                }
+                _ => None,
+            };
+            if let Some(ident) = ident {
+                self.names.insert(ident.unraw().to_string());
+            }
+        }
+    }
+    let mut items = Items::default();
+    items.visit_block(block);
+    items.names
+}
+
+fn contains(outer: PosSpan, inner: PosSpan) -> bool {
+    outer.0 <= inner.0 && inner.1 <= outer.1
+}
+
+/// Analyze the free variables of `block_expr`, an expression inside `enclosing`'s body.
+///
+/// Returns the captures in first-use order with their declared types and capture modes,
+/// or why the block cannot be extracted safely (escaping control flow, `unsafe`/`async`,
+/// macros, nested items, `self`, generic or fn-local names, untyped or ambiguous free
+/// variables, moved or unknown uses of owned values, `&mut` captures in `move` closures).
+pub fn analyze_block_dataflow(
+    enclosing: &syn::ItemFn,
+    block_expr: &syn::Expr,
+) -> Result<BlockDataflow, String> {
+    let block_span = node_pos_span(block_expr).ok_or_else(|| "block has no tokens".to_owned())?;
+
+    let mut scan = BlockScan::default();
+    scan.visit_expr(block_expr);
+    if let Some(v) = scan.violation {
+        return Err(v);
+    }
+    let mut idents = BTreeSet::new();
+    idents_in(block_expr.to_token_stream(), &mut idents);
+    if idents.contains("self") || idents.contains("Self") {
+        return Err("block refers to `self`/`Self`".to_owned());
+    }
+    let generics: BTreeSet<String> = enclosing
+        .sig
+        .generics
+        .params
+        .iter()
+        .filter_map(|p| match p {
+            syn::GenericParam::Type(t) => Some(t.ident.unraw().to_string()),
+            syn::GenericParam::Const(c) => Some(c.ident.unraw().to_string()),
+            syn::GenericParam::Lifetime(_) => None,
+        })
+        .collect();
+    if let Some(g) = idents.intersection(&generics).next() {
+        return Err(format!(
+            "block mentions generic parameter `{g}` of `{}`",
+            enclosing.sig.ident
+        ));
+    }
+    let local_items = nested_item_names(&enclosing.block);
+    if local_items.contains("*") {
+        return Err("enclosing function has a fn-local glob import".to_owned());
+    }
+    if let Some(item) = idents.intersection(&local_items).next() {
+        return Err(format!(
+            "block refers to fn-local item `{item}`, which the helper cannot see"
+        ));
+    }
+
+    if let Some(lt) = scan
+        .lifetimes
+        .iter()
+        .find(|lt| !scan.labels.contains(*lt) && *lt != "static" && *lt != "_")
+    {
+        return Err(format!(
+            "block mentions lifetime `'{lt}` of the enclosing function"
+        ));
+    }
+
+    let mut outer = OuterBindings {
+        target: block_expr,
+        forbidden: &generics,
+        regions: Vec::new(),
+        pending_from: None,
+        typed_sites: BTreeMap::new(),
+        bindings: Vec::new(),
+    };
+    for input in &enclosing.sig.inputs {
+        let syn::FnArg::Typed(pt) = input else {
+            return Err("enclosing function takes a `self` receiver".to_owned());
+        };
+        if let syn::Pat::Ident(pi) = pt.pat.as_ref()
+            && pi.by_ref.is_none()
+            && pi.subpat.is_none()
+        {
+            outer.typed_sites.insert(
+                ident_pos(&pi.ident),
+                BindingType {
+                    canon: pt.ty.to_token_stream().to_string(),
+                    span: node_pos_span(&*pt.ty),
+                    kind: classify_type(&pt.ty, &generics),
+                },
+            );
+        }
+        outer.pending_from = Some((0, 0));
+        outer.visit_pat(&pt.pat);
+        outer.pending_from = None;
+    }
+    outer.visit_block(&enclosing.block);
+    let bindings = outer.bindings;
+
+    // Resolve each free name to its single visible binding, in first-use order.
+    let mut captures: Vec<(CapturedVar, TypeKind)> = Vec::new();
+    for occ in &scan.occurrences {
+        if captures.iter().any(|(c, _)| c.name == occ.name) {
+            continue;
+        }
+        let visible: Vec<&Binding> = bindings
+            .iter()
+            .filter(|b| {
+                b.name == occ.name
+                    && contains(b.scope, block_span)
+                    && b.visible_from <= block_span.0
+            })
+            .collect();
+        if scan.bound.contains(&occ.name) {
+            if visible.is_empty() {
+                continue;
+            }
+            return Err(format!(
+                "`{}` is bound inside the block while also visible from the enclosing function",
+                occ.name
+            ));
+        }
+        let binding = match visible.as_slice() {
+            [] => continue,
+            [one] => *one,
+            _ => {
+                return Err(format!(
+                    "free variable `{}` has several shadowing bindings in the enclosing function",
+                    occ.name
+                ));
+            }
+        };
+        let ty = binding.ty.clone().ok_or_else(|| {
+            format!(
+                "type of free variable `{}` cannot be proven from the enclosing function",
+                occ.name
+            )
+        })?;
+        if let TypeKind::Unsupported(why) = &ty.kind {
+            return Err(format!(
+                "free variable `{}` cannot be captured: {why}",
+                occ.name
+            ));
+        }
+        let is_ref = ty.canon.starts_with('&');
+        let mutated = scan.assigned.contains(&occ.name)
+            || (!is_ref && scan.method_mutated.contains(&occ.name));
+        let mode = match (mutated, &ty.kind) {
+            (true, _) => CaptureMode::MutRef,
+            (false, TypeKind::Copy) => CaptureMode::ByValue,
+            (false, _) => CaptureMode::SharedRef,
+        };
+        captures.push((
+            CapturedVar {
+                name: occ.name.clone(),
+                ty: ty.canon,
+                mode,
+                ty_span: ty.span,
+            },
+            ty.kind,
+        ));
+    }
+
+    // Validate every use of each capture against its mode and collect body rewrites.
+    let mut rewrites = Vec::new();
+    for (cap, kind) in &captures {
+        let copy = *kind == TypeKind::Copy;
+        let name = &cap.name;
+        for occ in scan.occurrences.iter().filter(|o| o.name == *name) {
+            if cap.mode != CaptureMode::ByValue && occ.in_move_closure {
+                return Err(format!(
+                    "`{name}` is used inside a `move` closure, which would capture the helper's reference instead of a copy"
+                ));
+            }
+            let moved = || {
+                Err(format!(
+                    "owned `{name}` may be moved or used through an unknown method inside the block"
+                ))
+            };
+            match (cap.mode, occ.ctx) {
+                (CaptureMode::ByValue, _) => {}
+                (CaptureMode::MutRef, UseCtx::AssignTarget) => {
+                    rewrites.push((occ.span, format!("*{name}")));
+                }
+                (CaptureMode::MutRef, UseCtx::Shorthand) => {
+                    if !copy {
+                        return moved();
+                    }
+                    rewrites.push((occ.span, format!("{name}: (*{name})")));
+                }
+                (CaptureMode::MutRef, UseCtx::Value | UseCtx::OtherMethod | UseCtx::FieldBase)
+                    if !copy =>
+                {
+                    return moved();
+                }
+                (CaptureMode::MutRef, _) => {
+                    rewrites.push((occ.span, format!("(*{name})")));
+                }
+                (CaptureMode::SharedRef, UseCtx::ReadMethod | UseCtx::IndexBase) => {}
+                (CaptureMode::SharedRef, UseCtx::RefShared) => {
+                    let span = scan
+                        .ref_spans
+                        .get(&occ.span.0)
+                        .copied()
+                        .ok_or_else(|| format!("unable to locate `&{name}`"))?;
+                    rewrites.push((span, name.clone()));
+                }
+                (CaptureMode::SharedRef, _) => return moved(),
+            }
+        }
+    }
+
+    Ok(BlockDataflow {
+        captures: captures.into_iter().map(|(c, _)| c).collect(),
+        rewrites,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Pair planning
+// ---------------------------------------------------------------------------
+
+/// A statement-position expression located by byte span.
+struct LocatedStmt<'ast> {
+    expr: &'ast syn::Expr,
+    has_semi: bool,
+}
+
+/// Find the expression statement of `func` whose byte span in `src` is exactly `span`.
+fn locate_stmt<'ast>(
+    src: &str,
+    func: &'ast syn::ItemFn,
+    span: (usize, usize),
+) -> Result<LocatedStmt<'ast>, String> {
+    struct Finder<'ast, 's> {
+        src: &'s str,
+        want: (usize, usize),
+        found: Option<LocatedStmt<'ast>>,
+        trailing_value: bool,
+    }
+    impl<'ast> Visit<'ast> for Finder<'ast, '_> {
+        fn visit_block(&mut self, node: &'ast syn::Block) {
+            let n = node.stmts.len();
+            for (i, stmt) in node.stmts.iter().enumerate() {
+                if let syn::Stmt::Expr(expr, semi) = stmt
+                    && self.found.is_none()
+                    && node_byte_span(self.src, expr).ok() == Some(self.want)
+                {
+                    let trailing = i + 1 == n && semi.is_none();
+                    // A trailing block-like expression is the enclosing block's value; only
+                    // `for`/`while` and `if` without `else` are unit by construction.
+                    let unit = matches!(expr, syn::Expr::ForLoop(_) | syn::Expr::While(_))
+                        || matches!(expr, syn::Expr::If(i) if i.else_branch.is_none());
+                    if trailing && !unit {
+                        self.trailing_value = true;
+                    } else {
+                        self.found = Some(LocatedStmt {
+                            expr,
+                            has_semi: semi.is_some(),
+                        });
+                    }
+                }
+            }
+            syn::visit::visit_block(self, node);
+        }
+
+        fn visit_item(&mut self, _: &'ast syn::Item) {}
+    }
+    let mut finder = Finder {
+        src,
+        want: span,
+        found: None,
+        trailing_value: false,
+    };
+    finder.visit_block(&func.block);
+    match finder.found {
+        Some(found) => Ok(found),
+        None if finder.trailing_value => Err(format!(
+            "block {}..{} is the value of its enclosing block, not a unit statement",
+            span.0, span.1
+        )),
+        None => Err(format!(
+            "no statement-position block spans bytes {}..{} in `{}`",
+            span.0, span.1, func.sig.ident
+        )),
+    }
+}
+
+/// Module path (inline `mod` names) of the module-level function `func` in `file`.
+fn fn_module_path(file: &syn::File, func: &syn::ItemFn) -> Option<Vec<String>> {
+    fn walk(items: &[syn::Item], func: &syn::ItemFn, path: &mut Vec<String>) -> bool {
+        for item in items {
+            match item {
+                syn::Item::Fn(f)
+                    if f.sig.ident == func.sig.ident
+                        && ident_pos(&f.sig.ident) == ident_pos(&func.sig.ident) =>
+                {
+                    return true;
+                }
+                syn::Item::Mod(m) => {
+                    if let Some((_, inner)) = &m.content {
+                        path.push(m.ident.to_string());
+                        if walk(inner, func, path) {
+                            return true;
+                        }
+                        path.pop();
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+    let mut path = Vec::new();
+    walk(&file.items, func, &mut path).then_some(path)
+}
+
+fn block_kind(expr: &syn::Expr) -> Option<&'static str> {
+    Some(match expr {
+        syn::Expr::Block(_) => "block",
+        syn::Expr::ForLoop(_) => "for",
+        syn::Expr::While(_) => "while",
+        syn::Expr::Loop(_) => "loop",
+        syn::Expr::If(_) => "if",
+        syn::Expr::Match(_) => "match",
+        _ => return None,
+    })
+}
+
+fn slice(src: &str, start: usize, end: usize) -> Result<&str, String> {
+    src.get(start..end)
+        .ok_or_else(|| format!("byte span {start}..{end} is not valid in the source"))
+}
+
+/// `cfg` attributes of `func` as `(token string, source text)`.
+fn cfg_attrs(src: &str, func: &syn::ItemFn) -> Result<Vec<(String, String)>, String> {
+    func.attrs
+        .iter()
+        .filter(|a| {
+            matches!(a.style, syn::AttrStyle::Outer) && attr_name(a).as_deref() == Some("cfg")
+        })
+        .map(|a| {
+            let (s, e) = node_byte_span(src, a)?;
+            Ok((
+                a.to_token_stream().to_string(),
+                slice(src, s, e)?.to_owned(),
+            ))
+        })
+        .collect()
+}
+
+/// The block's source with the dataflow rewrites applied.
+fn helper_body(
+    src: &str,
+    block: (usize, usize),
+    dataflow: &BlockDataflow,
+) -> Result<String, String> {
+    let edits = dataflow
+        .rewrites
+        .iter()
+        .map(|(span, text)| {
+            let (s, e) = (pos_byte(src, span.0)?, pos_byte(src, span.1)?);
+            if s < block.0 || e > block.1 {
+                return Err("capture rewrite leaves the block".to_owned());
+            }
+            Ok((s - block.0, e - block.0, text.clone()))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    apply_byte_edits(slice(src, block.0, block.1)?, edits)
+}
+
+/// Synthetic `fn` whose parameters are the captures, used for the alpha-equivalence check.
+fn probe_fn(
+    src: &str,
+    block: (usize, usize),
+    dataflow: &BlockDataflow,
+) -> Result<syn::ItemFn, String> {
+    let params = dataflow
+        .captures
+        .iter()
+        .map(|c| format!("{}: {}", c.name, c.ty))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let text = format!(
+        "fn __vein_block({params}) {{ {} }}",
+        slice(src, block.0, block.1)?
+    );
+    syn::parse_str::<syn::ItemFn>(&text).map_err(|e| format!("block probe does not parse: {e}"))
+}
+
+/// Plan extracting two identical inner blocks of same-file functions into one private
+/// helper.
+///
+/// `left_fn` (canonical) and `right_fn` must be module-level functions of the same module
+/// parsed from `src` (the source of `file`); `left_block_span` / `right_block_span` are the
+/// exact byte spans of the two statement-position block expressions (excluding any
+/// trailing `;`). On success the helper `fn <left_fn>_block_shared(<captures>)` is
+/// inserted before `left_fn`, both blocks become calls, and the rewritten file is verified
+/// to parse. Anything not provably safe is rejected with a descriptive reason.
+pub fn plan_same_file_block_extraction(
+    src: &str,
+    file: &syn::File,
+    left_fn: &syn::ItemFn,
+    left_block_span: (usize, usize),
+    right_fn: &syn::ItemFn,
+    right_block_span: (usize, usize),
+) -> Result<BlockExtraction, String> {
+    let (l, r) = (left_block_span, right_block_span);
+    if l.0 < r.1 && r.0 < l.1 {
+        return Err("the two blocks overlap".to_owned());
+    }
+    for func in [left_fn, right_fn] {
+        if func.sig.constness.is_some() {
+            return Err(format!(
+                "`{}` is a `const fn`, which cannot call a non-const helper",
+                func.sig.ident
+            ));
+        }
+        if func.sig.unsafety.is_some() {
+            return Err(format!(
+                "`{}` is an `unsafe fn`, whose body is an unsafe context the helper would lose",
+                func.sig.ident
+            ));
+        }
+    }
+    let left_mod = fn_module_path(file, left_fn)
+        .ok_or_else(|| format!("`{}` is not a module-level function", left_fn.sig.ident))?;
+    let right_mod = fn_module_path(file, right_fn)
+        .ok_or_else(|| format!("`{}` is not a module-level function", right_fn.sig.ident))?;
+    if left_mod != right_mod {
+        return Err("the two functions live in different inline modules".to_owned());
+    }
+
+    let left = locate_stmt(src, left_fn, l)?;
+    let right = locate_stmt(src, right_fn, r)?;
+    let (Some(lk), Some(rk)) = (block_kind(left.expr), block_kind(right.expr)) else {
+        return Err("only `{}`/`for`/`while`/`loop`/`if`/`match` blocks are extracted".to_owned());
+    };
+    if lk != rk {
+        return Err(format!("block kinds differ (`{lk}` vs `{rk}`)"));
+    }
+
+    let left_df = analyze_block_dataflow(left_fn, left.expr)?;
+    let right_df = analyze_block_dataflow(right_fn, right.expr)?;
+    if left_df.captures.len() != right_df.captures.len() {
+        return Err(format!(
+            "blocks capture different numbers of variables ({} vs {})",
+            left_df.captures.len(),
+            right_df.captures.len()
+        ));
+    }
+    for (lc, rc) in left_df.captures.iter().zip(&right_df.captures) {
+        if lc.mode != rc.mode {
+            return Err(format!(
+                "captures `{}` and `{}` need different passing modes ({:?} vs {:?})",
+                lc.name, rc.name, lc.mode, rc.mode
+            ));
+        }
+        if lc.ty != rc.ty {
+            return Err(format!(
+                "captures `{}` and `{}` have different types (`{}` vs `{}`)",
+                lc.name, rc.name, lc.ty, rc.ty
+            ));
+        }
+    }
+    let env = FileImportEnv::from_file(file).pattern_env();
+    match check_strict_alpha_equivalence(
+        &probe_fn(src, l, &left_df)?,
+        &env,
+        &probe_fn(src, r, &right_df)?,
+        &env,
+    ) {
+        EquivalenceCheck::StrictMatch => {}
+        EquivalenceCheck::LiteralOnlyDivergence(_) => {
+            return Err("blocks differ in literals".to_owned());
+        }
+        EquivalenceCheck::NotEquivalent(reason) => {
+            return Err(format!("blocks are not alpha-equivalent: {reason}"));
+        }
+    }
+
+    let (left_cfg, right_cfg) = (cfg_attrs(src, left_fn)?, cfg_attrs(src, right_fn)?);
+    let cfg_keys =
+        |c: &[(String, String)]| c.iter().map(|(k, _)| k.clone()).collect::<BTreeSet<_>>();
+    if cfg_keys(&left_cfg) != cfg_keys(&right_cfg) {
+        return Err("the two functions have different `cfg` attributes".to_owned());
+    }
+
+    let taken = file_idents(file);
+    let base = format!("{}_block_shared", left_fn.sig.ident.unraw());
+    let helper_name = if taken.contains(&base) {
+        (1usize..)
+            .map(|i| format!("{base}_{i}"))
+            .find(|n| !taken.contains(n))
+            .unwrap_or(base)
+    } else {
+        base
+    };
+
+    let insert_at = fn_item_start_byte(src, &left_fn.attrs, &left_fn.vis, &left_fn.sig)?;
+    let indent = line_indent_at_offset(src, insert_at);
+    let params = left_df
+        .captures
+        .iter()
+        .map(|c| c.param(src))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let body = helper_body(src, l, &left_df)?;
+    let semi = if left.has_semi { ";" } else { "" };
+    let attrs: String = left_cfg
+        .iter()
+        .map(|(_, text)| format!("{text}\n{indent}"))
+        .collect();
+    let helper =
+        format!("{attrs}fn {helper_name}({params}) {{\n{indent}    {body}{semi}\n{indent}}}");
+    syn::parse_str::<syn::ItemFn>(&helper)
+        .map_err(|e| format!("synthesized helper `{helper_name}` does not parse: {e}"))?;
+
+    let call = |df: &BlockDataflow| {
+        let args = df
+            .captures
+            .iter()
+            .map(CapturedVar::arg)
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("{helper_name}({args})")
+    };
+    let (left_call, right_call) = (call(&left_df), call(&right_df));
+    let replacement = |call: &str, has_semi: bool| {
+        if has_semi {
+            call.to_owned()
+        } else {
+            format!("{call};")
+        }
+    };
+    let edits = vec![
+        (insert_at, insert_at, format!("{helper}\n\n{indent}")),
+        (l.0, l.1, replacement(&left_call, left.has_semi)),
+        (r.0, r.1, replacement(&right_call, right.has_semi)),
+    ];
+    let rewritten = apply_byte_edits(src, edits.clone())?;
+    syn::parse_file(&rewritten).map_err(|e| format!("rewritten file does not parse: {e}"))?;
+
+    Ok(BlockExtraction {
+        helper_name,
+        helper,
+        left_call,
+        right_call,
+        captures: left_df.captures,
+        edits,
+        rewritten,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::edits::line_col_to_byte_offset;
+    use super::*;
+
+    fn fn_named<'f>(file: &'f syn::File, name: &str) -> &'f syn::ItemFn {
+        fn walk<'f>(items: &'f [syn::Item], name: &str) -> Option<&'f syn::ItemFn> {
+            items.iter().find_map(|i| match i {
+                syn::Item::Fn(f) if f.sig.ident == name => Some(f),
+                syn::Item::Mod(m) => m.content.as_ref().and_then(|(_, c)| walk(c, name)),
+                _ => None,
+            })
+        }
+        walk(&file.items, name).unwrap()
+    }
+
+    /// Byte span of the `nth` occurrence of `needle` through the end of its brace-balanced
+    /// block (the first `{ ... }` after it).
+    fn block_span(src: &str, needle: &str, nth: usize) -> (usize, usize) {
+        let start = src.match_indices(needle).nth(nth).unwrap().0;
+        let open = start + src[start..].find('{').unwrap();
+        let mut depth = 0usize;
+        for (i, ch) in src[open..].char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return (start, open + i + 1);
+                    }
+                }
+                _ => {}
+            }
+        }
+        panic!("unbalanced block");
+    }
+
+    fn plan_at(
+        src: &str,
+        (left, left_needle): (&str, &str),
+        (right, right_needle): (&str, &str),
+    ) -> Result<BlockExtraction, String> {
+        let file = syn::parse_file(src).unwrap();
+        let left_nth = 0;
+        let right_nth = usize::from(left_needle == right_needle);
+        plan_same_file_block_extraction(
+            src,
+            &file,
+            fn_named(&file, left),
+            block_span(src, left_needle, left_nth),
+            fn_named(&file, right),
+            block_span(src, right_needle, right_nth),
+        )
+    }
+
+    fn plan(src: &str, left: &str, right: &str, needle: &str) -> Result<BlockExtraction, String> {
+        plan_at(src, (left, needle), (right, needle))
+    }
+
+    fn lc(pos: Pos) -> proc_macro2::LineColumn {
+        proc_macro2::LineColumn {
+            line: pos.0,
+            column: pos.1,
+        }
+    }
+
+    const LOOPS: &str = "\
+fn total(items: &[u64], bias: u64) -> u64 {
+    let mut sum: u64 = bias;
+    for v in items {
+        sum = sum.wrapping_add(*v);
+        sum ^= v.rotate_left(3);
+    }
+    sum
+}
+
+fn checksum(data: &[u64]) -> u64 {
+    let mut acc = 7u64;
+    for x in data {
+        acc = acc.wrapping_add(*x);
+        acc ^= x.rotate_left(3);
+    }
+    acc.wrapping_mul(31)
+}
+";
+
+    #[test]
+    fn identical_loops_extract_one_helper_with_mut_capture() {
+        let ex = plan(LOOPS, "total", "checksum", "for ").unwrap();
+        assert_eq!(ex.helper_name, "total_block_shared");
+        assert_eq!(
+            ex.captures
+                .iter()
+                .map(|c| (c.name.as_str(), c.mode))
+                .collect::<Vec<_>>(),
+            vec![
+                ("items", CaptureMode::ByValue),
+                ("sum", CaptureMode::MutRef)
+            ]
+        );
+        assert!(
+            ex.helper
+                .starts_with("fn total_block_shared(items: &[u64], sum: &mut u64) {"),
+            "{}",
+            ex.helper
+        );
+        assert!(
+            ex.helper.contains("*sum = (*sum).wrapping_add(*v);"),
+            "{}",
+            ex.helper
+        );
+        assert!(
+            ex.helper.contains("*sum ^= v.rotate_left(3);"),
+            "{}",
+            ex.helper
+        );
+        assert_eq!(ex.left_call, "total_block_shared(items, &mut sum)");
+        assert_eq!(ex.right_call, "total_block_shared(data, &mut acc)");
+        assert!(
+            ex.rewritten.contains(
+                "    let mut sum: u64 = bias;\n    total_block_shared(items, &mut sum);\n    sum\n"
+            ),
+            "{}",
+            ex.rewritten
+        );
+        assert!(
+            ex.rewritten
+                .contains("    let mut acc = 7u64;\n    total_block_shared(data, &mut acc);\n"),
+            "{}",
+            ex.rewritten
+        );
+        let file = syn::parse_file(&ex.rewritten).unwrap();
+        let fns: Vec<String> = file
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                syn::Item::Fn(f) => Some(f.sig.ident.to_string()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(fns, vec!["total_block_shared", "total", "checksum"]);
+        // Exactly one copy of the loop remains.
+        assert_eq!(ex.rewritten.matches("rotate_left").count(), 1);
+    }
+
+    #[test]
+    fn read_only_containers_pass_by_shared_reference() {
+        let src = "\
+fn a(names: Vec<String>, limit: usize) -> usize {
+    let mut hits: usize = 0;
+    if names.len() > limit {
+        hits += names.iter().filter(|n| n.is_empty()).count();
+        hits += count_all(&names);
+    }
+    hits
+}
+
+fn b(list: Vec<String>, cap: usize) -> usize {
+    let mut found: usize = 0;
+    if list.len() > cap {
+        found += list.iter().filter(|n| n.is_empty()).count();
+        found += count_all(&list);
+    }
+    found + 1
+}
+
+fn count_all(v: &Vec<String>) -> usize { v.len() }
+";
+        let ex = plan_at(src, ("a", "if names"), ("b", "if list")).unwrap();
+        assert!(
+            ex.helper.starts_with(
+                "fn a_block_shared(names: &Vec<String>, limit: usize, hits: &mut usize) {"
+            ),
+            "{}",
+            ex.helper
+        );
+        assert!(ex.helper.contains("count_all(names)"), "{}", ex.helper);
+        assert!(ex.helper.contains("*hits += names.iter()"), "{}", ex.helper);
+        assert_eq!(ex.right_call, "a_block_shared(&list, cap, &mut found)");
+    }
+
+    fn reject(src: &str, left: &str, right: &str, needle: &str, why: &str) {
+        let err = plan(src, left, right, needle).unwrap_err();
+        assert!(err.contains(why), "expected `{why}` in: {err}\n{src}");
+    }
+
+    #[test]
+    fn escaping_control_flow_is_rejected() {
+        let ret = "fn a(n: u64) -> u64 { let mut s: u64 = 0; if n > 3 { s += 1; return s; } s }\nfn b(m: u64) -> u64 { let mut t: u64 = 0; if m > 3 { t += 1; return t; } t }\n";
+        reject(ret, "a", "b", "if ", "`return`");
+
+        let brk = "fn a(xs: &[u64]) -> u64 { let mut s: u64 = 0; for x in xs { if *x > 3 { s += 1; break; } } s }\nfn b(ys: &[u64]) -> u64 { let mut t: u64 = 0; for y in ys { if *y > 3 { t += 1; break; } } t }\n";
+        reject(brk, "a", "b", "if *", "`break`");
+
+        let labeled = "fn a(xs: &[u64]) -> u64 { let mut s: u64 = 0; 'o: for x in xs { for _ in 0..2u8 { s += *x; continue 'o; } } s }\nfn b(ys: &[u64]) -> u64 { let mut t: u64 = 0; 'o: for y in ys { for _ in 0..2u8 { t += *y; continue 'o; } } t }\n";
+        reject(labeled, "a", "b", "for _", "`continue`");
+
+        let question = "fn a(v: Option<u64>) -> Option<u64> { let mut s: u64 = 0; if s == 0 { s += v?; } Some(s) }\nfn b(w: Option<u64>) -> Option<u64> { let mut t: u64 = 0; if t == 0 { t += w?; } Some(t) }\n";
+        reject(question, "a", "b", "if ", "`?`");
+    }
+
+    #[test]
+    fn inner_loop_break_and_closure_return_are_kept() {
+        let src = "fn a(xs: &[u64]) -> u64 { let mut s: u64 = 0; for x in xs { if *x > 3 { break; } s += xs.iter().map(|y| { return *y; }).sum::<u64>(); } s }\nfn b(ys: &[u64]) -> u64 { let mut t: u64 = 0; for y in ys { if *y > 3 { break; } t += ys.iter().map(|y| { return *y; }).sum::<u64>(); } t }\n";
+        let ex = plan(src, "a", "b", "for ").unwrap();
+        assert_eq!(ex.left_call, "a_block_shared(xs, &mut s)");
+    }
+
+    #[test]
+    fn unsafe_or_opaque_blocks_are_rejected() {
+        let untyped = "fn a(xs: &[u64]) -> u64 { let mut s = 0; for x in xs { s += *x; } s }\nfn b(ys: &[u64]) -> u64 { let mut t = 0; for y in ys { t += *y; } t }\n";
+        reject(untyped, "a", "b", "for ", "cannot be proven");
+
+        let self_ref = "struct S; impl S { fn k(&self) -> u64 { 1 } }\nfn a(xs: &[u64]) -> u64 { let mut s: u64 = 0; for x in xs { s += *x + Self::K; } s }\nfn b(ys: &[u64]) -> u64 { let mut t: u64 = 0; for y in ys { t += *y + Self::K; } t }\n";
+        reject(self_ref, "a", "b", "for ", "`self`");
+
+        let macro_use = "fn a(xs: &[u64]) -> u64 { let mut s: u64 = 0; for x in xs { s += *x; println!(\"{s}\"); } s }\nfn b(ys: &[u64]) -> u64 { let mut t: u64 = 0; for y in ys { t += *y; println!(\"{t}\"); } t }\n";
+        reject(macro_use, "a", "b", "for ", "macro `println!`");
+
+        let unsafe_block = "fn a(xs: &[u64]) -> u64 { let mut s: u64 = 0; for x in xs { s += unsafe { *(x as *const u64) }; } s }\nfn b(ys: &[u64]) -> u64 { let mut t: u64 = 0; for y in ys { t += unsafe { *(y as *const u64) }; } t }\n";
+        reject(unsafe_block, "a", "b", "for ", "`unsafe`");
+
+        let local_static = "fn a(xs: &[u64]) -> u64 { let mut s: u64 = 0; for x in xs { static K: u64 = 1; s += *x + K; } s }\nfn b(ys: &[u64]) -> u64 { let mut t: u64 = 0; for y in ys { static K: u64 = 1; t += *y + K; } t }\n";
+        reject(local_static, "a", "b", "for ", "nested item");
+
+        let moved = "fn a(xs: Vec<u64>) -> u64 { let mut s: u64 = 0; if s == 0 { for x in xs { s += x; } } s }\nfn b(ys: Vec<u64>) -> u64 { let mut t: u64 = 0; if t == 0 { for y in ys { t += y; } } t }\n";
+        reject(moved, "a", "b", "if ", "moved");
+
+        let shadowed = "fn a(xs: &[u64]) -> u64 { let mut s: u64 = 0; let s: u64 = s + 1; let mut q: u64 = s; for x in xs { q += *x; } q }\nfn b(ys: &[u64]) -> u64 { let mut t: u64 = 0; let t: u64 = t + 1; let mut r: u64 = t; for y in ys { r += *y; } r }\n";
+        assert!(plan(shadowed, "a", "b", "for ").is_ok());
+        let ambiguous = "fn a(xs: &[u64]) -> u64 { let mut s: u64 = 0; let mut s: u64 = s + 1; for x in xs { s += *x; } s }\nfn b(ys: &[u64]) -> u64 { let mut t: u64 = 0; let mut t: u64 = t + 1; for y in ys { t += *y; } t }\n";
+        reject(ambiguous, "a", "b", "for ", "shadowing");
+
+        let move_closure = "fn a(xs: &[u64]) -> u64 { let mut s: u64 = 0; for x in xs { let mut f = move || s += *x; f(); } s }\nfn b(ys: &[u64]) -> u64 { let mut t: u64 = 0; for y in ys { let mut f = move || t += *y; f(); } t }\n";
+        reject(move_closure, "a", "b", "for ", "`move` closure");
+    }
+
+    #[test]
+    fn mismatched_blocks_are_rejected() {
+        let types = "fn a(xs: &[u64]) -> u64 { let mut s: u64 = 0; for x in xs { s += *x; } s }\nfn b(ys: &[u32]) -> u32 { let mut t: u32 = 0; for y in ys { t += *y; } t }\n";
+        reject(types, "a", "b", "for ", "different types");
+
+        let shape = "fn a(xs: &[u64]) -> u64 { let mut s: u64 = 0; for x in xs { s += *x; } s }\nfn b(ys: &[u64]) -> u64 { let mut t: u64 = 0; for y in ys { t -= *y; } t }\n";
+        reject(shape, "a", "b", "for ", "not alpha-equivalent");
+
+        let order = "fn a(xs: &[u64], k: u64) -> u64 { let mut s: u64 = 0; for x in xs { s += *x * k; } s }\nfn b(ys: &[u64], k: u64) -> u64 { let mut t: u64 = 0; for y in ys { t += k * *y; } t }\n";
+        assert!(plan(order, "a", "b", "for ").is_err());
+    }
+
+    #[test]
+    fn dataflow_reports_first_use_order_and_rewrites() {
+        let src = "fn f(items: &[u64], scale: u64) { let mut out: Vec<u64> = Vec::new(); for v in items { out.push(*v * scale); } }";
+        let file = syn::parse_file(src).unwrap();
+        let func = fn_named(&file, "f");
+        let syn::Stmt::Expr(block, _) = &func.block.stmts[1] else {
+            panic!("expected loop");
+        };
+        let df = analyze_block_dataflow(func, block).unwrap();
+        let summary: Vec<(&str, &str, CaptureMode)> = df
+            .captures
+            .iter()
+            .map(|c| (c.name.as_str(), c.ty.as_str(), c.mode))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("items", "& [u64]", CaptureMode::ByValue),
+                ("out", "Vec < u64 >", CaptureMode::MutRef),
+                ("scale", "u64", CaptureMode::ByValue),
+            ]
+        );
+        assert_eq!(df.rewrites.len(), 1);
+        let (span, text) = &df.rewrites[0];
+        assert_eq!(text, "(*out)");
+        let start = line_col_to_byte_offset(src, lc(span.0)).unwrap();
+        assert_eq!(&src[start..start + 3], "out");
+    }
+
+    #[test]
+    fn helper_name_avoids_collisions_and_nested_modules_work() {
+        let src = "mod m {\n    fn total_block_shared() {}\n\n    pub fn total(xs: &[u64]) -> u64 {\n        let mut s: u64 = 0;\n        for x in xs {\n            s += *x;\n        }\n        s\n    }\n\n    pub fn other(ys: &[u64]) -> u64 {\n        let mut t: u64 = 1;\n        for y in ys {\n            t += *y;\n        }\n        t\n    }\n}\n";
+        let ex = plan(src, "total", "other", "for ").unwrap();
+        assert_eq!(ex.helper_name, "total_block_shared_1");
+        assert!(
+            ex.rewritten
+                .contains("    fn total_block_shared_1(xs: &[u64], s: &mut u64) {\n"),
+            "{}",
+            ex.rewritten
+        );
+    }
+}
