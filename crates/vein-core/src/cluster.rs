@@ -174,11 +174,16 @@ fn is_boilerplate_member(m: &CodeUnitRef) -> bool {
             && m.token_count <= NICKEL_WRAPPER_MAX_TOKENS)
 }
 
-fn is_under_mirror_root(path: &str) -> bool {
+fn canonical_mirror_path(path: &str) -> Option<String> {
     let normalized = path.replace('\\', "/");
     let mut segments: Vec<&str> = normalized.split('/').collect();
-    segments.pop();
-    segments.iter().any(|s| SYNCED_MIRROR_ROOTS.contains(s))
+    let file_name = segments.pop()?;
+    if !segments.iter().any(|s| SYNCED_MIRROR_ROOTS.contains(s)) {
+        return None;
+    }
+    let stem = file_name.strip_prefix("upstream-").unwrap_or(file_name);
+    segments.push(stem);
+    Some(segments.join("/"))
 }
 
 /// Deterministic category of a cluster with canonically sorted `members`.
@@ -188,10 +193,12 @@ pub fn classify_seam(members: &[CodeUnitRef]) -> SeamCategory {
     }
     let repos = members.iter().map(|m| m.repo.as_str()).collect::<BTreeSet<_>>();
     if let Some(first) = members.first()
+        && let Some(first_canon) = canonical_mirror_path(&first.path)
         && members.len() >= 2
         && repos.len() >= 2
-        && members.iter().all(|m| m.path == first.path)
-        && is_under_mirror_root(&first.path)
+        && members
+            .iter()
+            .all(|m| canonical_mirror_path(&m.path).as_deref() == Some(first_canon.as_str()))
     {
         return SeamCategory::SyncedMirror;
     }
@@ -930,10 +937,18 @@ mod tests {
         // One logic member keeps the whole cluster `Logic`.
         let mixed = [unit("a", "src/x.rs", "<E as From<io::Error>>::from", 5), unit("b", "src/x.rs", "convert", 5)];
         assert_eq!(classify_seam(&mixed), SeamCategory::Logic);
-        // Mirrors need the same path in >= 2 repos under a synced root.
+        // Mirrors are classified whenever every copy across >= 2 repos lives under a synced root
+        // (including renamed mirrors such as `cairn-policy/default.ncl` vs `upstream-default.ncl`).
         let vend = |repo: &str, path: &str| unit(repo, path, "f", 20);
         assert_eq!(
             classify_seam(&[vend("a", "vendor/x/src/lib.rs"), vend("b", "vendor/x/src/lib.rs")]),
+            SeamCategory::SyncedMirror
+        );
+        assert_eq!(
+            classify_seam(&[
+                vend("a", "cairn-policy/default.ncl"),
+                vend("b", "cairn-policy/upstream-default.ncl")
+            ]),
             SeamCategory::SyncedMirror
         );
         assert_eq!(
