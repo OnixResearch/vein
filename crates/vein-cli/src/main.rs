@@ -132,6 +132,7 @@ fn scan(cli: &CliArgs) -> Result<Scan, String> {
 fn crate_placements(
     report: &AnalysisReport,
     repo_roots: &BTreeMap<String, PathBuf>,
+    excludes: &[String],
 ) -> Result<CratePlacements, String> {
     let same_repo: Vec<_> = report
         .matches
@@ -139,12 +140,16 @@ fn crate_placements(
         .filter(|m| m.left.repo == m.right.repo && m.left.path != m.right.path)
         .collect();
     let mut manifests = BTreeMap::new();
+    let walk_opts = WalkOptions {
+        include_tests: false,
+        excludes: excludes.to_vec(),
+    };
     let repos: BTreeSet<&str> = same_repo.iter().map(|m| m.left.repo.as_str()).collect();
     for repo in repos {
         let Some(root) = repo_roots.get(repo) else {
             continue;
         };
-        for (rel_path, text) in walk_cargo_manifests(root)? {
+        for (rel_path, text) in walk_cargo_manifests(root, &walk_opts)? {
             manifests.insert((repo.to_owned(), rel_path), text);
         }
     }
@@ -275,7 +280,7 @@ fn run(cli: &CliArgs) -> Result<(), String> {
                 }
                 render::human_workspace_placement(
                     &mut out,
-                    &crate_placements(&report, &repo_roots)?,
+                    &crate_placements(&report, &repo_roots, &cli.excludes)?,
                 )?;
             }
         }
@@ -301,7 +306,10 @@ fn run(cli: &CliArgs) -> Result<(), String> {
             if cli.features.explain_diffs == DiffExplanation::Hunks {
                 render::human_diff_explanations(&mut out, &report, &sources)?;
             }
-            render::human_workspace_placement(&mut out, &crate_placements(&report, &repo_roots)?)?;
+            render::human_workspace_placement(
+                &mut out,
+                &crate_placements(&report, &repo_roots, &cli.excludes)?,
+            )?;
             render::human_extraction(&mut out, &plan, &outcomes, cli.extract_mode)?;
         }
     }

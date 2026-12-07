@@ -67,10 +67,14 @@ pub fn walk_rs_files(root: &Path, opts: &WalkOptions) -> Result<Vec<SourceFile>,
 }
 
 /// Collect every `Cargo.toml` under `root` as sorted `(rel_path, contents)` pairs, with
-/// the same skipping rules as [`walk_rs_files`] under default options (hidden, build,
-/// vendor, result, and test-only directories, symlinks, and `.gitignore`d paths).
-pub fn walk_cargo_manifests(root: &Path) -> Result<Vec<(String, String)>, String> {
-    walk_and_read(root, &WalkOptions::default(), |path| {
+/// the same skipping rules as [`walk_rs_files`] (hidden, build, vendor, result, and
+/// test-only directories unless requested, symlinks, `.gitignore`d paths, and `--exclude`
+/// globs).
+pub fn walk_cargo_manifests(
+    root: &Path,
+    opts: &WalkOptions,
+) -> Result<Vec<(String, String)>, String> {
+    walk_and_read(root, opts, |path| {
         path.file_name().and_then(|n| n.to_str()) == Some("Cargo.toml")
     })
 }
@@ -334,9 +338,20 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink(&external.0, root.0.join("crates/linked")).unwrap();
 
-        let found = walk_cargo_manifests(&root.0).unwrap();
+        let found = walk_cargo_manifests(&root.0, &WalkOptions::default()).unwrap();
         let paths: Vec<&str> = found.iter().map(|(p, _)| p.as_str()).collect();
         assert_eq!(paths, ["Cargo.toml", "crates/a/Cargo.toml"]);
         assert!(found[1].1.contains("name = \"a\""));
+
+        // An excluded directory with a non-UTF-8 Cargo.toml must not abort the walk.
+        fs::create_dir_all(root.0.join("excluded_dir")).unwrap();
+        fs::write(root.0.join("excluded_dir/Cargo.toml"), [0xff, 0xfe, b'\n']).unwrap();
+        let opts = WalkOptions {
+            include_tests: false,
+            excludes: vec!["excluded_dir/**".to_owned()],
+        };
+        let found = walk_cargo_manifests(&root.0, &opts).unwrap();
+        let paths: Vec<&str> = found.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(paths, ["Cargo.toml", "crates/a/Cargo.toml"]);
     }
 }

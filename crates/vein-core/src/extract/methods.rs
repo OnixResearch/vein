@@ -167,7 +167,7 @@ pub(super) fn method_view(method: &syn::ImplItemFn) -> MethodView {
 }
 
 /// Check that `canon` and `dup` live in the same inherent `impl` block and have identical
-/// receivers, so `dup` can delegate to `canon` through `self.` or `Self::`.
+/// receivers, so `dup` can delegate to `canon` through `Self::`.
 pub(super) fn check_same_impl_pair(
     canon: &ImplMethod<'_>,
     dup: &ImplMethod<'_>,
@@ -197,13 +197,13 @@ pub(super) fn check_same_impl_pair(
     Ok(())
 }
 
-/// Call path for delegating to `canon` from a method of the same `impl` block.
+/// UFCS call path for delegating to `canon` from a method of the same `impl` block.
+///
+/// Using `Self::name` instead of `self.name` avoids `E0034` method-resolution ambiguity
+/// on smart-pointer receivers (`Pin<&mut Self>`, `Box<Self>`, `Arc<Self>`) and `Deref`
+/// targets.
 pub(super) fn method_call_target(canon: &syn::ImplItemFn) -> String {
-    if canon.sig.receiver().is_some() {
-        format!("self.{}", canon.sig.ident)
-    } else {
-        format!("Self::{}", canon.sig.ident)
-    }
+    format!("Self::{}", canon.sig.ident)
 }
 
 // ---------------------------------------------------------------------------
@@ -328,18 +328,68 @@ fn direct_calls_only(
     }
 }
 
-/// Whether an inline module tree contains an out-of-line `mod name;` (whose file may refer
-/// to private items of its ancestors).
-fn has_out_of_line_module(items: &[syn::Item]) -> bool {
-    let mut found = false;
-    walk_modules(items, &mut Vec::new(), &mut |item, _| {
-        if let syn::Item::Mod(m) = item
-            && m.content.is_none()
-        {
-            found = true;
+/// Scan a module's item tree for opaque constructs whose expansion or external files may
+/// reference private items of the module: out-of-line child modules (`mod name;`),
+/// item-level macros (`syn::Item::Macro`), or any `include!` macro invocation anywhere in
+/// the module.
+#[derive(Default)]
+struct OpaqueScopeScan {
+    out_of_line_mod: bool,
+    item_macro: bool,
+    include_macro: bool,
+}
+
+impl OpaqueScopeScan {
+    fn check(items: &[syn::Item]) -> Result<(), String> {
+        let mut scan = Self::default();
+        for item in items {
+            scan.visit_item(item);
         }
-    });
-    found
+        if scan.out_of_line_mod {
+            return Err(
+                "module declares an out-of-line child module that may call the duplicate"
+                    .to_owned(),
+            );
+        }
+        if scan.include_macro {
+            return Err(
+                "module contains an `include!` macro invocation that may call the duplicate"
+                    .to_owned(),
+            );
+        }
+        if scan.item_macro {
+            return Err(
+                "module contains an item-level macro that may call the duplicate".to_owned(),
+            );
+        }
+        Ok(())
+    }
+}
+
+impl<'ast> Visit<'ast> for OpaqueScopeScan {
+    fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
+        if node.content.is_none() {
+            self.out_of_line_mod = true;
+        }
+        syn::visit::visit_item_mod(self, node);
+    }
+
+    fn visit_item_macro(&mut self, node: &'ast syn::ItemMacro) {
+        self.item_macro = true;
+        syn::visit::visit_item_macro(self, node);
+    }
+
+    fn visit_macro(&mut self, node: &'ast syn::Macro) {
+        if node
+            .path
+            .segments
+            .last()
+            .is_some_and(|seg| seg.ident.unraw() == "include")
+        {
+            self.include_macro = true;
+        }
+        syn::visit::visit_macro(self, node);
+    }
 }
 
 /// Edits for redirecting a private duplicate's direct calls and deleting it.
@@ -367,11 +417,7 @@ pub(super) fn plan_private_inline(
     }
     let items = module_items(file, module)
         .ok_or_else(|| "enclosing module cannot be located uniquely".to_owned())?;
-    if has_out_of_line_module(items) {
-        return Err(
-            "module declares an out-of-line child module that may call the duplicate".to_owned(),
-        );
-    }
+    OpaqueScopeScan::check(items)?;
     let calls = direct_calls_only(file, module, dup)?;
     let target = match direct_calls_only(file, module, canon) {
         Ok(_) => canon.sig.ident.to_string(),
@@ -470,7 +516,7 @@ mod tests {
             check_same_impl_pair(&m("S::a", 3), &m("S::d", 13)),
             Err(MethodRejection::NotSameInherentImpl(_))
         ));
-        assert_eq!(method_call_target(m("S::a", 3).method), "self.a");
+        assert_eq!(method_call_target(m("S::a", 3).method), "Self::a");
     }
 
     #[test]
@@ -497,6 +543,11 @@ mod tests {
             "fn value() { let f = b; }\n",
             "mod child { use super::*; fn g() -> u8 { b(3) } }\n",
             "mod ext;\n",
+            "include!(\"extra.rs\");\n",
+            "mod child { include!(\"child_extra.rs\"); }\n",
+            "my_item_macro!();\n",
+            "fn inc_expr() -> u8 { include!(\"expr.rs\") }\n",
+            "fn inc_stmt() { std::include!(\"stmt.rs\"); }\n",
             "fn m() -> Vec<u8> { vec![b(1)] }\n",
             "fn sh() -> u8 { let b = |x: u8| x; b(1) }\n",
         ] {

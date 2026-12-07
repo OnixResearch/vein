@@ -9,8 +9,9 @@
 //!   length, generic argument, `const` block, nested item, attribute, or macro input);
 //! - both sides have the same literal kind and an exactly known type (`&'static str`,
 //!   `&'static [u8; N]`, `u8`, `char`, `bool`, or matching explicit numeric suffixes);
-//! - it is not captured by a non-`move` closure or `async` block, and a non-reference
-//!   literal is not borrowed (which could rely on `'static` rvalue promotion).
+//! - it is not captured by a closure or non-`move` `async` block, and it is not borrowed
+//!   (which could rely on `'static` rvalue promotion);
+//! - adding a reference-typed hole does not invalidate elided lifetimes in the return type.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -136,11 +137,7 @@ impl<'ast> Visit<'ast> for HoleSites {
     }
 
     fn visit_expr_closure(&mut self, node: &'ast syn::ExprClosure) {
-        if node.capture.is_some() {
-            syn::visit::visit_expr_closure(self, node);
-        } else {
-            self.forbid(|s| syn::visit::visit_expr_closure(s, node));
-        }
+        self.forbid(|s| syn::visit::visit_expr_closure(s, node));
     }
 
     fn visit_expr_async(&mut self, node: &'ast syn::ExprAsync) {
@@ -250,6 +247,38 @@ fn is_reference_type(ty: &str) -> bool {
     ty.starts_with('&')
 }
 
+/// Whether a function's return type relies on an elided lifetime (bare `&T`, `'_`, or
+/// `impl Trait`) whose resolution would break if a new reference parameter were appended.
+fn return_has_elided_lifetime(output: &syn::ReturnType) -> bool {
+    #[derive(Default)]
+    struct ElidedReturnLifetime {
+        elided: bool,
+    }
+
+    impl<'ast> Visit<'ast> for ElidedReturnLifetime {
+        fn visit_type_reference(&mut self, node: &'ast syn::TypeReference) {
+            if node.lifetime.is_none() {
+                self.elided = true;
+            }
+            syn::visit::visit_type_reference(self, node);
+        }
+
+        fn visit_lifetime(&mut self, node: &'ast syn::Lifetime) {
+            if node.ident == "_" {
+                self.elided = true;
+            }
+        }
+
+        fn visit_type_impl_trait(&mut self, _node: &'ast syn::TypeImplTrait) {
+            self.elided = true;
+        }
+    }
+
+    let mut scan = ElidedReturnLifetime::default();
+    scan.visit_return_type(output);
+    scan.elided
+}
+
 fn self_references(func: &syn::ItemFn) -> bool {
     let mut idents = BTreeSet::new();
     idents_in(func.block.to_token_stream(), &mut idents);
@@ -293,7 +322,7 @@ pub(super) fn anti_unify(
         }
         let position_err = || {
             format!(
-                "differing literal `{lt}` vs `{rt}` is not in a plain expression position (pattern, macro input, type, array length, const context, nested item, or non-`move` closure/async block)"
+                "differing literal `{lt}` vs `{rt}` is not in a plain expression position (pattern, macro input, type, array length, const context, nested item, closure, or non-`move` async block)"
             )
         };
         let l_borrowed = *left_sites
@@ -303,7 +332,7 @@ pub(super) fn anti_unify(
             .get(&key(r.span().start()))
             .ok_or_else(position_err)?;
         let ty = hole_type(l, r)?;
-        if (l_borrowed || r_borrowed) && !is_reference_type(&ty) {
+        if l_borrowed || r_borrowed {
             return Err(format!(
                 "borrowed literal `{lt}` vs `{rt}` may rely on `'static` promotion"
             ));
@@ -338,6 +367,15 @@ pub(super) fn anti_unify(
             "{} distinct literal differences exceed the limit of {max_params} parameters",
             holes.len()
         ));
+    }
+    if holes.iter().any(|h| is_reference_type(&h.ty))
+        && (return_has_elided_lifetime(&left.sig.output)
+            || return_has_elided_lifetime(&right.sig.output))
+    {
+        return Err(
+            "adding a reference parameter would break elided lifetimes in the return type"
+                .to_owned(),
+        );
     }
 
     let mut taken = BTreeSet::new();
@@ -419,6 +457,15 @@ pub(super) fn render_helper(
             params,
         ),
     ];
+    if let Some(abi) = &func.sig.abi {
+        // The helper is private and Rust-only; drop `extern "..."` so reference holes
+        // never violate FFI ABI lints (`improper_ctypes_definitions`).
+        edits.push((
+            byte(src, abi.extern_token.span.start(), "abi")?,
+            byte(src, func.sig.fn_token.span.start(), "fn keyword")?,
+            String::new(),
+        ));
+    }
     for &(start, end, idx) in &au.left_sites {
         let hole = au
             .holes
@@ -519,10 +566,19 @@ mod tests {
             "fn a() -> String { format!(\"{}\", \"p\") }\nfn b() -> String { format!(\"{}\", \"q\") }\n",
             // array length
             "fn a() -> usize { [0u8; 3usize].len() }\nfn b() -> usize { [0u8; 4usize].len() }\n",
-            // borrowed non-reference literal (static promotion)
+            // borrowed literal (static promotion) — both non-reference and reference literals
             "fn a() -> &'static u8 { &1u8 }\nfn b() -> &'static u8 { &2u8 }\n",
-            // non-`move` closure capture
+            "fn a() -> &'static [&'static str] { &[\"alpha\"] }\nfn b() -> &'static [&'static str] { &[\"beta\"] }\n",
+            "fn a() -> &'static &'static str { &\"alpha\" }\nfn b() -> &'static &'static str { &\"beta\" }\n",
+            "fn a() -> &'static &'static [u8; 3] { &b\"abc\" }\nfn b() -> &'static &'static [u8; 3] { &b\"def\" }\n",
+            // closure capture (non-`move` and `move` closures that may coerce to `fn(...)`)
             "fn a() -> u8 { (|| 1u8)() }\nfn b() -> u8 { (|| 2u8)() }\n",
+            "fn a() -> fn() -> u8 { move || 1u8 }\nfn b() -> fn() -> u8 { move || 2u8 }\n",
+            // reference hole invalidating elided lifetime in return type
+            "fn a(input: &str) -> &str { if input.is_empty() { \"empty\" } else { input } }\nfn b(raw: &str) -> &str { if raw.is_empty() { \"missing\" } else { raw } }\n",
+            "fn a(input: &str) -> Option<&str> { if input.is_empty() { Some(\"empty\") } else { Some(input) } }\nfn b(raw: &str) -> Option<&str> { if raw.is_empty() { Some(\"missing\") } else { Some(raw) } }\n",
+            "fn a(input: &str) -> std::borrow::Cow<'_, str> { if input.is_empty() { std::borrow::Cow::Borrowed(\"empty\") } else { std::borrow::Cow::Borrowed(input) } }\nfn b(raw: &str) -> std::borrow::Cow<'_, str> { if raw.is_empty() { std::borrow::Cow::Borrowed(\"missing\") } else { std::borrow::Cow::Borrowed(raw) } }\n",
+            "fn a(input: &str) -> impl Iterator<Item = u8> { input.bytes().chain(\"a\".bytes()) }\nfn b(raw: &str) -> impl Iterator<Item = u8> { raw.bytes().chain(\"b\".bytes()) }\n",
             // value only valid under negation
             "fn a() -> i8 { -128i8 }\nfn b() -> i8 { -127i8 }\n",
             // self recursion
@@ -542,6 +598,40 @@ mod tests {
         let src = "fn a(param_0: u8) -> u8 { param_0 + 1u8 }\nfn b(x: u8) -> u8 { x + 2u8 }\n";
         let au = unify(src, 4).unwrap();
         assert_eq!(au.holes[0].name, "param__0");
+    }
+
+    #[test]
+    fn explicit_return_lifetime_and_non_ref_holes_still_parameterize() {
+        let explicit = "fn a<'a>(input: &'a str) -> &'a str { if input.is_empty() { \"empty\" } else { input } }\nfn b<'a>(raw: &'a str) -> &'a str { if raw.is_empty() { \"missing\" } else { raw } }\n";
+        assert!(unify(explicit, 4).is_ok());
+
+        let non_ref_hole = "fn a(input: &str) -> &str { if input.len() > 1usize { input } else { input } }\nfn b(raw: &str) -> &str { if raw.len() > 2usize { raw } else { raw } }\n";
+        assert!(unify(non_ref_hole, 4).is_ok());
+    }
+
+    #[test]
+    fn render_helper_strips_extern_abi_and_preserves_other_qualifiers() {
+        let src = "pub extern \"C\" fn ext_a(x: usize) -> usize { x.wrapping_add(\"alpha\".len()) }\npub extern \"C\" fn ext_b(y: usize) -> usize { y.wrapping_add(\"beta\".len()) }\n";
+        let (l, r) = fns(src);
+        let au = anti_unify(src, &l, &r, 4).unwrap();
+        let helper = render_helper(src, &l, "ext_a_shared", &au, "").unwrap();
+        assert!(
+            helper.starts_with("fn ext_a_shared(x: usize, param_0: &'static str) -> usize"),
+            "{helper}"
+        );
+        assert!(!helper.contains("extern"), "{helper}");
+        assert!(syn::parse_str::<syn::ItemFn>(&helper).is_ok(), "{helper}");
+
+        let unsafe_src = "pub unsafe extern \"C\" fn ext_a(x: usize) -> usize { x.wrapping_add(\"alpha\".len()) }\npub unsafe extern \"C\" fn ext_b(y: usize) -> usize { y.wrapping_add(\"beta\".len()) }\n";
+        let (ul, ur) = fns(unsafe_src);
+        let uau = anti_unify(unsafe_src, &ul, &ur, 4).unwrap();
+        let uhelper = render_helper(unsafe_src, &ul, "ext_a_shared", &uau, "").unwrap();
+        assert!(
+            uhelper.starts_with("unsafe fn ext_a_shared(x: usize, param_0: &'static str) -> usize"),
+            "{uhelper}"
+        );
+        assert!(!uhelper.contains("extern"), "{uhelper}");
+        assert!(syn::parse_str::<syn::ItemFn>(&uhelper).is_ok(), "{uhelper}");
     }
 
     #[test]

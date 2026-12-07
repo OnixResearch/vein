@@ -400,6 +400,241 @@ pub fn caller(xs: &[u8]) -> usize {
     );
     let rewritten = fs::read_to_string(repo.join("src/lib.rs")).unwrap();
     assert!(rewritten.contains("_shared("), "{rewritten}");
-    assert!(rewritten.contains("self.score_a("), "{rewritten}");
+    assert!(rewritten.contains("Self::score_a(self,"), "{rewritten}");
     assert!(!rewritten.contains("fn priv_b("), "{rewritten}");
+}
+
+#[test]
+fn wave2_soundness_regressions_compile_cleanly_under_cargo_check() {
+    let root = TempRoot::new("wave2-soundness");
+    let repo = root.0.join("sound_w2");
+    let cache_home = root.0.join("xdg-cache");
+    write_file(
+        &repo.join("Cargo.toml"),
+        "[package]\nname = \"sound_w2\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_file(
+        &repo.join("src/extra.rs"),
+        "pub fn from_include(xs: &[u8]) -> usize {\n    priv_b(xs)\n}\n",
+    );
+    write_file(
+        &repo.join("src/lib.rs"),
+        r#"#![deny(improper_ctypes_definitions)]
+
+use std::pin::Pin;
+
+// 1. Elided return lifetime + reference hole: must fall back to manual plan (no E0106).
+pub fn label_a(input: &str) -> &str {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return "empty";
+    }
+    if trimmed.len() == 1 {
+        return "empty";
+    }
+    trimmed
+}
+
+pub fn label_b(raw: &str) -> &str {
+    let clean = raw.trim();
+    if clean.is_empty() {
+        return "missing";
+    }
+    if clean.len() == 1 {
+        return "missing";
+    }
+    clean
+}
+
+// 2. Borrowed reference literal ('static rvalue promotion): must fall back (no E0515).
+pub fn list_a(flag: bool) -> &'static [&'static str] {
+    let mut count = 0usize;
+    if flag {
+        count += 1;
+    }
+    if count > 0 {
+        return &["alpha"];
+    }
+    &["alpha"]
+}
+
+pub fn list_b(enabled: bool) -> &'static [&'static str] {
+    let mut hits = 0usize;
+    if enabled {
+        hits += 1;
+    }
+    if hits > 0 {
+        return &["beta"];
+    }
+    &["beta"]
+}
+
+// 3. Non-capturing `move` closure coerced to `fn() -> u8`: must fall back (no E0308).
+pub fn mk_a(flag: bool) -> fn() -> u8 {
+    let mut n = 0usize;
+    if flag {
+        n += 1;
+    }
+    if n > 0 {
+        return move || 1u8;
+    }
+    move || 1u8
+}
+
+pub fn mk_b(enabled: bool) -> fn() -> u8 {
+    let mut k = 0usize;
+    if enabled {
+        k += 1;
+    }
+    if k > 0 {
+        return move || 2u8;
+    }
+    move || 2u8
+}
+
+// 4. `extern "C"` function with string hole: helper must strip `extern "C"` (passes deny lint).
+pub extern "C" fn ext_a(x: usize) -> usize {
+    let mut acc = x.wrapping_mul(31);
+    acc = acc.wrapping_add("alpha".len());
+    acc.wrapping_add(acc >> 3)
+}
+
+pub extern "C" fn ext_b(y: usize) -> usize {
+    let mut total = y.wrapping_mul(31);
+    total = total.wrapping_add("beta".len());
+    total.wrapping_add(total >> 3)
+}
+
+// 5. Smart-pointer receiver colliding with `Pin::into_ref`: must emit UFCS `Self::into_ref(self)`.
+pub struct State {
+    pub value: usize,
+}
+
+impl State {
+    pub fn into_ref(mut self: Pin<&mut Self>) -> Pin<&Self> {
+        let mut acc = self.value;
+        acc = acc.wrapping_add(7);
+        self.as_mut().get_mut().value = acc;
+        Pin::into_ref(self)
+    }
+
+    pub fn finalize(mut self: Pin<&mut Self>) -> Pin<&Self> {
+        let mut total = self.value;
+        total = total.wrapping_add(7);
+        self.as_mut().get_mut().value = total;
+        Pin::into_ref(self)
+    }
+}
+
+// 6. Private duplicate in a module with `include!("extra.rs")`: must not delete `priv_b` (no E0425).
+fn priv_a(xs: &[u8]) -> usize {
+    let mut s = 1usize;
+    for b in xs {
+        s = s.wrapping_mul(13).wrapping_add(*b as usize);
+    }
+    s
+}
+
+fn priv_b(ys: &[u8]) -> usize {
+    let mut t = 1usize;
+    for c in ys {
+        t = t.wrapping_mul(13).wrapping_add(*c as usize);
+    }
+    t
+}
+
+pub fn caller(xs: &[u8]) -> usize {
+    priv_a(xs) + priv_b(xs)
+}
+
+include!("extra.rs");
+"#,
+    );
+
+    let out = run_vein(
+        &cache_home,
+        &[
+            "--no-cache",
+            "--json",
+            "--min-tokens",
+            "10",
+            "--extract",
+            "--parameterize",
+            "--max-params",
+            "2",
+            "--extract-methods",
+            "--inline-private",
+            "--apply",
+            "--verify",
+            repo.to_str().unwrap(),
+        ],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let payload: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let actions = payload["plan"]["actions"].as_array().unwrap();
+    assert_eq!(
+        actions.len(),
+        3,
+        "expected ext_a/ext_b parameterized, State::finalize UFCS delegated, and priv_b delegated (not deleted): {payload}"
+    );
+    let outcomes = payload["outcomes"].as_array().unwrap();
+    assert!(
+        outcomes
+            .iter()
+            .all(|o| o["status"] == "applied" && o["verified"] == true),
+        "expected all actions applied+verified, got: {outcomes:?}"
+    );
+    let manual = payload["plan"]["manual_plans"].as_array().unwrap();
+    let literal_manual_symbols: Vec<&str> = manual
+        .iter()
+        .filter(|m| m["reason"]["reason"] == "literal-divergence")
+        .filter_map(|m| m["left"]["symbol"].as_str())
+        .collect();
+    assert!(
+        literal_manual_symbols.contains(&"label_a")
+            && literal_manual_symbols.contains(&"list_a")
+            && literal_manual_symbols.contains(&"mk_a"),
+        "expected label_a, list_a, mk_a as literal-divergence manual plans, got: {manual:?}"
+    );
+
+    let rewritten = fs::read_to_string(repo.join("src/lib.rs")).unwrap();
+    assert!(rewritten.contains("fn ext_a_shared("), "{rewritten}");
+    assert!(!rewritten.contains("extern \"C\" fn ext_a_shared"), "{rewritten}");
+    assert!(rewritten.contains("Self::into_ref(self)"), "{rewritten}");
+    assert!(rewritten.contains("fn priv_b("), "{rewritten}");
+    assert!(!rewritten.contains("label_a_shared"), "{rewritten}");
+    assert!(!rewritten.contains("list_a_shared"), "{rewritten}");
+    assert!(!rewritten.contains("mk_a_shared"), "{rewritten}");
+}
+
+#[test]
+fn exclude_glob_skips_unreadable_cargo_manifests_in_cross_crate_scan() {
+    let root = TempRoot::new("exclude-manifest");
+    let repo = workspace_repo(&root.0);
+    let excluded = repo.join("excluded_dir");
+    fs::create_dir_all(excluded.join("src")).unwrap();
+    fs::write(excluded.join("Cargo.toml"), [0xff, 0xfe, b'\n']).unwrap();
+    fs::write(excluded.join("src/lib.rs"), [0xff, 0xfe, b'\n']).unwrap();
+
+    let output = run_vein(
+        &root.0.join("xdg-cache"),
+        &[
+            "--no-cache",
+            "--min-tokens",
+            "20",
+            "--exclude",
+            "excluded_dir/**",
+            repo.to_str().unwrap(),
+        ],
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("=== SHARED-CRATE PLACEMENT ==="),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("fleet: app <-> tool -> extract into common dependency `fleet-core`"),
+        "{stdout}"
+    );
 }

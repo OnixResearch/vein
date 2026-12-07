@@ -317,7 +317,12 @@ impl<'ast> BlockWalker<'ast> {
     ) -> Option<(Vec<String>, Vec<String>)> {
         let visible: BTreeMap<&String, &Ident> = self.scopes.iter().flatten().collect();
         let params = visible.values();
-        let consts: BTreeMap<&String, &Ident> = self.item_consts.iter().flatten().collect();
+        let consts: BTreeMap<&String, &Ident> = self
+            .item_consts
+            .iter()
+            .flatten()
+            .filter(|(name, _)| !visible.contains_key(name))
+            .collect();
         let const_items = consts.values().map(|id| quote! { const #id: () = (); });
         let host = quote! {
             #(#const_items)*
@@ -746,6 +751,34 @@ mod tests {
             ]
         );
         assert!(units.iter().all(|u| u.is_test));
+    }
+
+    #[test]
+    fn let_ref_shadowing_outer_lowercase_const_normalizes_as_local() {
+        let src = r#"
+            const foo: u32 = 7;
+            fn with_shadow(xs: &[u32]) -> u32 {
+                let ref foo = xs[0];
+                let mut total = 0u32;
+                for x in xs {
+                    let v = x.wrapping_add(*foo).wrapping_mul(3);
+                    total = total.wrapping_add(v ^ 5);
+                }
+                total
+            }
+            fn without_const(ys: &[u32]) -> u32 {
+                let ref bar = ys[0];
+                let mut acc = 0u32;
+                for y in ys {
+                    let v = y.wrapping_add(*bar).wrapping_mul(3);
+                    acc = acc.wrapping_add(v ^ 5);
+                }
+                acc
+            }
+        "#;
+        let units = extract_sub_blocks(&parse(src), 10);
+        assert_eq!(units.len(), 2, "{units:#?}");
+        assert_eq!(units[0].strict_blake3, units[1].strict_blake3);
     }
 
     #[test]

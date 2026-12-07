@@ -162,7 +162,10 @@ fn diff_regions(left: &[CodeLine<'_>], right: &[CodeLine<'_>]) -> (usize, Vec<Re
     let mid_left = &left[prefix..l_end];
     let mid_right = &right[prefix..r_end];
 
-    let pairs = if mid_left.len().saturating_mul(mid_right.len()) <= MAX_LCS_CELLS {
+    let pairs = if !mid_left.is_empty()
+        && !mid_right.is_empty()
+        && mid_left.len().saturating_mul(mid_right.len()) <= MAX_LCS_CELLS
+    {
         lcs_pairs(mid_left, mid_right)
     } else {
         Vec::new()

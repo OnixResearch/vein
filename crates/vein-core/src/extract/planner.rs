@@ -648,7 +648,11 @@ impl<'a> Planner<'a> {
                 "Fix the target module before extracting into it.".to_owned(),
             );
         }
-        let target_state = self.target_modules.entry(target_key).or_default();
+        let empty_state = TargetModuleState::default();
+        let target_state = self
+            .target_modules
+            .get(&target_key)
+            .unwrap_or(&empty_state);
         let result = build_same_crate_module_action(
             self.actions.len() + 1,
             &ctx,
@@ -656,9 +660,16 @@ impl<'a> Planner<'a> {
             existing.as_ref(),
             target_state,
         )
-        .and_then(|action| self.commit(action));
+        .and_then(|(action, shared_fn_name, added)| {
+            self.commit(action)?;
+            Ok((shared_fn_name, added))
+        });
         match result {
-            Ok(()) => {
+            Ok((shared_fn_name, added)) => {
+                self.target_modules
+                    .entry(target_key)
+                    .or_default()
+                    .merge(shared_fn_name, added);
                 self.delegated_to
                     .insert(UnitIdentity::from_ref(canonical_ref), canonical_ref.clone());
                 self.delegated_to
@@ -749,16 +760,19 @@ fn format_signature_scaffold(func: &syn::ItemFn) -> String {
     func.sig.to_token_stream().to_string()
 }
 
-/// Call `target_path` forwarding every parameter of `sig`, followed by `extra_args`.
+/// Call `target_path` with `leading_args`, forwarding every parameter of `sig`, followed
+/// by `extra_args`.
 fn build_delegation_call(
     target_path: &str,
     sig: &syn::Signature,
+    leading_args: &[&str],
     extra_args: &[String],
 ) -> Result<String, String> {
     let params = extract_simple_params(sig)?;
-    let args = params
+    let args = leading_args
         .iter()
-        .map(|(name, _)| name.as_str())
+        .copied()
+        .chain(params.iter().map(|(name, _)| name.as_str()))
         .chain(extra_args.iter().map(String::as_str))
         .collect::<Vec<_>>()
         .join(", ");
@@ -840,6 +854,7 @@ fn build_same_file_delegate_action(
         &format!("self::{}", canonical.func.sig.ident),
         &duplicate.func.sig,
         &[],
+        &[],
     )?;
     let edit = delegate_body_edit(
         duplicate.unit,
@@ -882,8 +897,8 @@ fn build_parameterized_action(
     let indent = line_indent_at_offset(src, insert_at);
     let helper = render_helper(src, func, name, au, &indent)?;
     let path = format!("self::{name}");
-    let canon_call = build_delegation_call(&path, &func.sig, &au.left_args())?;
-    let dup_call = build_delegation_call(&path, &duplicate.func.sig, &au.right_args())?;
+    let canon_call = build_delegation_call(&path, &func.sig, &[], &au.left_args())?;
+    let dup_call = build_delegation_call(&path, &duplicate.func.sig, &[], &au.right_args())?;
 
     let edits = vec![
         FileEdit {
@@ -1005,7 +1020,17 @@ fn build_method_delegate_action(
 ) -> Result<ExtractionAction, String> {
     let (canon_ref, canon_method) = canon;
     let (dup_ref, dup_method, dup_sig) = dup;
-    let call = build_delegation_call(&method_call_target(canon_method.method), dup_sig, &[])?;
+    let receiver_args: &[&str] = if canon_method.method.sig.receiver().is_some() {
+        &["self"]
+    } else {
+        &[]
+    };
+    let call = build_delegation_call(
+        &method_call_target(canon_method.method),
+        dup_sig,
+        receiver_args,
+        &[],
+    )?;
     let edit = delegate_body_edit(
         dup_ref,
         src,
@@ -1033,8 +1058,8 @@ fn build_same_crate_module_action(
     ctx: &SameCrateExtractCtx<'_>,
     sources: &BTreeMap<SourceKey, String>,
     existing: Option<&ExistingTarget<'_>>,
-    target_state: &mut TargetModuleState,
-) -> Result<ExtractionAction, String> {
+    target_state: &TargetModuleState,
+) -> Result<(ExtractionAction, String, TargetModuleState), String> {
     let (canonical, duplicate, extract_to) =
         (ctx.canonical.unit, ctx.duplicate.unit, ctx.extract_to);
     if extract_to == canonical.path || extract_to == duplicate.path {
@@ -1082,8 +1107,8 @@ fn build_same_crate_module_action(
     let mut added = check_target_module(&ctx.canonical.env, &needs, existing, target_state)?;
 
     let target_call_path = format!("crate::{}::{shared_fn_name}", module_segments.join("::"));
-    let canon_call = build_delegation_call(&target_call_path, &ctx.canonical.func.sig, &[])?;
-    let dup_call = build_delegation_call(&target_call_path, &ctx.duplicate.func.sig, &[])?;
+    let canon_call = build_delegation_call(&target_call_path, &ctx.canonical.func.sig, &[], &[])?;
+    let dup_call = build_delegation_call(&target_call_path, &ctx.duplicate.func.sig, &[], &[])?;
 
     // Slice exact original source of canonical function (with copyable attributes) and
     // promote visibility to `pub(crate)`; carry over only the canonical single-leaf imports
@@ -1222,20 +1247,22 @@ fn build_same_crate_module_action(
         edits.push(edit);
     }
 
-    target_state.merge(shared_fn_name, added);
-
-    Ok(ExtractionAction {
-        id: format!("extract-{seq}"),
-        kind: ExtractionActionKind::SameCrateExtractToModule,
-        canonical: canonical.clone(),
-        duplicate: duplicate.clone(),
-        summary: format!(
-            "Extract {}::{} & {}::{} -> {target_call_path}",
-            canonical.path, canonical.symbol, duplicate.path, duplicate.symbol
-        ),
-        edits,
-        preview_diff: diffs.join("\n"),
-    })
+    Ok((
+        ExtractionAction {
+            id: format!("extract-{seq}"),
+            kind: ExtractionActionKind::SameCrateExtractToModule,
+            canonical: canonical.clone(),
+            duplicate: duplicate.clone(),
+            summary: format!(
+                "Extract {}::{} & {}::{} -> {target_call_path}",
+                canonical.path, canonical.symbol, duplicate.path, duplicate.symbol
+            ),
+            edits,
+            preview_diff: diffs.join("\n"),
+        },
+        shared_fn_name,
+        added,
+    ))
 }
 
 fn split_crate_src_prefix(rel_path: &str) -> Option<(&str, &str)> {
