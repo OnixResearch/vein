@@ -7,7 +7,9 @@
 //! hasher): a report is a pure function of the configuration and the *set* of ingested
 //! `(repo, path, source)` files, independent of ingestion order.
 
+pub mod blocks;
 pub mod cluster;
+pub mod diff_explain;
 pub mod extract;
 pub mod index;
 pub mod intern;
