@@ -446,7 +446,42 @@ pub fn label_b(raw: &str) -> &str {
     clean
 }
 
-// 2. Borrowed reference literal ('static rvalue promotion): must fall back (no E0515).
+// 1b. Nominal return types with elided lifetimes (`std::str::Chars`, `Slice`): must fall back (no E0106).
+pub fn chars_a(input: &str) -> std::str::Chars {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return "empty".chars();
+    }
+    trimmed.chars()
+}
+
+pub fn chars_b(raw: &str) -> std::str::Chars {
+    let clean = raw.trim();
+    if clean.is_empty() {
+        return "missing".chars();
+    }
+    clean.chars()
+}
+
+pub struct Slice<'a>(pub &'a str);
+
+pub fn slice_a(input: &str) -> Slice {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Slice("empty");
+    }
+    Slice(trimmed)
+}
+
+pub fn slice_b(raw: &str) -> Slice {
+    let clean = raw.trim();
+    if clean.is_empty() {
+        return Slice("missing");
+    }
+    Slice(clean)
+}
+
+// 2. Borrowed reference literal ('static rvalue promotion) via `&` and `by_ref` patterns: must fall back (no E0515).
 pub fn list_a(flag: bool) -> &'static [&'static str] {
     let mut count = 0usize;
     if flag {
@@ -467,6 +502,86 @@ pub fn list_b(enabled: bool) -> &'static [&'static str] {
         return &["beta"];
     }
     &["beta"]
+}
+
+pub fn ref_let_a(flag: bool) -> &'static &'static str {
+    let ref s = "alpha";
+    let mut n = 0usize;
+    if flag {
+        n += 1;
+    }
+    if n > 0 {
+        return s;
+    }
+    s
+}
+
+pub fn ref_let_b(enabled: bool) -> &'static &'static str {
+    let ref t = "beta";
+    let mut k = 0usize;
+    if enabled {
+        k += 1;
+    }
+    if k > 0 {
+        return t;
+    }
+    t
+}
+
+pub fn ref_match_a(flag: bool) -> &'static &'static str {
+    let mut n = 0usize;
+    if flag {
+        n += 1;
+    }
+    let out = match "alpha" {
+        ref s => s,
+    };
+    if n > 0 {
+        return out;
+    }
+    out
+}
+
+pub fn ref_match_b(enabled: bool) -> &'static &'static str {
+    let mut k = 0usize;
+    if enabled {
+        k += 1;
+    }
+    let out = match "beta" {
+        ref t => t,
+    };
+    if k > 0 {
+        return out;
+    }
+    out
+}
+
+pub fn ref_if_let_a(flag: bool) -> &'static &'static str {
+    let mut n = 0usize;
+    if flag {
+        n += 1;
+    }
+    if let ref s = "alpha" {
+        if n > 0 {
+            return s;
+        }
+        return s;
+    }
+    unreachable!()
+}
+
+pub fn ref_if_let_b(enabled: bool) -> &'static &'static str {
+    let mut k = 0usize;
+    if enabled {
+        k += 1;
+    }
+    if let ref t = "beta" {
+        if k > 0 {
+            return t;
+        }
+        return t;
+    }
+    unreachable!()
 }
 
 // 3. Non-capturing `move` closure coerced to `fn() -> u8`: must fall back (no E0308).
@@ -590,21 +705,39 @@ include!("extra.rs");
         .filter(|m| m["reason"]["reason"] == "literal-divergence")
         .filter_map(|m| m["left"]["symbol"].as_str())
         .collect();
-    assert!(
-        literal_manual_symbols.contains(&"label_a")
-            && literal_manual_symbols.contains(&"list_a")
-            && literal_manual_symbols.contains(&"mk_a"),
-        "expected label_a, list_a, mk_a as literal-divergence manual plans, got: {manual:?}"
-    );
+    for expected in [
+        "label_a",
+        "chars_a",
+        "slice_a",
+        "list_a",
+        "ref_let_a",
+        "ref_match_a",
+        "ref_if_let_a",
+        "mk_a",
+    ] {
+        assert!(
+            literal_manual_symbols.contains(&expected),
+            "expected `{expected}` as a literal-divergence manual plan, got: {literal_manual_symbols:?}"
+        );
+    }
 
     let rewritten = fs::read_to_string(repo.join("src/lib.rs")).unwrap();
     assert!(rewritten.contains("fn ext_a_shared("), "{rewritten}");
     assert!(!rewritten.contains("extern \"C\" fn ext_a_shared"), "{rewritten}");
     assert!(rewritten.contains("Self::into_ref(self)"), "{rewritten}");
     assert!(rewritten.contains("fn priv_b("), "{rewritten}");
-    assert!(!rewritten.contains("label_a_shared"), "{rewritten}");
-    assert!(!rewritten.contains("list_a_shared"), "{rewritten}");
-    assert!(!rewritten.contains("mk_a_shared"), "{rewritten}");
+    for forbidden in [
+        "label_a_shared",
+        "chars_a_shared",
+        "slice_a_shared",
+        "list_a_shared",
+        "ref_let_a_shared",
+        "ref_match_a_shared",
+        "ref_if_let_a_shared",
+        "mk_a_shared",
+    ] {
+        assert!(!rewritten.contains(forbidden), "{rewritten}");
+    }
 }
 
 #[test]

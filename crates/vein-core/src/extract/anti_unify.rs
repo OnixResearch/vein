@@ -88,6 +88,35 @@ impl HoleSites {
         f(self);
         self.forbidden -= 1;
     }
+
+    fn borrow(&mut self, f: impl FnOnce(&mut Self)) {
+        self.borrowed += 1;
+        f(self);
+        self.borrowed -= 1;
+    }
+}
+
+/// Whether `pat` contains any `ref` / `ref mut` binding that borrows the matched value
+/// (and therefore can trigger `'static` rvalue promotion on literals in the initializer or
+/// scrutinee).
+fn pat_has_by_ref(pat: &syn::Pat) -> bool {
+    #[derive(Default)]
+    struct ByRefScan {
+        found: bool,
+    }
+
+    impl<'ast> Visit<'ast> for ByRefScan {
+        fn visit_pat_ident(&mut self, node: &'ast syn::PatIdent) {
+            if node.by_ref.is_some() {
+                self.found = true;
+            }
+            syn::visit::visit_pat_ident(self, node);
+        }
+    }
+
+    let mut scan = ByRefScan::default();
+    scan.visit_pat(pat);
+    scan.found
 }
 
 impl<'ast> Visit<'ast> for HoleSites {
@@ -131,9 +160,50 @@ impl<'ast> Visit<'ast> for HoleSites {
     }
 
     fn visit_expr_reference(&mut self, node: &'ast syn::ExprReference) {
-        self.borrowed += 1;
-        syn::visit::visit_expr_reference(self, node);
-        self.borrowed -= 1;
+        self.borrow(|s| syn::visit::visit_expr_reference(s, node));
+    }
+
+    fn visit_local(&mut self, node: &'ast syn::Local) {
+        for attr in &node.attrs {
+            self.visit_attribute(attr);
+        }
+        self.visit_pat(&node.pat);
+        if let Some(init) = &node.init {
+            if pat_has_by_ref(&node.pat) {
+                self.borrow(|s| s.visit_expr(&init.expr));
+            } else {
+                self.visit_expr(&init.expr);
+            }
+            if let Some((_, diverge)) = &init.diverge {
+                self.visit_expr(diverge);
+            }
+        }
+    }
+
+    fn visit_expr_let(&mut self, node: &'ast syn::ExprLet) {
+        for attr in &node.attrs {
+            self.visit_attribute(attr);
+        }
+        self.visit_pat(&node.pat);
+        if pat_has_by_ref(&node.pat) {
+            self.borrow(|s| s.visit_expr(&node.expr));
+        } else {
+            self.visit_expr(&node.expr);
+        }
+    }
+
+    fn visit_expr_match(&mut self, node: &'ast syn::ExprMatch) {
+        for attr in &node.attrs {
+            self.visit_attribute(attr);
+        }
+        if node.arms.iter().any(|arm| pat_has_by_ref(&arm.pat)) {
+            self.borrow(|s| s.visit_expr(&node.expr));
+        } else {
+            self.visit_expr(&node.expr);
+        }
+        for arm in &node.arms {
+            self.visit_arm(arm);
+        }
     }
 
     fn visit_expr_closure(&mut self, node: &'ast syn::ExprClosure) {
@@ -247,36 +317,171 @@ fn is_reference_type(ty: &str) -> bool {
     ty.starts_with('&')
 }
 
-/// Whether a function's return type relies on an elided lifetime (bare `&T`, `'_`, or
-/// `impl Trait`) whose resolution would break if a new reference parameter were appended.
-fn return_has_elided_lifetime(output: &syn::ReturnType) -> bool {
-    #[derive(Default)]
-    struct ElidedReturnLifetime {
-        elided: bool,
+/// Primitive scalar/slice type names that carry no lifetime parameters.
+const PRIMITIVE_TYPES: &[&str] = &[
+    "bool", "char", "str", "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64",
+    "i128", "isize", "f16", "f32", "f64", "f128",
+];
+
+/// Owned standard-library leaf types with zero generic/lifetime parameters.
+const STD_OWNED_LEAF_TYPES: &[&str] = &["String", "PathBuf", "OsString", "CString"];
+
+/// Whether `path` names a bare stdlib item (`Option`) or one rooted in `std`/`core`/`alloc`
+/// (`std::option::Option`) with no generic arguments on any prefix segment.
+fn is_std_or_bare_path(path: &syn::Path) -> bool {
+    let len = path.segments.len();
+    if len == 0 {
+        return false;
     }
-
-    impl<'ast> Visit<'ast> for ElidedReturnLifetime {
-        fn visit_type_reference(&mut self, node: &'ast syn::TypeReference) {
-            if node.lifetime.is_none() {
-                self.elided = true;
-            }
-            syn::visit::visit_type_reference(self, node);
-        }
-
-        fn visit_lifetime(&mut self, node: &'ast syn::Lifetime) {
-            if node.ident == "_" {
-                self.elided = true;
-            }
-        }
-
-        fn visit_type_impl_trait(&mut self, _node: &'ast syn::TypeImplTrait) {
-            self.elided = true;
-        }
+    if len == 1 {
+        return path.leading_colon.is_none();
     }
+    let root_ok = path
+        .segments
+        .first()
+        .is_some_and(|seg| matches!(seg.ident.to_string().as_str(), "std" | "core" | "alloc"));
+    let prefixes_plain = path
+        .segments
+        .iter()
+        .take(len - 1)
+        .all(|seg| matches!(seg.arguments, syn::PathArguments::None));
+    root_ok && prefixes_plain
+}
 
-    let mut scan = ElidedReturnLifetime::default();
-    scan.visit_return_type(output);
-    scan.elided
+/// Valid type-argument count range `(min, max)` for known lifetime-free stdlib containers.
+fn std_container_arity(name: &str) -> Option<(usize, usize)> {
+    match name {
+        "Option" | "PhantomData" => Some((1, 1)),
+        "Vec" | "Box" | "BTreeSet" | "HashSet" | "Arc" | "Rc" => Some((1, 2)),
+        "Result" => Some((2, 2)),
+        "BTreeMap" | "HashMap" => Some((2, 3)),
+        _ => None,
+    }
+}
+
+/// Whether `ty` is provably safe for a function gaining a `&'static ...` parameter.
+///
+/// When `allow_explicit_lifetimes` is `false` (used for input parameters), every reference
+/// and every lifetime-parameterized type is rejected so only provably lifetime-free inputs
+/// pass. When `allow_explicit_lifetimes` is `true` (used for the return type), explicit
+/// non-`_` lifetimes (`&'a T`, `&'static T`, `Slice<'a>`, `std::str::Chars<'a>`) are also
+/// accepted while bare nominal types (`Slice`, `std::str::Chars`), bare `&T`, `'_`, and
+/// `impl Trait` are rejected.
+fn type_elision_safe(
+    ty: &syn::Type,
+    type_params: &BTreeSet<String>,
+    allow_explicit_lifetimes: bool,
+) -> bool {
+    match ty {
+        syn::Type::Never(_) => true,
+        syn::Type::Tuple(t) => t
+            .elems
+            .iter()
+            .all(|e| type_elision_safe(e, type_params, allow_explicit_lifetimes)),
+        syn::Type::Array(a) => type_elision_safe(&a.elem, type_params, allow_explicit_lifetimes),
+        syn::Type::Slice(s) => type_elision_safe(&s.elem, type_params, allow_explicit_lifetimes),
+        syn::Type::Paren(p) => type_elision_safe(&p.elem, type_params, allow_explicit_lifetimes),
+        syn::Type::Group(g) => type_elision_safe(&g.elem, type_params, allow_explicit_lifetimes),
+        syn::Type::Ptr(p) => type_elision_safe(&p.elem, type_params, allow_explicit_lifetimes),
+        syn::Type::Reference(r) => {
+            allow_explicit_lifetimes
+                && r.lifetime.as_ref().is_some_and(|lt| lt.ident != "_")
+                && type_elision_safe(&r.elem, type_params, allow_explicit_lifetimes)
+        }
+        syn::Type::Path(p) => {
+            if p.qself.is_some() {
+                return false;
+            }
+            let Some(last) = p.path.segments.last() else {
+                return false;
+            };
+            let name = last.ident.unraw().to_string();
+            let single_bare = p.path.leading_colon.is_none() && p.path.segments.len() == 1;
+
+            match &last.arguments {
+                syn::PathArguments::None => {
+                    if single_bare
+                        && (PRIMITIVE_TYPES.contains(&name.as_str()) || type_params.contains(&name))
+                    {
+                        return true;
+                    }
+                    is_std_or_bare_path(&p.path) && STD_OWNED_LEAF_TYPES.contains(&name.as_str())
+                }
+                syn::PathArguments::AngleBracketed(ab) => {
+                    // Reject generic arguments on prefix segments (e.g. `Outer<...>::Inner`).
+                    if !p
+                        .path
+                        .segments
+                        .iter()
+                        .take(p.path.segments.len().saturating_sub(1))
+                        .all(|seg| matches!(seg.arguments, syn::PathArguments::None))
+                    {
+                        return false;
+                    }
+                    // Known lifetime-free stdlib containers: no lifetime args, valid type arity,
+                    // and every type argument recursively safe.
+                    if is_std_or_bare_path(&p.path)
+                        && let Some((min, max)) = std_container_arity(&name)
+                    {
+                        let mut type_args = 0usize;
+                        let all_ok = ab.args.iter().all(|arg| match arg {
+                            syn::GenericArgument::Type(t) => {
+                                type_args += 1;
+                                type_elision_safe(t, type_params, allow_explicit_lifetimes)
+                            }
+                            syn::GenericArgument::Const(_) => true,
+                            _ => false,
+                        });
+                        return all_ok && (min..=max).contains(&type_args);
+                    }
+                    // For arbitrary nominal types in return position, require at least one
+                    // explicit non-`_` lifetime argument and recursively validate all args.
+                    if !allow_explicit_lifetimes {
+                        return false;
+                    }
+                    let mut has_explicit_lt = false;
+                    let all_ok = ab.args.iter().all(|arg| match arg {
+                        syn::GenericArgument::Lifetime(lt) => {
+                            if lt.ident == "_" {
+                                false
+                            } else {
+                                has_explicit_lt = true;
+                                true
+                            }
+                        }
+                        syn::GenericArgument::Type(t) => type_elision_safe(t, type_params, true),
+                        syn::GenericArgument::Const(_) => true,
+                        _ => false,
+                    });
+                    all_ok && has_explicit_lt
+                }
+                syn::PathArguments::Parenthesized(_) => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Whether appending a `&'static ...` parameter to `sig` is provably safe against breaking
+/// Rust's output lifetime elision (`E0106`).
+fn sig_safe_for_ref_hole(sig: &syn::Signature) -> bool {
+    let syn::ReturnType::Type(_, output_ty) = &sig.output else {
+        return true;
+    };
+    let type_params: BTreeSet<String> = sig
+        .generics
+        .params
+        .iter()
+        .filter_map(|p| match p {
+            syn::GenericParam::Type(t) => Some(t.ident.unraw().to_string()),
+            _ => None,
+        })
+        .collect();
+    let inputs_lifetime_free = sig.inputs.iter().all(|arg| match arg {
+        syn::FnArg::Typed(pat_ty) => type_elision_safe(&pat_ty.ty, &type_params, false),
+        syn::FnArg::Receiver(_) => false,
+    });
+    inputs_lifetime_free || type_elision_safe(output_ty, &type_params, true)
 }
 
 fn self_references(func: &syn::ItemFn) -> bool {
@@ -369,8 +574,7 @@ pub(super) fn anti_unify(
         ));
     }
     if holes.iter().any(|h| is_reference_type(&h.ty))
-        && (return_has_elided_lifetime(&left.sig.output)
-            || return_has_elided_lifetime(&right.sig.output))
+        && (!sig_safe_for_ref_hole(&left.sig) || !sig_safe_for_ref_hole(&right.sig))
     {
         return Err(
             "adding a reference parameter would break elided lifetimes in the return type"
@@ -566,18 +770,26 @@ mod tests {
             "fn a() -> String { format!(\"{}\", \"p\") }\nfn b() -> String { format!(\"{}\", \"q\") }\n",
             // array length
             "fn a() -> usize { [0u8; 3usize].len() }\nfn b() -> usize { [0u8; 4usize].len() }\n",
-            // borrowed literal (static promotion) — both non-reference and reference literals
+            // borrowed literal (static promotion) — `&`/`&mut` and `by_ref` pattern bindings
             "fn a() -> &'static u8 { &1u8 }\nfn b() -> &'static u8 { &2u8 }\n",
             "fn a() -> &'static [&'static str] { &[\"alpha\"] }\nfn b() -> &'static [&'static str] { &[\"beta\"] }\n",
             "fn a() -> &'static &'static str { &\"alpha\" }\nfn b() -> &'static &'static str { &\"beta\" }\n",
             "fn a() -> &'static &'static [u8; 3] { &b\"abc\" }\nfn b() -> &'static &'static [u8; 3] { &b\"def\" }\n",
+            "fn a() -> &'static &'static str { let ref s = \"alpha\"; s }\nfn b() -> &'static &'static str { let ref s = \"beta\"; s }\n",
+            "fn a() -> &'static &'static str { match \"alpha\" { ref s => s } }\nfn b() -> &'static &'static str { match \"beta\" { ref s => s } }\n",
+            "fn a() -> &'static &'static str { if let ref s = \"alpha\" { return s; } unreachable!() }\nfn b() -> &'static &'static str { if let ref s = \"beta\" { return s; } unreachable!() }\n",
+            "fn a() -> &'static &'static str { let (ref s, _) = (\"alpha\", 1u8); s }\nfn b() -> &'static &'static str { let (ref s, _) = (\"beta\", 1u8); s }\n",
             // closure capture (non-`move` and `move` closures that may coerce to `fn(...)`)
             "fn a() -> u8 { (|| 1u8)() }\nfn b() -> u8 { (|| 2u8)() }\n",
             "fn a() -> fn() -> u8 { move || 1u8 }\nfn b() -> fn() -> u8 { move || 2u8 }\n",
-            // reference hole invalidating elided lifetime in return type
+            // reference hole invalidating elided lifetime in return type (references, `'_`, `impl Trait`, and nominal paths)
             "fn a(input: &str) -> &str { if input.is_empty() { \"empty\" } else { input } }\nfn b(raw: &str) -> &str { if raw.is_empty() { \"missing\" } else { raw } }\n",
             "fn a(input: &str) -> Option<&str> { if input.is_empty() { Some(\"empty\") } else { Some(input) } }\nfn b(raw: &str) -> Option<&str> { if raw.is_empty() { Some(\"missing\") } else { Some(raw) } }\n",
             "fn a(input: &str) -> std::borrow::Cow<'_, str> { if input.is_empty() { std::borrow::Cow::Borrowed(\"empty\") } else { std::borrow::Cow::Borrowed(input) } }\nfn b(raw: &str) -> std::borrow::Cow<'_, str> { if raw.is_empty() { std::borrow::Cow::Borrowed(\"missing\") } else { std::borrow::Cow::Borrowed(raw) } }\n",
+            "fn a(input: &str) -> std::borrow::Cow<str> { if input.is_empty() { std::borrow::Cow::Borrowed(\"empty\") } else { std::borrow::Cow::Borrowed(input) } }\nfn b(raw: &str) -> std::borrow::Cow<str> { if raw.is_empty() { std::borrow::Cow::Borrowed(\"missing\") } else { std::borrow::Cow::Borrowed(raw) } }\n",
+            "fn a(input: &str) -> std::str::Chars { if input.is_empty() { \"empty\".chars() } else { input.chars() } }\nfn b(raw: &str) -> std::str::Chars { if raw.is_empty() { \"missing\".chars() } else { raw.chars() } }\n",
+            "fn a(input: &str) -> Slice { if input.is_empty() { Slice(\"empty\") } else { Slice(input) } }\nfn b(raw: &str) -> Slice { if raw.is_empty() { Slice(\"missing\") } else { Slice(raw) } }\n",
+            "fn a(input: &str) -> Option<Slice> { if input.is_empty() { Some(Slice(\"empty\")) } else { Some(Slice(input)) } }\nfn b(raw: &str) -> Option<Slice> { if raw.is_empty() { Some(Slice(\"missing\")) } else { Some(Slice(raw)) } }\n",
             "fn a(input: &str) -> impl Iterator<Item = u8> { input.bytes().chain(\"a\".bytes()) }\nfn b(raw: &str) -> impl Iterator<Item = u8> { raw.bytes().chain(\"b\".bytes()) }\n",
             // value only valid under negation
             "fn a() -> i8 { -128i8 }\nfn b() -> i8 { -127i8 }\n",
@@ -604,6 +816,12 @@ mod tests {
     fn explicit_return_lifetime_and_non_ref_holes_still_parameterize() {
         let explicit = "fn a<'a>(input: &'a str) -> &'a str { if input.is_empty() { \"empty\" } else { input } }\nfn b<'a>(raw: &'a str) -> &'a str { if raw.is_empty() { \"missing\" } else { raw } }\n";
         assert!(unify(explicit, 4).is_ok());
+
+        let explicit_nominal = "fn a<'a>(input: &'a str) -> std::str::Chars<'a> { if input.is_empty() { \"empty\".chars() } else { input.chars() } }\nfn b<'a>(raw: &'a str) -> std::str::Chars<'a> { if raw.is_empty() { \"missing\".chars() } else { raw.chars() } }\n";
+        assert!(unify(explicit_nominal, 4).is_ok());
+
+        let lifetime_free_inputs = "fn a(x: u64, ys: Vec<usize>) -> CustomReport { CustomReport::new(x, ys.len(), \"alpha\") }\nfn b(y: u64, zs: Vec<usize>) -> CustomReport { CustomReport::new(y, zs.len(), \"beta\") }\n";
+        assert!(unify(lifetime_free_inputs, 4).is_ok());
 
         let non_ref_hole = "fn a(input: &str) -> &str { if input.len() > 1usize { input } else { input } }\nfn b(raw: &str) -> &str { if raw.len() > 2usize { raw } else { raw } }\n";
         assert!(unify(non_ref_hole, 4).is_ok());
