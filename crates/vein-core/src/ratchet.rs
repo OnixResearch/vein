@@ -11,12 +11,14 @@
 //!   sorted pair of `(repo, path, symbol, strict_blake3, literal_blake3)` sides. Line
 //!   numbers are excluded, so moving code within a file does not create a "new" seam;
 //!   editing either side (changing its hash) does.
-//! * **Cluster canonical hash** ([`cluster_canonical_hash`]): the smallest member hash of
-//!   the kind the cluster is exact on (`strict_blake3` for exact-AST and near-clone
-//!   clusters, `literal_blake3` for literal-parameterized ones). When a cluster's
-//!   canonical hash moves (a new member sorts first, or its exact kind weakens), the
-//!   diff falls back to any member hash that names an otherwise-unmatched baseline
-//!   cluster, so growth is reported as growth rather than as a new cluster.
+//! * **Cluster canonical hash** ([`cluster_canonical_hash`]): the cluster's unit kind
+//!   plus the smallest member hash of the kind the cluster is exact on (`strict_blake3`
+//!   for exact-AST and near-clone clusters, `literal_blake3` for literal-parameterized
+//!   ones), formatted as `<kind>:<hash>`. When a cluster's canonical hash moves (a new
+//!   member sorts first, or its exact kind weakens), the diff falls back to any
+//!   kind-qualified member hash that names an otherwise-unclaimed baseline cluster, so
+//!   growth is reported as growth rather than as a new cluster while claiming each
+//!   baseline cluster at most once.
 //! * **Type cluster key**: `shape_blake3`.
 //!
 //! `report.matches` is capped by `max_matches`; seams beyond the cap are invisible to
@@ -27,6 +29,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::cluster::{SeamCluster, StructuralTypeCluster};
 use crate::config::RatchetPolicy;
 use crate::index::{AnalysisReport, CloneMatch, CodeUnitRef, ExactMatchKind};
+use crate::normalize::UnitKind;
 
 /// Current [`BaselineSnapshot`] JSON schema version.
 pub const BASELINE_SCHEMA_VERSION: u32 = 1;
@@ -194,17 +197,30 @@ fn cluster_member_hash(kind: ExactMatchKind, unit: &CodeUnitRef) -> &str {
     }
 }
 
+fn unit_kind_tag(kind: UnitKind) -> &'static str {
+    match kind {
+        UnitKind::Function => "function",
+        UnitKind::Method => "method",
+        UnitKind::File => "file",
+        UnitKind::Block => "block",
+    }
+}
+
+fn kind_qualified_key(kind: UnitKind, hash: &str) -> String {
+    format!("{}:{hash}", unit_kind_tag(kind))
+}
+
 /// Stable identity of a seam cluster that survives member order and line shifts: the
-/// smallest member hash of the kind the cluster is exact on.
+/// cluster's unit kind plus the smallest member hash of the kind the cluster is exact on.
 pub fn cluster_canonical_hash(cluster: &SeamCluster) -> String {
-    cluster
+    let hash = cluster
         .members
         .iter()
         .map(|u| cluster_member_hash(cluster.exact_kind, u))
         .filter(|h| !h.is_empty())
         .min()
-        .unwrap_or(cluster.id.as_str())
-        .to_owned()
+        .unwrap_or(cluster.id.as_str());
+    kind_qualified_key(cluster.kind, hash)
 }
 
 fn representative(cluster: &SeamCluster) -> String {
@@ -248,38 +264,49 @@ pub fn diff_against_baseline(
         .map(|(_, m)| (*m).clone())
         .collect();
 
-    // Seam clusters: exact canonical-hash matches first, then member-hash fallback
-    // against baseline clusters nothing claimed yet.
+    // Seam clusters: exact canonical-hash matches first, then kind-qualified member-hash
+    // fallback against baseline clusters nothing claimed yet (strictly 1-to-1).
     let mut keyed_clusters: Vec<(String, &SeamCluster)> = current
         .clusters
         .iter()
         .map(|c| (cluster_canonical_hash(c), c))
         .collect();
     keyed_clusters.sort_by(|(ka, a), (kb, b)| ka.cmp(kb).then_with(|| a.id.cmp(&b.id)));
-    let primary_hits: BTreeSet<&str> = keyed_clusters
-        .iter()
-        .map(|(k, _)| k.as_str())
-        .filter(|k| baseline.cluster_member_counts.contains_key(*k))
-        .collect();
-    let mut matched_keys: BTreeSet<&str> = primary_hits.clone();
+    let mut matched_keys: BTreeSet<&str> = BTreeSet::new();
+    let mut claimed: Vec<Option<(&String, usize)>> = vec![None; keyed_clusters.len()];
+    for (idx, (key, _)) in keyed_clusters.iter().enumerate() {
+        if let Some((bk, &baseline_members)) = baseline.cluster_member_counts.get_key_value(key)
+            && matched_keys.insert(bk.as_str())
+        {
+            claimed[idx] = Some((bk, baseline_members));
+        }
+    }
+    for (idx, (_, cluster)) in keyed_clusters.iter().enumerate() {
+        if claimed[idx].is_some() {
+            continue;
+        }
+        let candidates: BTreeSet<String> = cluster
+            .members
+            .iter()
+            .flat_map(|u| [unit_hash(u), unit_literal_hash(u)])
+            .filter(|h| !h.is_empty())
+            .map(|h| kind_qualified_key(cluster.kind, h))
+            .collect();
+        if let Some((bk, &baseline_members)) = candidates.iter().find_map(|candidate| {
+            baseline
+                .cluster_member_counts
+                .get_key_value(candidate)
+                .filter(|(k, _)| !matched_keys.contains(k.as_str()))
+        }) {
+            matched_keys.insert(bk.as_str());
+            claimed[idx] = Some((bk, baseline_members));
+        }
+    }
     let mut new_clusters = Vec::new();
     let mut grown_clusters = Vec::new();
-    for (key, cluster) in &keyed_clusters {
-        let baseline_key: Option<&str> = if primary_hits.contains(key.as_str()) {
-            Some(key.as_str())
-        } else {
-            let candidates: BTreeSet<&str> = cluster
-                .members
-                .iter()
-                .flat_map(|u| [unit_hash(u), unit_literal_hash(u)])
-                .collect();
-            candidates.into_iter().find(|h| {
-                baseline.cluster_member_counts.contains_key(*h) && !primary_hits.contains(h)
-            })
-        };
-        match baseline_key.and_then(|k| baseline.cluster_member_counts.get_key_value(k)) {
-            Some((k, &baseline_members)) => {
-                matched_keys.insert(k.as_str());
+    for ((_, cluster), hit) in keyed_clusters.into_iter().zip(claimed) {
+        match hit {
+            Some((k, baseline_members)) => {
                 if cluster.member_count > baseline_members {
                     grown_clusters.push(ClusterGrowth {
                         canonical_hash: k.clone(),
@@ -289,7 +316,7 @@ pub fn diff_against_baseline(
                     });
                 }
             }
-            None => new_clusters.push((*cluster).clone()),
+            None => new_clusters.push(cluster.clone()),
         }
     }
     let resolved_cluster_count = baseline
@@ -613,19 +640,102 @@ pub fn tally(words: &[&str]) -> usize {
         baseline_report.clusters[0].members.truncate(2);
         baseline_report.clusters[0].member_count = 2;
         let snap = BaselineSnapshot::from_report(&baseline_report);
+        let expected_bb = format!("function:{}", "bb".repeat(32));
+        let expected_aa = format!("function:{}", "aa".repeat(32));
         let keys: Vec<&String> = snap.cluster_member_counts.keys().collect();
-        assert_eq!(keys, vec![&"bb".repeat(32)]);
+        assert_eq!(keys, vec![&expected_bb]);
 
         // The new "aa" member becomes the canonical hash of the grown cluster.
-        assert_eq!(
-            cluster_canonical_hash(&current.clusters[0]),
-            "aa".repeat(32)
-        );
+        assert_eq!(cluster_canonical_hash(&current.clusters[0]), expected_aa);
         let diff = diff_against_baseline(&snap, &current, &RatchetPolicy::default());
         assert!(diff.new_clusters.is_empty(), "{}", diff.summary);
         assert_eq!(diff.grown_clusters.len(), 1);
-        assert_eq!(diff.grown_clusters[0].canonical_hash, "bb".repeat(32));
+        assert_eq!(diff.grown_clusters[0].canonical_hash, expected_bb);
         assert_eq!(diff.resolved_cluster_count, 0);
         assert!(!diff.passed);
+    }
+
+    #[test]
+    fn function_and_method_clusters_with_identical_body_do_not_collide() {
+        let method_a = format!("pub struct S1;\nimpl S1 {{\n{SHARED_FN}}}\n");
+        let method_b = format!("pub struct S2;\nimpl S2 {{\n{SHARED_FN}}}\n");
+        let base_report = two_repo();
+        let snap = BaselineSnapshot::from_report(&base_report);
+        assert_eq!(snap.cluster_member_counts.len(), 1);
+
+        let with_methods = report(&[
+            ("alpha", "src/lib.rs", &format!("{SHARED_FN}\n{method_a}")),
+            ("beta", "src/lib.rs", &format!("{SHARED_FN}\n{method_b}")),
+        ]);
+        assert_eq!(with_methods.clusters.len(), 2);
+
+        // Baseline containing both keeps two distinct kind-qualified keys.
+        let both_snap = BaselineSnapshot::from_report(&with_methods);
+        assert_eq!(both_snap.cluster_member_counts.len(), 2);
+        assert!(
+            both_snap
+                .cluster_member_counts
+                .keys()
+                .any(|k| k.starts_with("function:"))
+        );
+        assert!(
+            both_snap
+                .cluster_member_counts
+                .keys()
+                .any(|k| k.starts_with("method:"))
+        );
+
+        // Adding the new Method cluster against a Function-only baseline MUST count as 1 new cluster.
+        let policy = RatchetPolicy {
+            max_new_seams: 10,
+            max_new_clusters: 0,
+            ..RatchetPolicy::default()
+        };
+        let diff = diff_against_baseline(&snap, &with_methods, &policy);
+        assert_eq!(diff.new_clusters.len(), 1, "{}", diff.summary);
+        assert_eq!(diff.new_clusters[0].kind, UnitKind::Method);
+        assert!(!diff.passed);
+    }
+
+    #[test]
+    fn baseline_cluster_key_is_claimed_at_most_once_across_primary_and_fallback() {
+        let mut base = two_repo();
+        base.matches.clear();
+        for (m, h) in base.clusters[0].members.iter_mut().zip(["bb", "cc"]) {
+            m.strict_blake3 = h.repeat(32);
+            m.literal_blake3 = h.repeat(32);
+        }
+        let snap = BaselineSnapshot::from_report(&base);
+
+        // Primary double-claim: two current clusters with the same canonical key.
+        let mut dup_primary = base.clone();
+        let mut clone_c = dup_primary.clusters[0].clone();
+        clone_c.id = "seam-duplicate-primary".to_owned();
+        dup_primary.clusters.push(clone_c);
+        let diff_primary = diff_against_baseline(&snap, &dup_primary, &RatchetPolicy::default());
+        assert_eq!(diff_primary.new_clusters.len(), 1, "{}", diff_primary.summary);
+        assert!(!diff_primary.passed);
+
+        // Fallback double-claim: two current clusters whose canonical hashes moved ("aa", "ab")
+        // but both contain the baseline key's hash ("bb") as a member.
+        let mut dup_fallback = base.clone();
+        dup_fallback.clusters[0].id = "seam-fb-1".to_owned();
+        dup_fallback.clusters[0].members[0].strict_blake3 = "aa".repeat(32);
+        dup_fallback.clusters[0].members[0].literal_blake3 = "aa".repeat(32);
+        dup_fallback.clusters[0].members[1].strict_blake3 = "bb".repeat(32);
+        dup_fallback.clusters[0].members[1].literal_blake3 = "bb".repeat(32);
+
+        let mut second_fb = dup_fallback.clusters[0].clone();
+        second_fb.id = "seam-fb-2".to_owned();
+        second_fb.members[0].strict_blake3 = "ab".repeat(32);
+        second_fb.members[0].literal_blake3 = "ab".repeat(32);
+        second_fb.members[1].strict_blake3 = "bb".repeat(32);
+        second_fb.members[1].literal_blake3 = "bb".repeat(32);
+        dup_fallback.clusters.push(second_fb);
+
+        let diff_fb = diff_against_baseline(&snap, &dup_fallback, &RatchetPolicy::default());
+        assert_eq!(diff_fb.new_clusters.len(), 1, "{}", diff_fb.summary);
+        assert_eq!(diff_fb.resolved_cluster_count, 0);
+        assert!(!diff_fb.passed);
     }
 }

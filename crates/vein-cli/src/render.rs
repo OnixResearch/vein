@@ -89,8 +89,22 @@ fn reject_symlink(path: &Path) -> Result<(), String> {
     }
 }
 
+/// Walk every existing ancestor and target component of `path` from the root (or relative
+/// prefix) downward, rejecting any symlink component before any directory creation or write.
+fn reject_symlink_path(path: &Path) -> Result<(), String> {
+    let mut current = PathBuf::new();
+    for component in path.components() {
+        current.push(component);
+        if matches!(component, Component::Prefix(_) | Component::RootDir) {
+            continue;
+        }
+        reject_symlink(&current)?;
+    }
+    Ok(())
+}
+
 fn write_atomic_no_symlink(path: &Path, content: &str) -> Result<(), String> {
-    reject_symlink(path)?;
+    reject_symlink_path(path)?;
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -100,7 +114,7 @@ fn write_atomic_no_symlink(path: &Path, content: &str) -> Result<(), String> {
                 parent.display()
             )
         })?;
-        reject_symlink(parent)?;
+        reject_symlink_path(parent)?;
     }
     let file_name = path
         .file_name()
@@ -142,7 +156,10 @@ fn write_atomic_no_symlink(path: &Path, content: &str) -> Result<(), String> {
         return Err(format!("failed to write {}: {e}", path.display()));
     }
     drop(f);
-    reject_symlink(path)?;
+    if let Err(e) = reject_symlink_path(path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
     if let Err(e) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
         return Err(format!("failed to rename into {}: {e}", path.display()));
@@ -170,19 +187,19 @@ fn is_safe_slug(slug: &str) -> bool {
 
 /// Write Cairn proposals under `dir/<slug>/{proposal.md,tasks.md}`.
 pub fn emit_cairn_dir(dir: &Path, proposals: &[CairnProposal]) -> Result<(), String> {
-    reject_symlink(dir)?;
+    reject_symlink_path(dir)?;
     fs::create_dir_all(dir)
         .map_err(|e| format!("failed to create Cairn output dir {}: {e}", dir.display()))?;
-    reject_symlink(dir)?;
+    reject_symlink_path(dir)?;
     for p in proposals {
         if !is_safe_slug(&p.slug) {
             return Err(format!("unsafe Cairn proposal slug `{}`", p.slug));
         }
         let change_dir = dir.join(&p.slug);
-        reject_symlink(&change_dir)?;
+        reject_symlink_path(&change_dir)?;
         fs::create_dir_all(&change_dir)
             .map_err(|e| format!("failed to create {}: {e}", change_dir.display()))?;
-        reject_symlink(&change_dir)?;
+        reject_symlink_path(&change_dir)?;
         write_atomic_no_symlink(&change_dir.join("proposal.md"), &p.proposal_markdown)?;
         write_atomic_no_symlink(&change_dir.join("tasks.md"), &p.tasks_markdown)?;
     }
@@ -196,6 +213,7 @@ pub fn extraction_json(
     report: &AnalysisReport,
     plan: &ExtractionPlan,
     outcomes: &[ActionOutcome],
+    ratchet: Option<&RatchetDiff>,
 ) -> Result<(), String> {
     let to_value = |v: serde_json::Result<serde_json::Value>| {
         v.map_err(|e| format!("failed to serialize JSON output: {e}"))
@@ -208,6 +226,9 @@ pub fn extraction_json(
         "outcomes".to_owned(),
         outcomes.iter().map(ActionOutcome::to_json).collect(),
     );
+    if let Some(diff) = ratchet {
+        payload.insert("ratchet".to_owned(), to_value(serde_json::to_value(diff))?);
+    }
     write_json(out, serde_json::to_string_pretty(&payload))
 }
 
@@ -232,12 +253,7 @@ pub fn emit_mneme(cli: &CliArgs, report: &AnalysisReport, out_path: &Path) -> Re
     );
     let text = serde_json::to_string_pretty(&cmd)
         .map_err(|e| format!("failed to serialize Mneme command: {e}"))?;
-    fs::write(out_path, text).map_err(|e| {
-        format!(
-            "failed to write Mneme command to {}: {e}",
-            out_path.display()
-        )
-    })
+    write_atomic_no_symlink(out_path, &text)
 }
 
 pub fn human_scan(

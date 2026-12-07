@@ -171,30 +171,45 @@ impl VeinFileConfig {
         config
     }
 
-    /// Remove allowlisted duplication from `report`.
+    /// Remove allowlisted duplication from `report`, keeping single-repo clusters.
+    ///
+    /// Equivalent to [`VeinFileConfig::filter_report_for_policy`] with
+    /// [`CrossRepoPolicy::IncludeSameRepo`].
+    pub fn filter_report(&self, report: AnalysisReport) -> AnalysisReport {
+        self.filter_report_for_policy(report, CrossRepoPolicy::IncludeSameRepo)
+    }
+
+    /// Remove allowlisted duplication from `report` while enforcing `cross_repo`.
     ///
     /// * A match is dropped when either side is allowlisted.
     /// * Allowlisted members are removed from seam and structural type clusters; a
-    ///   cluster left with fewer than two members is dropped, otherwise its counts and
-    ///   ROI are recomputed (its `id` keeps the unfiltered seam identity, and the edge
-    ///   statistics `min_jaccard`/`avg_jaccard` are unchanged). A type cluster whose
-    ///   `shape_blake3` is allowlisted is dropped whole.
+    ///   cluster left with fewer than two members — or fewer than two distinct
+    ///   repositories under [`CrossRepoPolicy::CrossRepoOnly`] — is dropped, otherwise
+    ///   its counts and ROI are recomputed (its `id` keeps the unfiltered seam identity,
+    ///   and the edge statistics `min_jaccard`/`avg_jaccard` are unchanged). A type
+    ///   cluster whose `shape_blake3` is allowlisted is dropped whole.
     /// * Clusters are re-sorted with the analyzer's ordering, so output stays
     ///   deterministic.
-    pub fn filter_report(&self, report: AnalysisReport) -> AnalysisReport {
+    pub fn filter_report_for_policy(
+        &self,
+        report: AnalysisReport,
+        cross_repo: CrossRepoPolicy,
+    ) -> AnalysisReport {
         let allow = Allowlist::new(&self.allowlist);
-        if allow.is_empty() {
+        if allow.is_empty() && cross_repo == CrossRepoPolicy::IncludeSameRepo {
             return report;
         }
         let mut report = report;
-        report
-            .matches
-            .retain(|m| !allow.admits_unit(&m.left) && !allow.admits_unit(&m.right));
+        if !allow.is_empty() {
+            report
+                .matches
+                .retain(|m| !allow.admits_unit(&m.left) && !allow.admits_unit(&m.right));
+        }
 
         report.clusters = report
             .clusters
             .into_iter()
-            .filter_map(|c| filter_seam_cluster(c, &allow))
+            .filter_map(|c| filter_seam_cluster(c, &allow, cross_repo))
             .collect();
         report.clusters.sort_by(|a, b| {
             b.roi_score
@@ -206,7 +221,7 @@ impl VeinFileConfig {
         report.structural_type_clusters = report
             .structural_type_clusters
             .into_iter()
-            .filter_map(|c| filter_type_cluster(c, &allow))
+            .filter_map(|c| filter_type_cluster(c, &allow, cross_repo))
             .collect();
         report.structural_type_clusters.sort_by(|a, b| {
             b.member_count
@@ -233,13 +248,19 @@ impl<'a> Allowlist<'a> {
         let mut hash_prefixes: Vec<String> = config
             .hashes
             .iter()
+            .filter(|h| !h.is_empty())
             .map(|h| h.to_ascii_lowercase())
             .collect();
         hash_prefixes.sort();
         hash_prefixes.dedup();
         Self {
             hash_prefixes,
-            symbols: config.symbols.iter().map(|s| s.trim()).collect(),
+            symbols: config
+                .symbols
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .collect(),
         }
     }
 
@@ -274,7 +295,11 @@ impl<'a> Allowlist<'a> {
     }
 }
 
-fn filter_seam_cluster(cluster: SeamCluster, allow: &Allowlist<'_>) -> Option<SeamCluster> {
+fn filter_seam_cluster(
+    cluster: SeamCluster,
+    allow: &Allowlist<'_>,
+    cross_repo: CrossRepoPolicy,
+) -> Option<SeamCluster> {
     let mut cluster = cluster;
     let before = cluster.members.len();
     cluster.members.retain(|m| !allow.admits_unit(m));
@@ -282,6 +307,9 @@ fn filter_seam_cluster(cluster: SeamCluster, allow: &Allowlist<'_>) -> Option<Se
         return None;
     }
     if cluster.members.len() == before {
+        if cross_repo == CrossRepoPolicy::CrossRepoOnly && cluster.repo_count < 2 {
+            return None;
+        }
         return Some(cluster);
     }
     let members = &cluster.members;
@@ -291,6 +319,9 @@ fn filter_seam_cluster(cluster: SeamCluster, allow: &Allowlist<'_>) -> Option<Se
         .map(|m| m.repo.as_str())
         .collect::<BTreeSet<_>>()
         .len();
+    if cross_repo == CrossRepoPolicy::CrossRepoOnly && cluster.repo_count < 2 {
+        return None;
+    }
     cluster.crate_count = members
         .iter()
         .map(|m| (m.repo.as_str(), crate_prefix(&m.path)))
@@ -311,6 +342,7 @@ fn filter_seam_cluster(cluster: SeamCluster, allow: &Allowlist<'_>) -> Option<Se
 fn filter_type_cluster(
     cluster: StructuralTypeCluster,
     allow: &Allowlist<'_>,
+    cross_repo: CrossRepoPolicy,
 ) -> Option<StructuralTypeCluster> {
     if allow.admits_hash(&cluster.shape_blake3) {
         return None;
@@ -327,6 +359,9 @@ fn filter_type_cluster(
         .map(|m| m.repo.as_str())
         .collect::<BTreeSet<_>>()
         .len();
+    if cross_repo == CrossRepoPolicy::CrossRepoOnly && cluster.repo_count < 2 {
+        return None;
+    }
     Some(cluster)
 }
 
@@ -646,5 +681,66 @@ fail_on_cluster_growth = false
         assert_eq!(c.member_count, 2);
         assert_eq!(c.repo_count, 2);
         assert!(c.members.iter().all(|m| m.name != "Spot"));
+    }
+
+    #[test]
+    fn filter_report_for_policy_drops_single_repo_ghost_clusters_in_cross_repo_mode() {
+        let ty_a = "pub struct PointA { pub x: i64, pub y: i64, pub label: String }\n";
+        let ty_b = "pub struct PointB { pub x: i64, pub y: i64, pub label: String }\n";
+        let ty_c = "pub struct PointC { pub x: i64, pub y: i64, pub label: String }\n";
+        let report = report_for(
+            &[
+                ("repo-a", "src/a1.rs", &format!("{SHARED_FN}\n{ty_a}")),
+                ("repo-a", "src/a2.rs", &format!("{SHARED_FN}\n{ty_b}")),
+                ("repo-b", "src/b1.rs", &format!("{SHARED_FN}\n{ty_c}")),
+            ],
+            low_threshold_config(),
+        );
+        assert!(!report.matches.is_empty());
+        assert_eq!(report.clusters.len(), 1);
+        assert_eq!(report.clusters[0].repo_count, 2);
+        assert_eq!(report.structural_type_clusters.len(), 1);
+        assert_eq!(report.structural_type_clusters[0].repo_count, 2);
+
+        let cfg = VeinFileConfig {
+            allowlist: AllowlistConfig {
+                hashes: Vec::new(),
+                symbols: vec![
+                    "repo-b::src/b1.rs::checksum".to_owned(),
+                    "repo-b::src/b1.rs::PointC".to_owned(),
+                ],
+            },
+            ..VeinFileConfig::default()
+        };
+
+        // CrossRepoOnly drops clusters whose remaining members all live in repo-a.
+        let cross_only =
+            cfg.filter_report_for_policy(report.clone(), CrossRepoPolicy::CrossRepoOnly);
+        assert!(cross_only.matches.is_empty());
+        assert!(cross_only.clusters.is_empty());
+        assert!(cross_only.structural_type_clusters.is_empty());
+
+        // IncludeSameRepo (and backward-compatible filter_report) retains the 2-member same-repo clusters.
+        let same_repo = cfg.filter_report(report);
+        assert!(same_repo.matches.is_empty());
+        assert_eq!(same_repo.clusters.len(), 1);
+        assert_eq!(same_repo.clusters[0].repo_count, 1);
+        assert_eq!(same_repo.structural_type_clusters.len(), 1);
+        assert_eq!(same_repo.structural_type_clusters[0].repo_count, 1);
+    }
+
+    #[test]
+    fn unvalidated_empty_hash_in_allowlist_does_not_suppress_everything() {
+        let report = three_repo_report();
+        let cfg = VeinFileConfig {
+            allowlist: AllowlistConfig {
+                hashes: vec![String::new()],
+                symbols: vec!["   ".to_owned()],
+            },
+            ..VeinFileConfig::default()
+        };
+        let filtered = cfg.filter_report_for_policy(report.clone(), CrossRepoPolicy::CrossRepoOnly);
+        assert_eq!(filtered.matches.len(), report.matches.len());
+        assert_eq!(filtered.clusters.len(), report.clusters.len());
     }
 }

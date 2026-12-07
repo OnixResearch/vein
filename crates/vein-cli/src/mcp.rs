@@ -17,7 +17,9 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 use vein_core::index::AnalysisConfig;
-use vein_core::octet_api::{OctetSeamCheckConfig, check_candidate_against_corpus};
+use vein_core::octet_api::{
+    OctetSeamCheckConfig, check_candidate_against_corpus, snippet_has_top_level_receiver_fn,
+};
 use vein_core::workspace::WorkspaceGraph;
 use vein_core::{Analyzer, CrossRepoPolicy, TestPolicy};
 
@@ -191,6 +193,10 @@ fn error_response(id: Value, error: &RpcError) -> Value {
     })
 }
 
+fn is_valid_rpc_id(id: &Value) -> bool {
+    matches!(id, Value::Null | Value::String(_) | Value::Number(_))
+}
+
 /// Dispatch one parsed message; `None` for notifications (messages without `id`).
 fn handle_request(request: &Value) -> Option<Value> {
     let Some(obj) = request.as_object() else {
@@ -203,22 +209,24 @@ fn handle_request(request: &Value) -> Option<Value> {
         ));
     };
     let id = obj.get("id").cloned();
-    let invalid = |message: &str| {
-        error_response(
-            id.clone().unwrap_or(Value::Null),
-            &RpcError::new(INVALID_REQUEST, message),
-        )
-    };
+    // JSON-RPC 2.0 §5: response `id` must be string, number, or null; sanitize any
+    // invalid request `id` to `null` before emitting an error response.
+    let error_id = id
+        .as_ref()
+        .filter(|v| is_valid_rpc_id(v))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let invalid =
+        |message: &str| error_response(error_id.clone(), &RpcError::new(INVALID_REQUEST, message));
     if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
         return Some(invalid("`jsonrpc` must be \"2.0\""));
     }
     let Some(method) = obj.get("method").and_then(Value::as_str) else {
         return Some(invalid("`method` must be a string"));
     };
-    if !matches!(
-        id,
-        None | Some(Value::Null | Value::String(_) | Value::Number(_))
-    ) {
+    if let Some(ref raw_id) = id
+        && !is_valid_rpc_id(raw_id)
+    {
         return Some(invalid("`id` must be a string, number, or null"));
     }
     // Notifications get no response, and every method here is side-effect free.
@@ -452,41 +460,29 @@ impl SnippetWrap {
     }
 }
 
-/// Whether the first `fn` signature in `snippet` takes a `self` receiver.
-fn first_fn_has_receiver(snippet: &str) -> bool {
-    let Some(fn_pos) = snippet.find("fn ") else {
-        return false;
-    };
-    let Some(open) = snippet[fn_pos..].find('(') else {
-        return false;
-    };
-    let mut rest = snippet[fn_pos + open + 1..].trim_start();
-    rest = rest.strip_prefix('&').unwrap_or(rest).trim_start();
-    if let Some(after_tick) = rest.strip_prefix('\'') {
-        let end = after_tick
-            .find(|c: char| !(c.is_alphanumeric() || c == '_'))
-            .unwrap_or(after_tick.len());
-        rest = after_tick[end..].trim_start();
-    }
-    rest = rest.strip_prefix("mut ").unwrap_or(rest).trim_start();
-    rest.strip_prefix("self")
-        .is_some_and(|tail| !tail.starts_with(|c: char| c.is_alphanumeric() || c == '_'))
-}
-
 /// Turn a snippet into a candidate file `extractor` can parse.
+///
+/// Inspects the real `syn` AST via [`snippet_has_top_level_receiver_fn`]:
+/// * If `snippet` parses as a file containing a top-level `fn` with a `self` receiver,
+///   wrap it as [`SnippetWrap::ImplMethod`] first (falling back to [`SnippetWrap::File`]
+///   if other top-level items disallow `impl` wrapping).
+/// * Otherwise try [`SnippetWrap::File`] first, then [`SnippetWrap::ImplMethod`] (for
+///   impl-only items), then [`SnippetWrap::FunctionBody`].
 fn virtual_candidate(snippet: &str, extractor: &Analyzer) -> Result<(String, SnippetWrap), String> {
-    let mut attempts: Vec<(String, SnippetWrap)> = Vec::with_capacity(3);
-    if first_fn_has_receiver(snippet) {
-        attempts.push((
-            format!("impl {SNIPPET_IMPL} {{\n{snippet}\n}}\n"),
-            SnippetWrap::ImplMethod,
-        ));
-    }
-    attempts.push((snippet.to_owned(), SnippetWrap::File));
-    attempts.push((
+    let impl_wrapped = (
+        format!("impl {SNIPPET_IMPL} {{\n{snippet}\n}}\n"),
+        SnippetWrap::ImplMethod,
+    );
+    let as_file = (snippet.to_owned(), SnippetWrap::File);
+    let as_body = (
         format!("fn {SNIPPET_FN}() {{\n{snippet}\n}}\n"),
         SnippetWrap::FunctionBody,
-    ));
+    );
+    let attempts = if snippet_has_top_level_receiver_fn(snippet) {
+        [impl_wrapped, as_file, as_body]
+    } else {
+        [as_file, impl_wrapped, as_body]
+    };
     attempts
         .into_iter()
         .find(|(source, _)| extractor.extract_source(source).is_some())
@@ -938,11 +934,110 @@ mod tests {
     }
 
     #[test]
+    fn invalid_request_sanitizes_non_scalar_id_to_null() {
+        for raw in [
+            r#"{"jsonrpc":"2.0","id":{"bad":1},"method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","id":[1,2],"method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","id":true,"method":"ping"}"#,
+            r#"{"id":{"bad":1},"method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","id":{"bad":1}}"#,
+        ] {
+            let resp = rpc_raw(raw);
+            assert_eq!(resp["error"]["code"], INVALID_REQUEST, "{raw} -> {resp}");
+            assert_eq!(resp["id"], Value::Null, "{raw} -> {resp}");
+        }
+    }
+
+    #[test]
+    fn find_similar_handles_doc_comment_free_fn_and_generic_fn_bound_method() {
+        let repo = TempDir::new("ast-wrap");
+        repo.write(
+            "src/lib.rs",
+            concat!(
+                "pub fn free_digest(input_bytes: &[u8], expected_hex: &str) -> Result<usize, String> {\n",
+                "    let mut acc = 0usize;\n",
+                "    for b in input_bytes {\n",
+                "        acc = acc.wrapping_add((*b as usize).wrapping_mul(31));\n",
+                "    }\n",
+                "    if expected_hex.is_empty() {\n",
+                "        return Err(\"empty\".to_owned());\n",
+                "    }\n",
+                "    Ok(acc.wrapping_add(expected_hex.len()))\n",
+                "}\n",
+                "pub struct Hasher { seed: usize }\n",
+                "impl Hasher {\n",
+                "    pub fn digest<F: Fn(u8) -> usize>(&self, raw: &[u8], map: F) -> usize {\n",
+                "        let mut total = self.seed;\n",
+                "        for byte in raw {\n",
+                "            total = total.wrapping_add(map(*byte).wrapping_mul(31));\n",
+                "        }\n",
+                "        total.wrapping_add(raw.len())\n",
+                "    }\n",
+                "}\n",
+            ),
+        );
+
+        let doc_comment_free_fn = concat!(
+            "/// Wraps fn helper(&self)\n",
+            "pub fn check_free(raw: &[u8], want: &str) -> Result<usize, String> {\n",
+            "    let mut total = 0usize;\n",
+            "    for byte in raw {\n",
+            "        total = total.wrapping_add((*byte as usize).wrapping_mul(31));\n",
+            "    }\n",
+            "    if want.is_empty() {\n",
+            "        return Err(\"empty\".to_owned());\n",
+            "    }\n",
+            "    Ok(total.wrapping_add(want.len()))\n",
+            "}\n",
+        );
+        let (is_error, payload) = call(
+            "vein_find_similar",
+            json!({"snippet": doc_comment_free_fn, "repos": [repo.path_str("")]}),
+        );
+        assert!(!is_error, "{payload}");
+        assert_eq!(payload["snippet_wrapped_as"], "file", "{payload}");
+        assert_eq!(payload["result_count"], 1, "{payload}");
+        assert_eq!(
+            payload["results"][0]["counterpart_symbol"], "free_digest",
+            "{payload}"
+        );
+
+        let generic_method = concat!(
+            "pub fn checksum<G: Fn(u8) -> usize>(&self, data: &[u8], project: G) -> usize {\n",
+            "    let mut acc = self.seed;\n",
+            "    for b in data {\n",
+            "        acc = acc.wrapping_add(project(*b).wrapping_mul(31));\n",
+            "    }\n",
+            "    acc.wrapping_add(data.len())\n",
+            "}\n",
+        );
+        let (is_error, payload) = call(
+            "vein_find_similar",
+            json!({"snippet": generic_method, "repos": [repo.path_str("")]}),
+        );
+        assert!(!is_error, "{payload}");
+        assert_eq!(payload["snippet_wrapped_as"], "impl-method", "{payload}");
+        assert_eq!(payload["result_count"], 1, "{payload}");
+        assert_eq!(
+            payload["results"][0]["counterpart_symbol"], "Hasher::digest",
+            "{payload}"
+        );
+    }
+
+    #[test]
     fn receiver_detection() {
-        assert!(first_fn_has_receiver("pub fn a(&self) {}"));
-        assert!(first_fn_has_receiver("fn a(&'a mut self, x: u8) {}"));
-        assert!(first_fn_has_receiver("fn a(mut self) {}"));
-        assert!(!first_fn_has_receiver("fn a(selfish: u8) {}"));
-        assert!(!first_fn_has_receiver("let x = 1;"));
+        assert!(snippet_has_top_level_receiver_fn("pub fn a(&self) {}"));
+        assert!(snippet_has_top_level_receiver_fn(
+            "fn a(&'a mut self, x: u8) {}"
+        ));
+        assert!(snippet_has_top_level_receiver_fn("fn a(mut self) {}"));
+        assert!(snippet_has_top_level_receiver_fn(
+            "pub fn checksum<G: Fn(u8) -> usize>(&self, x: u8, g: G) -> usize { g(x) }"
+        ));
+        assert!(!snippet_has_top_level_receiver_fn("fn a(selfish: u8) {}"));
+        assert!(!snippet_has_top_level_receiver_fn(
+            "/// Wraps fn helper(&self)\npub fn free_digest(x: u8) -> u8 { x }"
+        ));
+        assert!(!snippet_has_top_level_receiver_fn("let x = 1;"));
     }
 }

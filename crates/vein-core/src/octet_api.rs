@@ -98,6 +98,21 @@ impl OctetSeamCheckConfig {
     }
 }
 
+/// Whether `snippet` parses as a Rust file containing at least one top-level `fn` item
+/// with a `self` receiver (which must be wrapped in an `impl` block to extract as a
+/// [`UnitKind::Method`]).
+///
+/// Uses `syn::parse_file` directly so doc comments, string literals, generic `Fn(...)`
+/// bounds, and arbitrary `self` receiver types are handled by the real Rust grammar.
+pub fn snippet_has_top_level_receiver_fn(snippet: &str) -> bool {
+    let Ok(file) = syn::parse_file(snippet) else {
+        return false;
+    };
+    file.items
+        .iter()
+        .any(|item| matches!(item, syn::Item::Fn(f) if f.sig.receiver().is_some()))
+}
+
 /// Analyze every `(repo, path, source)` triple and flag both sides of every reported
 /// clone match, plus (when `include_type_shapes`) every member of every structural
 /// type cluster. Sources that fail to parse are skipped.
@@ -761,5 +776,34 @@ mod tests {
         let json = serde_json::to_value(&diags[0]).unwrap_or_default();
         assert_eq!(json["severity"], "warning");
         assert_eq!(json["rule_id"], "vein/exact-clone");
+    }
+
+    #[test]
+    fn snippet_receiver_detection_uses_rust_ast() {
+        assert!(snippet_has_top_level_receiver_fn("pub fn a(&self) {}"));
+        assert!(snippet_has_top_level_receiver_fn(
+            "fn a(&'a mut self, x: u8) {}"
+        ));
+        assert!(snippet_has_top_level_receiver_fn("fn a(mut self) {}"));
+        assert!(snippet_has_top_level_receiver_fn(
+            "pub fn a(self: std::pin::Pin<&mut Self>) {}"
+        ));
+        assert!(snippet_has_top_level_receiver_fn(
+            "pub fn checksum<G: Fn(u8) -> usize>(&self, data: &[u8], f: G) -> usize { 0 }"
+        ));
+
+        assert!(!snippet_has_top_level_receiver_fn(
+            "/// Wraps fn helper(&self)\npub fn free_digest(x: &[u8]) -> usize { x.len() }"
+        ));
+        assert!(!snippet_has_top_level_receiver_fn(
+            "pub fn f() { let _ = \"fn helper(&self)\"; }"
+        ));
+        assert!(!snippet_has_top_level_receiver_fn(
+            "fn a(selfish: u8) {}"
+        ));
+        assert!(!snippet_has_top_level_receiver_fn(
+            "impl Foo { pub fn a(&self) {} }"
+        ));
+        assert!(!snippet_has_top_level_receiver_fn("let x = 1;"));
     }
 }

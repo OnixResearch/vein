@@ -124,7 +124,7 @@ fn scan(cli: &CliArgs, file_cfg: &VeinFileConfig) -> Result<Scan, String> {
         cfg.min_fn_tokens = min_tokens;
     }
     if cli.features.blocks == BlockDetection::SubFunctionBlocks {
-        let threshold = cli.min_tokens.unwrap_or(20);
+        let threshold = cli.min_tokens.or(file_cfg.min_block_tokens).unwrap_or(20);
         cfg.block_detection = BlockDetectionPolicy::Enabled {
             min_block_tokens: threshold,
         };
@@ -174,7 +174,7 @@ fn scan(cli: &CliArgs, file_cfg: &VeinFileConfig) -> Result<Scan, String> {
             stats.entries, stats.hits, stats.misses
         );
     }
-    let report = file_cfg.filter_report(analyzer.finish());
+    let report = file_cfg.filter_report_for_policy(analyzer.finish(), cross_repo);
     Ok(Scan {
         report,
         cross_repo,
@@ -412,9 +412,14 @@ fn run(cli: &CliArgs) -> Result<(), String> {
         OutputFormat::Sarif => {
             return Err("--sarif cannot be combined with --extract/--apply".to_owned());
         }
-        OutputFormat::Json => {
-            render::extraction_json(&mut out, cli.extract_mode, &report, &plan, &outcomes)?
-        }
+        OutputFormat::Json => render::extraction_json(
+            &mut out,
+            cli.extract_mode,
+            &report,
+            &plan,
+            &outcomes,
+            ratchet.as_ref(),
+        )?,
         OutputFormat::Human => {
             render::human_scan(&mut out, &report, cross_repo)?;
             if cli.features.explain_diffs == DiffExplanation::Hunks {
