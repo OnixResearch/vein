@@ -41,7 +41,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use rayon::prelude::*;
 use vein_core::normalize::{ExtractedUnit, FileExtraction, TypeDecl};
-use vein_core::{Analyzer, TypeDeclKind, TypeShape, UnitKind};
+use vein_core::{Analyzer, SourceLanguage, TypeDeclKind, TypeShape, UnitKind};
 
 use crate::cli::{CacheMode, CacheOptions};
 use crate::walk::SourceFile;
@@ -85,6 +85,8 @@ pub struct CacheKey {
     pub min_fn_tokens: usize,
     pub min_file_tokens: usize,
     pub min_block_tokens: Option<usize>,
+    /// Frontend that produced the entry: identical bytes extract differently per language.
+    pub language: SourceLanguage,
 }
 
 impl CacheKey {
@@ -93,6 +95,7 @@ impl CacheKey {
         Self::with_blocks(min_fn_tokens, min_file_tokens, None)
     }
 
+    /// Rust extraction key.
     pub fn with_blocks(
         min_fn_tokens: usize,
         min_file_tokens: usize,
@@ -103,21 +106,29 @@ impl CacheKey {
             min_fn_tokens,
             min_file_tokens,
             min_block_tokens,
+            language: SourceLanguage::Rust,
         }
     }
 
-    /// Stable string form used as the outer cache key.
+    /// The same settings for files extracted by `language`'s frontend.
+    pub fn for_language(self, language: SourceLanguage) -> Self {
+        Self { language, ..self }
+    }
+
+    /// Stable string form used as the outer cache key. Rust keys keep their historical
+    /// form so existing caches stay warm; other languages append `:lang-<name>`.
     pub fn fingerprint(&self) -> String {
-        match self.min_block_tokens {
-            Some(blk) => format!(
-                "v{}:fn{}:file{}:blk{}",
-                self.schema_version, self.min_fn_tokens, self.min_file_tokens, blk
-            ),
-            None => format!(
-                "v{}:fn{}:file{}",
-                self.schema_version, self.min_fn_tokens, self.min_file_tokens
-            ),
+        let mut fingerprint = format!(
+            "v{}:fn{}:file{}",
+            self.schema_version, self.min_fn_tokens, self.min_file_tokens
+        );
+        if let Some(blk) = self.min_block_tokens {
+            fingerprint.push_str(&format!(":blk{blk}"));
         }
+        if self.language != SourceLanguage::Rust {
+            fingerprint.push_str(&format!(":lang-{}", self.language.name()));
+        }
+        fingerprint
     }
 }
 
@@ -1033,13 +1044,65 @@ fn current_build_id() -> Option<String> {
     Some(blake3::hash(&bytes).to_hex().to_string())
 }
 
+/// Outer cache key of every language for one set of extraction settings.
+struct LanguageFingerprints {
+    rust: String,
+    nix: String,
+    nickel: String,
+    python: String,
+    typescript: String,
+}
+
+impl LanguageFingerprints {
+    fn new(key: CacheKey) -> Self {
+        let of = |lang| key.for_language(lang).fingerprint();
+        Self {
+            rust: of(SourceLanguage::Rust),
+            nix: of(SourceLanguage::Nix),
+            nickel: of(SourceLanguage::Nickel),
+            python: of(SourceLanguage::Python),
+            typescript: of(SourceLanguage::TypeScript),
+        }
+    }
+
+    fn get(&self, lang: SourceLanguage) -> &str {
+        match lang {
+            SourceLanguage::Rust => &self.rust,
+            SourceLanguage::Nix => &self.nix,
+            SourceLanguage::Nickel => &self.nickel,
+            SourceLanguage::Python => &self.python,
+            SourceLanguage::TypeScript => &self.typescript,
+        }
+    }
+}
+
 /// Cache state for one scan: loaded entries, their persistence target, and the
-/// fingerprint of the active extraction settings.
+/// per-language fingerprints of the active extraction settings.
 pub struct ScanCache {
     cache: ExtractionCache,
-    fingerprint: String,
+    fingerprints: LanguageFingerprints,
     /// `None` when persistence is disabled (`--no-cache` or no usable cache location).
     path: Option<PathBuf>,
+}
+
+/// Ingest one extraction, marking every unit of a non-Rust test path as test code.
+///
+/// Marking happens here rather than before caching because cache entries are keyed by
+/// content, and identical content may live at both test and non-test paths.
+fn ingest_for_path(
+    analyzer: &mut Analyzer,
+    repo: &str,
+    file: &SourceFile,
+    lang: SourceLanguage,
+    extraction: &FileExtraction,
+) {
+    if lang != SourceLanguage::Rust && lang.is_test_path(&file.rel_path) {
+        let mut marked = extraction.clone();
+        vein_core::lang::mark_all_test(&mut marked);
+        analyzer.ingest_extraction(repo, &file.rel_path, &marked);
+    } else {
+        analyzer.ingest_extraction(repo, &file.rel_path, extraction);
+    }
 }
 
 impl ScanCache {
@@ -1070,42 +1133,49 @@ impl ScanCache {
         };
         Ok(Self {
             cache,
-            fingerprint: key.fingerprint(),
+            fingerprints: LanguageFingerprints::new(key),
             path,
         })
     }
 
-    /// Ingest `files` (in order) into `analyzer`, extracting cache misses in parallel and
-    /// recording them when persistence is enabled.
-    pub fn ingest_files(&mut self, analyzer: &mut Analyzer, repo: &str, files: &[SourceFile]) {
+    /// Ingest `files` (in order) into `analyzer` with their languages' frontends,
+    /// extracting cache misses in parallel and recording them when persistence is enabled.
+    pub fn ingest_files(
+        &mut self,
+        analyzer: &mut Analyzer,
+        repo: &str,
+        files: &[(SourceFile, SourceLanguage)],
+    ) {
         let Self {
             cache,
-            fingerprint,
+            fingerprints,
             path,
         } = self;
         let prepared: Vec<(String, Option<Option<FileExtraction>>)> = {
-            let (cache, analyzer, fingerprint) = (&*cache, &*analyzer, fingerprint.as_str());
+            let (cache, analyzer, fingerprints) = (&*cache, &*analyzer, &*fingerprints);
             files
                 .par_iter()
-                .map(|file| {
+                .map(|(file, lang)| {
                     let hash = file_blake3(&file.source);
-                    let fresh = (!cache.contains(fingerprint, &hash))
-                        .then(|| analyzer.extract_source(&file.source));
+                    let fresh = (!cache.contains(fingerprints.get(*lang), &hash))
+                        .then(|| analyzer.extract_source_for_language(*lang, &file.source));
                     (hash, fresh)
                 })
                 .collect()
         };
-        for (file, (hash, fresh)) in files.iter().zip(prepared) {
+        for ((file, lang), (hash, fresh)) in files.iter().zip(prepared) {
+            let fingerprint = fingerprints.get(*lang);
             if let Some(cached) = cache.get(fingerprint, &hash) {
-                analyzer.ingest_extraction(repo, &file.rel_path, cached);
+                ingest_for_path(analyzer, repo, file, *lang, cached);
                 continue;
             }
             // `fresh` is `None` only if the entry was evicted after the parallel probe.
-            match fresh.unwrap_or_else(|| analyzer.extract_source(&file.source)) {
+            match fresh.unwrap_or_else(|| analyzer.extract_source_for_language(*lang, &file.source))
+            {
                 Some(extraction) => {
-                    analyzer.ingest_extraction(repo, &file.rel_path, &extraction);
+                    ingest_for_path(analyzer, repo, file, *lang, &extraction);
                     if path.is_some() {
-                        cache.insert(fingerprint.clone(), hash, extraction);
+                        cache.insert(fingerprint.to_owned(), hash, extraction);
                     }
                 }
                 None => analyzer.record_parse_error(),
@@ -1232,14 +1302,25 @@ mod tests {
         }
     }
 
-    fn sources(entries: &[(&str, &str)]) -> Vec<SourceFile> {
+    fn sources(entries: &[(&str, &str)]) -> Vec<(SourceFile, SourceLanguage)> {
         entries
             .iter()
-            .map(|(rel_path, source)| SourceFile {
-                rel_path: (*rel_path).to_owned(),
-                source: (*source).to_owned(),
+            .map(|(rel_path, source)| {
+                let file = SourceFile {
+                    rel_path: (*rel_path).to_owned(),
+                    source: (*source).to_owned(),
+                };
+                (file, SourceLanguage::from_path(rel_path).unwrap())
             })
             .collect()
+    }
+
+    fn uncached_report(min_fn_tokens: usize, files: &[(SourceFile, SourceLanguage)]) -> String {
+        let mut reference = analyzer(min_fn_tokens);
+        for (f, lang) in files {
+            reference.ingest_source_for_language(*lang, "repo", &f.rel_path, &f.source);
+        }
+        serde_json::to_string(&reference.finish()).unwrap()
     }
 
     /// Replace the trailing checksum so tampered bodies pass the integrity check and
@@ -1678,11 +1759,7 @@ mod tests {
             (stats, serde_json::to_string(&analyzer.finish()).unwrap())
         };
 
-        let mut reference = analyzer(10);
-        for f in &files {
-            reference.ingest_source("repo", &f.rel_path, &f.source);
-        }
-        let reference = serde_json::to_string(&reference.finish()).unwrap();
+        let reference = uncached_report(10, &files);
 
         let (cold, cold_report) = run(&enabled());
         assert_eq!((cold.hits, cold.misses, cold.entries), (0, 3, 2));
@@ -1714,6 +1791,45 @@ mod tests {
             !path.exists(),
             "--clear-cache removed it and --no-cache did not rewrite it"
         );
+    }
+
+    #[test]
+    fn identical_bytes_in_different_languages_never_share_a_cache_entry() {
+        let dir = TempDir::new("langs");
+        let path = dir.0.join(CACHE_FILE_NAME);
+        let body = "def total(items, bias):\n    acc = bias\n    for item in items:\n        if item > 10:\n            acc = acc + item * 2\n        else:\n            acc = acc - item\n    return acc\n";
+        let probe = analyzer(10);
+        let as_json =
+            |lang| serde_json::to_string(&probe.extract_source_for_language(lang, body)).unwrap();
+        assert_ne!(
+            as_json(SourceLanguage::Nix),
+            as_json(SourceLanguage::Python),
+            "fixture must extract differently per language"
+        );
+        // The same bytes as Nix, Python, and Python test code (marked at ingest, not cached).
+        let files = sources(&[
+            ("a/total.nix", body),
+            ("b/total.py", body),
+            ("c/test_total.py", body),
+        ]);
+        let reference = uncached_report(10, &files);
+        let key = CacheKey::new(10, 150);
+        let run = || {
+            let mut scan =
+                ScanCache::open_at(&enabled(), key, Some(path.clone()), Some("b".to_owned()))
+                    .unwrap();
+            let mut analyzer = analyzer(10);
+            scan.ingest_files(&mut analyzer, "repo", &files);
+            let (stats, err) = scan.finish();
+            assert_eq!(err, None);
+            (stats, serde_json::to_string(&analyzer.finish()).unwrap())
+        };
+        let (cold, cold_report) = run();
+        assert_eq!((cold.hits, cold.entries), (1, 2), "one entry per language");
+        let (warm, warm_report) = run();
+        assert_eq!((warm.hits, warm.misses), (3, 0));
+        assert_eq!(cold_report, reference);
+        assert_eq!(warm_report, reference);
     }
 
     #[test]

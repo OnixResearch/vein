@@ -1,10 +1,15 @@
 //! Thin CLI adapter for `vein-core`.
 //!
 //! Usage:
-//!   vein [--json] [--include-same-repo | --cross-repo-only] [--extract | --fix] [--apply]
-//!        [--verify] [--verify-cmd CMD] [--extract-to REL_PATH] [--min-jaccard F]
-//!        [--min-containment F] [--max-matches N] [--min-tokens N] [--include-tests]
-//!        [--exclude GLOB]... [--jobs N] [--no-cache] [--cache-stats] [--clear-cache]
+//!   vein [--json | --sarif] [--include-same-repo | --cross-repo-only] [--lang LIST]
+//!        [--extract | --fix] [--apply] [--verify] [--verify-cmd CMD] [--extract-to REL_PATH]
+//!        [--parameterize | --parameterize-closures] [--max-params N] [--semantic]
+//!        [--extract-methods | --extract-traits] [--extract-blocks] [--inline-private]
+//!        [--inline-cross-file] [--cross-crate] [--blocks] [--explain-diffs]
+//!        [--min-jaccard F] [--min-containment F] [--max-matches N] [--min-tokens N]
+//!        [--include-tests] [--exclude GLOB]... [--jobs N] [--no-cache] [--cache-stats]
+//!        [--clear-cache] [--config PATH] [--save-baseline PATH] [--baseline PATH]
+//!        [--emit-cairn DIR [--max-cairn-proposals N]]
 //!        [--emit-mneme PATH --base-rev HEX --scope CLASS:LOCAL --idempotency-key KEY]
 //!        <REPO_DIR>...
 //!   vein mcp      (read-only MCP stdio server; scan a directory named `mcp` as `./mcp`)
@@ -29,22 +34,23 @@ use std::process::ExitCode;
 use vein_core::cairn::emit_cairn_proposals;
 use vein_core::config::VeinFileConfig;
 use vein_core::extract::{
-    AutoParameterize, CrossCrateExtraction, ExtractConfig, MethodExtraction, PrivateInlinePolicy,
-    SourceKey, plan_extractions_with_workspace,
+    AutoParameterize, BlockExtractionPolicy, CrossCrateExtraction, ExtractConfig, ExtractionPlan,
+    ManualPlanReason, MethodExtraction, PrivateInlinePolicy, SemanticInferencePolicy, SourceKey,
+    plan_extractions_with_workspace,
 };
 use vein_core::index::{AnalysisConfig, AnalysisReport, BlockDetectionPolicy};
 use vein_core::ratchet::{BaselineSnapshot, diff_against_baseline};
 use vein_core::workspace::WorkspaceGraph;
-use vein_core::{Analyzer, CrossRepoPolicy, TestPolicy};
+use vein_core::{Analyzer, CrossRepoPolicy, SourceLanguage, TestPolicy};
 
 use crate::cache::{CacheKey, ScanCache};
 use crate::cli::{
-    BlockDetection, CliArgs, CrossCrateMode, DiffExplanation, ExtractMode, MethodExtractionMode,
-    OutputFormat, ParameterizeMode, PrivateInlineMode,
+    BlockDetection, BlockExtractionMode, CliArgs, CrossCrateMode, DiffExplanation, ExtractMode,
+    MethodExtractionMode, OutputFormat, ParameterizeMode, PrivateInlineMode, SemanticMode,
 };
-use crate::render::CratePlacements;
+use crate::render::{CratePlacements, LanguageCounts};
 use crate::runner::{ActionOutcome, ActionStatus, ApplyCtx, execute_plan};
-use crate::walk::{WalkOptions, resolve_repo_name, walk_cargo_manifests, walk_rs_files};
+use crate::walk::{WalkOptions, resolve_repo_name, walk_cargo_manifests, walk_source_files};
 
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
@@ -75,7 +81,10 @@ struct Scan {
     cross_repo: CrossRepoPolicy,
     excludes: Vec<String>,
     repo_roots: BTreeMap<String, PathBuf>,
+    /// Captured sources of every scanned language, keyed by `(repo, rel_path)`.
     sources: BTreeMap<SourceKey, String>,
+    /// Files indexed per language.
+    language_counts: LanguageCounts,
 }
 
 fn validate_unit_interval(name: &str, value: f64) -> Result<(), String> {
@@ -154,11 +163,15 @@ fn scan(cli: &CliArgs, file_cfg: &VeinFileConfig) -> Result<Scan, String> {
     let mut analyzer = Analyzer::new(cfg);
     let mut repo_roots = BTreeMap::new();
     let mut sources = BTreeMap::new();
+    let mut language_counts = LanguageCounts::new();
     for (repo_name, repo_dir) in repos {
-        let files = walk_rs_files(repo_dir, &walk_opts)?;
+        let files = walk_source_files(repo_dir, &walk_opts, &cli.languages)?;
         cache.ingest_files(&mut analyzer, &repo_name, &files);
+        for (_, lang) in &files {
+            *language_counts.entry(*lang).or_default() += 1;
+        }
         if capture_sources {
-            for file in files {
+            for (file, _) in files {
                 sources.insert((repo_name.clone(), file.rel_path), file.source);
             }
         }
@@ -181,6 +194,7 @@ fn scan(cli: &CliArgs, file_cfg: &VeinFileConfig) -> Result<Scan, String> {
         excludes,
         repo_roots,
         sources,
+        language_counts,
     })
 }
 
@@ -296,14 +310,42 @@ fn rollback_failure(outcomes: &[ActionOutcome]) -> Option<String> {
     })
 }
 
+/// Whether `path` belongs to a non-Rust language frontend (never auto-extracted: the
+/// planner and rewriter are Rust-only, so such clones are reported but not planned).
+fn is_non_rust_source(path: &str) -> bool {
+    SourceLanguage::from_path(path).is_some_and(|lang| lang != SourceLanguage::Rust)
+}
+
+/// Name the actual reason on Tier 2 plans for non-Rust clones: the planner only saw that
+/// their sources were unavailable, because [`run`] withholds them from it.
+fn label_non_rust_manual_plans(plan: &mut ExtractionPlan) {
+    for manual in &mut plan.manual_plans {
+        let Some(lang) = [&manual.left.path, &manual.right.path]
+            .into_iter()
+            .find_map(|path| {
+                SourceLanguage::from_path(path).filter(|l| *l != SourceLanguage::Rust)
+            })
+        else {
+            continue;
+        };
+        if let ManualPlanReason::NotAutoExtractable { detail } = &mut manual.reason {
+            *detail = format!("{lang} source: automatic extraction supports Rust only");
+        }
+    }
+}
+
 fn build_extract_config(cli: &CliArgs) -> ExtractConfig {
     let auto_parameterize = match cli.features.parameterize {
         ParameterizeMode::Off => AutoParameterize::Disabled,
         ParameterizeMode::Enabled { max_params } => AutoParameterize::Enabled { max_params },
+        ParameterizeMode::WithClosures { max_params } => {
+            AutoParameterize::WithClosures { max_params }
+        }
     };
     let method_extraction = match cli.features.method_extraction {
         MethodExtractionMode::Off => MethodExtraction::Disabled,
         MethodExtractionMode::SameImplDelegate => MethodExtraction::SameImplDelegate,
+        MethodExtractionMode::CrossStructAndTrait => MethodExtraction::CrossStructAndTrait,
     };
     let inline_private = match cli.features.inline_private {
         PrivateInlineMode::KeepWrappers => PrivateInlinePolicy::KeepWrappers,
@@ -314,13 +356,22 @@ fn build_extract_config(cli: &CliArgs) -> ExtractConfig {
         CrossCrateMode::Off => CrossCrateExtraction::Disabled,
         CrossCrateMode::Enabled => CrossCrateExtraction::Enabled,
     };
+    let block_extraction = match cli.features.block_extraction {
+        BlockExtractionMode::Off => BlockExtractionPolicy::Disabled,
+        BlockExtractionMode::SameFileHelpers => BlockExtractionPolicy::Enabled,
+    };
+    let semantic_inference = match cli.features.semantic {
+        SemanticMode::Off => SemanticInferencePolicy::Disabled,
+        SemanticMode::LocalInference => SemanticInferencePolicy::Enabled,
+    };
     ExtractConfig {
         extract_to: cli.extract_to.clone(),
         auto_parameterize,
         method_extraction,
         inline_private,
         cross_crate,
-        ..ExtractConfig::default()
+        block_extraction,
+        semantic_inference,
     }
 }
 
@@ -342,7 +393,14 @@ fn run(cli: &CliArgs) -> Result<(), String> {
         excludes,
         repo_roots,
         sources,
+        language_counts,
     } = scan(cli, &file_cfg)?;
+    let print_languages = |out: &mut std::io::StdoutLock<'_>| {
+        if cli.languages.len() == 1 && cli.languages.contains(&SourceLanguage::Rust) {
+            return Ok(());
+        }
+        render::human_language_summary(out, &cli.languages, &language_counts)
+    };
 
     if let Some(out_path) = &cli.emit_mneme {
         render::emit_mneme(cli, &report, out_path)?;
@@ -384,6 +442,7 @@ fn run(cli: &CliArgs) -> Result<(), String> {
                 }
             }
             OutputFormat::Human => {
+                print_languages(&mut out)?;
                 render::human_scan(&mut out, &report, cross_repo)?;
                 if cli.features.explain_diffs == DiffExplanation::Hunks {
                     render::human_diff_explanations(&mut out, &report, &sources)?;
@@ -409,7 +468,11 @@ fn run(cli: &CliArgs) -> Result<(), String> {
 
     let extract_cfg = build_extract_config(cli);
     let mut manifests = BTreeMap::new();
-    let mut original_sources = sources;
+    // Non-Rust sources stay out of the Rust-only planner and rewriter: their clones remain
+    // in the report (and `--explain-diffs`) but are never auto-extracted.
+    let (non_rust_sources, mut original_sources): (BTreeMap<SourceKey, String>, _) = sources
+        .into_iter()
+        .partition(|((_, path), _)| is_non_rust_source(path));
     if extract_cfg.cross_crate == CrossCrateExtraction::Enabled {
         let walk_opts = WalkOptions {
             include_tests: false,
@@ -423,12 +486,16 @@ fn run(cli: &CliArgs) -> Result<(), String> {
             }
         }
     }
-    let plan = plan_extractions_with_workspace(&report, &original_sources, &manifests, &extract_cfg);
+    let mut plan =
+        plan_extractions_with_workspace(&report, &original_sources, &manifests, &extract_cfg);
+    label_non_rust_manual_plans(&mut plan);
     let ctx = ApplyCtx {
         repo_roots: &repo_roots,
         original_sources: &original_sources,
     };
     let outcomes = execute_plan(&plan, cli.extract_mode, &cli.verify_mode, &ctx);
+    let mut explained_sources = original_sources;
+    explained_sources.extend(non_rust_sources);
 
     match cli.format {
         OutputFormat::Sarif => {
@@ -443,9 +510,10 @@ fn run(cli: &CliArgs) -> Result<(), String> {
             ratchet.as_ref(),
         )?,
         OutputFormat::Human => {
+            print_languages(&mut out)?;
             render::human_scan(&mut out, &report, cross_repo)?;
             if cli.features.explain_diffs == DiffExplanation::Hunks {
-                render::human_diff_explanations(&mut out, &report, &original_sources)?;
+                render::human_diff_explanations(&mut out, &report, &explained_sources)?;
             }
             render::human_workspace_placement(
                 &mut out,

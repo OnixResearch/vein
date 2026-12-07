@@ -1,11 +1,13 @@
 //! Deterministic, `.gitignore`-aware repository walking with parallel file reads.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use ignore::WalkBuilder;
 use ignore::overrides::OverrideBuilder;
 use rayon::prelude::*;
+use vein_core::SourceLanguage;
 
 /// Directory names never descended into (in addition to hidden directories).
 const SKIP_DIRS: &[&str] = &["target", "vendor", "node_modules", "result"];
@@ -20,7 +22,7 @@ pub struct WalkOptions {
     pub excludes: Vec<String>,
 }
 
-/// One Rust source file read from a repository.
+/// One source file read from a repository.
 #[derive(Debug, Clone)]
 pub struct SourceFile {
     /// Repository-relative path using `/` separators.
@@ -48,6 +50,33 @@ pub fn resolve_repo_name(repo_dir: &Path) -> String {
 }
 
 /// Collect every `.rs` file under `root` in sorted relative-path order.
+#[cfg(test)]
+pub fn walk_rs_files(root: &Path, opts: &WalkOptions) -> Result<Vec<SourceFile>, String> {
+    let languages = BTreeSet::from([SourceLanguage::Rust]);
+    Ok(walk_source_files(root, opts, &languages)?
+        .into_iter()
+        .map(|(file, _)| file)
+        .collect())
+}
+
+/// Language of `path` when it is one of `languages`.
+///
+/// Rust keeps the exact, case-sensitive `.rs` match the scanner has always used; other
+/// languages use [`SourceLanguage::from_path`] (case-insensitive extensions).
+fn language_of(path: &Path, languages: &BTreeSet<SourceLanguage>) -> Option<SourceLanguage> {
+    let lang = if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+        SourceLanguage::Rust
+    } else {
+        match SourceLanguage::from_path(path.to_str()?)? {
+            SourceLanguage::Rust => return None,
+            other => other,
+        }
+    };
+    languages.contains(&lang).then_some(lang)
+}
+
+/// Collect every source file of `languages` under `root`, paired with its language, in
+/// sorted relative-path order.
 ///
 /// Respects `.gitignore`/`.ignore` (even outside a git checkout), skips hidden entries,
 /// symlinks, build/vendor/result directories, test-only directories unless requested,
@@ -56,36 +85,40 @@ pub fn resolve_repo_name(repo_dir: &Path) -> String {
 ///
 /// Fails if `root` is not an existing directory, and reports every traversal or read
 /// error (sorted) instead of silently skipping unreadable entries.
-pub fn walk_rs_files(root: &Path, opts: &WalkOptions) -> Result<Vec<SourceFile>, String> {
-    let files = walk_and_read(root, opts, |path| {
-        path.extension().and_then(|e| e.to_str()) == Some("rs")
-    })?;
+pub fn walk_source_files(
+    root: &Path,
+    opts: &WalkOptions,
+    languages: &BTreeSet<SourceLanguage>,
+) -> Result<Vec<(SourceFile, SourceLanguage)>, String> {
+    let files = walk_and_read(root, opts, |path| language_of(path, languages))?;
     Ok(files
         .into_iter()
-        .map(|(rel_path, source)| SourceFile { rel_path, source })
+        .map(|(rel_path, source, lang)| (SourceFile { rel_path, source }, lang))
         .collect())
 }
 
 /// Collect every `Cargo.toml` under `root` as sorted `(rel_path, contents)` pairs, with
-/// the same skipping rules as [`walk_rs_files`] (hidden, build, vendor, result, and
-/// test-only directories unless requested, symlinks, `.gitignore`d paths, and `--exclude`
-/// globs).
+/// the same skipping rules as [`walk_source_files`].
 pub fn walk_cargo_manifests(
     root: &Path,
     opts: &WalkOptions,
 ) -> Result<Vec<(String, String)>, String> {
-    walk_and_read(root, opts, |path| {
-        path.file_name().and_then(|n| n.to_str()) == Some("Cargo.toml")
-    })
+    let manifests = walk_and_read(root, opts, |path| {
+        (path.file_name().and_then(|n| n.to_str()) == Some("Cargo.toml")).then_some(())
+    })?;
+    Ok(manifests
+        .into_iter()
+        .map(|(rel_path, text, ())| (rel_path, text))
+        .collect())
 }
 
-/// Walk `root`, keep regular files accepted by `keep`, and read them in parallel into
-/// sorted `(rel_path, contents)` pairs.
-fn walk_and_read(
+/// Walk `root`, keep regular files `keep` tags, and read them in parallel into sorted
+/// `(rel_path, contents, tag)` triples.
+fn walk_and_read<T: Send>(
     root: &Path,
     opts: &WalkOptions,
-    keep: impl Fn(&Path) -> bool,
-) -> Result<Vec<(String, String)>, String> {
+    keep: impl Fn(&Path) -> Option<T>,
+) -> Result<Vec<(String, String, T)>, String> {
     if !fs::metadata(root).is_ok_and(|meta| meta.is_dir()) {
         return Err(format!(
             "repository path does not exist or is not a directory: {}",
@@ -124,7 +157,7 @@ fn walk_and_read(
         .build();
 
     let mut errors: Vec<String> = Vec::new();
-    let mut paths: Vec<(String, PathBuf)> = Vec::new();
+    let mut paths: Vec<(String, PathBuf, T)> = Vec::new();
     for entry in walker {
         let entry = match entry {
             Ok(entry) => entry,
@@ -133,25 +166,27 @@ fn walk_and_read(
                 continue;
             }
         };
-        let is_kept_file = entry.file_type().is_some_and(|t| t.is_file()) && keep(entry.path());
-        if !is_kept_file {
+        if !entry.file_type().is_some_and(|t| t.is_file()) {
             continue;
         }
+        let Some(tag) = keep(entry.path()) else {
+            continue;
+        };
         let path = entry.into_path();
         let rel = path
             .strip_prefix(root)
             .unwrap_or(&path)
             .to_string_lossy()
             .replace('\\', "/");
-        paths.push((rel, path));
+        paths.push((rel, path, tag));
     }
     paths.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let files: Vec<Result<(String, String), String>> = paths
+    let files: Vec<Result<(String, String, T), String>> = paths
         .into_par_iter()
-        .map(|(rel_path, path)| {
+        .map(|(rel_path, path, tag)| {
             fs::read_to_string(&path)
-                .map(|source| (rel_path, source))
+                .map(|source| (rel_path, source, tag))
                 .map_err(|e| format!("failed to read {}: {e}", path.display()))
         })
         .collect();
@@ -239,6 +274,53 @@ mod tests {
         let err = walk_rs_files(&root.0, &WalkOptions::default()).unwrap_err();
         assert!(err.contains("failed to read"), "{err}");
         assert!(err.contains("latin1.rs"), "{err}");
+    }
+
+    #[test]
+    fn walk_source_files_tags_selected_languages_in_sorted_order() {
+        let root = TempDir::new("langs");
+        for rel in [
+            "src/lib.rs",
+            "src/UPPER.RS",
+            "nix/default.nix",
+            "cfg/policy.ncl",
+            "py/tool.py",
+            "web/app.ts",
+            "web/view.tsx",
+            "web/node_modules/dep/index.ts",
+            "README.md",
+        ] {
+            write(&root.0.join(rel));
+        }
+        let walk = |languages: &[SourceLanguage]| -> Vec<(String, SourceLanguage)> {
+            let languages: BTreeSet<_> = languages.iter().copied().collect();
+            walk_source_files(&root.0, &WalkOptions::default(), &languages)
+                .unwrap()
+                .into_iter()
+                .map(|(file, lang)| (file.rel_path, lang))
+                .collect()
+        };
+        use SourceLanguage::*;
+        // Rust keeps its exact-case `.rs` match, so `UPPER.RS` stays out of Rust scans.
+        assert_eq!(walk(&[Rust]), [("src/lib.rs".to_owned(), Rust)]);
+        assert_eq!(
+            walk(&SourceLanguage::ALL),
+            [
+                ("cfg/policy.ncl".to_owned(), Nickel),
+                ("nix/default.nix".to_owned(), Nix),
+                ("py/tool.py".to_owned(), Python),
+                ("src/lib.rs".to_owned(), Rust),
+                ("web/app.ts".to_owned(), TypeScript),
+                ("web/view.tsx".to_owned(), TypeScript),
+            ]
+        );
+        assert_eq!(
+            walk(&[Python, Nix]),
+            [
+                ("nix/default.nix".to_owned(), Nix),
+                ("py/tool.py".to_owned(), Python),
+            ]
+        );
     }
 
     #[test]

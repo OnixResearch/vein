@@ -1,6 +1,7 @@
 # AGENTS.md — OnixResearch/vein
 
-Cross-repo Rust structural similarity and earned-abstraction seam finder.
+Cross-repo structural similarity (Rust, Nix, Nickel, Python, TypeScript) and
+earned-abstraction seam finder with verified Rust auto-extraction.
 
 ## Cross-Repo Rising-Tide Mandate
 
@@ -16,21 +17,32 @@ Cross-repo Rust structural similarity and earned-abstraction seam finder.
 ## Architecture (functional core, imperative shell)
 
 - **`crates/vein-core`**: pure, zero-I/O library (importable by `OnixResearch/octet`).
-  Parses Rust with `syn`, alpha-normalizes, shingles + BLAKE3-hashes AST units, scores
-  Jaccard/containment matches, plans extractions, and emits Mneme commands. It never
-  touches `std::fs`, `std::net`, `std::env`, `std::process`, or `std::time`; every input
-  arrives as `&str`/`syn::File` and every output is a value.
+  Parses Rust with `syn` and Nix/Nickel/Python/TypeScript with total hand-written
+  frontends, alpha-normalizes, shingles + BLAKE3-hashes AST units, scores
+  Jaccard/containment matches, plans extractions (Rust only), and emits SARIF, ratchet,
+  Cairn, and Mneme output. It never touches `std::fs`, `std::net`, `std::env`,
+  `std::process`, or `std::time`; every input arrives as `&str`/`syn::File` and every
+  output is a value.
 - **`crates/vein-cli`** (`vein` binary): thin adapter that walks repos, reads files,
   calls `vein-core`, writes edits, runs verification commands, and renders output.
+- **`workflows/fleet-seam-audit.ncl`**: typed Lattice DAG (scan + SARIF -> ratchet gate ->
+  Cairn proposals -> Mneme command); validate with `lattice import --check`.
 
 ## Module layout
 
 ```
 crates/vein-core/src/
-  lib.rs            Analyzer (ingest_source / ingest_syn_file / extract_source / finish)
+  lib.rs            Analyzer (ingest_source[_for_language] / ingest_syn_file / extract_source / finish)
   normalize.rs      scope-aware syn -> normalized token units + type decls + shapes
   macro_ast.rs      shared AST parser for allowed macros (vec!, matches!, format! family)
-  types.rs          structural type-shape fingerprinting (structs, enums, traits, serde)
+  types.rs          structural type-shape fingerprinting (structs, enums, traits, serde, aliases)
+  scope.rs          lexical scope & item-path context shared by normalize.rs and blocks.rs
+  semantic.rs       SemanticOracle: type aliases, inherent/prelude-safe methods, literal typing
+  lang/
+    mod.rs          SourceLanguage, per-language dispatch, shared lexer/unit-extraction support
+    nix_nickel.rs   Nix & Nickel frontend
+    python.rs       indentation-aware Python frontend
+    typescript.rs   TypeScript/TSX frontend
   blocks.rs         sub-function AST block hashing & redundant inner-block filtering
   diff_explain.rs   deterministic LCS line/token divergence explainer for near-clones
   intern.rs         content-addressed 64-bit shingling + MinHash/LSH band keys
@@ -47,22 +59,30 @@ crates/vein-core/src/
     mod.rs          public extraction types + policies + re-exports + planner tests
     equivalence.rs  scope-aware strict alpha-equivalence (shadowing-correct)
     resolve.rs      per-file import & item resolution environment
-    anti_unify.rs   syntactic literal anti-unification & lifetime/borrow safety guards
+    anti_unify.rs   literal/inferred-type/closure anti-unification & lifetime/borrow guards
     methods.rs      same-impl method UFCS delegation, nested-mod & private call-site inlining
+    cross_struct.rs cross-struct field helpers & shared traits with default methods
+    block_extract.rs sub-function block dataflow & private-helper extraction
+    cluster_plan.rs cluster-first shared-helper extraction
+    cross_crate.rs  workspace-aware cross-crate extraction into a shared crate
     edits.rs        apply_file_edits, BOM-safe span->byte helpers, canonical single-leaf `use`s
-    planner.rs      plan_extractions, canonical root selection, delegation calls
+    planner.rs      plan_extractions, canonical root selection, policy dispatch, delegation calls
     diff.rs         render_unified_diff
 crates/vein-cli/src/
   main.rs           orchestration + `vein mcp` dispatch
-  cli.rs            clap parser -> resolved CliArgs (ExtractMode, VerifyMode, OutputFormat, ...)
+  cli.rs            clap parser -> resolved CliArgs (ExtractMode, VerifyMode, OutputFormat,
+                    FeatureRequests, `--lang` set, ...)
   walk.rs           ignore::WalkBuilder walk (.gitignore, hidden, symlinks, skips) + rayon reads;
-                    `.rs` sources and `Cargo.toml` manifests
-  cache.rs          content-addressed FileExtraction cache (JSON Lines, atomic save)
+                    (SourceFile, SourceLanguage) pairs for `--lang` and `Cargo.toml` manifests
+  cache.rs          content-addressed FileExtraction cache keyed by settings + language
+                    (compact binary, atomic save)
   runner.rs         apply with optimistic batch verify + bisection rollback
   render.rs         human / JSON / SARIF / ratchet / Cairn / Mneme output (Result-returning)
   mcp.rs            read-only JSON-RPC 2.0 stdio MCP server (`vein mcp`)
 crates/vein-core/tests/  proptest invariants (proptest_invariants.rs)
-crates/vein-cli/tests/   end-to-end binary tests (extract, apply_safety, cache_workspace, same_repo, wave3)
+crates/vein-cli/tests/   end-to-end binary tests (extract, apply_safety, cache_workspace, same_repo,
+                         wave3, wave4_6)
+workflows/               Lattice Nickel workflows (fleet-seam-audit.ncl)
 ```
 
 ## Commands
@@ -76,6 +96,7 @@ cargo clippy --all-targets -- -D warnings
 cargo fmt --check            # format only files you own; legacy files are not yet fmt-clean
 nix flake check              # builds the `vein` package with Cargo.lock
 cargo run -p vein-cli -- --extract .   # dry-run extraction against this repo
+lattice import --check workflows/fleet-seam-audit.ncl   # validate the Lattice DAG
 ```
 
 ## Invariants

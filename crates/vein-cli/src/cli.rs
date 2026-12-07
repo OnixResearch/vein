@@ -1,9 +1,10 @@
 //! Command-line parsing (`clap` derive) and the resolved domain configuration.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use clap::Parser;
-use vein_core::CrossRepoPolicy;
+use clap::{ArgGroup, Parser};
+use vein_core::{CrossRepoPolicy, SourceLanguage};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputFormat {
@@ -36,18 +37,46 @@ pub enum VerifyMode {
     CustomCommand(String),
 }
 
-/// Literal anti-unification for literal-divergent clones (`--parameterize`).
+/// Anti-unification of divergent same-file clones (`--parameterize`,
+/// `--parameterize-closures`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParameterizeMode {
     Off,
-    Enabled { max_params: usize },
+    /// Lift differing literals into at most `max_params` parameters.
+    Enabled {
+        max_params: usize,
+    },
+    /// [`Self::Enabled`], plus lift differing operators/method calls into at most
+    /// `max_params` generic closure parameters.
+    WithClosures {
+        max_params: usize,
+    },
 }
 
-/// Same-`impl` method auto-delegation (`--extract-methods`).
+/// Method auto-extraction (`--extract-methods`, `--extract-traits`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MethodExtractionMode {
     Off,
     SameImplDelegate,
+    /// [`Self::SameImplDelegate`], plus cross-struct field helpers and shared traits with
+    /// default methods.
+    CrossStructAndTrait,
+}
+
+/// Sub-function block auto-extraction (`--extract-blocks`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockExtractionMode {
+    Off,
+    /// Extract identical inner blocks of same-file functions into one private helper.
+    SameFileHelpers,
+}
+
+/// Local semantic inference during extraction (`--semantic`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SemanticMode {
+    Off,
+    /// Type unsuffixed numeric literals from local context so they can be parameterized.
+    LocalInference,
 }
 
 /// What happens to a private duplicate (`--inline-private`, `--inline-cross-file`).
@@ -87,6 +116,8 @@ pub struct FeatureRequests {
     pub inline_private: PrivateInlineMode,
     pub cross_crate: CrossCrateMode,
     pub blocks: BlockDetection,
+    pub block_extraction: BlockExtractionMode,
+    pub semantic: SemanticMode,
     pub explain_diffs: DiffExplanation,
 }
 
@@ -95,11 +126,19 @@ impl FeatureRequests {
     #[cfg(test)]
     pub fn requested_flags(&self) -> Vec<String> {
         let mut flags = Vec::new();
-        if let ParameterizeMode::Enabled { max_params } = self.parameterize {
-            flags.push(format!("--parameterize --max-params {max_params}"));
+        match self.parameterize {
+            ParameterizeMode::Off => {}
+            ParameterizeMode::Enabled { max_params } => {
+                flags.push(format!("--parameterize --max-params {max_params}"));
+            }
+            ParameterizeMode::WithClosures { max_params } => {
+                flags.push(format!("--parameterize-closures --max-params {max_params}"));
+            }
         }
-        if self.method_extraction == MethodExtractionMode::SameImplDelegate {
-            flags.push("--extract-methods".to_owned());
+        match self.method_extraction {
+            MethodExtractionMode::Off => {}
+            MethodExtractionMode::SameImplDelegate => flags.push("--extract-methods".to_owned()),
+            MethodExtractionMode::CrossStructAndTrait => flags.push("--extract-traits".to_owned()),
         }
         match self.inline_private {
             PrivateInlineMode::KeepWrappers => {}
@@ -113,6 +152,12 @@ impl FeatureRequests {
         }
         if self.blocks == BlockDetection::SubFunctionBlocks {
             flags.push("--blocks".to_owned());
+        }
+        if self.block_extraction == BlockExtractionMode::SameFileHelpers {
+            flags.push("--extract-blocks".to_owned());
+        }
+        if self.semantic == SemanticMode::LocalInference {
+            flags.push("--semantic".to_owned());
         }
         if self.explain_diffs == DiffExplanation::Hunks {
             flags.push("--explain-diffs".to_owned());
@@ -137,14 +182,37 @@ pub struct CacheOptions {
     pub clear_first: bool,
 }
 
+/// One `--lang` list item: a single language or every supported language.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LanguageChoice {
+    All,
+    One(SourceLanguage),
+}
+
+fn parse_language_choice(s: &str) -> Result<LanguageChoice, String> {
+    if s.trim().eq_ignore_ascii_case("all") {
+        return Ok(LanguageChoice::All);
+    }
+    SourceLanguage::parse_name(s)
+        .map(LanguageChoice::One)
+        .ok_or_else(|| {
+            format!("unknown language `{s}` (expected rust, nix, nickel, python, ts, or all)")
+        })
+}
+
 /// Raw `clap` surface; converted into [`CliArgs`] so the rest of the CLI only sees
 /// resolved enums instead of flag combinations.
 #[derive(Debug, Parser)]
 #[command(
     name = "vein",
     version,
-    about = "Cross-repo Rust structural similarity and earned-abstraction seam finder",
-    args_override_self = true
+    about = "Cross-repo structural similarity and earned-abstraction seam finder",
+    args_override_self = true,
+    group(
+        ArgGroup::new("parameterize_any")
+            .args(["parameterize", "parameterize_closures"])
+            .multiple(true)
+    )
 )]
 struct RawArgs {
     /// Emit machine-readable JSON instead of the human report.
@@ -208,18 +276,27 @@ struct RawArgs {
     /// Anti-unify literal-divergent clones into a parameterized helper.
     #[arg(long)]
     parameterize: bool,
-    /// Maximum literal holes `--parameterize` may lift into parameters.
+    /// `--parameterize`, plus lift differing operators/method calls of same-file near
+    /// clones into generic `F: Fn(..)` closure parameters.
+    #[arg(long)]
+    parameterize_closures: bool,
+    /// Maximum literal (and closure) holes `--parameterize`/`--parameterize-closures` may
+    /// lift into parameters.
     #[arg(
         long,
         value_name = "N",
         default_value_t = 4,
-        requires = "parameterize",
+        requires = "parameterize_any",
         value_parser = clap::value_parser!(u16).range(1..)
     )]
     max_params: u16,
     /// Auto-delegate duplicate methods inside the same inherent `impl` block.
     #[arg(long)]
     extract_methods: bool,
+    /// `--extract-methods`, plus extract same-module method clones on different structs
+    /// into a shared field helper or a shared trait with default methods.
+    #[arg(long)]
+    extract_traits: bool,
     /// Inline private single-file duplicates at their call sites and delete them.
     #[arg(long)]
     inline_private: bool,
@@ -232,6 +309,23 @@ struct RawArgs {
     /// Detect clones of inner AST blocks (loops, matches, ifs) inside functions.
     #[arg(long)]
     blocks: bool,
+    /// Auto-extract identical inner blocks of same-file functions into a private helper
+    /// (implies `--blocks`).
+    #[arg(long)]
+    extract_blocks: bool,
+    /// Type unsuffixed numeric literals from local context so `--parameterize` can lift
+    /// them (method calls are still restricted to inherent/prelude-safe methods).
+    #[arg(long)]
+    semantic: bool,
+    /// Comma-separated source languages to scan: rust, nix, nickel, python, ts, or all.
+    #[arg(
+        long,
+        value_name = "LIST",
+        value_delimiter = ',',
+        default_value = "rust",
+        value_parser = parse_language_choice
+    )]
+    lang: Vec<LanguageChoice>,
     /// Print diverging-hunk diagnostics for near clones.
     #[arg(long)]
     explain_diffs: bool,
@@ -299,6 +393,8 @@ pub struct CliArgs {
     pub baseline: Option<PathBuf>,
     pub emit_cairn: Option<PathBuf>,
     pub max_cairn_proposals: usize,
+    /// Source languages scanned (`--lang`; default Rust only).
+    pub languages: BTreeSet<SourceLanguage>,
 }
 
 impl CliArgs {
@@ -361,14 +457,20 @@ impl From<RawArgs> for CliArgs {
             scope: raw.scope,
             idempotency_key: raw.idempotency_key,
             features: FeatureRequests {
-                parameterize: if raw.parameterize {
+                parameterize: if raw.parameterize_closures {
+                    ParameterizeMode::WithClosures {
+                        max_params: usize::from(raw.max_params),
+                    }
+                } else if raw.parameterize {
                     ParameterizeMode::Enabled {
                         max_params: usize::from(raw.max_params),
                     }
                 } else {
                     ParameterizeMode::Off
                 },
-                method_extraction: if raw.extract_methods {
+                method_extraction: if raw.extract_traits {
+                    MethodExtractionMode::CrossStructAndTrait
+                } else if raw.extract_methods {
                     MethodExtractionMode::SameImplDelegate
                 } else {
                     MethodExtractionMode::Off
@@ -385,10 +487,20 @@ impl From<RawArgs> for CliArgs {
                 } else {
                     CrossCrateMode::Off
                 },
-                blocks: if raw.blocks {
+                blocks: if raw.blocks || raw.extract_blocks {
                     BlockDetection::SubFunctionBlocks
                 } else {
                     BlockDetection::Off
+                },
+                block_extraction: if raw.extract_blocks {
+                    BlockExtractionMode::SameFileHelpers
+                } else {
+                    BlockExtractionMode::Off
+                },
+                semantic: if raw.semantic {
+                    SemanticMode::LocalInference
+                } else {
+                    SemanticMode::Off
                 },
                 explain_diffs: if raw.explain_diffs {
                     DiffExplanation::Hunks
@@ -410,8 +522,20 @@ impl From<RawArgs> for CliArgs {
             baseline: raw.baseline,
             emit_cairn: raw.emit_cairn,
             max_cairn_proposals: usize::from(raw.max_cairn_proposals),
+            languages: resolve_languages(&raw.lang),
         }
     }
+}
+
+/// Flatten `--lang` choices into the scanned language set.
+fn resolve_languages(choices: &[LanguageChoice]) -> BTreeSet<SourceLanguage> {
+    choices
+        .iter()
+        .flat_map(|choice| match choice {
+            LanguageChoice::All => SourceLanguage::ALL.to_vec(),
+            LanguageChoice::One(lang) => vec![*lang],
+        })
+        .collect()
 }
 
 /// Parse process arguments, exiting with `clap`'s usage error (code 2) on failure.
@@ -619,6 +743,8 @@ mod tests {
                 inline_private: PrivateInlineMode::InlineSingleFilePrivate,
                 cross_crate: CrossCrateMode::Off,
                 blocks: BlockDetection::SubFunctionBlocks,
+                block_extraction: BlockExtractionMode::Off,
+                semantic: SemanticMode::Off,
                 explain_diffs: DiffExplanation::Hunks,
             }
         );
@@ -644,6 +770,76 @@ mod tests {
             parse_args_from(["--parameterize", "--max-params", "0", "/tmp/a"].map(str::to_owned))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn wave5_extraction_flags_resolve_to_their_supersets() {
+        let cli = parse(&[
+            "--parameterize-closures",
+            "--max-params",
+            "3",
+            "--extract-methods",
+            "--extract-traits",
+            "--extract-blocks",
+            "--semantic",
+            "/tmp/repo-a",
+        ]);
+        assert_eq!(
+            cli.features.parameterize,
+            ParameterizeMode::WithClosures { max_params: 3 }
+        );
+        assert_eq!(
+            cli.features.method_extraction,
+            MethodExtractionMode::CrossStructAndTrait
+        );
+        // `--extract-blocks` needs block units, so it turns on `--blocks`.
+        assert_eq!(cli.features.blocks, BlockDetection::SubFunctionBlocks);
+        assert_eq!(
+            cli.features.block_extraction,
+            BlockExtractionMode::SameFileHelpers
+        );
+        assert_eq!(cli.features.semantic, SemanticMode::LocalInference);
+        assert_eq!(
+            cli.features.requested_flags(),
+            [
+                "--parameterize-closures --max-params 3",
+                "--extract-traits",
+                "--blocks",
+                "--extract-blocks",
+                "--semantic",
+            ]
+        );
+        // Closures win over plain literal parameterization regardless of order.
+        let both = parse(&["--parameterize-closures", "--parameterize", "/tmp/a"]);
+        assert_eq!(
+            both.features.parameterize,
+            ParameterizeMode::WithClosures { max_params: 4 }
+        );
+    }
+
+    #[test]
+    fn lang_defaults_to_rust_and_accepts_lists_aliases_and_all() {
+        use SourceLanguage::*;
+        assert_eq!(parse(&["/tmp/a"]).languages, BTreeSet::from([Rust]));
+        assert_eq!(
+            parse(&["--lang", "py,ts,NIX", "/tmp/a"]).languages,
+            BTreeSet::from([Nix, Python, TypeScript])
+        );
+        assert_eq!(
+            parse(&["--lang", "rust,all", "/tmp/a"]).languages,
+            BTreeSet::from(SourceLanguage::ALL)
+        );
+        // Repeated `--lang` flags accumulate, like `--exclude`.
+        assert_eq!(
+            parse(&["--lang", "py", "--lang", "ncl", "/tmp/a"]).languages,
+            BTreeSet::from([Nickel, Python])
+        );
+        for bad in ["cobol", "", "rust,"] {
+            assert!(
+                parse_args_from(["--lang", bad, "/tmp/a"].map(str::to_owned)).is_err(),
+                "{bad:?} must be rejected"
+            );
+        }
     }
 
     #[test]

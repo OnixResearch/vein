@@ -1,7 +1,7 @@
 //! Human and JSON report formatters. All output goes through a `Write` sink so broken
 //! pipes and serialization failures surface as errors instead of panics.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -13,7 +13,7 @@ use vein_core::extract::{ExtractionPlan, ManualPlanReason, SourceKey};
 use vein_core::index::AnalysisReport;
 use vein_core::ratchet::{BaselineSnapshot, RatchetDiff};
 use vein_core::workspace::SharedCrateRecommendation;
-use vein_core::{CrossRepoPolicy, ExactMatchKind};
+use vein_core::{CrossRepoPolicy, ExactMatchKind, SourceLanguage};
 
 use crate::cli::{CliArgs, ExtractMode};
 use crate::runner::{ActionOutcome, ActionStatus};
@@ -360,6 +360,23 @@ pub fn human_scan(
         }
     }
     Ok(())
+}
+
+/// Files indexed per source language.
+pub type LanguageCounts = BTreeMap<SourceLanguage, usize>;
+
+/// One line naming how many files of each selected `--lang` were indexed (including
+/// languages with no files, so a typo'd extension is visible).
+pub fn human_language_summary(
+    out: &mut impl Write,
+    languages: &BTreeSet<SourceLanguage>,
+    counts: &LanguageCounts,
+) -> Result<(), String> {
+    let parts: Vec<String> = languages
+        .iter()
+        .map(|lang| format!("{lang}={}", counts.get(lang).copied().unwrap_or(0)))
+        .collect();
+    writeln!(out, "vein: languages: {}", parts.join(" ")).map_err(io_err)
 }
 
 /// Diverging-hunk explanations for non-exact matches (`--explain-diffs`).
