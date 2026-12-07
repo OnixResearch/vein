@@ -16,17 +16,17 @@ mod render;
 mod runner;
 mod walk;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use vein_core::{Analyzer, TestPolicy};
 use vein_core::extract::{ExtractConfig, SourceKey, plan_extractions};
 use vein_core::index::{AnalysisConfig, AnalysisReport};
+use vein_core::{Analyzer, TestPolicy};
 
 use crate::cli::{CliArgs, ExtractMode, OutputFormat};
-use crate::runner::{ApplyCtx, execute_plan};
+use crate::runner::{ActionOutcome, ActionStatus, ApplyCtx, execute_plan};
 use crate::walk::{WalkOptions, resolve_repo_name, walk_rs_files};
 
 fn main() -> ExitCode {
@@ -69,25 +69,73 @@ fn scan(cli: &CliArgs) -> Result<Scan, String> {
     };
     let capture_sources = cli.extract_mode != ExtractMode::Off;
 
+    let repos = resolve_repo_names(&cli.repos)?;
     let mut analyzer = Analyzer::new(cfg);
     let mut repo_roots = BTreeMap::new();
     let mut sources = BTreeMap::new();
-    for repo_dir in &cli.repos {
-        let repo_name = resolve_repo_name(repo_dir);
-        repo_roots
-            .entry(repo_name.clone())
-            .or_insert_with(|| repo_dir.clone());
+    for (repo_name, repo_dir) in repos {
         for file in walk_rs_files(repo_dir, &walk_opts)? {
             analyzer.ingest_source(&repo_name, &file.rel_path, &file.source);
             if capture_sources {
                 sources.insert((repo_name.clone(), file.rel_path), file.source);
             }
         }
+        repo_roots.insert(repo_name, repo_dir.clone());
     }
     Ok(Scan {
         report: analyzer.finish(),
         repo_roots,
         sources,
+    })
+}
+
+/// Pair each input path with its repository name (in input order), refusing names shared
+/// by several input paths so no repository is silently dropped or merged.
+fn resolve_repo_names(repo_dirs: &[PathBuf]) -> Result<Vec<(String, &PathBuf)>, String> {
+    let named: Vec<(String, &PathBuf)> = repo_dirs
+        .iter()
+        .map(|dir| (resolve_repo_name(dir), dir))
+        .collect();
+    let mut by_name: BTreeMap<&str, Vec<&PathBuf>> = BTreeMap::new();
+    for (name, dir) in &named {
+        by_name.entry(name.as_str()).or_default().push(dir);
+    }
+    let ambiguous: Vec<String> = by_name
+        .iter()
+        .filter(|(_, dirs)| dirs.len() > 1)
+        .map(|(name, dirs)| {
+            let paths: Vec<String> = dirs.iter().map(|d| d.display().to_string()).collect();
+            format!(
+                "ambiguous repository name `{name}` for multiple input paths: {}",
+                paths.join(", ")
+            )
+        })
+        .collect();
+    if ambiguous.is_empty() {
+        Ok(named)
+    } else {
+        Err(ambiguous.join("; "))
+    }
+}
+
+/// Error naming every path left unrestored by a failed rollback, if any.
+fn rollback_failure(outcomes: &[ActionOutcome]) -> Option<String> {
+    let mut any = false;
+    let mut paths = BTreeSet::new();
+    for outcome in outcomes {
+        if let ActionStatus::RollbackFailed {
+            unrestored_paths, ..
+        } = &outcome.status
+        {
+            any = true;
+            paths.extend(unrestored_paths.iter().map(String::as_str));
+        }
+    }
+    any.then(|| {
+        format!(
+            "rollback failed; apply halted and these paths may hold partial edits: {}",
+            paths.into_iter().collect::<Vec<_>>().join(", ")
+        )
     })
 }
 
@@ -140,5 +188,6 @@ fn run(cli: &CliArgs) -> Result<(), String> {
         }
     }
     out.flush()
-        .map_err(|e| format!("failed to flush output: {e}"))
+        .map_err(|e| format!("failed to flush output: {e}"))?;
+    rollback_failure(&outcomes).map_or(Ok(()), Err)
 }

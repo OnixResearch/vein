@@ -8,11 +8,13 @@
 //! closures, and match arms resolve to the innermost binding, while free identifiers
 //! (functions, constants, types, fields, methods) keep their literal names.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use proc_macro2::{Delimiter, Ident, Span, TokenStream, TokenTree};
 use quote::ToTokens;
 use syn::visit::Visit;
+
+use super::resolve::PatternEnv;
 
 /// Outcome of comparing two candidate functions for safe mechanical delegation.
 pub(super) enum EquivalenceCheck {
@@ -70,13 +72,170 @@ fn non_doc_attrs(attrs: &[syn::Attribute]) -> Vec<String> {
         .collect()
 }
 
-fn has_blocked_attr(attrs: &[syn::Attribute]) -> bool {
-    attrs.iter().any(|a| {
-        a.path().is_ident("test")
-            || a.path().is_ident("bench")
-            || a.path().is_ident("no_mangle")
-            || a.path().is_ident("export_name")
-    })
+/// Outer attributes whose semantics are preserved by delegating to an identical clone.
+/// Everything else (`test`, `no_mangle`, `export_name`, `unsafe(..)`, `cfg_attr(..)`,
+/// `track_caller`, proc-macro attributes, ...) blocks automatic extraction.
+const SAFE_FN_ATTRS: &[&str] = &[
+    "doc",
+    "inline",
+    "cold",
+    "must_use",
+    "allow",
+    "expect",
+    "cfg",
+    "deprecated",
+];
+
+/// Attributes that may be copied onto an extracted shared helper.
+pub(super) const COPYABLE_FN_ATTRS: &[&str] = &[
+    "doc", "inline", "cold", "must_use", "allow", "expect", "cfg",
+];
+
+/// Single-identifier path of an attribute, or `None` for multi-segment paths.
+pub(super) fn attr_name(attr: &syn::Attribute) -> Option<String> {
+    attr.path().get_ident().map(ToString::to_string)
+}
+
+fn blocked_attr(attrs: &[syn::Attribute]) -> Option<String> {
+    attrs
+        .iter()
+        .find(|a| attr_name(a).is_none_or(|name| !SAFE_FN_ATTRS.contains(&name.as_str())))
+        .map(|a| a.to_token_stream().to_string())
+}
+
+/// Macros whose expansion depends only on their (strictly compared) token input and
+/// never on source location, token spelling, or the environment.
+const PURE_MACROS: &[&str] = &[
+    "vec",
+    "format",
+    "write",
+    "writeln",
+    "print",
+    "println",
+    "eprint",
+    "eprintln",
+    "assert",
+    "assert_eq",
+    "assert_ne",
+    "debug_assert",
+    "debug_assert_eq",
+    "debug_assert_ne",
+    "matches",
+    "todo",
+    "unimplemented",
+    "unreachable",
+    "panic",
+];
+
+fn check_macro_path(path: &syn::Path) -> Result<(), String> {
+    let segments: Vec<String> = path.segments.iter().map(|s| s.ident.to_string()).collect();
+    let name = segments.last().map(String::as_str).unwrap_or_default();
+    let std_qualified = match segments.as_slice() {
+        [_] => path.leading_colon.is_none(),
+        [root, _] => matches!(root.as_str(), "std" | "core" | "alloc"),
+        _ => false,
+    };
+    if std_qualified && PURE_MACROS.contains(&name) {
+        Ok(())
+    } else {
+        Err(format!(
+            "body uses macro `{}!`, which is not on the pure-macro allowlist (its expansion may depend on token spelling, location, or environment)",
+            segments.join("::")
+        ))
+    }
+}
+
+/// Reject nested macro invocations hidden inside unparsed macro token trees.
+fn check_macro_tokens(stream: TokenStream) -> Result<(), String> {
+    let trees: Vec<TokenTree> = stream.into_iter().collect();
+    for (idx, tree) in trees.iter().enumerate() {
+        match tree {
+            TokenTree::Group(g) => check_macro_tokens(g.stream())?,
+            TokenTree::Ident(id) => {
+                let bang =
+                    matches!(trees.get(idx + 1), Some(TokenTree::Punct(p)) if p.as_char() == '!');
+                let group = matches!(trees.get(idx + 2), Some(TokenTree::Group(_)));
+                if bang && group && !is_keyword(&id.to_string()) {
+                    let mut path = syn::Path::from(id.clone());
+                    if idx >= 3
+                        && let (
+                            Some(TokenTree::Ident(root)),
+                            Some(TokenTree::Punct(c1)),
+                            Some(TokenTree::Punct(c2)),
+                        ) = (trees.get(idx - 3), trees.get(idx - 2), trees.get(idx - 1))
+                        && c1.as_char() == ':'
+                        && c2.as_char() == ':'
+                    {
+                        path = syn::Path::from(root.clone());
+                        path.segments.push(syn::PathSegment::from(id.clone()));
+                    }
+                    check_macro_path(&path)?;
+                }
+            }
+            TokenTree::Punct(_) | TokenTree::Literal(_) => {}
+        }
+    }
+    Ok(())
+}
+
+/// Finds constructs whose behavior is not determined by the normalized token stream:
+/// impure/location-sensitive macros and identity-bearing items declared in the body.
+#[derive(Default)]
+struct BodySafety {
+    violation: Option<String>,
+    body_consts: BTreeSet<String>,
+}
+
+impl<'ast> Visit<'ast> for BodySafety {
+    fn visit_item(&mut self, node: &'ast syn::Item) {
+        let kind = match node {
+            syn::Item::Fn(_) | syn::Item::Type(_) => None,
+            syn::Item::Const(c) => {
+                self.body_consts.insert(c.ident.to_string());
+                None
+            }
+            syn::Item::Static(_) => Some("static"),
+            syn::Item::Struct(_) => Some("struct"),
+            syn::Item::Enum(_) => Some("enum"),
+            syn::Item::Union(_) => Some("union"),
+            syn::Item::Trait(_) | syn::Item::TraitAlias(_) => Some("trait"),
+            syn::Item::Impl(_) => Some("impl"),
+            syn::Item::Mod(_) => Some("mod"),
+            syn::Item::Use(_) => Some("use"),
+            syn::Item::ForeignMod(_) => Some("extern block"),
+            syn::Item::ExternCrate(_) => Some("extern crate"),
+            syn::Item::Macro(_) => Some("macro"),
+            _ => Some("unsupported"),
+        };
+        if let Some(kind) = kind {
+            self.violation.get_or_insert_with(|| {
+                format!("body declares a nested `{kind}` item, whose identity is not shared by a delegating clone")
+            });
+            return;
+        }
+        syn::visit::visit_item(self, node);
+    }
+
+    fn visit_macro(&mut self, node: &'ast syn::Macro) {
+        if self.violation.is_some() {
+            return;
+        }
+        if let Err(e) =
+            check_macro_path(&node.path).and_then(|()| check_macro_tokens(node.tokens.clone()))
+        {
+            self.violation = Some(e);
+        }
+    }
+}
+
+/// Body-level safety scan; returns the body's nested `const` names on success.
+fn check_body_safety(func: &syn::ItemFn) -> Result<BTreeSet<String>, String> {
+    let mut scan = BodySafety::default();
+    scan.visit_block(&func.block);
+    match scan.violation {
+        Some(v) => Err(v),
+        None => Ok(scan.body_consts),
+    }
 }
 
 fn tokens_of<T: ToTokens>(node: &T) -> String {
@@ -84,10 +243,10 @@ fn tokens_of<T: ToTokens>(node: &T) -> String {
 }
 
 fn check_signatures(left: &syn::ItemFn, right: &syn::ItemFn) -> Result<(), String> {
-    if has_blocked_attr(&left.attrs) || has_blocked_attr(&right.attrs) {
-        return Err(
-            "test, bench, or FFI-exported functions are excluded from auto-delegation".to_owned(),
-        );
+    if let Some(attr) = blocked_attr(&left.attrs).or_else(|| blocked_attr(&right.attrs)) {
+        return Err(format!(
+            "attribute `{attr}` is not on the safe-attribute allowlist (test, bench, FFI-exported, unsafe, cfg_attr, and procedural attributes are excluded from auto-delegation)"
+        ));
     }
     if non_doc_attrs(&left.attrs) != non_doc_attrs(&right.attrs) {
         return Err("non-doc attributes differ between candidate functions".to_owned());
@@ -113,9 +272,15 @@ fn check_signatures(left: &syn::ItemFn, right: &syn::ItemFn) -> Result<(), Strin
 }
 
 /// Compare two top-level functions under scope-aware strict alpha-equivalence.
+///
+/// Each side carries the [`PatternEnv`] of its enclosing file so that bare pattern
+/// identifiers naming visible constants are compared literally instead of being
+/// alpha-renamed as fresh bindings.
 pub(super) fn check_strict_alpha_equivalence(
     left: &syn::ItemFn,
+    left_env: &PatternEnv,
     right: &syn::ItemFn,
+    right_env: &PatternEnv,
 ) -> EquivalenceCheck {
     if let Err(reason) = check_signatures(left, right) {
         return EquivalenceCheck::NotEquivalent(reason);
@@ -140,8 +305,15 @@ pub(super) fn check_strict_alpha_equivalence(
         }
     }
 
-    let left_norm = strict_normalize_body(left);
-    let right_norm = strict_normalize_body(right);
+    let (left_env, right_env) = match (
+        body_pattern_env(left, left_env),
+        body_pattern_env(right, right_env),
+    ) {
+        (Ok(l), Ok(r)) => (l, r),
+        (Err(e), _) | (_, Err(e)) => return EquivalenceCheck::NotEquivalent(e),
+    };
+    let left_norm = strict_normalize_body(left, &left_env);
+    let right_norm = strict_normalize_body(right, &right_env);
 
     if left_norm.tokens_with_literals == right_norm.tokens_with_literals {
         return EquivalenceCheck::StrictMatch;
@@ -164,6 +336,26 @@ pub(super) fn check_strict_alpha_equivalence(
         "free identifiers, method calls, or control flow differ under strict alpha-equivalence"
             .to_owned(),
     )
+}
+
+/// Safety-check `func`'s body and extend `env` with the body's nested `const` names.
+fn body_pattern_env(func: &syn::ItemFn, env: &PatternEnv) -> Result<PatternEnv, String> {
+    let body_consts = check_body_safety(func)?;
+    let mut env = env.clone();
+    env.constants.extend(body_consts);
+    Ok(env)
+}
+
+/// Rust keywords (never free names, never macro invocations).
+const KEYWORDS: &[&str] = &[
+    "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum", "extern",
+    "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub",
+    "ref", "return", "static", "struct", "trait", "true", "type", "unsafe", "use", "where",
+    "while", "Self", "_",
+];
+
+fn is_keyword(name: &str) -> bool {
+    KEYWORDS.contains(&name)
 }
 
 /// Normalized token streams of one function body.
@@ -191,14 +383,34 @@ fn is_binding_name(name: &str) -> bool {
 ///
 /// The flag marks shorthand struct patterns (`Foo { x }`) whose binding name is tied to
 /// the field name and therefore cannot be alpha-renamed independently.
-#[derive(Default)]
-struct PatBinders {
+struct PatBinders<'e> {
+    env: &'e PatternEnv,
+    /// Whether the pattern is refutable (`match` arm, `if let`, `while let`, `let`-`else`),
+    /// where a bare identifier may name a constant brought in by a glob import.
+    refutable: bool,
     binders: Vec<(Ident, bool)>,
 }
 
-impl<'ast> Visit<'ast> for PatBinders {
+impl PatBinders<'_> {
+    /// Whether a bare (no `ref`/`mut`/`@`) identifier pattern introduces a fresh binding
+    /// rather than matching against a visible constant.
+    fn bare_ident_binds(&self, name: &str) -> bool {
+        is_binding_name(name)
+            && !self.env.constants.contains(name)
+            && !(self.refutable && self.env.has_glob)
+    }
+}
+
+impl<'ast> Visit<'ast> for PatBinders<'_> {
     fn visit_pat_ident(&mut self, node: &'ast syn::PatIdent) {
-        if is_binding_name(&node.ident.to_string()) {
+        let bare = node.by_ref.is_none() && node.mutability.is_none() && node.subpat.is_none();
+        let name = node.ident.to_string();
+        let binds = if bare {
+            self.bare_ident_binds(&name)
+        } else {
+            is_binding_name(&name)
+        };
+        if binds {
             self.binders.push((node.ident.clone(), false));
         }
         syn::visit::visit_pat_ident(self, node);
@@ -208,7 +420,12 @@ impl<'ast> Visit<'ast> for PatBinders {
         if node.colon_token.is_none()
             && let syn::Pat::Ident(pat_ident) = node.pat.as_ref()
         {
-            self.binders.push((pat_ident.ident.clone(), true));
+            let bare = pat_ident.by_ref.is_none()
+                && pat_ident.mutability.is_none()
+                && pat_ident.subpat.is_none();
+            if !bare || self.bare_ident_binds(&pat_ident.ident.to_string()) {
+                self.binders.push((pat_ident.ident.clone(), true));
+            }
             if let Some((_, subpat)) = &pat_ident.subpat {
                 self.visit_pat(subpat);
             }
@@ -227,9 +444,12 @@ struct Binding {
 /// normalized tag.
 #[derive(Default)]
 struct ScopeResolver {
+    env: PatternEnv,
     scopes: Vec<Vec<Binding>>,
     next_local: usize,
-    resolved: HashMap<SpanKey, String>,
+    resolved: BTreeMap<SpanKey, String>,
+    /// Inline format captures (`"{NAME}"`) that do not resolve to a local binding.
+    unbound_captures: BTreeSet<String>,
 }
 
 impl ScopeResolver {
@@ -274,8 +494,12 @@ impl ScopeResolver {
         }
     }
 
-    fn bind_pat(&mut self, pat: &syn::Pat) {
-        let mut collector = PatBinders::default();
+    fn bind_pat(&mut self, pat: &syn::Pat, refutable: bool) {
+        let mut collector = PatBinders {
+            env: &self.env,
+            refutable,
+            binders: Vec::new(),
+        };
         collector.visit_pat(pat);
         for (ident, shorthand) in collector.binders {
             let tag = format!("$local{}", self.next_local);
@@ -317,10 +541,15 @@ impl ScopeResolver {
         if !(text.starts_with('"') || text.starts_with('r')) {
             return;
         }
-        let tags: Vec<String> = inline_format_captures(&text)
-            .into_iter()
-            .filter_map(|name| self.lookup(&name).map(str::to_owned))
-            .collect();
+        let mut tags = Vec::new();
+        for name in inline_format_captures(&text) {
+            match self.lookup(&name) {
+                Some(tag) => tags.push(tag.to_owned()),
+                None => {
+                    self.unbound_captures.insert(name);
+                }
+            }
+        }
         if !tags.is_empty() {
             self.resolved
                 .insert(span_key(lit.span()), format!("FMTCAP:{}", tags.join(",")));
@@ -372,7 +601,8 @@ impl<'ast> Visit<'ast> for ScopeResolver {
                 self.visit_expr(diverge);
             }
         }
-        self.bind_pat(&node.pat);
+        let let_else = node.init.as_ref().is_some_and(|i| i.diverge.is_some());
+        self.bind_pat(&node.pat, let_else);
     }
 
     fn visit_item(&mut self, _: &'ast syn::Item) {
@@ -382,7 +612,7 @@ impl<'ast> Visit<'ast> for ScopeResolver {
     fn visit_expr_closure(&mut self, node: &'ast syn::ExprClosure) {
         self.push_scope();
         for input in &node.inputs {
-            self.bind_pat(input);
+            self.bind_pat(input, false);
         }
         self.visit_expr(&node.body);
         self.pop_scope();
@@ -391,14 +621,14 @@ impl<'ast> Visit<'ast> for ScopeResolver {
     fn visit_expr_for_loop(&mut self, node: &'ast syn::ExprForLoop) {
         self.visit_expr(&node.expr);
         self.push_scope();
-        self.bind_pat(&node.pat);
+        self.bind_pat(&node.pat, false);
         self.visit_block(&node.body);
         self.pop_scope();
     }
 
     fn visit_arm(&mut self, node: &'ast syn::Arm) {
         self.push_scope();
-        self.bind_pat(&node.pat);
+        self.bind_pat(&node.pat, true);
         if let Some((_, guard)) = &node.guard {
             self.visit_expr(guard);
         }
@@ -426,7 +656,7 @@ impl<'ast> Visit<'ast> for ScopeResolver {
 
     fn visit_expr_let(&mut self, node: &'ast syn::ExprLet) {
         self.visit_expr(&node.expr);
-        self.bind_pat(&node.pat);
+        self.bind_pat(&node.pat, true);
     }
 
     fn visit_expr_path(&mut self, node: &'ast syn::ExprPath) {
@@ -492,7 +722,7 @@ impl IdentContext {
 /// literal names for free identifiers.
 struct StrictNormContext<'a> {
     self_fn_name: String,
-    resolved: &'a HashMap<SpanKey, String>,
+    resolved: &'a BTreeMap<SpanKey, String>,
     out: StrictNormalizedBody,
 }
 
@@ -552,8 +782,12 @@ impl StrictNormContext<'_> {
     }
 }
 
-fn strict_normalize_body(func: &syn::ItemFn) -> StrictNormalizedBody {
-    let mut resolver = ScopeResolver::default();
+/// Resolve every bound identifier of `func` (parameters and locals).
+fn resolve_bindings(func: &syn::ItemFn, env: &PatternEnv) -> ScopeResolver {
+    let mut resolver = ScopeResolver {
+        env: env.clone(),
+        ..ScopeResolver::default()
+    };
     resolver.push_scope();
     let mut arg_idx = 0usize;
     for input in &func.sig.inputs {
@@ -565,7 +799,11 @@ fn strict_normalize_body(func: &syn::ItemFn) -> StrictNormalizedBody {
         }
     }
     resolver.visit_block(&func.block);
+    resolver
+}
 
+fn strict_normalize_body(func: &syn::ItemFn, env: &PatternEnv) -> StrictNormalizedBody {
+    let resolver = resolve_bindings(func, env);
     let mut ctx = StrictNormContext {
         self_fn_name: func.sig.ident.to_string(),
         resolved: &resolver.resolved,
@@ -575,6 +813,101 @@ fn strict_normalize_body(func: &syn::ItemFn) -> StrictNormalizedBody {
     ctx.out
 }
 
+/// Free (unbound) names `func` refers to in its signature types and body: path heads,
+/// types, constants, free functions, and inline format captures. Bound parameters and
+/// locals, generic parameters, fields, methods, macro names, keywords, and the
+/// function's own name are excluded.
+pub(super) fn free_identifiers(func: &syn::ItemFn, env: &PatternEnv) -> BTreeSet<String> {
+    let resolver = resolve_bindings(func, env);
+    let mut excluded: BTreeSet<String> = func
+        .sig
+        .generics
+        .params
+        .iter()
+        .map(|p| match p {
+            syn::GenericParam::Type(t) => t.ident.to_string(),
+            syn::GenericParam::Const(c) => c.ident.to_string(),
+            syn::GenericParam::Lifetime(l) => l.lifetime.ident.to_string(),
+        })
+        .collect();
+    excluded.insert(func.sig.ident.to_string());
+
+    let mut out = resolver.unbound_captures.clone();
+    let mut collect = |stream: TokenStream| {
+        collect_free_idents(stream, &resolver.resolved, &excluded, &mut out);
+    };
+    collect(func.sig.generics.to_token_stream());
+    collect(func.sig.generics.where_clause.to_token_stream());
+    for input in &func.sig.inputs {
+        if let syn::FnArg::Typed(pat_ty) = input {
+            collect(pat_ty.ty.to_token_stream());
+        }
+    }
+    collect(func.sig.output.to_token_stream());
+    collect(func.block.to_token_stream());
+    out.retain(|name| !excluded.contains(name));
+    out
+}
+
+fn collect_free_idents(
+    stream: TokenStream,
+    resolved: &BTreeMap<SpanKey, String>,
+    excluded: &BTreeSet<String>,
+    out: &mut BTreeSet<String>,
+) {
+    let trees: Vec<TokenTree> = stream.into_iter().collect();
+    for (idx, tree) in trees.iter().enumerate() {
+        match tree {
+            TokenTree::Group(g) => collect_free_idents(g.stream(), resolved, excluded, out),
+            TokenTree::Ident(id) => {
+                let ctx = IdentContext::at(&trees, idx);
+                let lifetime = idx
+                    .checked_sub(1)
+                    .and_then(|i| trees.get(i))
+                    .is_some_and(|t| matches!(t, TokenTree::Punct(p) if p.as_char() == '\''));
+                let name = id.to_string();
+                if resolved.contains_key(&span_key(id.span()))
+                    || lifetime
+                    || ctx.prev_is_dot
+                    || ctx.prev_is_path
+                    || ctx.next_is_bang
+                    || ctx.next_is_single_colon
+                    || is_keyword(&name)
+                    || excluded.contains(&name)
+                {
+                    continue;
+                }
+                out.insert(name);
+            }
+            TokenTree::Punct(_) | TokenTree::Literal(_) => {}
+        }
+    }
+}
+
+/// Whether `func` may call a trait method that needs a trait import in scope: `.m(..)`,
+/// `.m::<..>(..)`, `Type::m(..)` calls, or `write!`/`writeln!`.
+pub(super) fn uses_method_calls(func: &syn::ItemFn) -> bool {
+    fn scan(stream: TokenStream) -> bool {
+        let trees: Vec<TokenTree> = stream.into_iter().collect();
+        trees.iter().enumerate().any(|(idx, tree)| match tree {
+            TokenTree::Group(g) => scan(g.stream()),
+            TokenTree::Ident(id) => {
+                let ctx = IdentContext::at(&trees, idx);
+                let next_is_call = matches!(
+                    trees.get(idx + 1),
+                    Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis
+                );
+                let macro_write = ctx.next_is_bang && (id == "write" || id == "writeln");
+                macro_write
+                    || (ctx.prev_is_dot && (next_is_call || ctx.next_is_path))
+                    || (ctx.prev_is_path && next_is_call)
+            }
+            TokenTree::Punct(_) | TokenTree::Literal(_) => false,
+        })
+    }
+    scan(func.block.to_token_stream())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -582,11 +915,163 @@ mod tests {
     fn check(left: &str, right: &str) -> EquivalenceCheck {
         let l: syn::ItemFn = syn::parse_str(left).unwrap();
         let r: syn::ItemFn = syn::parse_str(right).unwrap();
-        check_strict_alpha_equivalence(&l, &r)
+        let env = PatternEnv::default();
+        check_strict_alpha_equivalence(&l, &env, &r, &env)
+    }
+
+    /// Compare the first two top-level functions of `file_src` under its file env.
+    fn check_in_file(file_src: &str) -> EquivalenceCheck {
+        let file = syn::parse_file(file_src).unwrap();
+        let env = super::super::resolve::FileImportEnv::from_file(&file).pattern_env();
+        let fns: Vec<&syn::ItemFn> = file
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                syn::Item::Fn(f) => Some(f),
+                _ => None,
+            })
+            .collect();
+        check_strict_alpha_equivalence(fns[0], &env, fns[1], &env)
     }
 
     fn is_strict(result: &EquivalenceCheck) -> bool {
         matches!(result, EquivalenceCheck::StrictMatch)
+    }
+
+    fn rejection(result: &EquivalenceCheck) -> &str {
+        match result {
+            EquivalenceCheck::NotEquivalent(reason) => reason,
+            EquivalenceCheck::StrictMatch => "<strict match>",
+            EquivalenceCheck::LiteralOnlyDivergence(_) => "<literal divergence>",
+        }
+    }
+
+    #[test]
+    fn stringify_of_renamed_parameter_is_rejected() {
+        let left = "fn a(left: u8) -> &'static str { let _ = left; stringify!(left) }";
+        let right = "fn b(right: u8) -> &'static str { let _ = right; stringify!(right) }";
+        let result = check(left, right);
+        assert!(
+            rejection(&result).contains("`stringify!`"),
+            "{}",
+            rejection(&result)
+        );
+    }
+
+    #[test]
+    fn location_macros_nested_in_allowed_macros_are_rejected() {
+        let left = r#"fn a(p: u8) -> String { format!("{} {}", p, line!()) }"#;
+        let right = r#"fn b(q: u8) -> String { format!("{} {}", q, line!()) }"#;
+        assert!(rejection(&check(left, right)).contains("`line!`"));
+
+        let left = "fn a(p: u8) -> Vec<u8> { std::vec![p, p] }";
+        let right = "fn b(q: u8) -> Vec<u8> { std::vec![q, q] }";
+        assert!(is_strict(&check(left, right)));
+    }
+
+    #[test]
+    fn unknown_and_environment_macros_are_rejected() {
+        for mac in ["env!(\"HOME\")", "file!()", "module_path!()", "my_macro!()"] {
+            let left = format!("fn a(p: u8) -> u8 {{ let _ = {mac}; p }}");
+            let right = format!("fn b(q: u8) -> u8 {{ let _ = {mac}; q }}");
+            assert!(
+                rejection(&check(&left, &right)).contains("pure-macro allowlist"),
+                "{mac}"
+            );
+        }
+    }
+
+    #[test]
+    fn inner_static_items_are_rejected() {
+        let left =
+            "fn a() -> &'static AtomicUsize { static X: AtomicUsize = AtomicUsize::new(0); &X }";
+        let right =
+            "fn b() -> &'static AtomicUsize { static X: AtomicUsize = AtomicUsize::new(0); &X }";
+        assert!(rejection(&check(left, right)).contains("nested `static` item"));
+
+        let left = "fn a(p: u8) -> u8 { struct S(u8); S(p).0 }";
+        let right = "fn b(q: u8) -> u8 { struct S(u8); S(q).0 }";
+        assert!(rejection(&check(left, right)).contains("nested `struct` item"));
+
+        let left = "fn a(p: u8) -> u8 { const K: u8 = 1; p + K }";
+        let right = "fn b(q: u8) -> u8 { const K: u8 = 1; q + K }";
+        assert!(is_strict(&check(left, right)));
+    }
+
+    #[test]
+    fn lowercase_const_patterns_are_not_alpha_renamed() {
+        let src = "const one: u8 = 1;\nconst two: u8 = 2;\nfn a(x: u8) -> u8 { match x { one => 10, _ => 20 } }\nfn b(y: u8) -> u8 { match y { two => 10, _ => 20 } }\n";
+        assert!(!is_strict(&check_in_file(src)));
+
+        let body_consts = "fn a(x: u8) -> u8 { const one: u8 = 1; match x { one => 10, _ => 20 } }\nfn b(y: u8) -> u8 { const two: u8 = 1; match y { two => 10, _ => 20 } }\n";
+        assert!(!is_strict(&check_in_file(body_consts)));
+
+        let imported = "use crate::limits::{one, two};\nfn a(x: u8) -> u8 { if let one = x { 10 } else { 20 } }\nfn b(y: u8) -> u8 { if let two = y { 10 } else { 20 } }\n";
+        assert!(!is_strict(&check_in_file(imported)));
+
+        // Real bindings are still alpha-renamed.
+        let bindings = "fn a(x: Option<u8>) -> u8 { match x { Some(v) => v, None => 0 } }\nfn b(y: Option<u8>) -> u8 { match y { Some(w) => w, None => 0 } }\n";
+        assert!(is_strict(&check_in_file(bindings)));
+    }
+
+    #[test]
+    fn glob_imports_make_refutable_bare_patterns_literal() {
+        let src = "use crate::limits::*;\nfn a(x: Option<u8>) -> u8 { match x { Some(v) => v, None => 0 } }\nfn b(y: Option<u8>) -> u8 { match y { Some(w) => w, None => 0 } }\n";
+        assert!(!is_strict(&check_in_file(src)));
+        let same_names = "use crate::limits::*;\nfn a(x: Option<u8>) -> u8 { match x { Some(v) => v, None => 0 } }\nfn b(y: Option<u8>) -> u8 { match y { Some(v) => v, None => 0 } }\n";
+        assert!(is_strict(&check_in_file(same_names)));
+    }
+
+    #[test]
+    fn unsafe_and_unknown_attributes_are_rejected() {
+        for attr in [
+            "#[unsafe(no_mangle)]",
+            "#[unsafe(export_name = \"x\")]",
+            "#[cfg_attr(all(), no_mangle)]",
+            "#[no_mangle]",
+            "#[track_caller]",
+            "#[test]",
+            "#[tokio::main]",
+        ] {
+            let left = format!("{attr} pub fn a(p: u8) -> u8 {{ p + 1 }}");
+            let right = format!("{attr} pub fn b(q: u8) -> u8 {{ q + 1 }}");
+            let l: syn::ItemFn = match syn::parse_str(&left) {
+                Ok(f) => f,
+                // Unparseable attributes never reach the planner.
+                Err(_) => continue,
+            };
+            let r: syn::ItemFn = syn::parse_str(&right).unwrap();
+            let env = PatternEnv::default();
+            let result = check_strict_alpha_equivalence(&l, &env, &r, &env);
+            assert!(
+                rejection(&result).contains("allowlist"),
+                "{attr}: {}",
+                rejection(&result)
+            );
+        }
+        let left = "#[inline] #[must_use] pub fn a(p: u8) -> u8 { p + 1 }";
+        let right = "#[inline] #[must_use] pub fn b(q: u8) -> u8 { q + 1 }";
+        assert!(is_strict(&check(left, right)));
+    }
+
+    #[test]
+    fn free_identifiers_exclude_bindings_fields_methods_and_generics() {
+        let f: syn::ItemFn = syn::parse_str(
+            r#"fn f<T: Bound>(x: Wrapper<T>, n: usize) -> Out { let local = helper(x.field, N); let s = S { field: local }; let _ = format!("{local}{CAP}"); s.method::<u8>(); std::mem::drop(n); Out }"#,
+        )
+        .unwrap();
+        let free = free_identifiers(&f, &PatternEnv::default());
+        let expected: BTreeSet<String> = [
+            "Bound", "CAP", "N", "Out", "S", "Wrapper", "helper", "std", "u8", "usize",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert_eq!(free, expected);
+        assert!(uses_method_calls(&f));
+
+        let plain: syn::ItemFn = syn::parse_str("fn g(a: u8) -> u8 { a + 1 }").unwrap();
+        assert!(!uses_method_calls(&plain));
     }
 
     #[test]

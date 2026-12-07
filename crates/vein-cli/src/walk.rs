@@ -53,7 +53,16 @@ pub fn resolve_repo_name(repo_dir: &Path) -> String {
 /// symlinks, build/vendor/result directories, test-only directories unless requested,
 /// and `--exclude` globs. Files are read in parallel but returned in sorted order so
 /// downstream analysis is fully deterministic.
+///
+/// Fails if `root` is not an existing directory, and reports every traversal or read
+/// error (sorted) instead of silently skipping unreadable entries.
 pub fn walk_rs_files(root: &Path, opts: &WalkOptions) -> Result<Vec<SourceFile>, String> {
+    if !fs::metadata(root).is_ok_and(|meta| meta.is_dir()) {
+        return Err(format!(
+            "repository path does not exist or is not a directory: {}",
+            root.display()
+        ));
+    }
     let mut overrides = OverrideBuilder::new(root);
     for glob in &opts.excludes {
         overrides
@@ -85,31 +94,55 @@ pub fn walk_rs_files(root: &Path, opts: &WalkOptions) -> Result<Vec<SourceFile>,
         })
         .build();
 
-    let mut paths: Vec<(String, PathBuf)> = walker
-        .filter_map(Result::ok)
-        .filter(|entry| entry.file_type().is_some_and(|t| t.is_file()))
-        .filter(|entry| entry.path().extension().and_then(|e| e.to_str()) == Some("rs"))
-        .map(|entry| {
-            let path = entry.into_path();
-            let rel = path
-                .strip_prefix(root)
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .replace('\\', "/");
-            (rel, path)
-        })
-        .collect();
+    let mut errors: Vec<String> = Vec::new();
+    let mut paths: Vec<(String, PathBuf)> = Vec::new();
+    for entry in walker {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                errors.push(format!("failed to walk {}: {e}", root.display()));
+                continue;
+            }
+        };
+        let is_rs_file = entry.file_type().is_some_and(|t| t.is_file())
+            && entry.path().extension().and_then(|e| e.to_str()) == Some("rs");
+        if !is_rs_file {
+            continue;
+        }
+        let path = entry.into_path();
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        paths.push((rel, path));
+    }
     paths.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let files: Vec<Option<SourceFile>> = paths
+    let files: Vec<Result<SourceFile, String>> = paths
         .into_par_iter()
         .map(|(rel_path, path)| {
             fs::read_to_string(&path)
-                .ok()
                 .map(|source| SourceFile { rel_path, source })
+                .map_err(|e| format!("failed to read {}: {e}", path.display()))
         })
         .collect();
-    Ok(files.into_iter().flatten().collect())
+    let mut sources = Vec::with_capacity(files.len());
+    for file in files {
+        match file {
+            Ok(file) => sources.push(file),
+            Err(e) => errors.push(e),
+        }
+    }
+    if errors.is_empty() {
+        return Ok(sources);
+    }
+    errors.sort();
+    Err(format!(
+        "failed to scan repository {}:\n  {}",
+        root.display(),
+        errors.join("\n  ")
+    ))
 }
 
 #[cfg(test)]
@@ -154,6 +187,30 @@ mod tests {
             .into_iter()
             .map(|f| f.rel_path)
             .collect()
+    }
+
+    #[test]
+    fn missing_or_non_directory_root_is_an_error() {
+        let root = TempDir::new("missing");
+        let missing = root.0.join("does-not-exist");
+        let err = walk_rs_files(&missing, &WalkOptions::default()).unwrap_err();
+        assert!(err.contains("does not exist"), "{err}");
+        assert!(err.contains(&missing.display().to_string()), "{err}");
+
+        let file = root.0.join("file.rs");
+        write(&file);
+        let err = walk_rs_files(&file, &WalkOptions::default()).unwrap_err();
+        assert!(err.contains("not a directory"), "{err}");
+    }
+
+    #[test]
+    fn unreadable_rust_file_is_reported_not_skipped() {
+        let root = TempDir::new("unreadable");
+        write(&root.0.join("src/lib.rs"));
+        fs::write(root.0.join("src/latin1.rs"), [0xff, 0xfe, b'\n']).unwrap();
+        let err = walk_rs_files(&root.0, &WalkOptions::default()).unwrap_err();
+        assert!(err.contains("failed to read"), "{err}");
+        assert!(err.contains("latin1.rs"), "{err}");
     }
 
     #[test]

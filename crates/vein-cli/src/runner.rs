@@ -6,11 +6,17 @@
 //! recursively against the already-accepted state, so every independently valid action
 //! is kept and only failing actions are rolled back byte-for-byte, in `O(f log K)`
 //! verification runs for `f` failing actions (1 run when everything passes).
+//!
+//! Safety: before a group writes anything, every destination path is checked (relative,
+//! no `..`, no symlinked component) and its on-disk bytes must equal original + accepted
+//! edits (or be absent for unscanned, newly created files); otherwise the group fails
+//! untouched. Rollback restores exactly the bytes snapshotted right before the write, and
+//! a failed rollback halts the whole run with [`ActionStatus::RollbackFailed`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use vein_core::extract::{ExtractionAction, ExtractionPlan, FileEdit, SourceKey, apply_file_edits};
@@ -24,6 +30,12 @@ pub enum ActionStatus {
     AppliedVerified,
     RolledBack(String),
     Failed(String),
+    /// Restoring at least one file after a failed write/verification failed. The run was
+    /// halted immediately; `unrestored_paths` may hold partially applied edits.
+    RollbackFailed {
+        error: String,
+        unrestored_paths: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -51,6 +63,14 @@ impl ActionOutcome {
                 serde_json::json!({ "status": "rolled-back", "error": err })
             }
             ActionStatus::Failed(err) => serde_json::json!({ "status": "failed", "error": err }),
+            ActionStatus::RollbackFailed {
+                error,
+                unrestored_paths,
+            } => serde_json::json!({
+                "status": "rollback-failed",
+                "error": error,
+                "unrestored_paths": unrestored_paths,
+            }),
         };
         if let (Some(obj), serde_json::Value::Object(extra)) = (value.as_object_mut(), extra) {
             obj.extend(extra);
@@ -132,8 +152,14 @@ fn outcome(action: &ExtractionAction, status: ActionStatus) -> ActionOutcome {
     }
 }
 
+/// Status message for actions left unsettled because an earlier rollback failed.
+const NOT_ATTEMPTED: &str = "not attempted: aborted after rollback failure";
+
 /// Apply `actions` with optimistic batching and bisection; also returns the number of
 /// verification runs performed.
+///
+/// Halts as soon as any rollback fails: the failing group is marked
+/// [`ActionStatus::RollbackFailed`] and every unsettled action is reported as not attempted.
 pub fn apply_actions(
     actions: &[ExtractionAction],
     ctx: &ApplyCtx<'_>,
@@ -146,17 +172,22 @@ pub fn apply_actions(
         accepted: BTreeMap::new(),
         statuses: vec![None; actions.len()],
         verify_runs: 0,
+        aborted: false,
     };
     let all: Vec<usize> = (0..actions.len()).collect();
     applier.settle(&all);
+    let unsettled = if applier.aborted {
+        NOT_ATTEMPTED
+    } else {
+        "action was not processed"
+    };
     let outcomes = actions
         .iter()
         .zip(applier.statuses)
         .map(|(action, status)| {
             outcome(
                 action,
-                status
-                    .unwrap_or_else(|| ActionStatus::Failed("action was not processed".to_owned())),
+                status.unwrap_or_else(|| ActionStatus::Failed(unsettled.to_owned())),
             )
         })
         .collect();
@@ -165,17 +196,41 @@ pub fn apply_actions(
 
 /// Why applying a group of actions failed.
 enum GroupFailure {
-    /// Edits could not be rendered (overlap, bad span, unknown repo); nothing touched disk.
-    Render(String),
-    /// Files were written and then restored (write error or failed verification).
+    /// Edits could not be rendered (overlap, bad span, unknown repo) or a pre-write safety
+    /// check failed (unsafe path, symlink, unexpected on-disk state); nothing touched disk.
+    Rejected(String),
+    /// Files were written and then restored exactly (write error or failed verification).
     RolledBack(String),
+    /// Restoring at least one path failed; disk state is unknown, so the run must halt.
+    RollbackFailed {
+        error: String,
+        unrestored_paths: Vec<String>,
+    },
 }
 
 /// A candidate file state rendered from original + accepted + group edits.
 struct RenderedFile {
-    key: SourceKey,
     abs_path: PathBuf,
+    /// Bytes the file must hold on disk before writing: original + accepted edits, or
+    /// `None` when the file was neither scanned nor created by an accepted action.
+    expected: Option<String>,
     content: String,
+}
+
+/// On-disk state of a destination captured right before a group writes it.
+#[derive(Debug)]
+enum PreWriteSnapshot {
+    Absent,
+    Present(Vec<u8>),
+}
+
+/// Everything a group write changed, so rollback restores exactly the pre-write state.
+#[derive(Default)]
+struct WriteJournal {
+    /// Files in write order with their snapshot from before the write.
+    files: Vec<(PathBuf, PreWriteSnapshot)>,
+    /// Directories newly created for those files, parents before children.
+    created_dirs: Vec<PathBuf>,
 }
 
 struct Applier<'a, 'v> {
@@ -186,23 +241,42 @@ struct Applier<'a, 'v> {
     accepted: BTreeMap<SourceKey, Vec<FileEdit>>,
     statuses: Vec<Option<ActionStatus>>,
     verify_runs: usize,
+    /// Set once a rollback failed; no further group is attempted.
+    aborted: bool,
 }
 
 impl Applier<'_, '_> {
     fn settle(&mut self, group: &[usize]) {
-        let failure = match self.try_group(group) {
+        if self.aborted || group.is_empty() {
+            return;
+        }
+        let (err, rolled_back) = match self.try_group(group) {
             Ok(()) => {
                 self.accept(group);
                 return;
             }
-            Err(failure) => failure,
+            Err(GroupFailure::Rejected(err)) => (err, false),
+            Err(GroupFailure::RolledBack(err)) => (err, true),
+            Err(GroupFailure::RollbackFailed {
+                error,
+                unrestored_paths,
+            }) => {
+                self.aborted = true;
+                for &idx in group {
+                    self.statuses[idx] = Some(ActionStatus::RollbackFailed {
+                        error: error.clone(),
+                        unrestored_paths: unrestored_paths.clone(),
+                    });
+                }
+                return;
+            }
         };
         match group {
-            [] => {}
             [single] => {
-                self.statuses[*single] = Some(match failure {
-                    GroupFailure::Render(err) => ActionStatus::Failed(err),
-                    GroupFailure::RolledBack(err) => ActionStatus::RolledBack(err),
+                self.statuses[*single] = Some(if rolled_back {
+                    ActionStatus::RolledBack(err)
+                } else {
+                    ActionStatus::Failed(err)
                 });
             }
             _ => {
@@ -231,13 +305,17 @@ impl Applier<'_, '_> {
     }
 
     fn try_group(&mut self, group: &[usize]) -> Result<(), GroupFailure> {
-        if group.is_empty() {
-            return Ok(());
-        }
-        let rendered = self.render(group).map_err(GroupFailure::Render)?;
+        let rendered = self.render(group).map_err(GroupFailure::Rejected)?;
+        // Check every destination before writing any of them.
+        let snapshots = rendered
+            .iter()
+            .map(check_disk_state)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(GroupFailure::Rejected)?;
 
-        if let Err(err) = write_files(&rendered) {
-            return Err(GroupFailure::RolledBack(self.restore_with(&rendered, err)));
+        let mut journal = WriteJournal::default();
+        if let Err(err) = write_files(&rendered, snapshots, &mut journal) {
+            return Err(rollback(&journal, err));
         }
 
         let dirs: BTreeSet<PathBuf> = group
@@ -254,7 +332,7 @@ impl Applier<'_, '_> {
             for dir in &dirs {
                 self.verify_runs += 1;
                 if let Err(err) = verifier.verify(dir) {
-                    return Err(GroupFailure::RolledBack(self.restore_with(&rendered, err)));
+                    return Err(rollback(&journal, err));
                 }
             }
         }
@@ -280,60 +358,126 @@ impl Applier<'_, '_> {
                     .repo_roots
                     .get(&key.0)
                     .ok_or_else(|| format!("unknown repository root for `{}`", key.0))?;
+                let abs_path = safe_destination(root, &key.1)?;
                 let mut combined: Vec<&FileEdit> = self
                     .accepted
                     .get(&key)
                     .map(|v| v.iter().collect())
                     .unwrap_or_default();
-                combined.extend(edits);
                 let original = self.ctx.original_sources.get(&key).map(String::as_str);
+                let expected = if original.is_some() || !combined.is_empty() {
+                    Some(apply_file_edits(original, &combined)?)
+                } else {
+                    None
+                };
+                combined.extend(edits);
                 let content = apply_file_edits(original, &combined)?;
                 Ok(RenderedFile {
-                    abs_path: root.join(&key.1),
-                    key,
+                    abs_path,
+                    expected,
                     content,
                 })
             })
             .collect()
     }
+}
 
-    /// Restore every file in `touched` to original + accepted state, appending any
-    /// restore failures to `err`.
-    fn restore_with(&self, touched: &[RenderedFile], err: String) -> String {
-        let restore_errors: Vec<String> = touched
-            .iter()
-            .filter_map(|file| self.restore_file(file).err())
-            .collect();
-        if restore_errors.is_empty() {
-            err
-        } else {
-            format!("{err}\nrollback errors:\n{}", restore_errors.join("\n"))
+/// Resolve `rel` under `root`, rejecting absolute paths and `..` components, and refusing
+/// to write through any existing symlink between `root` and the destination (inclusive).
+fn safe_destination(root: &Path, rel: &str) -> Result<PathBuf, String> {
+    let mut parts = Vec::new();
+    for component in Path::new(rel).components() {
+        match component {
+            Component::Normal(part) => parts.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "refusing unsafe destination path `{rel}`: must be relative to the repository root without `..`"
+                ));
+            }
         }
     }
-
-    fn restore_file(&self, file: &RenderedFile) -> Result<(), String> {
-        let original = self.ctx.original_sources.get(&file.key).map(String::as_str);
-        let prior: Vec<&FileEdit> = self
-            .accepted
-            .get(&file.key)
-            .map(|v| v.iter().collect())
-            .unwrap_or_default();
-        if original.is_none() && prior.is_empty() {
-            return match fs::remove_file(&file.abs_path) {
-                Ok(()) => Ok(()),
-                Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-                Err(e) => Err(format!("failed to remove {}: {e}", file.abs_path.display())),
-            };
+    if parts.is_empty() {
+        return Err(format!("refusing empty destination path `{rel}`"));
+    }
+    let mut abs_path = root.to_path_buf();
+    let mut exists = true;
+    for part in parts {
+        abs_path.push(part);
+        if !exists {
+            continue;
         }
-        let restored = apply_file_edits(original, &prior)?;
-        fs::write(&file.abs_path, restored)
-            .map_err(|e| format!("failed to restore {}: {e}", file.abs_path.display()))
+        match fs::symlink_metadata(&abs_path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!(
+                    "refusing to write through symlink: {}",
+                    abs_path.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => exists = false,
+            Err(e) => return Err(format!("failed to inspect {}: {e}", abs_path.display())),
+        }
+    }
+    Ok(abs_path)
+}
+
+fn read_snapshot(path: &Path) -> Result<PreWriteSnapshot, String> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(PreWriteSnapshot::Present(bytes)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(PreWriteSnapshot::Absent),
+        Err(e) => Err(format!(
+            "failed to read {} before writing: {e}",
+            path.display()
+        )),
     }
 }
 
-fn write_files(rendered: &[RenderedFile]) -> Result<(), String> {
-    for file in rendered {
+/// Snapshot `file`'s destination, refusing unless disk holds exactly the expected state.
+fn check_disk_state(file: &RenderedFile) -> Result<PreWriteSnapshot, String> {
+    let snapshot = read_snapshot(&file.abs_path)?;
+    match (&file.expected, &snapshot) {
+        (None, PreWriteSnapshot::Absent) => Ok(snapshot),
+        (None, PreWriteSnapshot::Present(_)) => Err(format!(
+            "destination already exists on disk outside scanned sources: {}",
+            file.abs_path.display()
+        )),
+        (Some(expected), PreWriteSnapshot::Present(bytes)) if bytes == expected.as_bytes() => {
+            Ok(snapshot)
+        }
+        (Some(_), _) => Err(format!(
+            "file modified on disk since scanning: {}",
+            file.abs_path.display()
+        )),
+    }
+}
+
+/// Ancestors of `dir` (inclusive) that do not exist yet, parents first.
+fn missing_dirs(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut missing = Vec::new();
+    let mut current = Some(dir);
+    while let Some(path) = current {
+        match fs::symlink_metadata(path) {
+            Ok(_) => break,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                missing.push(path.to_path_buf());
+                current = path.parent();
+            }
+            Err(e) => return Err(format!("failed to inspect {}: {e}", path.display())),
+        }
+    }
+    missing.reverse();
+    Ok(missing)
+}
+
+fn write_files(
+    rendered: &[RenderedFile],
+    snapshots: Vec<PreWriteSnapshot>,
+    journal: &mut WriteJournal,
+) -> Result<(), String> {
+    for (file, snapshot) in rendered.iter().zip(snapshots) {
         if let Some(parent) = file.abs_path.parent() {
+            journal.created_dirs.extend(missing_dirs(parent)?);
             fs::create_dir_all(parent).map_err(|e| {
                 format!(
                     "failed to create parent dir for {}: {e}",
@@ -341,10 +485,58 @@ fn write_files(rendered: &[RenderedFile]) -> Result<(), String> {
                 )
             })?;
         }
+        journal.files.push((file.abs_path.clone(), snapshot));
         fs::write(&file.abs_path, &file.content)
             .map_err(|e| format!("failed to write {}: {e}", file.abs_path.display()))?;
     }
     Ok(())
+}
+
+fn restore_snapshot(path: &Path, snapshot: &PreWriteSnapshot) -> Result<(), String> {
+    match snapshot {
+        PreWriteSnapshot::Absent => match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("failed to remove {}: {e}", path.display())),
+        },
+        PreWriteSnapshot::Present(bytes) => {
+            fs::write(path, bytes).map_err(|e| format!("failed to restore {}: {e}", path.display()))
+        }
+    }
+}
+
+/// Restore every journaled file to its pre-write snapshot and remove newly created
+/// directories that are empty again. Any restore failure yields `RollbackFailed`.
+fn rollback(journal: &WriteJournal, err: String) -> GroupFailure {
+    let mut errors = Vec::new();
+    let mut unrestored = BTreeSet::new();
+    for (path, snapshot) in journal.files.iter().rev() {
+        if let Err(e) = restore_snapshot(path, snapshot) {
+            errors.push(e);
+            unrestored.insert(path.display().to_string());
+        }
+    }
+    for dir in journal.created_dirs.iter().rev() {
+        match fs::remove_dir(dir) {
+            Ok(()) => {}
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::DirectoryNotEmpty) => {}
+            Err(e) => {
+                errors.push(format!(
+                    "failed to remove created directory {}: {e}",
+                    dir.display()
+                ));
+                unrestored.insert(dir.display().to_string());
+            }
+        }
+    }
+    if errors.is_empty() {
+        GroupFailure::RolledBack(err)
+    } else {
+        GroupFailure::RollbackFailed {
+            error: format!("{err}\nrollback errors:\n{}", errors.join("\n")),
+            unrestored_paths: unrestored.into_iter().collect(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -437,24 +629,54 @@ mod tests {
         }
     }
 
+    /// A temp repo `demo` whose `src/lib.rs` holds `ORIGINAL`, as scanned.
+    struct Fixture {
+        dir: TempDir,
+        repo_roots: BTreeMap<String, PathBuf>,
+        original_sources: BTreeMap<SourceKey, String>,
+    }
+
+    impl Fixture {
+        fn new(label: &str) -> Self {
+            let dir = TempDir::new(label);
+            fs::write(dir.0.join("src/lib.rs"), ORIGINAL).unwrap();
+            let repo_roots = BTreeMap::from([("demo".to_owned(), dir.0.clone())]);
+            let original_sources = BTreeMap::from([(
+                ("demo".to_owned(), "src/lib.rs".to_owned()),
+                ORIGINAL.to_owned(),
+            )]);
+            Self {
+                dir,
+                repo_roots,
+                original_sources,
+            }
+        }
+
+        fn path(&self, rel: &str) -> PathBuf {
+            self.dir.0.join(rel)
+        }
+
+        fn apply(
+            &self,
+            actions: &[ExtractionAction],
+            verifier: Option<&mut dyn Verifier>,
+        ) -> (Vec<ActionStatus>, usize) {
+            let ctx = ApplyCtx {
+                repo_roots: &self.repo_roots,
+                original_sources: &self.original_sources,
+            };
+            let (outcomes, runs) = apply_actions(actions, &ctx, verifier);
+            (outcomes.into_iter().map(|o| o.status).collect(), runs)
+        }
+    }
+
     fn run(actions: &[ExtractionAction]) -> (Vec<ActionStatus>, usize, String) {
-        let dir = TempDir::new("bisect");
-        let lib = dir.0.join("src/lib.rs");
-        fs::write(&lib, ORIGINAL).unwrap();
-        let repo_roots = BTreeMap::from([("demo".to_owned(), dir.0.clone())]);
-        let original_sources = BTreeMap::from([(
-            ("demo".to_owned(), "src/lib.rs".to_owned()),
-            ORIGINAL.to_owned(),
-        )]);
-        let ctx = ApplyCtx {
-            repo_roots: &repo_roots,
-            original_sources: &original_sources,
-        };
+        let fixture = Fixture::new("bisect");
         let mut verifier = MarkerVerifier::default();
-        let (outcomes, runs) = apply_actions(actions, &ctx, Some(&mut verifier));
+        let (statuses, runs) = fixture.apply(actions, Some(&mut verifier));
         assert_eq!(runs, verifier.calls);
-        let statuses = outcomes.into_iter().map(|o| o.status).collect();
-        (statuses, runs, fs::read_to_string(&lib).unwrap())
+        let content = fs::read_to_string(fixture.path("src/lib.rs")).unwrap();
+        (statuses, runs, content)
     }
 
     #[test]
@@ -521,5 +743,228 @@ mod tests {
             o(ActionStatus::DryRun).to_json(),
             serde_json::json!({"id": "extract-1", "summary": "s", "status": "dry-run"})
         );
+    }
+
+    #[test]
+    fn rollback_failed_json_schema() {
+        let o = ActionOutcome {
+            id: "extract-1".to_owned(),
+            summary: "s".to_owned(),
+            status: ActionStatus::RollbackFailed {
+                error: "e".to_owned(),
+                unrestored_paths: vec!["/r/src/lib.rs".to_owned()],
+            },
+        };
+        assert_eq!(
+            o.to_json(),
+            serde_json::json!({
+                "id": "extract-1",
+                "summary": "s",
+                "status": "rollback-failed",
+                "error": "e",
+                "unrestored_paths": ["/r/src/lib.rs"],
+            })
+        );
+    }
+
+    /// Action creating `src/vein_shared.rs` (never scanned) and delegating slot 0 to it.
+    fn create_shared_action() -> ExtractionAction {
+        let mut create = action(0, "ok0");
+        create.edits.push(FileEdit {
+            repo: "demo".to_owned(),
+            path: "src/vein_shared.rs".to_owned(),
+            kind: FileEditKind::CreateOrAppendFile,
+            start_byte: 0,
+            end_byte: 0,
+            replacement: "pub fn shared() {}\n".to_owned(),
+            description: String::new(),
+        });
+        create
+    }
+
+    #[test]
+    fn new_file_creation_refuses_to_clobber_unscanned_existing_file() {
+        let fixture = Fixture::new("clobber");
+        let shared = fixture.path("src/vein_shared.rs");
+        fs::write(&shared, "SENTINEL: hand-written, excluded from scan\n").unwrap();
+        let mut verifier = MarkerVerifier::default();
+
+        let (statuses, runs) = fixture.apply(&[create_shared_action()], Some(&mut verifier));
+
+        assert_eq!(runs, 0);
+        assert!(
+            matches!(&statuses[0], ActionStatus::Failed(e) if e.contains("already exists") && e.contains("vein_shared.rs")),
+            "{statuses:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(&shared).unwrap(),
+            "SENTINEL: hand-written, excluded from scan\n"
+        );
+        assert_eq!(
+            fs::read_to_string(fixture.path("src/lib.rs")).unwrap(),
+            ORIGINAL
+        );
+    }
+
+    #[test]
+    fn new_file_is_removed_with_its_new_directory_on_rollback() {
+        let fixture = Fixture::new("new-dir");
+        let mut create = create_shared_action();
+        create.edits[1].path = "src/gen/deep/vein_shared.rs".to_owned();
+        create.edits[0].replacement = "BAD0".to_owned();
+        let mut verifier = MarkerVerifier::default();
+
+        let (statuses, _) = fixture.apply(&[create], Some(&mut verifier));
+
+        assert!(
+            matches!(statuses[0], ActionStatus::RolledBack(_)),
+            "{statuses:?}"
+        );
+        assert!(!fixture.path("src/gen").exists());
+        assert_eq!(
+            fs::read_to_string(fixture.path("src/lib.rs")).unwrap(),
+            ORIGINAL
+        );
+    }
+
+    #[test]
+    fn file_modified_on_disk_after_scan_is_not_overwritten() {
+        let fixture = Fixture::new("modified");
+        let lib = fixture.path("src/lib.rs");
+        let edited = format!("{ORIGINAL}// edited after scan\n");
+        fs::write(&lib, &edited).unwrap();
+        let mut verifier = MarkerVerifier::default();
+
+        let (statuses, runs) = fixture.apply(&[action(1, "ok1")], Some(&mut verifier));
+
+        assert_eq!(runs, 0);
+        assert!(
+            matches!(&statuses[0], ActionStatus::Failed(e) if e.contains("modified on disk")),
+            "{statuses:?}"
+        );
+        assert_eq!(fs::read_to_string(&lib).unwrap(), edited);
+    }
+
+    #[test]
+    fn unsafe_destination_paths_are_rejected_before_writing() {
+        let fixture = Fixture::new("unsafe");
+        let mut escape = create_shared_action();
+        escape.edits[1].path = "../escape.rs".to_owned();
+        let mut absolute = create_shared_action();
+        absolute.edits[1].path = fixture.path("abs.rs").display().to_string();
+
+        let (statuses, _) = fixture.apply(&[escape], None);
+        assert!(
+            matches!(&statuses[0], ActionStatus::Failed(e) if e.contains("unsafe destination"))
+        );
+        let (statuses, _) = fixture.apply(&[absolute], None);
+        assert!(
+            matches!(&statuses[0], ActionStatus::Failed(e) if e.contains("unsafe destination"))
+        );
+        assert!(!fixture.dir.0.parent().unwrap().join("escape.rs").exists());
+        assert!(!fixture.path("abs.rs").exists());
+        assert_eq!(
+            fs::read_to_string(fixture.path("src/lib.rs")).unwrap(),
+            ORIGINAL
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_destination_component_is_rejected() {
+        let fixture = Fixture::new("symlink");
+        let outside = TempDir::new("symlink-target");
+        std::os::unix::fs::symlink(&outside.0, fixture.path("src/linked")).unwrap();
+        let mut create = create_shared_action();
+        create.edits[1].path = "src/linked/vein_shared.rs".to_owned();
+
+        let (statuses, _) = fixture.apply(&[create], None);
+
+        assert!(
+            matches!(&statuses[0], ActionStatus::Failed(e) if e.contains("symlink")),
+            "{statuses:?}"
+        );
+        assert!(!outside.0.join("src/vein_shared.rs").exists());
+        assert!(!outside.0.join("vein_shared.rs").exists());
+    }
+
+    /// Behaves like [`MarkerVerifier`] except on call `sabotage_on`, where it replaces
+    /// `src/lib.rs` with a directory and fails, so restoring that file cannot succeed.
+    struct SabotageVerifier {
+        calls: usize,
+        sabotage_on: usize,
+    }
+
+    impl Verifier for SabotageVerifier {
+        fn verify(&mut self, dir: &Path) -> Result<(), String> {
+            self.calls += 1;
+            let lib = dir.join("src/lib.rs");
+            if self.calls == self.sabotage_on {
+                fs::remove_file(&lib).unwrap();
+                fs::create_dir(&lib).unwrap();
+                return Err("sabotaged".to_owned());
+            }
+            if fs::read_to_string(&lib).unwrap().contains("BAD") {
+                Err("marker found".to_owned())
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    fn assert_rollback_failed(status: &ActionStatus, lib: &Path) {
+        let lib = lib.display().to_string();
+        assert!(
+            matches!(
+                status,
+                ActionStatus::RollbackFailed { error, unrestored_paths }
+                    if error.contains("sabotaged") && unrestored_paths == &vec![lib.clone()]
+            ),
+            "{status:?}"
+        );
+    }
+
+    #[test]
+    fn rollback_failure_halts_without_bisecting() {
+        let fixture = Fixture::new("rollback-fail");
+        let actions: Vec<_> = (0..4).map(|i| action(i, &format!("ok{i}"))).collect();
+        let mut verifier = SabotageVerifier {
+            calls: 0,
+            sabotage_on: 1,
+        };
+
+        let (statuses, runs) = fixture.apply(&actions, Some(&mut verifier));
+
+        assert_eq!(runs, 1);
+        assert_eq!(verifier.calls, 1);
+        let lib = fixture.path("src/lib.rs");
+        for status in &statuses {
+            assert_rollback_failed(status, &lib);
+        }
+    }
+
+    #[test]
+    fn rollback_failure_in_subgroup_keeps_accepted_and_skips_rest() {
+        let fixture = Fixture::new("rollback-fail-sub");
+        let actions = vec![
+            action(0, "ok0"),
+            action(1, "BAD1"),
+            action(2, "ok2"),
+            action(3, "ok3"),
+        ];
+        // batch(fail) -> [0,1](fail) -> [0](pass) -> [1](sabotaged rollback) -> halt
+        let mut verifier = SabotageVerifier {
+            calls: 0,
+            sabotage_on: 4,
+        };
+
+        let (statuses, runs) = fixture.apply(&actions, Some(&mut verifier));
+
+        assert_eq!(runs, 4);
+        assert_eq!(statuses[0], ActionStatus::AppliedVerified);
+        assert_rollback_failed(&statuses[1], &fixture.path("src/lib.rs"));
+        for status in &statuses[2..] {
+            assert_eq!(*status, ActionStatus::Failed(NOT_ATTEMPTED.to_owned()));
+        }
     }
 }
