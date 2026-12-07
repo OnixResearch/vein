@@ -22,6 +22,7 @@ pub mod octet_api;
 pub mod ratchet;
 pub mod sarif;
 pub(crate) mod scope;
+pub mod semantic;
 pub mod types;
 pub mod workspace;
 

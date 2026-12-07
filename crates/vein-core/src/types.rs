@@ -9,8 +9,13 @@
 //!   reordered-but-identical declarations match. Tuple fields keep their order.
 //!
 //! `serde` attributes are part of the shape because they change the wire format.
+//!
+//! Non-generic `type Alias = Target;` aliases are expanded in top-level declarations, so
+//! `struct A { id: UserId }` (`type UserId = String;`) and `struct B { id: String }` share
+//! one shape. Declarations nested in modules or function bodies are not expanded because
+//! their scope may shadow file-level aliases.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use proc_macro2::{TokenStream, TokenTree};
 use quote::ToTokens;
@@ -19,6 +24,7 @@ use syn::visit::Visit;
 
 use crate::normalize::TypeDeclKind;
 use crate::scope::has_test_attr;
+use crate::semantic;
 
 /// Canonical structural fingerprint of one `struct`, `enum`, or `trait`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -36,27 +42,65 @@ pub struct TypeShape {
 }
 
 /// Extract the structural shape of every `struct`, `enum`, and `trait` in `file`,
-/// including those nested in inline modules and function bodies.
+/// including those nested in inline modules and function bodies. File-local type aliases
+/// are resolved first.
 pub fn extract_type_shapes(file: &syn::File) -> Vec<TypeShape> {
+    extract_type_shapes_with_aliases(file, &BTreeMap::new())
+}
+
+/// [`extract_type_shapes`] with additional known aliases (e.g. crate-wide ones from
+/// [`crate::semantic::SemanticOracle::aliases`]). File-local aliases take precedence, and
+/// supplied aliases named like a type declared at the file's top level are ignored.
+pub fn extract_type_shapes_with_aliases(
+    file: &syn::File,
+    aliases: &BTreeMap<String, String>,
+) -> Vec<TypeShape> {
+    let mut resolved: BTreeMap<String, String> = aliases.clone();
+    for item in &file.items {
+        let declared = match item {
+            syn::Item::Struct(s) => &s.ident,
+            syn::Item::Enum(e) => &e.ident,
+            syn::Item::Union(u) => &u.ident,
+            syn::Item::Trait(t) => &t.ident,
+            syn::Item::Type(t) => &t.ident,
+            _ => continue,
+        };
+        resolved.remove(&declared.to_string());
+    }
+    resolved.extend(semantic::collect_type_aliases(file));
     let mut visitor = ShapeVisitor {
         in_test_cfg: 0,
+        nested: 0,
+        aliases: &resolved,
         shapes: Vec::new(),
     };
     visitor.visit_file(file);
     visitor.shapes
 }
 
-struct ShapeVisitor {
+static NO_ALIASES: BTreeMap<String, String> = BTreeMap::new();
+
+struct ShapeVisitor<'a> {
     in_test_cfg: usize,
+    /// Depth inside modules, functions, impls, and trait bodies.
+    nested: usize,
+    aliases: &'a BTreeMap<String, String>,
     shapes: Vec<TypeShape>,
 }
 
-impl ShapeVisitor {
+impl ShapeVisitor<'_> {
     fn in_test_scope(&mut self, attrs: &[syn::Attribute], f: impl FnOnce(&mut Self)) {
         let is_test = has_test_attr(attrs);
         self.in_test_cfg += usize::from(is_test);
+        self.nested += 1;
         f(self);
+        self.nested -= 1;
         self.in_test_cfg -= usize::from(is_test);
+    }
+
+    /// Aliases visible to a declaration at the current depth.
+    fn scope_aliases(&self) -> &BTreeMap<String, String> {
+        if self.nested == 0 { self.aliases } else { &NO_ALIASES }
     }
 
     fn push(&mut self, ident: &syn::Ident, attrs: &[syn::Attribute], shape: Shape) {
@@ -74,7 +118,7 @@ impl ShapeVisitor {
     }
 }
 
-impl<'ast> Visit<'ast> for ShapeVisitor {
+impl<'ast> Visit<'ast> for ShapeVisitor<'_> {
     fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
         self.in_test_scope(&node.attrs, |v| syn::visit::visit_item_mod(v, node));
     }
@@ -88,17 +132,17 @@ impl<'ast> Visit<'ast> for ShapeVisitor {
     }
 
     fn visit_item_struct(&mut self, node: &'ast syn::ItemStruct) {
-        let shape = struct_shape(node);
+        let shape = struct_shape(node, self.scope_aliases());
         self.push(&node.ident, &node.attrs, shape);
     }
 
     fn visit_item_enum(&mut self, node: &'ast syn::ItemEnum) {
-        let shape = enum_shape(node);
+        let shape = enum_shape(node, self.scope_aliases());
         self.push(&node.ident, &node.attrs, shape);
     }
 
     fn visit_item_trait(&mut self, node: &'ast syn::ItemTrait) {
-        let shape = trait_shape(node);
+        let shape = trait_shape(node, self.scope_aliases());
         self.push(&node.ident, &node.attrs, shape);
         // Default method bodies may declare nested types.
         self.in_test_scope(&node.attrs, |v| syn::visit::visit_item_trait(v, node));
@@ -121,18 +165,24 @@ struct Member {
 
 /// Identifier renaming context for one declaration.
 #[derive(Clone)]
-struct Canon {
+struct Canon<'a> {
     self_name: String,
     types: BTreeMap<String, String>,
     lifetimes: BTreeMap<String, String>,
+    aliases: &'a BTreeMap<String, String>,
 }
 
-impl Canon {
-    fn new(self_name: &syn::Ident, generics: &syn::Generics) -> Self {
+impl<'a> Canon<'a> {
+    fn new(
+        self_name: &syn::Ident,
+        generics: &syn::Generics,
+        aliases: &'a BTreeMap<String, String>,
+    ) -> Self {
         let mut canon = Self {
             self_name: self_name.to_string(),
             types: BTreeMap::new(),
             lifetimes: BTreeMap::new(),
+            aliases,
         };
         canon.bind_generics(generics, "$G", "$L");
         canon
@@ -160,8 +210,15 @@ impl Canon {
     }
 
     fn render<T: ToTokens>(&self, node: &T) -> String {
+        let mut stream = node.to_token_stream();
+        if !self.aliases.is_empty() {
+            let mut shadowed: BTreeSet<String> = self.types.keys().cloned().collect();
+            shadowed.insert(self.self_name.clone());
+            shadowed.insert("Self".to_owned());
+            stream = semantic::expand_type_aliases(stream, self.aliases, &shadowed);
+        }
         let mut out = Vec::new();
-        self.walk(node.to_token_stream(), &mut out);
+        self.walk(stream, &mut out);
         out.join(" ")
     }
 
@@ -297,15 +354,15 @@ fn finish(kind: TypeDeclKind, prefix: String, container: Vec<String>, members: &
     }
 }
 
-fn struct_shape(node: &syn::ItemStruct) -> Shape {
-    let canon = Canon::new(&node.ident, &node.generics);
+fn struct_shape(node: &syn::ItemStruct, aliases: &BTreeMap<String, String>) -> Shape {
+    let canon = Canon::new(&node.ident, &node.generics, aliases);
     let (body, members) = fields_repr(&node.fields, &canon);
     let prefix = format!("struct{}{body}", canon.header(&node.generics));
     finish(TypeDeclKind::Struct, prefix, serde_entries(&node.attrs), &members)
 }
 
-fn enum_shape(node: &syn::ItemEnum) -> Shape {
-    let canon = Canon::new(&node.ident, &node.generics);
+fn enum_shape(node: &syn::ItemEnum, aliases: &BTreeMap<String, String>) -> Shape {
+    let canon = Canon::new(&node.ident, &node.generics, aliases);
     let mut members: Vec<Member> = node
         .variants
         .iter()
@@ -338,8 +395,8 @@ fn enum_shape(node: &syn::ItemEnum) -> Shape {
     finish(TypeDeclKind::Enum, prefix, serde_entries(&node.attrs), &members)
 }
 
-fn trait_shape(node: &syn::ItemTrait) -> Shape {
-    let canon = Canon::new(&node.ident, &node.generics);
+fn trait_shape(node: &syn::ItemTrait, aliases: &BTreeMap<String, String>) -> Shape {
+    let canon = Canon::new(&node.ident, &node.generics, aliases);
     let mut members: Vec<Member> = node
         .items
         .iter()
@@ -560,5 +617,62 @@ mod tests {
         assert!(by_name("Fixture").is_test);
         assert!(by_name("Direct").is_test);
         assert_eq!(by_name("Inner").shape_blake3, by_name("Fixture").shape_blake3);
+    }
+
+    #[test]
+    fn file_local_aliases_share_shape_with_their_targets() {
+        let s = shapes(
+            "type UserId = String;
+             type Ids = Vec<UserId>;
+             struct A { id: UserId, all: Ids, n: u8 }
+             struct B { id: String, all: Vec<String>, n: u8 }
+             enum E { Got(UserId), None }
+             enum F { Got(String), None }",
+        );
+        let by_name = |n: &str| s.iter().find(|t| t.name == n).cloned().expect("shape present");
+        assert_eq!(by_name("A").shape_blake3, by_name("B").shape_blake3);
+        assert_eq!(
+            by_name("A").canonical_signature,
+            "struct{all:Vec < String >,id:String,n:u8}"
+        );
+        assert_eq!(by_name("E").shape_blake3, by_name("F").shape_blake3);
+    }
+
+    #[test]
+    fn aliases_respect_paths_generics_and_nested_scopes() {
+        let s = shapes(
+            "type Id = u64;
+             struct Plain { a: other::Id, b: u8 }
+             struct Generic<Id> { a: Id, b: u8 }
+             mod inner { type Id = u8; pub struct Nested { a: Id, b: u8 } }",
+        );
+        let by_name = |n: &str| s.iter().find(|t| t.name == n).cloned().expect("shape present");
+        let plain = by_name("Plain").canonical_signature;
+        assert!(plain.contains("other : : Id") && !plain.contains("u64"), "{plain}");
+        assert!(by_name("Generic").canonical_signature.contains("a:$G0"));
+        assert!(by_name("Nested").canonical_signature.contains("a:Id"));
+    }
+
+    #[test]
+    fn supplied_aliases_resolve_cross_file_and_yield_to_local_declarations() {
+        let ids = syn::parse_file("pub type UserId = String;").expect("parses");
+        let user = syn::parse_file("use crate::ids::UserId; struct A { id: UserId, n: u8 }")
+            .expect("parses");
+        let plain = syn::parse_file("struct B { id: String, n: u8 }").expect("parses");
+        let oracle = crate::semantic::SemanticOracle::from_files([
+            ("src/ids.rs", &ids),
+            ("src/user.rs", &user),
+            ("src/plain.rs", &plain),
+        ]);
+        let a = extract_type_shapes_with_aliases(&user, oracle.aliases());
+        let b = extract_type_shapes_with_aliases(&plain, oracle.aliases());
+        assert_eq!(a[0].shape_blake3, b[0].shape_blake3);
+        // Without the oracle, the alias is opaque.
+        assert_ne!(extract_type_shapes(&user)[0].shape_blake3, b[0].shape_blake3);
+
+        let shadow = syn::parse_file("struct UserId(u8); struct C { id: UserId, n: u8 }")
+            .expect("parses");
+        let c = extract_type_shapes_with_aliases(&shadow, oracle.aliases());
+        assert_ne!(c[1].shape_blake3, b[0].shape_blake3);
     }
 }

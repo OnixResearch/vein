@@ -17,9 +17,7 @@ use super::edits::{
     FlattenedUseKind, TARGET_MODULE_HEADER, apply_file_edits, block_byte_span, collect_needed_uses,
     extract_fn_source_with_vis, fn_item_start_byte,
 };
-use super::equivalence::{
-    EquivalenceCheck, check_strict_alpha_equivalence, free_identifiers, uses_method_calls,
-};
+use super::equivalence::{EquivalenceCheck, check_strict_alpha_equivalence, free_identifiers};
 use super::methods::plan_private_inline;
 use super::planner::{
     FnSite, Planner, UnitIdentity, build_delegation_call, delegate_body_edit, find_crate_root_file,
@@ -518,10 +516,7 @@ impl<'a> Planner<'a> {
         for member in members {
             free_idents.extend(free_identifiers(member.func, &member.env.pattern_env()));
         }
-        let needs = BodyNeeds {
-            free_idents: &free_idents,
-            uses_methods: uses_method_calls(reference.func),
-        };
+        let needs = BodyNeeds::for_fn(&free_idents, reference.func);
         let mut added = check_target_module(&reference.env, &needs, existing, target_state)?;
         let needed_uses = collect_needed_uses(reference.file, reference.func, needs.uses_methods)?;
         if matches!(target.calls, CallStyle::CrossCrate { .. }) {
@@ -878,10 +873,7 @@ fn check_member(reference: &FnSite<'_>, member: &FnSite<'_>) -> Result<(), Strin
     check_cross_file_resolution(
         (&reference.unit.path, &reference.env),
         (&member.unit.path, &member.env),
-        &BodyNeeds {
-            free_idents: &free_idents,
-            uses_methods: uses_method_calls(reference.func),
-        },
+        &BodyNeeds::for_fn(&free_idents, reference.func),
     )
 }
 
@@ -909,10 +901,7 @@ fn find_existing_helper(
         }
         let mut free_idents = free_identifiers(reference.func, &ref_pat);
         free_idents.extend(free_identifiers(candidate, &target_pat));
-        let needs = BodyNeeds {
-            free_idents: &free_idents,
-            uses_methods: uses_method_calls(reference.func),
-        };
+        let needs = BodyNeeds::for_fn(&free_idents, reference.func);
         check_cross_file_resolution(
             (&reference.unit.path, &reference.env),
             (&target.path, env),

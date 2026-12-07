@@ -10,6 +10,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use quote::ToTokens;
 
+use super::equivalence::{uses_method_calls, uses_potentially_ambiguous_trait_calls};
+use crate::semantic;
+
 /// Names a pattern may refer to as a constant rather than introduce as a fresh binding.
 #[derive(Debug, Clone, Default)]
 pub(super) struct PatternEnv {
@@ -39,6 +42,9 @@ pub(super) struct FileImportEnv {
     pub relative_glob: bool,
     /// Whether any trait-candidate import is relative.
     pub relative_trait_candidate: bool,
+    /// Method names of top-level trait declarations and trait `impl` blocks, which may
+    /// shadow same-named std methods.
+    pub local_trait_methods: BTreeSet<String>,
 }
 
 fn is_relative_head(seg: &str) -> bool {
@@ -85,7 +91,24 @@ impl FileImportEnv {
             syn::Item::Struct(s) => Some(s.ident.to_string()),
             syn::Item::Enum(e) => Some(e.ident.to_string()),
             syn::Item::Union(u) => Some(u.ident.to_string()),
-            syn::Item::Trait(t) => Some(t.ident.to_string()),
+            syn::Item::Trait(t) => {
+                self.local_trait_methods
+                    .extend(t.items.iter().filter_map(|item| match item {
+                        syn::TraitItem::Fn(f) => Some(f.sig.ident.to_string()),
+                        _ => None,
+                    }));
+                Some(t.ident.to_string())
+            }
+            syn::Item::Impl(i) => {
+                if i.trait_.is_some() {
+                    self.local_trait_methods
+                        .extend(i.items.iter().filter_map(|item| match item {
+                            syn::ImplItem::Fn(f) => Some(f.sig.ident.to_string()),
+                            _ => None,
+                        }));
+                }
+                None
+            }
             syn::Item::TraitAlias(t) => Some(t.ident.to_string()),
             syn::Item::Type(t) => Some(t.ident.to_string()),
             syn::Item::Mod(m) => Some(m.ident.to_string()),
@@ -236,6 +259,19 @@ pub(super) struct BodyNeeds<'a> {
     pub free_idents: &'a BTreeSet<String>,
     /// Whether the body calls methods (possibly provided by imported traits).
     pub uses_methods: bool,
+    /// The body, when every call in it is a guaranteed std inherent/prelude method that
+    /// needs no trait import; `None` when some call may depend on a trait import.
+    pub prelude_only_body: Option<&'a syn::ItemFn>,
+}
+
+impl<'a> BodyNeeds<'a> {
+    pub(super) fn for_fn(free_idents: &'a BTreeSet<String>, func: &'a syn::ItemFn) -> Self {
+        Self {
+            free_idents,
+            uses_methods: uses_method_calls(func),
+            prelude_only_body: (!uses_potentially_ambiguous_trait_calls(func)).then_some(func),
+        }
+    }
 }
 
 /// Prove that every free name of a cross-file clone pair resolves identically in both
@@ -300,9 +336,7 @@ pub(super) fn check_cross_file_resolution(
     }
     if needs.uses_methods {
         if canon_env.trait_candidates != dup_env.trait_candidates {
-            return Err(format!(
-                "method calls may depend on trait imports that differ between `{canon_path}` and `{dup_path}`"
-            ));
+            check_prelude_only_methods((canon_path, canon_env), (dup_path, dup_env), needs)?;
         }
         if canon_env.globs != dup_env.globs {
             return Err(format!(
@@ -312,6 +346,38 @@ pub(super) fn check_cross_file_resolution(
         if canon_env.relative_trait_candidate || canon_env.relative_glob {
             return Err(format!(
                 "method calls may depend on a relative `self::`/`super::` trait import in `{canon_path}`"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Differing trait imports are harmless when every call is a guaranteed std inherent or
+/// prelude method, no glob import can bring an unknown trait into scope, and neither file
+/// declares or implements a trait method with a called name.
+fn check_prelude_only_methods(
+    canon: (&str, &FileImportEnv),
+    dup: (&str, &FileImportEnv),
+    needs: &BodyNeeds<'_>,
+) -> Result<(), String> {
+    let (canon_path, dup_path) = (canon.0, dup.0);
+    let Some(func) = needs.prelude_only_body else {
+        return Err(format!(
+            "method calls may depend on trait imports that differ between `{canon_path}` and `{dup_path}`"
+        ));
+    };
+    for (path, env) in [canon, dup] {
+        if !env.globs.is_empty() {
+            return Err(format!(
+                "method calls may depend on glob imports in `{path}` while trait imports differ between `{canon_path}` and `{dup_path}`"
+            ));
+        }
+    }
+    let called = semantic::call_profile(func).method_names;
+    for (path, env) in [canon, dup] {
+        if let Some(name) = called.intersection(&env.local_trait_methods).next() {
+            return Err(format!(
+                "method `{name}` may resolve to a trait method declared in `{path}`, and trait imports differ between `{canon_path}` and `{dup_path}`"
             ));
         }
     }
@@ -493,6 +559,7 @@ mod tests {
         let needs = BodyNeeds {
             free_idents: &free,
             uses_methods: false,
+            prelude_only_body: None,
         };
         let err =
             check_cross_file_resolution(("src/x.rs", &a), ("src/y.rs", &b), &needs).unwrap_err();
@@ -510,5 +577,63 @@ mod tests {
         assert_eq!(grouped.imports.get("col"), direct.imports.get("col"));
         let item_use: syn::ItemUse = syn::parse_str("use std::collections as col;").unwrap();
         assert!(grouped.covers_use(&item_use));
+    }
+
+    fn check_methods(canon_src: &str, dup_src: &str, body: &str) -> Result<(), String> {
+        let func: syn::ItemFn = syn::parse_str(body).unwrap();
+        let free = BTreeSet::new();
+        let needs = BodyNeeds::for_fn(&free, &func);
+        check_cross_file_resolution(
+            ("src/x.rs", &env(canon_src)),
+            ("src/y.rs", &env(dup_src)),
+            &needs,
+        )
+    }
+
+    #[test]
+    fn differing_trait_imports_allowed_for_prelude_only_method_calls() {
+        let canon = "use std::io::Read;\n";
+        let dup = "use std::fmt::Display;\n";
+        let safe = "fn f(v: &[u8], s: &str) -> usize { let mut out = Vec::new(); out.push(s.to_owned()); if v.is_empty() { 0 } else { v.len().wrapping_add(out.len()) } }";
+        assert_eq!(check_methods(canon, dup, safe), Ok(()));
+
+        // Calls that may need a trait import stay rejected.
+        for body in [
+            "fn f(x: &S) { x.helper(); }",
+            "fn f(o: &mut String) { let _ = write!(o, \"x\"); }",
+            "fn f(x: &S) -> usize { Trait::helper(x).len() }",
+        ] {
+            let err = check_methods(canon, dup, body).unwrap_err();
+            assert!(err.contains("trait imports that differ"), "{body}: {err}");
+        }
+    }
+
+    #[test]
+    fn prelude_only_relaxation_requires_no_globs_or_local_trait_shadowing() {
+        let safe = "fn f(v: &[u8]) -> usize { v.len() }";
+        let err = check_methods(
+            "use std::io::Read;\nuse std::io::*;\n",
+            "use std::io::*;\n",
+            safe,
+        )
+        .unwrap_err();
+        assert!(err.contains("glob imports"), "{err}");
+
+        let shadowing = "use std::io::Read;\ntrait Ext { fn len(&self) -> usize; }\n";
+        let err = check_methods(shadowing, "", safe).unwrap_err();
+        assert!(
+            err.contains("method `len`") && err.contains("src/x.rs"),
+            "{err}"
+        );
+
+        let impl_shadow = "impl ext::Ext for [u8] { fn len(&self) -> usize { 0 } }\n";
+        let err = check_methods("use std::io::Read;\n", impl_shadow, safe).unwrap_err();
+        assert!(
+            err.contains("method `len`") && err.contains("src/y.rs"),
+            "{err}"
+        );
+
+        // Equal trait imports keep the pre-existing behavior.
+        assert_eq!(check_methods(shadowing, shadowing, safe), Ok(()));
     }
 }
