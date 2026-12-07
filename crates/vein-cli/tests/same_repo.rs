@@ -94,7 +94,11 @@ fn run_vein_json(cwd: Option<&Path>, args: &[&str]) -> serde_json::Value {
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
-    let output = cmd.arg("--json").args(args).output().unwrap();
+    let output = cmd
+        .args(["--json", "--no-cache"])
+        .args(args)
+        .output()
+        .unwrap();
     assert!(
         output.status.success(),
         "vein failed: stdout={} stderr={}",

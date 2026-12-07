@@ -15,13 +15,14 @@ pub(crate) mod macro_ast;
 pub mod mneme;
 pub mod normalize;
 pub mod types;
+pub mod workspace;
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::cluster::TypeShape as IndexedTypeShape;
 use crate::index::{AnalysisConfig, AnalysisReport, CodeUnitRef, score_index_fast};
 use crate::intern::compute_shingles_tokens;
-use crate::normalize::extract_syn_file;
+use crate::normalize::{FileExtraction, extract_syn_file};
 
 pub use crate::cluster::{SeamCluster, StructuralTypeCluster, TypeMemberRef};
 pub use crate::index::{
@@ -57,31 +58,52 @@ impl Analyzer {
 
     /// Parse and ingest one Rust source string from `(repo, relative_path)`.
     pub fn ingest_source(&mut self, repo: &str, path: &str, source: &str) {
-        let total_lines = source.lines().count();
-        match syn::parse_file(source) {
-            Ok(file) => self.ingest_syn_file(repo, path, &file, total_lines),
-            Err(_) => {
-                self.files_skipped_parse_error += 1;
-            }
+        match self.extract_source(source) {
+            Some(extracted) => self.ingest_extraction(repo, path, &extracted),
+            None => self.record_parse_error(),
         }
     }
 
     /// Ingest an already-parsed `syn::File` (zero double-parsing when imported by `octet`).
     pub fn ingest_syn_file(&mut self, repo: &str, path: &str, file: &syn::File, total_lines: usize) {
-        self.files_indexed += 1;
         let extracted = extract_syn_file(
             file,
             total_lines,
             self.config.min_fn_tokens,
             self.config.min_file_tokens,
         );
-        for td in extracted.type_decls {
+        self.ingest_extraction(repo, path, &extracted);
+    }
+
+    /// Parse and extract one source with this analyzer's configuration without ingesting
+    /// it; `None` when the source does not parse. The result depends only on `source`,
+    /// `min_fn_tokens`, and `min_file_tokens`, so callers may cache it by content hash.
+    pub fn extract_source(&self, source: &str) -> Option<FileExtraction> {
+        let file = syn::parse_file(source).ok()?;
+        Some(extract_syn_file(
+            &file,
+            source.lines().count(),
+            self.config.min_fn_tokens,
+            self.config.min_file_tokens,
+        ))
+    }
+
+    /// Count one file skipped because it failed to parse.
+    pub fn record_parse_error(&mut self) {
+        self.files_skipped_parse_error += 1;
+    }
+
+    /// Ingest a file extraction produced by [`Analyzer::extract_source`] (or restored from
+    /// a cache keyed by the same configuration).
+    pub fn ingest_extraction(&mut self, repo: &str, path: &str, extracted: &FileExtraction) {
+        self.files_indexed += 1;
+        for td in &extracted.type_decls {
             self.type_repos
-                .entry(td.name)
+                .entry(td.name.clone())
                 .or_default()
                 .insert(repo.to_owned());
         }
-        for ts in extracted.type_shapes {
+        for ts in &extracted.type_shapes {
             let admitted = match self.config.test_policy {
                 TestPolicy::ExcludeTests => !ts.is_test,
                 TestPolicy::IncludeTests => true,
@@ -91,17 +113,17 @@ impl Analyzer {
                 self.type_shapes.push(IndexedTypeShape {
                     repo: repo.to_owned(),
                     path: path.to_owned(),
-                    name: ts.name,
+                    name: ts.name.clone(),
                     line: ts.line,
                     kind: ts.kind,
-                    shape_blake3: ts.shape_blake3,
-                    canonical_signature: ts.canonical_signature,
+                    shape_blake3: ts.shape_blake3.clone(),
+                    canonical_signature: ts.canonical_signature.clone(),
                     field_count: ts.member_count,
-                    serde_attrs: ts.serde_attrs,
+                    serde_attrs: ts.serde_attrs.clone(),
                 });
             }
         }
-        for unit in extracted.units {
+        for unit in &extracted.units {
             let sh = compute_shingles_tokens(&unit.normalized_tokens, self.config.shingle_width);
             if sh.len() < self.config.min_shared_shingles {
                 continue;
@@ -110,14 +132,14 @@ impl Analyzer {
                 repo: repo.to_owned(),
                 path: path.to_owned(),
                 kind: unit.kind,
-                symbol: unit.symbol_name,
+                symbol: unit.symbol_name.clone(),
                 start_line: unit.start_line,
                 end_line: unit.end_line,
                 line_count: unit.line_count,
                 token_count: unit.normalized_tokens.len(),
-                blake3: unit.blake3_hex,
-                strict_blake3: unit.strict_blake3,
-                literal_blake3: unit.literal_blake3,
+                blake3: unit.blake3_hex.clone(),
+                strict_blake3: unit.strict_blake3.clone(),
+                literal_blake3: unit.literal_blake3.clone(),
                 is_test: unit.is_test,
             });
             self.shingles.push(sh);

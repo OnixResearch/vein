@@ -35,6 +35,90 @@ pub enum VerifyMode {
     CustomCommand(String),
 }
 
+/// Literal anti-unification for literal-divergent clones (`--parameterize`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParameterizeMode {
+    Off,
+    Enabled { max_params: usize },
+}
+
+/// Same-`impl` method auto-delegation (`--extract-methods`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MethodExtractionMode {
+    Off,
+    SameImplDelegate,
+}
+
+/// What happens to a private single-file duplicate (`--inline-private`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrivateInlineMode {
+    KeepWrappers,
+    InlineSingleFilePrivate,
+}
+
+/// Sub-function AST block clone detection (`--blocks`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockDetection {
+    Off,
+    SubFunctionBlocks,
+}
+
+/// Diverging-hunk diagnostics for near clones (`--explain-diffs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffExplanation {
+    Off,
+    Hunks,
+}
+
+/// Analysis and extraction capabilities requested on the command line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FeatureRequests {
+    pub parameterize: ParameterizeMode,
+    pub method_extraction: MethodExtractionMode,
+    pub inline_private: PrivateInlineMode,
+    pub blocks: BlockDetection,
+    pub explain_diffs: DiffExplanation,
+}
+
+impl FeatureRequests {
+    /// Command-line spelling of every requested (non-default) capability.
+    pub fn requested_flags(&self) -> Vec<String> {
+        let mut flags = Vec::new();
+        if let ParameterizeMode::Enabled { max_params } = self.parameterize {
+            flags.push(format!("--parameterize --max-params {max_params}"));
+        }
+        if self.method_extraction == MethodExtractionMode::SameImplDelegate {
+            flags.push("--extract-methods".to_owned());
+        }
+        if self.inline_private == PrivateInlineMode::InlineSingleFilePrivate {
+            flags.push("--inline-private".to_owned());
+        }
+        if self.blocks == BlockDetection::SubFunctionBlocks {
+            flags.push("--blocks".to_owned());
+        }
+        if self.explain_diffs == DiffExplanation::Hunks {
+            flags.push("--explain-diffs".to_owned());
+        }
+        flags
+    }
+}
+
+/// Whether the incremental extraction cache is read and written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheMode {
+    Enabled,
+    Disabled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheOptions {
+    pub mode: CacheMode,
+    /// Print hit/miss statistics to stderr (`--cache-stats`).
+    pub print_stats: bool,
+    /// Delete the cache file before scanning (`--clear-cache`).
+    pub clear_first: bool,
+}
+
 /// Raw `clap` surface; converted into [`CliArgs`] so the rest of the CLI only sees
 /// resolved enums instead of flag combinations.
 #[derive(Debug, Parser)]
@@ -100,6 +184,39 @@ struct RawArgs {
     scope: String,
     #[arg(long, value_name = "KEY", default_value = "vein-scan-1")]
     idempotency_key: String,
+    /// Anti-unify literal-divergent clones into a parameterized helper.
+    #[arg(long)]
+    parameterize: bool,
+    /// Maximum literal holes `--parameterize` may lift into parameters.
+    #[arg(
+        long,
+        value_name = "N",
+        default_value_t = 4,
+        requires = "parameterize",
+        value_parser = clap::value_parser!(u16).range(1..)
+    )]
+    max_params: u16,
+    /// Auto-delegate duplicate methods inside the same inherent `impl` block.
+    #[arg(long)]
+    extract_methods: bool,
+    /// Inline private single-file duplicates at their call sites and delete them.
+    #[arg(long)]
+    inline_private: bool,
+    /// Detect clones of inner AST blocks (loops, matches, ifs) inside functions.
+    #[arg(long)]
+    blocks: bool,
+    /// Print diverging-hunk diagnostics for near clones.
+    #[arg(long)]
+    explain_diffs: bool,
+    /// Disable the incremental extraction cache.
+    #[arg(long)]
+    no_cache: bool,
+    /// Print extraction cache hit/miss statistics to stderr.
+    #[arg(long)]
+    cache_stats: bool,
+    /// Delete the extraction cache file before scanning.
+    #[arg(long)]
+    clear_cache: bool,
     /// Repository directories to scan.
     #[arg(value_name = "REPO_DIR", required = true)]
     repos: Vec<PathBuf>,
@@ -125,6 +242,8 @@ pub struct CliArgs {
     pub base_rev: String,
     pub scope: String,
     pub idempotency_key: String,
+    pub features: FeatureRequests,
+    pub cache: CacheOptions,
 }
 
 impl CliArgs {
@@ -181,6 +300,44 @@ impl From<RawArgs> for CliArgs {
             base_rev: raw.base_rev,
             scope: raw.scope,
             idempotency_key: raw.idempotency_key,
+            features: FeatureRequests {
+                parameterize: if raw.parameterize {
+                    ParameterizeMode::Enabled {
+                        max_params: usize::from(raw.max_params),
+                    }
+                } else {
+                    ParameterizeMode::Off
+                },
+                method_extraction: if raw.extract_methods {
+                    MethodExtractionMode::SameImplDelegate
+                } else {
+                    MethodExtractionMode::Off
+                },
+                inline_private: if raw.inline_private {
+                    PrivateInlineMode::InlineSingleFilePrivate
+                } else {
+                    PrivateInlineMode::KeepWrappers
+                },
+                blocks: if raw.blocks {
+                    BlockDetection::SubFunctionBlocks
+                } else {
+                    BlockDetection::Off
+                },
+                explain_diffs: if raw.explain_diffs {
+                    DiffExplanation::Hunks
+                } else {
+                    DiffExplanation::Off
+                },
+            },
+            cache: CacheOptions {
+                mode: if raw.no_cache {
+                    CacheMode::Disabled
+                } else {
+                    CacheMode::Enabled
+                },
+                print_stats: raw.cache_stats,
+                clear_first: raw.clear_cache,
+            },
         }
     }
 }
@@ -366,6 +523,80 @@ mod tests {
         );
         assert_eq!(cli.min_tokens, Some(30));
         assert_eq!(cli.jobs, Some(4));
+    }
+
+    #[test]
+    fn feature_flags_default_off_and_parse() {
+        let defaults = parse(&["/tmp/repo-a"]);
+        assert!(defaults.features.requested_flags().is_empty());
+        assert_eq!(defaults.features.parameterize, ParameterizeMode::Off);
+
+        let cli = parse(&[
+            "--parameterize",
+            "--extract-methods",
+            "--inline-private",
+            "--blocks",
+            "--explain-diffs",
+            "/tmp/repo-a",
+        ]);
+        assert_eq!(
+            cli.features,
+            FeatureRequests {
+                parameterize: ParameterizeMode::Enabled { max_params: 4 },
+                method_extraction: MethodExtractionMode::SameImplDelegate,
+                inline_private: PrivateInlineMode::InlineSingleFilePrivate,
+                blocks: BlockDetection::SubFunctionBlocks,
+                explain_diffs: DiffExplanation::Hunks,
+            }
+        );
+        assert_eq!(
+            cli.features.requested_flags(),
+            [
+                "--parameterize --max-params 4",
+                "--extract-methods",
+                "--inline-private",
+                "--blocks",
+                "--explain-diffs",
+            ]
+        );
+
+        let tuned = parse(&["--max-params", "2", "--parameterize", "/tmp/repo-a"]);
+        assert_eq!(
+            tuned.features.parameterize,
+            ParameterizeMode::Enabled { max_params: 2 }
+        );
+        // `--max-params` is meaningless without `--parameterize`, and must be positive.
+        assert!(parse_args_from(["--max-params", "2", "/tmp/a"].map(str::to_owned)).is_err());
+        assert!(
+            parse_args_from(["--parameterize", "--max-params", "0", "/tmp/a"].map(str::to_owned))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn cache_flags_parse_with_cache_enabled_by_default() {
+        assert_eq!(
+            parse(&["/tmp/repo-a"]).cache,
+            CacheOptions {
+                mode: CacheMode::Enabled,
+                print_stats: false,
+                clear_first: false,
+            }
+        );
+        assert_eq!(
+            parse(&[
+                "--no-cache",
+                "--cache-stats",
+                "--clear-cache",
+                "/tmp/repo-a"
+            ])
+            .cache,
+            CacheOptions {
+                mode: CacheMode::Disabled,
+                print_stats: true,
+                clear_first: true,
+            }
+        );
     }
 
     #[test]

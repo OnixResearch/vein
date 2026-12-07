@@ -48,7 +48,7 @@ pub enum TypeDeclKind {
 }
 
 /// One extracted, alpha-normalized code unit ready for shingle indexing.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ExtractedUnit {
     pub kind: UnitKind,
     pub symbol_name: String,
@@ -78,7 +78,7 @@ pub struct TypeDecl {
 }
 
 /// Result of parsing and extracting one Rust source file.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct FileExtraction {
     pub units: Vec<ExtractedUnit>,
     pub type_decls: Vec<TypeDecl>,

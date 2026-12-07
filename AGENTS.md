@@ -20,6 +20,7 @@ crates/vein-core/src/
   normalize.rs      syn -> normalized token units + type decls
   index.rs          shingling, scoring, AnalysisConfig/AnalysisReport
   mneme.rs          Mneme workspace-command emission
+  workspace.rs      Cargo manifest crate-DAG: file ownership, cycles, shared-crate advice
   extract/
     mod.rs          public extraction types + re-exports + planner tests
     equivalence.rs  scope-aware strict alpha-equivalence (shadowing-correct)
@@ -29,7 +30,9 @@ crates/vein-core/src/
 crates/vein-cli/src/
   main.rs           orchestration only
   cli.rs            clap parser -> resolved CliArgs (ExtractMode, VerifyMode, ...)
-  walk.rs           ignore::WalkBuilder walk (.gitignore, hidden, symlinks, skips) + rayon reads
+  walk.rs           ignore::WalkBuilder walk (.gitignore, hidden, symlinks, skips) + rayon reads;
+                    `.rs` sources and `Cargo.toml` manifests
+  cache.rs          content-addressed FileExtraction cache (JSON Lines, atomic save)
   runner.rs         apply with optimistic batch verify + bisection rollback
   render.rs         human / JSON / Mneme output (Result-returning, no panics)
 crates/vein-cli/tests/   end-to-end binary tests (extract.rs, same_repo.rs)
