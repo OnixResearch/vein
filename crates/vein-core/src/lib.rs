@@ -15,6 +15,7 @@ pub mod diff_explain;
 pub mod extract;
 pub mod index;
 pub mod intern;
+pub mod lang;
 pub(crate) mod macro_ast;
 pub mod mneme;
 pub mod normalize;
@@ -38,6 +39,7 @@ pub use crate::index::{
     BlockDetectionPolicy, CloneMatch, CrossRepoPolicy, ExactMatchKind, REPORT_SCHEMA_VERSION,
     RepeatedType, TestPolicy,
 };
+pub use crate::lang::SourceLanguage;
 pub use crate::normalize::{TypeDecl, TypeDeclKind, UnitKind};
 pub use crate::types::TypeShape;
 
@@ -68,9 +70,38 @@ impl Analyzer {
 
     /// Parse and ingest one Rust source string from `(repo, relative_path)`.
     pub fn ingest_source(&mut self, repo: &str, path: &str, source: &str) {
-        match self.extract_source(source) {
-            Some(extracted) => self.ingest_extraction(repo, path, &extracted),
+        self.ingest_source_for_language(SourceLanguage::Rust, repo, path, source);
+    }
+
+    /// Extract and ingest one `lang` source string from `(repo, relative_path)`.
+    ///
+    /// Rust sources that fail to parse count as parse errors; other languages always
+    /// extract. For non-Rust languages, a test path ([`SourceLanguage::is_test_path`])
+    /// marks every unit and type shape as test code.
+    pub fn ingest_source_for_language(&mut self, lang: SourceLanguage, repo: &str, path: &str, source: &str) {
+        match self.extract_source_for_language(lang, source) {
+            Some(mut extracted) => {
+                if lang != SourceLanguage::Rust && lang.is_test_path(path) {
+                    lang::mark_all_test(&mut extracted);
+                }
+                self.ingest_extraction(repo, path, &extracted);
+            }
             None => self.record_parse_error(),
+        }
+    }
+
+    /// [`Analyzer::extract_source`] for any [`SourceLanguage`]: Rust honors
+    /// `block_detection`; other languages use their pure frontends with this analyzer's
+    /// `min_fn_tokens`/`min_file_tokens`, and never return `None`.
+    pub fn extract_source_for_language(&self, lang: SourceLanguage, source: &str) -> Option<FileExtraction> {
+        match lang {
+            SourceLanguage::Rust => self.extract_source(source),
+            _ => lang::extract_source_for_language(
+                lang,
+                source,
+                self.config.min_fn_tokens,
+                self.config.min_file_tokens,
+            ),
         }
     }
 
