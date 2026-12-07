@@ -115,7 +115,7 @@ fn warm_cache_hits_every_file_and_reproduces_the_report() {
         "{}",
         stderr(&cold)
     );
-    assert!(cache_home.join("vein/extract-cache-v1.json").is_file());
+    assert!(cache_home.join("vein/extract-cache-v2.bin").is_file());
 
     let warm = run_vein(&cache_home, &args);
     assert!(warm.status.success(), "{}", stderr(&warm));
@@ -151,7 +151,7 @@ fn warm_cache_hits_every_file_and_reproduces_the_report() {
     );
     assert!(cleared.status.success(), "{}", stderr(&cleared));
     assert!(stderr(&cleared).contains("0 hits"), "{}", stderr(&cleared));
-    assert!(!cache_home.join("vein/extract-cache-v1.json").exists());
+    assert!(!cache_home.join("vein/extract-cache-v2.bin").exists());
 }
 
 #[test]
@@ -159,7 +159,7 @@ fn corrupt_cache_file_is_replaced_without_failing_the_scan() {
     let root = TempRoot::new("corrupt");
     let repo = workspace_repo(&root.0);
     let cache_home = root.0.join("xdg-cache");
-    let cache_file = cache_home.join("vein/extract-cache-v1.json");
+    let cache_file = cache_home.join("vein/extract-cache-v2.bin");
     write_file(&cache_file, "{\"schema_version\": 1, \"entries\": [trunc");
 
     let args = ["--cache-stats", repo.to_str().unwrap()];
