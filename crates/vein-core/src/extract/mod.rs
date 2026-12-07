@@ -31,6 +31,9 @@
 //! - Opt-in ([`PrivateInlinePolicy::InlineCrossFilePrivate`]): additionally, a private
 //!   function delegated to a cross-file shared helper -> redirect its direct calls to the
 //!   helper path and delete it.
+//! - Opt-in ([`plan_nickel_extractions`], `vein --extract-nickel`): self-contained
+//!   top-level Nickel `let` bindings duplicated across `.ncl` files of one repository ->
+//!   one shared Nickel record module imported by every copy.
 //!
 //! Tier 2 (Structured manual plans & scaffolds):
 //! - Literal-only divergences (suggesting concrete parameterization), near-clones,
@@ -52,6 +55,7 @@
 //! - [`cross_struct`]: same-module method clones on two structs -> shared field helper or
 //!   shared trait with default methods.
 //! - [`diff`]: unified diff previews.
+//! - [`nickel`]: pure Nickel lexer, `let`-chain analysis, and shared-module extraction.
 
 mod anti_unify;
 mod block_extract;
@@ -62,6 +66,7 @@ mod diff;
 mod edits;
 mod equivalence;
 mod methods;
+mod nickel;
 mod planner;
 mod resolve;
 
@@ -78,6 +83,10 @@ pub use cross_struct::{
 };
 pub use diff::render_unified_diff;
 pub use edits::apply_file_edits;
+pub use nickel::{
+    DEFAULT_NICKEL_MIN_TOKENS, NICKEL_MODULE_HEADER, NickelExtractConfig, plan_nickel_extractions,
+    validate_nickel_target,
+};
 pub use planner::{plan_extractions, plan_extractions_with_workspace};
 
 /// Whether literal-only divergent same-file clones are anti-unified into a parameterized
@@ -241,6 +250,8 @@ pub enum ExtractionActionKind {
     CrossStructFieldHelper,
     /// Same-module method clones on two structs extracted into a shared trait.
     CrossStructTraitExtract,
+    /// Duplicated top-level Nickel `let` bindings lifted into one shared `.ncl` module.
+    NickelContractExtract,
 }
 
 /// How a single file edit should be applied.

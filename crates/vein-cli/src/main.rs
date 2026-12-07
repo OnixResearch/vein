@@ -3,6 +3,7 @@
 //! Usage:
 //!   vein [--json | --sarif] [--include-same-repo | --cross-repo-only] [--lang LIST]
 //!        [--extract | --fix] [--apply] [--verify] [--verify-cmd CMD] [--extract-to REL_PATH]
+//!        [--extract-nickel REL_PATH]
 //!        [--parameterize | --parameterize-closures] [--max-params N] [--semantic]
 //!        [--extract-methods | --extract-traits] [--extract-blocks] [--inline-private]
 //!        [--inline-cross-file] [--cross-crate] [--blocks] [--explain-diffs]
@@ -34,9 +35,10 @@ use std::process::ExitCode;
 use vein_core::cairn::emit_cairn_proposals;
 use vein_core::config::VeinFileConfig;
 use vein_core::extract::{
-    AutoParameterize, BlockExtractionPolicy, CrossCrateExtraction, ExtractConfig, ExtractionPlan,
-    ManualPlanReason, MethodExtraction, PrivateInlinePolicy, SemanticInferencePolicy, SourceKey,
-    plan_extractions_with_workspace,
+    AutoParameterize, BlockExtractionPolicy, CrossCrateExtraction, DEFAULT_NICKEL_MIN_TOKENS,
+    ExtractConfig, ExtractionActionKind, ExtractionPlan, ManualPlanReason, MethodExtraction,
+    NickelExtractConfig, PrivateInlinePolicy, SemanticInferencePolicy, SourceKey,
+    plan_extractions_with_workspace, plan_nickel_extractions, validate_nickel_target,
 };
 use vein_core::index::{AnalysisConfig, AnalysisReport, BlockDetectionPolicy};
 use vein_core::ratchet::{BaselineSnapshot, diff_against_baseline};
@@ -46,7 +48,8 @@ use vein_core::{Analyzer, CrossRepoPolicy, SourceLanguage, TestPolicy};
 use crate::cache::{CacheKey, ScanCache};
 use crate::cli::{
     BlockDetection, BlockExtractionMode, CliArgs, CrossCrateMode, DiffExplanation, ExtractMode,
-    MethodExtractionMode, OutputFormat, ParameterizeMode, PrivateInlineMode, SemanticMode,
+    MethodExtractionMode, OutputFormat, ParameterizeMode, PrivateInlineMode, RustExtraction,
+    SemanticMode, VerifyMode,
 };
 use crate::render::{CratePlacements, LanguageCounts};
 use crate::runner::{ActionOutcome, ActionStatus, ApplyCtx, execute_plan};
@@ -310,8 +313,8 @@ fn rollback_failure(outcomes: &[ActionOutcome]) -> Option<String> {
     })
 }
 
-/// Whether `path` belongs to a non-Rust language frontend (never auto-extracted: the
-/// planner and rewriter are Rust-only, so such clones are reported but not planned).
+/// Whether `path` belongs to a non-Rust language frontend (never given to the Rust-only
+/// planner and rewriter; `.ncl` bindings are planned separately by `--extract-nickel`).
 fn is_non_rust_source(path: &str) -> bool {
     SourceLanguage::from_path(path).is_some_and(|lang| lang != SourceLanguage::Rust)
 }
@@ -375,9 +378,68 @@ fn build_extract_config(cli: &CliArgs) -> ExtractConfig {
     }
 }
 
+/// Plan `--extract-nickel` over the scanned `.ncl` sources and merge it into `plan`,
+/// adding those sources to `original_sources` so the runner checks and restores them.
+fn plan_nickel(
+    cli: &CliArgs,
+    non_rust_sources: &BTreeMap<SourceKey, String>,
+    original_sources: &mut BTreeMap<SourceKey, String>,
+    plan: &mut ExtractionPlan,
+) {
+    let Some(target) = &cli.extract_nickel else {
+        return;
+    };
+    let ncl_sources: BTreeMap<SourceKey, String> = non_rust_sources
+        .iter()
+        .filter(|((_, path), _)| SourceLanguage::from_path(path) == Some(SourceLanguage::Nickel))
+        .map(|(key, text)| (key.clone(), text.clone()))
+        .collect();
+    let config = NickelExtractConfig {
+        target_module: target.clone(),
+        min_tokens: cli.min_tokens.unwrap_or(DEFAULT_NICKEL_MIN_TOKENS),
+    };
+    let nickel_plan = plan_nickel_extractions(&ncl_sources, &config);
+    plan.actions.extend(nickel_plan.actions);
+    plan.manual_plans.extend(nickel_plan.manual_plans);
+    original_sources.extend(ncl_sources);
+}
+
+/// `--verify` runs `cargo check`, which cannot check Nickel: refuse it before anything is
+/// written when a Nickel extraction targets a repository without a `Cargo.toml`.
+fn check_nickel_verify(
+    cli: &CliArgs,
+    plan: &ExtractionPlan,
+    repo_roots: &BTreeMap<String, PathBuf>,
+) -> Result<(), String> {
+    if cli.extract_mode != ExtractMode::Apply || cli.verify_mode != VerifyMode::CargoCheck {
+        return Ok(());
+    }
+    let without_cargo: BTreeSet<&str> = plan
+        .actions
+        .iter()
+        .filter(|a| a.kind == ExtractionActionKind::NickelContractExtract)
+        .flat_map(|a| a.edits.iter().map(|e| e.repo.as_str()))
+        .filter(|repo| {
+            repo_roots
+                .get(*repo)
+                .is_none_or(|root| !root.join("Cargo.toml").is_file())
+        })
+        .collect();
+    if without_cargo.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "--verify runs `cargo check --all-targets`, but Nickel extractions target repositories without a Cargo.toml ({}); pass a Nickel verifier instead, e.g. --verify-cmd 'nickel typecheck <file>.ncl' or --verify-cmd 'lattice import --check <workflow>.ncl'",
+        without_cargo.into_iter().collect::<Vec<_>>().join(", ")
+    ))
+}
+
 fn run(cli: &CliArgs) -> Result<(), String> {
     if cli.format == OutputFormat::Sarif && cli.extract_mode != ExtractMode::Off {
         return Err("--sarif cannot be combined with --extract/--apply".to_owned());
+    }
+    if let Some(target) = &cli.extract_nickel {
+        validate_nickel_target(target).map_err(|e| format!("--extract-nickel: {e}"))?;
     }
     if let Some(jobs) = cli.jobs {
         rayon::ThreadPoolBuilder::new()
@@ -486,9 +548,18 @@ fn run(cli: &CliArgs) -> Result<(), String> {
             }
         }
     }
-    let mut plan =
-        plan_extractions_with_workspace(&report, &original_sources, &manifests, &extract_cfg);
+    let mut plan = match cli.rust_extraction {
+        RustExtraction::Planned => {
+            plan_extractions_with_workspace(&report, &original_sources, &manifests, &extract_cfg)
+        }
+        RustExtraction::Skipped => ExtractionPlan {
+            actions: Vec::new(),
+            manual_plans: Vec::new(),
+        },
+    };
     label_non_rust_manual_plans(&mut plan);
+    plan_nickel(cli, &non_rust_sources, &mut original_sources, &mut plan);
+    check_nickel_verify(cli, &plan, &repo_roots)?;
     let ctx = ApplyCtx {
         repo_roots: &repo_roots,
         original_sources: &original_sources,
