@@ -30,7 +30,7 @@ use vein_core::cairn::emit_cairn_proposals;
 use vein_core::config::VeinFileConfig;
 use vein_core::extract::{
     AutoParameterize, CrossCrateExtraction, ExtractConfig, MethodExtraction, PrivateInlinePolicy,
-    SourceKey, plan_extractions,
+    SourceKey, plan_extractions_with_workspace,
 };
 use vein_core::index::{AnalysisConfig, AnalysisReport, BlockDetectionPolicy};
 use vein_core::ratchet::{BaselineSnapshot, diff_against_baseline};
@@ -39,8 +39,8 @@ use vein_core::{Analyzer, CrossRepoPolicy, TestPolicy};
 
 use crate::cache::{CacheKey, ScanCache};
 use crate::cli::{
-    BlockDetection, CliArgs, DiffExplanation, ExtractMode, MethodExtractionMode, OutputFormat,
-    ParameterizeMode, PrivateInlineMode,
+    BlockDetection, CliArgs, CrossCrateMode, DiffExplanation, ExtractMode, MethodExtractionMode,
+    OutputFormat, ParameterizeMode, PrivateInlineMode,
 };
 use crate::render::CratePlacements;
 use crate::runner::{ActionOutcome, ActionStatus, ApplyCtx, execute_plan};
@@ -308,13 +308,18 @@ fn build_extract_config(cli: &CliArgs) -> ExtractConfig {
     let inline_private = match cli.features.inline_private {
         PrivateInlineMode::KeepWrappers => PrivateInlinePolicy::KeepWrappers,
         PrivateInlineMode::InlineSingleFilePrivate => PrivateInlinePolicy::InlineSingleFilePrivate,
+        PrivateInlineMode::InlineCrossFilePrivate => PrivateInlinePolicy::InlineCrossFilePrivate,
+    };
+    let cross_crate = match cli.features.cross_crate {
+        CrossCrateMode::Off => CrossCrateExtraction::Disabled,
+        CrossCrateMode::Enabled => CrossCrateExtraction::Enabled,
     };
     ExtractConfig {
         extract_to: cli.extract_to.clone(),
         auto_parameterize,
         method_extraction,
         inline_private,
-        cross_crate: CrossCrateExtraction::Disabled,
+        cross_crate,
     }
 }
 
@@ -402,10 +407,25 @@ fn run(cli: &CliArgs) -> Result<(), String> {
     }
 
     let extract_cfg = build_extract_config(cli);
-    let plan = plan_extractions(&report, &sources, &extract_cfg);
+    let mut manifests = BTreeMap::new();
+    let mut original_sources = sources;
+    if extract_cfg.cross_crate == CrossCrateExtraction::Enabled {
+        let walk_opts = WalkOptions {
+            include_tests: false,
+            excludes: excludes.clone(),
+        };
+        for (repo, root) in &repo_roots {
+            for (rel_path, text) in walk_cargo_manifests(root, &walk_opts)? {
+                let key = (repo.clone(), rel_path);
+                original_sources.insert(key.clone(), text.clone());
+                manifests.insert(key, text);
+            }
+        }
+    }
+    let plan = plan_extractions_with_workspace(&report, &original_sources, &manifests, &extract_cfg);
     let ctx = ApplyCtx {
         repo_roots: &repo_roots,
-        original_sources: &sources,
+        original_sources: &original_sources,
     };
     let outcomes = execute_plan(&plan, cli.extract_mode, &cli.verify_mode, &ctx);
 
@@ -424,7 +444,7 @@ fn run(cli: &CliArgs) -> Result<(), String> {
         OutputFormat::Human => {
             render::human_scan(&mut out, &report, cross_repo)?;
             if cli.features.explain_diffs == DiffExplanation::Hunks {
-                render::human_diff_explanations(&mut out, &report, &sources)?;
+                render::human_diff_explanations(&mut out, &report, &original_sources)?;
             }
             render::human_workspace_placement(
                 &mut out,

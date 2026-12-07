@@ -50,11 +50,19 @@ pub enum MethodExtractionMode {
     SameImplDelegate,
 }
 
-/// What happens to a private single-file duplicate (`--inline-private`).
+/// What happens to a private duplicate (`--inline-private`, `--inline-cross-file`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrivateInlineMode {
     KeepWrappers,
     InlineSingleFilePrivate,
+    InlineCrossFilePrivate,
+}
+
+/// Cross-crate auto-extraction into a shared workspace crate (`--cross-crate`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CrossCrateMode {
+    Off,
+    Enabled,
 }
 
 /// Sub-function AST block clone detection (`--blocks`).
@@ -77,6 +85,7 @@ pub struct FeatureRequests {
     pub parameterize: ParameterizeMode,
     pub method_extraction: MethodExtractionMode,
     pub inline_private: PrivateInlineMode,
+    pub cross_crate: CrossCrateMode,
     pub blocks: BlockDetection,
     pub explain_diffs: DiffExplanation,
 }
@@ -92,8 +101,15 @@ impl FeatureRequests {
         if self.method_extraction == MethodExtractionMode::SameImplDelegate {
             flags.push("--extract-methods".to_owned());
         }
-        if self.inline_private == PrivateInlineMode::InlineSingleFilePrivate {
-            flags.push("--inline-private".to_owned());
+        match self.inline_private {
+            PrivateInlineMode::KeepWrappers => {}
+            PrivateInlineMode::InlineSingleFilePrivate => flags.push("--inline-private".to_owned()),
+            PrivateInlineMode::InlineCrossFilePrivate => {
+                flags.push("--inline-cross-file".to_owned())
+            }
+        }
+        if self.cross_crate == CrossCrateMode::Enabled {
+            flags.push("--cross-crate".to_owned());
         }
         if self.blocks == BlockDetection::SubFunctionBlocks {
             flags.push("--blocks".to_owned());
@@ -207,6 +223,12 @@ struct RawArgs {
     /// Inline private single-file duplicates at their call sites and delete them.
     #[arg(long)]
     inline_private: bool,
+    /// Inline both single-file and cross-file private duplicates directly to the shared helper.
+    #[arg(long)]
+    inline_cross_file: bool,
+    /// Auto-extract exact clones spanning two workspace crates into a shared crate.
+    #[arg(long)]
+    cross_crate: bool,
     /// Detect clones of inner AST blocks (loops, matches, ifs) inside functions.
     #[arg(long)]
     blocks: bool,
@@ -351,10 +373,17 @@ impl From<RawArgs> for CliArgs {
                 } else {
                     MethodExtractionMode::Off
                 },
-                inline_private: if raw.inline_private {
+                inline_private: if raw.inline_cross_file {
+                    PrivateInlineMode::InlineCrossFilePrivate
+                } else if raw.inline_private {
                     PrivateInlineMode::InlineSingleFilePrivate
                 } else {
                     PrivateInlineMode::KeepWrappers
+                },
+                cross_crate: if raw.cross_crate {
+                    CrossCrateMode::Enabled
+                } else {
+                    CrossCrateMode::Off
                 },
                 blocks: if raw.blocks {
                     BlockDetection::SubFunctionBlocks
@@ -588,6 +617,7 @@ mod tests {
                 parameterize: ParameterizeMode::Enabled { max_params: 4 },
                 method_extraction: MethodExtractionMode::SameImplDelegate,
                 inline_private: PrivateInlineMode::InlineSingleFilePrivate,
+                cross_crate: CrossCrateMode::Off,
                 blocks: BlockDetection::SubFunctionBlocks,
                 explain_diffs: DiffExplanation::Hunks,
             }
