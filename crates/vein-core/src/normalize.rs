@@ -18,7 +18,7 @@
 //!
 //! Doc attributes are dropped everywhere so comments never perturb hashes.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use proc_macro2::{Delimiter, Ident, TokenStream, TokenTree};
 use quote::ToTokens;
@@ -26,6 +26,10 @@ use syn::punctuated::Punctuated;
 use syn::visit::Visit;
 
 use crate::macro_ast::{FormatMacroArg, ParsedMacroBody, parse_known_macro};
+use crate::scope::{
+    self, ConstScope, FnSite, ItemPathContext, ItemPathHost, LexicalEnv, LexicalHost,
+    collect_block_const_names, collect_const_names, collect_mod_const_names,
+};
 use crate::types::{TypeShape, extract_type_shapes};
 
 /// Granularity of an extracted code unit.
@@ -201,46 +205,6 @@ pub(crate) fn hash_tokens(tokens: &[String]) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Test-context detection
-// ---------------------------------------------------------------------------
-
-/// `true` if `attrs` mark an item as test-only: `#[test]`, `#[tokio::test]` (any
-/// attribute whose last path segment is `test`), or a `#[cfg(...)]` predicate
-/// that can only hold under `cfg(test)`.
-pub(crate) fn attrs_mark_test(attrs: &[syn::Attribute]) -> bool {
-    attrs.iter().any(|attr| {
-        let path = attr.path();
-        if path.is_ident("cfg") {
-            return attr
-                .parse_args::<syn::Meta>()
-                .is_ok_and(|meta| cfg_requires_test(&meta));
-        }
-        path.segments.last().is_some_and(|seg| seg.ident == "test")
-    })
-}
-
-fn cfg_requires_test(meta: &syn::Meta) -> bool {
-    match meta {
-        syn::Meta::Path(p) => p.is_ident("test"),
-        syn::Meta::List(list) => {
-            let Ok(children) =
-                list.parse_args_with(Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated)
-            else {
-                return false;
-            };
-            if list.path.is_ident("all") {
-                children.iter().any(cfg_requires_test)
-            } else if list.path.is_ident("any") {
-                !children.is_empty() && children.iter().all(cfg_requires_test)
-            } else {
-                false
-            }
-        }
-        syn::Meta::NameValue(_) => false,
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Scope resolution
 // ---------------------------------------------------------------------------
 
@@ -266,11 +230,9 @@ enum Rewrite {
 /// the identifier's source position.
 #[derive(Default)]
 struct Resolver {
-    scopes: Vec<BTreeMap<String, String>>,
-    /// Lexical stack of item names a bare identifier pattern resolves to instead of
-    /// binding (see [`pattern_item_names`]). Unlike `scopes`, it stays visible
-    /// inside nested items.
-    item_consts: Vec<BTreeSet<String>>,
+    /// Bindings by canonical name, beside the visible pattern-resolvable items
+    /// (which, unlike bindings, stay visible inside nested items).
+    env: LexicalEnv<String>,
     next_param: usize,
     next_local: usize,
     binding_params: bool,
@@ -279,16 +241,16 @@ struct Resolver {
 }
 
 impl Resolver {
-    fn new(self_fn: Option<String>, item_consts: Vec<BTreeSet<String>>) -> Self {
+    fn new(self_fn: Option<String>, consts: ConstScope) -> Self {
         Self {
+            env: LexicalEnv::new(consts),
             self_fn,
-            item_consts,
             ..Self::default()
         }
     }
 
     fn lookup(&self, name: &str) -> Option<&String> {
-        self.scopes.iter().rev().find_map(|scope| scope.get(name))
+        self.env.scopes.lookup(name)
     }
 
     fn fresh(&mut self) -> String {
@@ -303,99 +265,15 @@ impl Resolver {
         }
     }
 
-    fn with_scope(&mut self, f: impl FnOnce(&mut Self)) {
-        self.scopes.push(BTreeMap::new());
-        f(self);
-        self.scopes.pop();
-    }
-
-    /// Run `f` with `items`' pattern-resolvable names in scope.
-    fn with_items<'a>(&mut self, items: impl IntoIterator<Item = &'a syn::Item>, f: impl FnOnce(&mut Self)) {
-        self.item_consts.push(pattern_item_names(items));
-        f(self);
-        self.item_consts.pop();
-    }
-
-    /// `true` if a bare identifier pattern `name` resolves to a visible item, not a
-    /// fresh binding.
-    fn names_pattern_item(&self, name: &str) -> bool {
-        self.lookup(name).is_none() && self.item_consts.iter().any(|set| set.contains(name))
-    }
-
     /// Run `f` in an item context that cannot see enclosing locals and numbers
     /// its own bindings from zero.
     fn isolated(&mut self, f: impl FnOnce(&mut Self)) {
-        let scopes = std::mem::take(&mut self.scopes);
+        let scopes = std::mem::take(&mut self.env.scopes);
         let counters = (self.next_param, self.next_local, self.binding_params);
         (self.next_param, self.next_local, self.binding_params) = (0, 0, false);
         f(self);
-        self.scopes = scopes;
+        self.env.scopes = scopes;
         (self.next_param, self.next_local, self.binding_params) = counters;
-    }
-
-    /// Bind every name introduced by `pat` into the innermost scope.
-    fn bind_pattern(&mut self, pat: &syn::Pat) {
-        let mut pending = BTreeMap::new();
-        self.collect_bindings(pat, &mut pending);
-        match self.scopes.last_mut() {
-            Some(top) => top.extend(pending),
-            None => self.scopes.push(pending),
-        }
-    }
-
-    fn bind_ident(&mut self, ident: &Ident, pending: &mut BTreeMap<String, String>) -> String {
-        let name = ident.to_string();
-        // Or-patterns (`A(x) | B(x)`) bind the same name once.
-        if let Some(existing) = pending.get(&name) {
-            return existing.clone();
-        }
-        let canon = self.fresh();
-        pending.insert(name, canon.clone());
-        canon
-    }
-
-    fn collect_bindings(&mut self, pat: &syn::Pat, pending: &mut BTreeMap<String, String>) {
-        match pat {
-            syn::Pat::Ident(pi) => {
-                let bare = pi.by_ref.is_none() && pi.mutability.is_none() && pi.subpat.is_none();
-                let item_path = bare && self.names_pattern_item(&pi.ident.to_string());
-                if is_binding_name(&pi.ident) && !item_path {
-                    let canon = self.bind_ident(&pi.ident, pending);
-                    self.rewrites.insert(span_key(&pi.ident), Rewrite::Replace(canon));
-                }
-                if let Some((_, sub)) = &pi.subpat {
-                    self.collect_bindings(sub, pending);
-                }
-            }
-            syn::Pat::Struct(ps) => {
-                for field in &ps.fields {
-                    if field.colon_token.is_none()
-                        && let syn::Pat::Ident(pi) = &*field.pat
-                        && !self.names_pattern_item(&pi.ident.to_string())
-                    {
-                        let binding = self.bind_ident(&pi.ident, pending);
-                        self.rewrites.insert(
-                            span_key(&pi.ident),
-                            Rewrite::Shorthand {
-                                field: pi.ident.to_string(),
-                                binding,
-                            },
-                        );
-                    } else {
-                        self.collect_bindings(&field.pat, pending);
-                    }
-                }
-            }
-            syn::Pat::TupleStruct(p) => p.elems.iter().for_each(|e| self.collect_bindings(e, pending)),
-            syn::Pat::Tuple(p) => p.elems.iter().for_each(|e| self.collect_bindings(e, pending)),
-            syn::Pat::Slice(p) => p.elems.iter().for_each(|e| self.collect_bindings(e, pending)),
-            syn::Pat::Or(p) => p.cases.iter().for_each(|e| self.collect_bindings(e, pending)),
-            syn::Pat::Paren(p) => self.collect_bindings(&p.pat, pending),
-            syn::Pat::Reference(p) => self.collect_bindings(&p.pat, pending),
-            syn::Pat::Type(p) => self.collect_bindings(&p.pat, pending),
-            // Literals, ranges, paths, wildcards, rest, macros: no bindings.
-            _ => {}
-        }
     }
 
     fn visit_fn_like(&mut self, sig: &syn::Signature, body: Option<&syn::Block>) {
@@ -478,34 +356,39 @@ impl Resolver {
     }
 }
 
-/// Names declared directly in `items` that a bare identifier pattern resolves to
-/// (making it a path pattern rather than a binding): `const` and `static` items and
-/// unit structs.
-fn pattern_item_names<'a>(items: impl IntoIterator<Item = &'a syn::Item>) -> BTreeSet<String> {
-    items
-        .into_iter()
-        .filter_map(|item| match item {
-            syn::Item::Const(c) => Some(c.ident.to_string()),
-            syn::Item::Static(s) => Some(s.ident.to_string()),
-            syn::Item::Struct(s) if matches!(s.fields, syn::Fields::Unit) => Some(s.ident.to_string()),
-            _ => None,
-        })
-        .collect()
-}
+impl LexicalHost for Resolver {
+    type Binding = String;
 
-fn block_items(block: &syn::Block) -> impl Iterator<Item = &syn::Item> {
-    block.stmts.iter().filter_map(|stmt| match stmt {
-        syn::Stmt::Item(item) => Some(item),
-        _ => None,
-    })
-}
+    fn env(&mut self) -> &mut LexicalEnv<String> {
+        &mut self.env
+    }
 
-fn is_binding_name(ident: &Ident) -> bool {
-    ident
-        .to_string()
-        .chars()
-        .next()
-        .is_some_and(|c| c.is_lowercase() || c == '_')
+    /// Bind every name introduced by `pat` to a fresh canonical name, recording
+    /// its rewrite. Or-pattern alternatives (`A(x) | B(x)`) share one name.
+    fn bind_pattern(&mut self, pat: &syn::Pat) {
+        let mut pending: BTreeMap<String, String> = BTreeMap::new();
+        for binding in self.env.pattern_bindings(pat) {
+            let name = binding.ident.to_string();
+            let canon = match pending.get(&name) {
+                Some(existing) => existing.clone(),
+                None => {
+                    let canon = self.fresh();
+                    pending.insert(name.clone(), canon.clone());
+                    canon
+                }
+            };
+            let rewrite = if binding.shorthand {
+                Rewrite::Shorthand {
+                    field: name,
+                    binding: canon,
+                }
+            } else {
+                Rewrite::Replace(canon)
+            };
+            self.rewrites.insert(span_key(binding.ident), rewrite);
+        }
+        self.env.scopes.insert_all(pending);
+    }
 }
 
 impl<'ast> Visit<'ast> for Resolver {
@@ -526,76 +409,39 @@ impl<'ast> Visit<'ast> for Resolver {
     }
 
     fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
-        let items = node.content.iter().flat_map(|(_, items)| items.iter());
-        self.with_items(items, |r| syn::visit::visit_item_mod(r, node));
+        self.with_consts(collect_mod_const_names(node), |r| syn::visit::visit_item_mod(r, node));
     }
 
     fn visit_block(&mut self, node: &'ast syn::Block) {
-        self.with_items(block_items(node), |r| {
-            r.with_scope(|r| node.stmts.iter().for_each(|s| r.visit_stmt(s)));
-        });
+        scope::walk_block(self, node);
     }
 
     fn visit_local(&mut self, node: &'ast syn::Local) {
-        // The initializer sees the bindings in scope *before* this `let`.
-        if let Some(init) = &node.init {
-            self.visit_expr(&init.expr);
-            if let Some((_, diverge)) = &init.diverge {
-                self.visit_expr(diverge);
-            }
-        }
-        self.bind_pattern(&node.pat);
+        scope::walk_local(self, node);
     }
 
     fn visit_expr_closure(&mut self, node: &'ast syn::ExprClosure) {
-        self.with_scope(|r| {
-            node.inputs.iter().for_each(|p| r.bind_pattern(p));
-            r.visit_expr(&node.body);
-        });
+        scope::walk_expr_closure(self, node);
     }
 
     fn visit_expr_for_loop(&mut self, node: &'ast syn::ExprForLoop) {
-        self.visit_expr(&node.expr);
-        self.with_scope(|r| {
-            r.bind_pattern(&node.pat);
-            r.visit_block(&node.body);
-        });
+        scope::walk_expr_for_loop(self, node);
     }
 
     fn visit_expr_if(&mut self, node: &'ast syn::ExprIf) {
-        // `if let` bindings are visible in the then-branch only.
-        self.with_scope(|r| {
-            r.visit_expr(&node.cond);
-            r.visit_block(&node.then_branch);
-        });
-        if let Some((_, else_branch)) = &node.else_branch {
-            self.visit_expr(else_branch);
-        }
+        scope::walk_expr_if(self, node);
     }
 
     fn visit_expr_while(&mut self, node: &'ast syn::ExprWhile) {
-        self.with_scope(|r| {
-            r.visit_expr(&node.cond);
-            r.visit_block(&node.body);
-        });
+        scope::walk_expr_while(self, node);
     }
 
     fn visit_expr_let(&mut self, node: &'ast syn::ExprLet) {
-        self.visit_expr(&node.expr);
-        self.bind_pattern(&node.pat);
+        scope::walk_expr_let(self, node);
     }
 
     fn visit_expr_match(&mut self, node: &'ast syn::ExprMatch) {
-        self.visit_expr(&node.expr);
-        for arm in &node.arms {
-            self.with_scope(|r| {
-                r.bind_pattern(&arm.pat);
-                if let Some((_, guard)) = &arm.guard {
-                    r.visit_expr(guard);
-                }
-                r.visit_expr(&arm.body);
-            });
-        }
+        scope::walk_expr_match(self, node);
     }
 
     fn visit_expr_path(&mut self, node: &'ast syn::ExprPath) {
@@ -765,18 +611,14 @@ fn literal_hole(lit: &proc_macro2::Literal) -> &'static str {
 
 struct FileVisitor {
     min_fn_tokens: usize,
-    /// Inline module and enclosing function names for symbol qualification.
-    path: Vec<String>,
-    current_impl: Option<String>,
-    current_trait: Option<String>,
-    in_test_cfg: usize,
-    /// Lexical stack of pattern-resolvable item names (file, modules, blocks).
-    item_consts: Vec<BTreeSet<String>>,
+    ctx: ItemPathContext,
+    /// Pattern-resolvable items of the file, enclosing modules, and blocks.
+    consts: ConstScope,
     units: Vec<ExtractedUnit>,
     type_decls: Vec<TypeDecl>,
 }
 
-/// Source span and identity of one function-like unit.
+/// Source span and identity of one unit.
 struct UnitSite {
     kind: UnitKind,
     name: String,
@@ -785,32 +627,24 @@ struct UnitSite {
     end_line: usize,
 }
 
+impl ItemPathHost for FileVisitor {
+    fn item_path(&mut self) -> &mut ItemPathContext {
+        &mut self.ctx
+    }
+}
+
 impl FileVisitor {
-    fn qualify(&self, name: &str) -> String {
-        if self.path.is_empty() {
-            name.to_owned()
-        } else {
-            format!("{}::{name}", self.path.join("::"))
-        }
-    }
-
-    /// Run `f` nested under `segment`, counting it as test context if `is_test`.
-    fn nested(&mut self, segment: Option<String>, is_test: bool, f: impl FnOnce(&mut Self)) {
-        let pushed = segment.map(|s| self.path.push(s)).is_some();
-        self.in_test_cfg += usize::from(is_test);
-        f(self);
-        self.in_test_cfg -= usize::from(is_test);
-        if pushed {
-            self.path.pop();
-        }
-    }
-
-    fn is_test_context(&self, attrs: &[syn::Attribute]) -> bool {
-        self.in_test_cfg > 0 || attrs_mark_test(attrs)
-    }
-
-    fn record_fn(&mut self, site: UnitSite, sig: &syn::Signature, body: &syn::Block, tokens: TokenStream) {
-        let mut resolver = Resolver::new(Some(sig.ident.to_string()), self.item_consts.clone());
+    /// Record the function-like unit at `site`, whose attribute-free tokens are
+    /// `tokens`, if it is large enough.
+    fn record_fn(
+        &mut self,
+        kind: UnitKind,
+        site: &FnSite,
+        sig: &syn::Signature,
+        body: &syn::Block,
+        tokens: TokenStream,
+    ) {
+        let mut resolver = Resolver::new(Some(sig.ident.to_string()), self.consts.clone());
         resolver
             .rewrites
             .insert(span_key(&sig.ident), Rewrite::Replace(SELF_FN.to_owned()));
@@ -819,7 +653,15 @@ impl FileVisitor {
         if normalized.literal_tokens.len() < self.min_fn_tokens {
             return;
         }
-        self.units.push(build_unit(site, normalized));
+        let (start_line, end_line) = fn_lines(sig, body);
+        let unit_site = UnitSite {
+            kind,
+            name: site.symbol.clone(),
+            is_test: site.is_test,
+            start_line,
+            end_line,
+        };
+        self.units.push(build_unit(unit_site, normalized));
     }
 }
 
@@ -851,73 +693,38 @@ fn fn_lines(sig: &syn::Signature, body: &syn::Block) -> (usize, usize) {
 
 impl<'ast> Visit<'ast> for FileVisitor {
     fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
-        let is_test = attrs_mark_test(&node.attrs);
-        let items = node.content.iter().flat_map(|(_, items)| items.iter());
-        self.item_consts.push(pattern_item_names(items));
-        self.nested(Some(node.ident.to_string()), is_test, |v| {
-            syn::visit::visit_item_mod(v, node);
-        });
-        self.item_consts.pop();
+        self.consts.push(collect_mod_const_names(node));
+        self.with_mod(node, |v| syn::visit::visit_item_mod(v, node));
+        self.consts.pop();
     }
 
     fn visit_block(&mut self, node: &'ast syn::Block) {
-        self.item_consts.push(pattern_item_names(block_items(node)));
+        self.consts.push(collect_block_const_names(&node.stmts));
         syn::visit::visit_block(self, node);
-        self.item_consts.pop();
+        self.consts.pop();
     }
 
     fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
-        let is_test = self.is_test_context(&node.attrs);
+        let site = self.ctx.fn_site(&node.attrs, &node.sig.ident);
         let mut stripped = node.clone();
         stripped.attrs.clear();
-        let (start_line, end_line) = fn_lines(&node.sig, &node.block);
-        let site = UnitSite {
-            kind: UnitKind::Function,
-            name: self.qualify(&node.sig.ident.to_string()),
-            is_test,
-            start_line,
-            end_line,
-        };
-        self.record_fn(site, &node.sig, &node.block, stripped.to_token_stream());
+        let tokens = stripped.to_token_stream();
+        self.record_fn(UnitKind::Function, &site, &node.sig, &node.block, tokens);
         // Nested items inside the body (helper fns, local impls, types).
-        self.nested(Some(node.sig.ident.to_string()), is_test, |v| {
-            syn::visit::visit_item_fn(v, node);
-        });
+        self.with_fn(site, |v| syn::visit::visit_item_fn(v, node));
     }
 
     fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
-        let ty_name = compact_tokens(&node.self_ty);
-        let impl_name = match &node.trait_ {
-            Some((bang, trait_path, _)) => {
-                let neg = if bang.is_some() { "!" } else { "" };
-                format!("<{ty_name} as {neg}{}>", compact_tokens(trait_path))
-            }
-            None => ty_name,
-        };
-        let prev = self.current_impl.replace(impl_name);
-        let is_test = attrs_mark_test(&node.attrs);
-        self.nested(None, is_test, |v| syn::visit::visit_item_impl(v, node));
-        self.current_impl = prev;
+        self.with_impl(node, |v| syn::visit::visit_item_impl(v, node));
     }
 
     fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
-        let is_test = self.is_test_context(&node.attrs);
+        let site = self.ctx.method_site(&node.attrs, &node.sig.ident);
         let mut stripped = node.clone();
         stripped.attrs.clear();
-        let (start_line, end_line) = fn_lines(&node.sig, &node.block);
-        let method = match &self.current_impl {
-            Some(ty) => format!("{ty}::{}", node.sig.ident),
-            None => node.sig.ident.to_string(),
-        };
-        let site = UnitSite {
-            kind: UnitKind::Method,
-            name: self.qualify(&method),
-            is_test,
-            start_line,
-            end_line,
-        };
-        self.record_fn(site, &node.sig, &node.block, stripped.to_token_stream());
-        self.nested(Some(method), is_test, |v| syn::visit::visit_impl_item_fn(v, node));
+        let tokens = stripped.to_token_stream();
+        self.record_fn(UnitKind::Method, &site, &node.sig, &node.block, tokens);
+        self.with_fn(site, |v| syn::visit::visit_impl_item_fn(v, node));
     }
 
     fn visit_item_trait(&mut self, node: &'ast syn::ItemTrait) {
@@ -926,33 +733,19 @@ impl<'ast> Visit<'ast> for FileVisitor {
             name: node.ident.to_string(),
             line: node.ident.span().start().line,
         });
-        let prev = self.current_trait.replace(node.ident.to_string());
-        let is_test = attrs_mark_test(&node.attrs);
-        self.nested(None, is_test, |v| syn::visit::visit_item_trait(v, node));
-        self.current_trait = prev;
+        self.with_trait(node, |v| syn::visit::visit_item_trait(v, node));
     }
 
     fn visit_trait_item_fn(&mut self, node: &'ast syn::TraitItemFn) {
         let Some(body) = &node.default else {
             return;
         };
-        let is_test = self.is_test_context(&node.attrs);
+        let site = self.ctx.method_site(&node.attrs, &node.sig.ident);
         let mut stripped = node.clone();
         stripped.attrs.clear();
-        let (start_line, end_line) = fn_lines(&node.sig, body);
-        let method = match &self.current_trait {
-            Some(tr) => format!("{tr}::{}", node.sig.ident),
-            None => node.sig.ident.to_string(),
-        };
-        let site = UnitSite {
-            kind: UnitKind::Method,
-            name: self.qualify(&method),
-            is_test,
-            start_line,
-            end_line,
-        };
-        self.record_fn(site, &node.sig, body, stripped.to_token_stream());
-        self.nested(Some(method), is_test, |v| syn::visit::visit_trait_item_fn(v, node));
+        let tokens = stripped.to_token_stream();
+        self.record_fn(UnitKind::Method, &site, &node.sig, body, tokens);
+        self.with_fn(site, |v| syn::visit::visit_trait_item_fn(v, node));
     }
 
     fn visit_item_struct(&mut self, node: &'ast syn::ItemStruct) {
@@ -972,10 +765,6 @@ impl<'ast> Visit<'ast> for FileVisitor {
     }
 }
 
-fn compact_tokens<T: ToTokens>(node: &T) -> String {
-    node.to_token_stream().to_string().replace(' ', "")
-}
-
 /// Extract function/method units, an optional whole-file unit, domain type
 /// declarations, and structural type shapes from a parsed `syn::File`.
 pub fn extract_syn_file(
@@ -984,14 +773,11 @@ pub fn extract_syn_file(
     min_fn_tokens: usize,
     min_file_tokens: usize,
 ) -> FileExtraction {
-    let file_consts = vec![pattern_item_names(&file.items)];
+    let file_consts = ConstScope::new(collect_const_names(&file.items));
     let mut visitor = FileVisitor {
         min_fn_tokens,
-        path: Vec::new(),
-        current_impl: None,
-        current_trait: None,
-        in_test_cfg: 0,
-        item_consts: file_consts.clone(),
+        ctx: ItemPathContext::default(),
+        consts: file_consts.clone(),
         units: Vec::new(),
         type_decls: Vec::new(),
     };
@@ -1273,19 +1059,6 @@ mod tests {
         assert!(is_test("top_level_test"));
         assert!(is_test("tests::util"));
         assert!(is_test("tests::runs"));
-    }
-
-    #[test]
-    fn cfg_predicates_detect_test_only_items() {
-        let attrs_of = |src: &str| -> Vec<syn::Attribute> {
-            let item: syn::ItemFn = syn::parse_str(src).expect("fn parses");
-            item.attrs
-        };
-        assert!(attrs_mark_test(&attrs_of("#[cfg(all(test, unix))] fn f() {}")));
-        assert!(attrs_mark_test(&attrs_of("#[cfg(any(test, test))] fn f() {}")));
-        assert!(!attrs_mark_test(&attrs_of("#[cfg(any(test, unix))] fn f() {}")));
-        assert!(!attrs_mark_test(&attrs_of("#[cfg(not(test))] fn f() {}")));
-        assert!(!attrs_mark_test(&attrs_of("#[cfg(feature = \"test\")] fn f() {}")));
     }
 
     #[test]

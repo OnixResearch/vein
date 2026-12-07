@@ -12,7 +12,9 @@
 //! bindings, shadowing, constant patterns, and `$SELF_FN` recursion resolve as in
 //! a whole-function unit. Binding names are then renumbered `$b0`, `$b1`, ... by
 //! first appearance inside the block, so the hash is independent of how many
-//! bindings the enclosing function declared before the block.
+//! bindings the enclosing function declared before the block. The walker shares
+//! [`crate::scope`] with `normalize`, so it names units and scopes bindings
+//! identically.
 
 use std::collections::BTreeMap;
 
@@ -21,7 +23,11 @@ use quote::{ToTokens, quote};
 use syn::visit::Visit;
 
 use crate::index::{CloneMatch, CodeUnitRef};
-use crate::normalize::{ExtractedUnit, UnitKind, attrs_mark_test, extract_syn_file, hash_tokens};
+use crate::normalize::{ExtractedUnit, UnitKind, extract_syn_file, hash_tokens};
+use crate::scope::{
+    self, ConstScope, FnSite, ItemPathContext, ItemPathHost, LexicalEnv, LexicalHost,
+    collect_const_names, collect_mod_const_names,
+};
 
 /// Extract every inner `{}` block, `match`, `for`, `while`, `loop`, and `if`
 /// expression of each function-like unit in `file` whose normalized token count is
@@ -33,12 +39,8 @@ use crate::normalize::{ExtractedUnit, UnitKind, attrs_mark_test, extract_syn_fil
 pub fn extract_sub_blocks(file: &syn::File, min_block_tokens: usize) -> Vec<ExtractedUnit> {
     let mut walker = BlockWalker {
         min_block_tokens,
-        path: Vec::new(),
-        current_impl: None,
-        current_trait: None,
-        in_test_cfg: 0,
-        item_consts: vec![pattern_item_idents(&file.items)],
-        scopes: Vec::new(),
+        ctx: ItemPathContext::default(),
+        env: LexicalEnv::new(ConstScope::new(collect_const_names(&file.items))),
         enclosing: None,
         units: Vec::new(),
     };
@@ -125,70 +127,54 @@ struct Enclosing<'ast> {
     sole: Option<&'ast syn::Expr>,
 }
 
-/// Mirrors the scoping of the `normalize` resolver to know which enclosing
-/// bindings are visible at each candidate block, and the qualification of the
-/// `normalize` file visitor to name the enclosing unit identically.
+/// Names enclosing units with the same [`ItemPathContext`] as the `normalize` file
+/// visitor and scopes bindings like the `normalize` resolver, to know which
+/// enclosing bindings are visible at each candidate block.
 struct BlockWalker<'ast> {
     min_block_tokens: usize,
-    path: Vec<String>,
-    current_impl: Option<String>,
-    current_trait: Option<String>,
-    in_test_cfg: usize,
-    /// Lexical stack of item names a bare identifier pattern resolves to.
-    item_consts: Vec<BTreeMap<String, Ident>>,
-    /// Lexical stack of visible bindings, by name, with their declaring ident.
-    scopes: Vec<BTreeMap<String, Ident>>,
+    ctx: ItemPathContext,
+    /// Visible bindings by name, with their declaring ident.
+    env: LexicalEnv<Ident>,
     enclosing: Option<Enclosing<'ast>>,
     units: Vec<ExtractedUnit>,
 }
 
+impl ItemPathHost for BlockWalker<'_> {
+    fn item_path(&mut self) -> &mut ItemPathContext {
+        &mut self.ctx
+    }
+}
+
+impl LexicalHost for BlockWalker<'_> {
+    type Binding = Ident;
+
+    fn env(&mut self) -> &mut LexicalEnv<Ident> {
+        &mut self.env
+    }
+
+    fn bind_pattern(&mut self, pat: &syn::Pat) {
+        let mut pending = BTreeMap::new();
+        for binding in self.env.pattern_bindings(pat) {
+            pending
+                .entry(binding.ident.to_string())
+                .or_insert_with(|| binding.ident.clone());
+        }
+        self.env.scopes.insert_all(pending);
+    }
+}
+
 impl<'ast> BlockWalker<'ast> {
-    fn qualify(&self, name: &str) -> String {
-        if self.path.is_empty() {
-            name.to_owned()
-        } else {
-            format!("{}::{name}", self.path.join("::"))
-        }
-    }
-
-    fn nested(&mut self, segment: Option<String>, is_test: bool, f: impl FnOnce(&mut Self)) {
-        let pushed = segment.map(|s| self.path.push(s)).is_some();
-        self.in_test_cfg += usize::from(is_test);
-        f(self);
-        self.in_test_cfg -= usize::from(is_test);
-        if pushed {
-            self.path.pop();
-        }
-    }
-
-    fn is_test_context(&self, attrs: &[syn::Attribute]) -> bool {
-        self.in_test_cfg > 0 || attrs_mark_test(attrs)
-    }
-
-    fn with_scope(&mut self, f: impl FnOnce(&mut Self)) {
-        self.scopes.push(BTreeMap::new());
-        f(self);
-        self.scopes.pop();
-    }
-
-    /// Walk `body` as the enclosing unit `symbol`, isolated from outer bindings.
-    fn enter_fn(
-        &mut self,
-        symbol: String,
-        segment: String,
-        is_test: bool,
-        sig: &'ast syn::Signature,
-        body: &'ast syn::Block,
-    ) {
+    /// Walk `body` as the enclosing unit at `site`, isolated from outer bindings.
+    fn enter_fn(&mut self, site: FnSite, sig: &'ast syn::Signature, body: &'ast syn::Block) {
         let enclosing = Enclosing {
-            symbol,
+            symbol: site.symbol.clone(),
             ident: sig.ident.clone(),
-            is_test,
+            is_test: site.is_test,
             sole: sole_expr(body),
         };
-        let saved_scopes = std::mem::take(&mut self.scopes);
+        let saved_scopes = std::mem::take(&mut self.env.scopes);
         let prev = self.enclosing.replace(enclosing);
-        self.nested(Some(segment), is_test, |w| {
+        self.with_fn(site, |w| {
             w.with_scope(|w| {
                 for input in &sig.inputs {
                     if let syn::FnArg::Typed(pt) = input {
@@ -199,73 +185,7 @@ impl<'ast> BlockWalker<'ast> {
             });
         });
         self.enclosing = prev;
-        self.scopes = saved_scopes;
-    }
-
-    fn lookup(&self, name: &str) -> bool {
-        self.scopes.iter().any(|scope| scope.contains_key(name))
-    }
-
-    fn names_pattern_item(&self, name: &str) -> bool {
-        !self.lookup(name) && self.item_consts.iter().any(|set| set.contains_key(name))
-    }
-
-    fn bind_pattern(&mut self, pat: &syn::Pat) {
-        let mut pending = BTreeMap::new();
-        self.collect_bindings(pat, &mut pending);
-        match self.scopes.last_mut() {
-            Some(top) => top.extend(pending),
-            None => self.scopes.push(pending),
-        }
-    }
-
-    fn collect_bindings(&self, pat: &syn::Pat, pending: &mut BTreeMap<String, Ident>) {
-        match pat {
-            syn::Pat::Ident(pi) => {
-                let bare = pi.by_ref.is_none() && pi.mutability.is_none() && pi.subpat.is_none();
-                let name = pi.ident.to_string();
-                if is_binding_name(&name) && !(bare && self.names_pattern_item(&name)) {
-                    pending.entry(name).or_insert_with(|| pi.ident.clone());
-                }
-                if let Some((_, sub)) = &pi.subpat {
-                    self.collect_bindings(sub, pending);
-                }
-            }
-            syn::Pat::Struct(ps) => {
-                for field in &ps.fields {
-                    if field.colon_token.is_none()
-                        && let syn::Pat::Ident(pi) = &*field.pat
-                        && !self.names_pattern_item(&pi.ident.to_string())
-                    {
-                        pending
-                            .entry(pi.ident.to_string())
-                            .or_insert_with(|| pi.ident.clone());
-                    } else {
-                        self.collect_bindings(&field.pat, pending);
-                    }
-                }
-            }
-            syn::Pat::TupleStruct(p) => p
-                .elems
-                .iter()
-                .for_each(|e| self.collect_bindings(e, pending)),
-            syn::Pat::Tuple(p) => p
-                .elems
-                .iter()
-                .for_each(|e| self.collect_bindings(e, pending)),
-            syn::Pat::Slice(p) => p
-                .elems
-                .iter()
-                .for_each(|e| self.collect_bindings(e, pending)),
-            syn::Pat::Or(p) => p
-                .cases
-                .iter()
-                .for_each(|e| self.collect_bindings(e, pending)),
-            syn::Pat::Paren(p) => self.collect_bindings(&p.pat, pending),
-            syn::Pat::Reference(p) => self.collect_bindings(&p.pat, pending),
-            syn::Pat::Type(p) => self.collect_bindings(&p.pat, pending),
-            _ => {}
-        }
+        self.env.scopes = saved_scopes;
     }
 
     /// Record `expr` as a block unit if it is a significant inner block.
@@ -315,15 +235,15 @@ impl<'ast> BlockWalker<'ast> {
         fn_ident: &Ident,
         expr: &syn::Expr,
     ) -> Option<(Vec<String>, Vec<String>)> {
-        let visible: BTreeMap<&String, &Ident> = self.scopes.iter().flatten().collect();
+        let visible = self.env.scopes.visible();
         let params = visible.values();
-        let consts: BTreeMap<&String, &Ident> = self
-            .item_consts
-            .iter()
-            .flatten()
+        let const_items = self
+            .env
+            .consts
+            .visible()
+            .into_iter()
             .filter(|(name, _)| !visible.contains_key(name))
-            .collect();
-        let const_items = consts.values().map(|id| quote! { const #id: () = (); });
+            .map(|(_, id)| quote! { const #id: () = (); });
         let host = quote! {
             #(#const_items)*
             fn #fn_ident(#(#params: _),*) { #expr }
@@ -345,90 +265,51 @@ impl<'ast> BlockWalker<'ast> {
 impl<'ast> Visit<'ast> for BlockWalker<'ast> {
     fn visit_item(&mut self, node: &'ast syn::Item) {
         // Items never see enclosing locals and are not part of the enclosing unit.
-        let saved_scopes = std::mem::take(&mut self.scopes);
+        let saved_scopes = std::mem::take(&mut self.env.scopes);
         let prev = self.enclosing.take();
         syn::visit::visit_item(self, node);
         self.enclosing = prev;
-        self.scopes = saved_scopes;
+        self.env.scopes = saved_scopes;
     }
 
     fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
-        let is_test = attrs_mark_test(&node.attrs);
-        let items = node.content.iter().flat_map(|(_, items)| items.iter());
-        self.item_consts.push(pattern_item_idents(items));
-        self.nested(Some(node.ident.to_string()), is_test, |w| {
-            syn::visit::visit_item_mod(w, node);
+        self.with_consts(collect_mod_const_names(node), |w| {
+            w.with_mod(node, |w| syn::visit::visit_item_mod(w, node));
         });
-        self.item_consts.pop();
     }
 
     fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
-        let ty_name = compact_tokens(&node.self_ty);
-        let impl_name = match &node.trait_ {
-            Some((bang, trait_path, _)) => {
-                let neg = if bang.is_some() { "!" } else { "" };
-                format!("<{ty_name} as {neg}{}>", compact_tokens(trait_path))
-            }
-            None => ty_name,
-        };
-        let prev = self.current_impl.replace(impl_name);
-        let is_test = attrs_mark_test(&node.attrs);
-        self.nested(None, is_test, |w| syn::visit::visit_item_impl(w, node));
-        self.current_impl = prev;
+        self.with_impl(node, |w| syn::visit::visit_item_impl(w, node));
     }
 
     fn visit_item_trait(&mut self, node: &'ast syn::ItemTrait) {
-        let prev = self.current_trait.replace(node.ident.to_string());
-        let is_test = attrs_mark_test(&node.attrs);
-        self.nested(None, is_test, |w| syn::visit::visit_item_trait(w, node));
-        self.current_trait = prev;
+        self.with_trait(node, |w| syn::visit::visit_item_trait(w, node));
     }
 
     fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
-        let is_test = self.is_test_context(&node.attrs);
-        let name = node.sig.ident.to_string();
-        let symbol = self.qualify(&name);
-        self.enter_fn(symbol, name, is_test, &node.sig, &node.block);
+        let site = self.ctx.fn_site(&node.attrs, &node.sig.ident);
+        self.enter_fn(site, &node.sig, &node.block);
     }
 
     fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
-        let is_test = self.is_test_context(&node.attrs);
-        let method = match &self.current_impl {
-            Some(ty) => format!("{ty}::{}", node.sig.ident),
-            None => node.sig.ident.to_string(),
-        };
-        let symbol = self.qualify(&method);
-        self.enter_fn(symbol, method, is_test, &node.sig, &node.block);
+        let site = self.ctx.method_site(&node.attrs, &node.sig.ident);
+        self.enter_fn(site, &node.sig, &node.block);
     }
 
     fn visit_trait_item_fn(&mut self, node: &'ast syn::TraitItemFn) {
         let Some(body) = &node.default else {
             return;
         };
-        let is_test = self.is_test_context(&node.attrs);
-        let method = match &self.current_trait {
-            Some(tr) => format!("{tr}::{}", node.sig.ident),
-            None => node.sig.ident.to_string(),
-        };
-        let symbol = self.qualify(&method);
-        self.enter_fn(symbol, method, is_test, &node.sig, body);
+        let site = self.ctx.method_site(&node.attrs, &node.sig.ident);
+        self.enter_fn(site, &node.sig, body);
     }
 
     fn visit_block(&mut self, node: &'ast syn::Block) {
-        self.item_consts
-            .push(pattern_item_idents(block_items(node)));
-        self.with_scope(|w| node.stmts.iter().for_each(|s| w.visit_stmt(s)));
-        self.item_consts.pop();
+        scope::walk_block(self, node);
     }
 
     fn visit_local(&mut self, node: &'ast syn::Local) {
-        if let Some(init) = &node.init {
-            self.visit_expr(&init.expr);
-            if let Some((_, diverge)) = &init.diverge {
-                self.visit_expr(diverge);
-            }
-        }
-        self.bind_pattern(&node.pat);
+        scope::walk_local(self, node);
     }
 
     fn visit_expr(&mut self, node: &'ast syn::Expr) {
@@ -437,53 +318,27 @@ impl<'ast> Visit<'ast> for BlockWalker<'ast> {
     }
 
     fn visit_expr_closure(&mut self, node: &'ast syn::ExprClosure) {
-        self.with_scope(|w| {
-            node.inputs.iter().for_each(|p| w.bind_pattern(p));
-            w.visit_expr(&node.body);
-        });
+        scope::walk_expr_closure(self, node);
     }
 
     fn visit_expr_for_loop(&mut self, node: &'ast syn::ExprForLoop) {
-        self.visit_expr(&node.expr);
-        self.with_scope(|w| {
-            w.bind_pattern(&node.pat);
-            w.visit_block(&node.body);
-        });
+        scope::walk_expr_for_loop(self, node);
     }
 
     fn visit_expr_if(&mut self, node: &'ast syn::ExprIf) {
-        self.with_scope(|w| {
-            w.visit_expr(&node.cond);
-            w.visit_block(&node.then_branch);
-        });
-        if let Some((_, else_branch)) = &node.else_branch {
-            self.visit_expr(else_branch);
-        }
+        scope::walk_expr_if(self, node);
     }
 
     fn visit_expr_while(&mut self, node: &'ast syn::ExprWhile) {
-        self.with_scope(|w| {
-            w.visit_expr(&node.cond);
-            w.visit_block(&node.body);
-        });
+        scope::walk_expr_while(self, node);
     }
 
     fn visit_expr_let(&mut self, node: &'ast syn::ExprLet) {
-        self.visit_expr(&node.expr);
-        self.bind_pattern(&node.pat);
+        scope::walk_expr_let(self, node);
     }
 
     fn visit_expr_match(&mut self, node: &'ast syn::ExprMatch) {
-        self.visit_expr(&node.expr);
-        for arm in &node.arms {
-            self.with_scope(|w| {
-                w.bind_pattern(&arm.pat);
-                if let Some((_, guard)) = &arm.guard {
-                    w.visit_expr(guard);
-                }
-                w.visit_expr(&arm.body);
-            });
-        }
+        scope::walk_expr_match(self, node);
     }
 }
 
@@ -567,39 +422,6 @@ fn is_canonical_binding(token: &str) -> bool {
         .strip_prefix("$p")
         .or_else(|| token.strip_prefix("$l"))
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-}
-
-fn is_binding_name(name: &str) -> bool {
-    name.chars()
-        .next()
-        .is_some_and(|c| c.is_lowercase() || c == '_')
-}
-
-/// `const`/`static`/unit-struct items declared directly in `items`, by name.
-fn pattern_item_idents<'a>(
-    items: impl IntoIterator<Item = &'a syn::Item>,
-) -> BTreeMap<String, Ident> {
-    items
-        .into_iter()
-        .filter_map(|item| match item {
-            syn::Item::Const(c) => Some(c.ident.clone()),
-            syn::Item::Static(s) => Some(s.ident.clone()),
-            syn::Item::Struct(s) if matches!(s.fields, syn::Fields::Unit) => Some(s.ident.clone()),
-            _ => None,
-        })
-        .map(|ident| (ident.to_string(), ident))
-        .collect()
-}
-
-fn block_items(block: &syn::Block) -> impl Iterator<Item = &syn::Item> {
-    block.stmts.iter().filter_map(|stmt| match stmt {
-        syn::Stmt::Item(item) => Some(item),
-        _ => None,
-    })
-}
-
-fn compact_tokens<T: ToTokens>(node: &T) -> String {
-    node.to_token_stream().to_string().replace(' ', "")
 }
 
 #[cfg(test)]
