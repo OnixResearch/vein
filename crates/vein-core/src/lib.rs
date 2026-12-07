@@ -18,6 +18,7 @@ pub mod intern;
 pub(crate) mod macro_ast;
 pub mod mneme;
 pub mod normalize;
+pub mod octet_api;
 pub mod ratchet;
 pub mod sarif;
 pub mod types;

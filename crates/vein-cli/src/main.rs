@@ -7,13 +7,15 @@
 //!        [--exclude GLOB]... [--jobs N] [--no-cache] [--cache-stats] [--clear-cache]
 //!        [--emit-mneme PATH --base-rev HEX --scope CLASS:LOCAL --idempotency-key KEY]
 //!        <REPO_DIR>...
+//!   vein mcp      (read-only MCP stdio server; scan a directory named `mcp` as `./mcp`)
 //!
 //! Modules: [`cli`] (argument parsing), [`walk`] (repository traversal), [`cache`]
 //! (incremental extraction cache), [`runner`] (apply/verify/rollback), [`render`]
-//! (human & JSON output).
+//! (human & JSON output), [`mcp`] (MCP server).
 
 mod cache;
 mod cli;
+mod mcp;
 mod render;
 mod runner;
 mod walk;
@@ -41,6 +43,18 @@ use crate::runner::{ActionOutcome, ActionStatus, ApplyCtx, execute_plan};
 use crate::walk::{WalkOptions, resolve_repo_name, walk_cargo_manifests, walk_rs_files};
 
 fn main() -> ExitCode {
+    let mut args = std::env::args_os().skip(1);
+    if let (Some(first), None) = (args.next(), args.next())
+        && first == "mcp"
+    {
+        return match mcp::run_mcp_stdio() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(msg) => {
+                eprintln!("vein mcp: {msg}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let cli = cli::parse_env();
     match run(&cli) {
         Ok(()) => ExitCode::SUCCESS,
