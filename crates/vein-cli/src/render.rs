@@ -8,6 +8,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use vein_core::cairn::CairnProposal;
+use vein_core::cluster::SeamCategory;
 use vein_core::diff_explain::{DivergenceKind, explain_divergence};
 use vein_core::extract::{ExtractionActionKind, ExtractionPlan, ManualPlanReason, SourceKey};
 use vein_core::index::AnalysisReport;
@@ -288,6 +289,11 @@ pub fn human_scan(
                 ExactMatchKind::LiteralParameterized => "LIT  ",
                 ExactMatchKind::NearClone => "NEAR ",
             };
+            let cat = match c.category {
+                SeamCategory::Logic => "",
+                SeamCategory::TraitBoilerplate => " boilerplate",
+                SeamCategory::SyncedMirror => " mirror",
+            };
             let lead = c
                 .members
                 .first()
@@ -295,7 +301,7 @@ pub fn human_scan(
                 .unwrap_or_default();
             writeln!(
                 out,
-                "  [{} {tag} ROI={:.1} copies={} repos={} crates={} dup_loc={}] {lead}",
+                "  [{} {tag}{cat} ROI={:.1} copies={} repos={} crates={} dup_loc={}] {lead}",
                 c.id, c.roi_score, c.member_count, c.repo_count, c.crate_count, c.duplicated_lines,
             )
             .map_err(io_err)?;
@@ -335,9 +341,13 @@ pub fn human_scan(
                 .iter()
                 .map(|m| format!("{}/{}::{}", m.repo, m.path, m.name))
                 .collect();
+            let lang = tc
+                .language
+                .map(|l| format!("{l} "))
+                .unwrap_or_default();
             writeln!(
                 out,
-                "  [{:?} copies={} repos={}] {}",
+                "  [{lang}{:?} copies={} repos={}] {}",
                 tc.kind,
                 tc.member_count,
                 tc.repo_count,

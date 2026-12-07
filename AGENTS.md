@@ -48,7 +48,8 @@ crates/vein-core/src/
   diff_explain.rs   deterministic LCS line/token divergence explainer for near-clones
   intern.rs         content-addressed 64-bit shingling + MinHash/LSH band keys
   index.rs          two-tier exact + LSH scoring, AnalysisConfig/AnalysisReport (schema v2)
-  cluster.rs        DisjointSet, ROI-ranked SeamCluster, StructuralTypeCluster
+  cluster.rs        bounded-density SeamCluster communities, SeamCategory ROI weighting,
+                    and language-scoped StructuralTypeCluster
   workspace.rs      pure Cargo workspace crate-DAG & shared-crate placement resolver
   config.rs         pure `.vein.toml` config parser, overrides, and report allowlisting
   ratchet.rs        BaselineSnapshot & CI regression ratchet diffing
