@@ -170,6 +170,7 @@ fn run(cli: &CliArgs) -> Result<(), String> {
 
     let extract_cfg = ExtractConfig {
         extract_to: cli.extract_to.clone(),
+        ..ExtractConfig::default()
     };
     let plan = plan_extractions(&report, &sources, &extract_cfg);
     let ctx = ApplyCtx {

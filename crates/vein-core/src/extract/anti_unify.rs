@@ -1,0 +1,554 @@
+//! Syntactic anti-unification of literal-only divergent same-file function pairs.
+//!
+//! Two functions that are strictly alpha-equivalent except for literal tokens are merged
+//! into one private helper whose differing literals become parameters. A literal becomes
+//! a parameter (a *hole*) only when the replacement is provably type- and
+//! behavior-preserving:
+//!
+//! - it sits in a plain runtime expression position (never in a pattern, type, array
+//!   length, generic argument, `const` block, nested item, attribute, or macro input);
+//! - both sides have the same literal kind and an exactly known type (`&'static str`,
+//!   `&'static [u8; N]`, `u8`, `char`, `bool`, or matching explicit numeric suffixes);
+//! - it is not captured by a non-`move` closure or `async` block, and a non-reference
+//!   literal is not borrowed (which could rely on `'static` rvalue promotion).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use proc_macro2::{LineColumn, Literal, TokenStream, TokenTree};
+use quote::ToTokens;
+use syn::ext::IdentExt;
+use syn::visit::Visit;
+
+use super::edits::{block_byte_span, first_sig_token_span, line_col_to_byte_offset};
+use super::equivalence::attr_name;
+
+/// Attributes carried from the canonical function onto the synthesized helper: `cfg` keeps
+/// the helper compiled exactly when its callers are; lint and inlining hints are harmless.
+const HELPER_ATTRS: &[&str] = &["cfg", "allow", "expect", "inline", "cold"];
+
+/// One synthesized parameter of the shared helper.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Hole {
+    /// Parameter name (collision-free in both functions).
+    pub name: String,
+    /// Exact Rust type of both literals.
+    pub ty: String,
+    /// Literal token text in the canonical (left) function.
+    pub left: String,
+    /// Literal token text in the duplicate (right) function.
+    pub right: String,
+}
+
+/// Holes of a literal-only divergent pair plus their byte spans in the canonical source.
+#[derive(Debug)]
+pub(super) struct AntiUnification {
+    pub holes: Vec<Hole>,
+    /// `(start_byte, end_byte, hole_index)` of every differing literal in the canonical
+    /// function's source.
+    left_sites: Vec<(usize, usize, usize)>,
+}
+
+impl AntiUnification {
+    /// Canonical-side literal arguments, in parameter order.
+    pub(super) fn left_args(&self) -> Vec<String> {
+        self.holes.iter().map(|h| h.left.clone()).collect()
+    }
+
+    /// Duplicate-side literal arguments, in parameter order.
+    pub(super) fn right_args(&self) -> Vec<String> {
+        self.holes.iter().map(|h| h.right.clone()).collect()
+    }
+}
+
+type SpanKey = (usize, usize);
+
+fn key(lc: LineColumn) -> SpanKey {
+    (lc.line, lc.column)
+}
+
+/// Positions of `ExprLit`s that may be replaced by a runtime parameter, mapped to whether
+/// the literal is (transitively) borrowed by a `&`/`&mut` expression.
+#[derive(Default)]
+struct HoleSites {
+    forbidden: usize,
+    borrowed: usize,
+    sites: BTreeMap<SpanKey, bool>,
+}
+
+impl HoleSites {
+    fn of(block: &syn::Block) -> BTreeMap<SpanKey, bool> {
+        let mut scan = Self::default();
+        scan.visit_block(block);
+        scan.sites
+    }
+
+    fn forbid(&mut self, f: impl FnOnce(&mut Self)) {
+        self.forbidden += 1;
+        f(self);
+        self.forbidden -= 1;
+    }
+}
+
+impl<'ast> Visit<'ast> for HoleSites {
+    fn visit_expr_lit(&mut self, node: &'ast syn::ExprLit) {
+        if self.forbidden == 0 {
+            self.sites
+                .insert(key(node.lit.span().start()), self.borrowed > 0);
+        }
+    }
+
+    fn visit_pat(&mut self, node: &'ast syn::Pat) {
+        self.forbid(|s| syn::visit::visit_pat(s, node));
+    }
+
+    fn visit_type(&mut self, node: &'ast syn::Type) {
+        self.forbid(|s| syn::visit::visit_type(s, node));
+    }
+
+    fn visit_item(&mut self, node: &'ast syn::Item) {
+        self.forbid(|s| syn::visit::visit_item(s, node));
+    }
+
+    fn visit_attribute(&mut self, node: &'ast syn::Attribute) {
+        self.forbid(|s| syn::visit::visit_attribute(s, node));
+    }
+
+    fn visit_generic_argument(&mut self, node: &'ast syn::GenericArgument) {
+        self.forbid(|s| syn::visit::visit_generic_argument(s, node));
+    }
+
+    fn visit_expr_const(&mut self, node: &'ast syn::ExprConst) {
+        self.forbid(|s| syn::visit::visit_expr_const(s, node));
+    }
+
+    fn visit_expr_repeat(&mut self, node: &'ast syn::ExprRepeat) {
+        for attr in &node.attrs {
+            self.visit_attribute(attr);
+        }
+        self.visit_expr(&node.expr);
+        self.forbid(|s| s.visit_expr(&node.len));
+    }
+
+    fn visit_expr_reference(&mut self, node: &'ast syn::ExprReference) {
+        self.borrowed += 1;
+        syn::visit::visit_expr_reference(self, node);
+        self.borrowed -= 1;
+    }
+
+    fn visit_expr_closure(&mut self, node: &'ast syn::ExprClosure) {
+        if node.capture.is_some() {
+            syn::visit::visit_expr_closure(self, node);
+        } else {
+            self.forbid(|s| syn::visit::visit_expr_closure(s, node));
+        }
+    }
+
+    fn visit_expr_async(&mut self, node: &'ast syn::ExprAsync) {
+        if node.capture.is_some() {
+            syn::visit::visit_expr_async(self, node);
+        } else {
+            self.forbid(|s| syn::visit::visit_expr_async(s, node));
+        }
+    }
+}
+
+fn literal_tokens(stream: TokenStream, out: &mut Vec<Literal>) {
+    for tree in stream {
+        match tree {
+            TokenTree::Group(g) => literal_tokens(g.stream(), out),
+            TokenTree::Literal(lit) => out.push(lit),
+            TokenTree::Ident(_) | TokenTree::Punct(_) => {}
+        }
+    }
+}
+
+/// Every identifier (unraw) appearing in `stream`, including macro inputs.
+pub(super) fn idents_in(stream: TokenStream, out: &mut BTreeSet<String>) {
+    for tree in stream {
+        match tree {
+            TokenTree::Group(g) => idents_in(g.stream(), out),
+            TokenTree::Ident(id) => {
+                out.insert(id.unraw().to_string());
+            }
+            TokenTree::Literal(_) | TokenTree::Punct(_) => {}
+        }
+    }
+}
+
+fn int_fits(lit: &syn::LitInt, suffix: &str) -> Result<(), String> {
+    let fits = match suffix {
+        "u8" => lit.base10_parse::<u8>().is_ok(),
+        "u16" => lit.base10_parse::<u16>().is_ok(),
+        "u32" => lit.base10_parse::<u32>().is_ok(),
+        "u64" | "usize" => lit.base10_parse::<u64>().is_ok(),
+        "u128" => lit.base10_parse::<u128>().is_ok(),
+        "i8" => lit.base10_parse::<i8>().is_ok(),
+        "i16" => lit.base10_parse::<i16>().is_ok(),
+        "i32" => lit.base10_parse::<i32>().is_ok(),
+        "i64" | "isize" => lit.base10_parse::<i64>().is_ok(),
+        "i128" => lit.base10_parse::<i128>().is_ok(),
+        _ => return Err(format!("unsupported integer suffix `{suffix}`")),
+    };
+    if fits {
+        Ok(())
+    } else {
+        Err(format!(
+            "integer literal `{lit}` does not fit `{suffix}` as a standalone argument"
+        ))
+    }
+}
+
+/// Exact Rust type shared by two differing literals, or why none can be proven.
+fn hole_type(left: &Literal, right: &Literal) -> Result<String, String> {
+    use syn::Lit;
+    let mismatch = || {
+        format!("literals `{left}` vs `{right}` have different kinds or no provable shared type")
+    };
+    match (Lit::new(left.clone()), Lit::new(right.clone())) {
+        (Lit::Str(a), Lit::Str(b)) if a.suffix().is_empty() && b.suffix().is_empty() => {
+            Ok("&'static str".to_owned())
+        }
+        (Lit::ByteStr(a), Lit::ByteStr(b))
+            if a.suffix().is_empty()
+                && b.suffix().is_empty()
+                && a.value().len() == b.value().len() =>
+        {
+            Ok(format!("&'static [u8; {}]", a.value().len()))
+        }
+        (Lit::Byte(a), Lit::Byte(b)) if a.suffix().is_empty() && b.suffix().is_empty() => {
+            Ok("u8".to_owned())
+        }
+        (Lit::Char(a), Lit::Char(b)) if a.suffix().is_empty() && b.suffix().is_empty() => {
+            Ok("char".to_owned())
+        }
+        (Lit::Bool(_), Lit::Bool(_)) => Ok("bool".to_owned()),
+        (Lit::Int(a), Lit::Int(b)) => {
+            let suffix = a.suffix();
+            if suffix.is_empty() || suffix != b.suffix() {
+                return Err(format!(
+                    "integer literals `{left}` vs `{right}` need the same explicit type suffix (unsuffixed integers take their type from context)"
+                ));
+            }
+            int_fits(&a, suffix)?;
+            int_fits(&b, suffix)?;
+            Ok(suffix.to_owned())
+        }
+        (Lit::Float(a), Lit::Float(b)) => {
+            let suffix = a.suffix();
+            if !matches!(suffix, "f32" | "f64") || suffix != b.suffix() {
+                return Err(format!(
+                    "float literals `{left}` vs `{right}` need the same explicit `f32`/`f64` suffix (unsuffixed floats take their type from context)"
+                ));
+            }
+            Ok(suffix.to_owned())
+        }
+        _ => Err(mismatch()),
+    }
+}
+
+fn is_reference_type(ty: &str) -> bool {
+    ty.starts_with('&')
+}
+
+fn self_references(func: &syn::ItemFn) -> bool {
+    let mut idents = BTreeSet::new();
+    idents_in(func.block.to_token_stream(), &mut idents);
+    idents.contains(&func.sig.ident.unraw().to_string())
+}
+
+/// Anti-unify the bodies of `left` (canonical, sliced from `left_src`) and `right`, which
+/// must already be strictly alpha-equivalent modulo literal tokens.
+pub(super) fn anti_unify(
+    left_src: &str,
+    left: &syn::ItemFn,
+    right: &syn::ItemFn,
+    max_params: usize,
+) -> Result<AntiUnification, String> {
+    if left.sig.variadic.is_some() {
+        return Err("variadic functions cannot gain parameters".to_owned());
+    }
+    if self_references(left) || self_references(right) {
+        return Err(
+            "a function refers to itself, so recursion would lose the duplicate's literals"
+                .to_owned(),
+        );
+    }
+
+    let (mut left_lits, mut right_lits) = (Vec::new(), Vec::new());
+    literal_tokens(left.block.to_token_stream(), &mut left_lits);
+    literal_tokens(right.block.to_token_stream(), &mut right_lits);
+    if left_lits.len() != right_lits.len() {
+        return Err("literal token sequences are misaligned".to_owned());
+    }
+    let left_sites = HoleSites::of(&left.block);
+    let right_sites = HoleSites::of(&right.block);
+
+    let mut holes: Vec<Hole> = Vec::new();
+    let mut by_pair: BTreeMap<(String, String), usize> = BTreeMap::new();
+    let mut sites = Vec::new();
+    for (l, r) in left_lits.iter().zip(&right_lits) {
+        let (lt, rt) = (l.to_string(), r.to_string());
+        if lt == rt {
+            continue;
+        }
+        let position_err = || {
+            format!(
+                "differing literal `{lt}` vs `{rt}` is not in a plain expression position (pattern, macro input, type, array length, const context, nested item, or non-`move` closure/async block)"
+            )
+        };
+        let l_borrowed = *left_sites
+            .get(&key(l.span().start()))
+            .ok_or_else(position_err)?;
+        let r_borrowed = *right_sites
+            .get(&key(r.span().start()))
+            .ok_or_else(position_err)?;
+        let ty = hole_type(l, r)?;
+        if (l_borrowed || r_borrowed) && !is_reference_type(&ty) {
+            return Err(format!(
+                "borrowed literal `{lt}` vs `{rt}` may rely on `'static` promotion"
+            ));
+        }
+        let idx = match by_pair.get(&(lt.clone(), rt.clone())) {
+            Some(&idx) => idx,
+            None => {
+                let idx = holes.len();
+                by_pair.insert((lt.clone(), rt.clone()), idx);
+                holes.push(Hole {
+                    name: String::new(),
+                    ty,
+                    left: lt,
+                    right: rt,
+                });
+                idx
+            }
+        };
+        let start = line_col_to_byte_offset(left_src, l.span().start());
+        let end = line_col_to_byte_offset(left_src, l.span().end());
+        let (Some(start), Some(end)) = (start, end) else {
+            return Err("unable to map literal byte span".to_owned());
+        };
+        sites.push((start, end, idx));
+    }
+
+    if holes.is_empty() {
+        return Err("no differing literals to parameterize".to_owned());
+    }
+    if holes.len() > max_params {
+        return Err(format!(
+            "{} distinct literal differences exceed the limit of {max_params} parameters",
+            holes.len()
+        ));
+    }
+
+    let mut taken = BTreeSet::new();
+    idents_in(left.to_token_stream(), &mut taken);
+    idents_in(right.to_token_stream(), &mut taken);
+    let mut prefix = "param".to_owned();
+    while (0..holes.len()).any(|i| taken.contains(&format!("{prefix}_{i}"))) {
+        prefix.push('_');
+    }
+    for (i, hole) in holes.iter_mut().enumerate() {
+        hole.name = format!("{prefix}_{i}");
+    }
+
+    Ok(AntiUnification {
+        holes,
+        left_sites: sites,
+    })
+}
+
+/// Choose a helper name `<canon>_shared[_N]` that no identifier of the file uses and no
+/// earlier action has planned.
+pub(super) fn helper_name(
+    canon: &syn::Ident,
+    file_idents: &BTreeSet<String>,
+    planned: &BTreeSet<String>,
+) -> String {
+    let base = format!("{}_shared", canon.unraw());
+    let free = |n: &String| !file_idents.contains(n) && !planned.contains(n);
+    if free(&base) {
+        return base;
+    }
+    (1usize..)
+        .map(|i| format!("{base}_{i}"))
+        .find(free)
+        .unwrap_or(base)
+}
+
+fn byte(src: &str, lc: LineColumn, what: &str) -> Result<usize, String> {
+    line_col_to_byte_offset(src, lc).ok_or_else(|| format!("unable to map {what} offset"))
+}
+
+/// Render the private helper: the canonical function's exact source (from its first
+/// signature token, so visibility is dropped) renamed to `name`, with one extra parameter
+/// per hole and every canonical differing literal replaced by its parameter.
+pub(super) fn render_helper(
+    src: &str,
+    func: &syn::ItemFn,
+    name: &str,
+    au: &AntiUnification,
+    indent: &str,
+) -> Result<String, String> {
+    let sig_start = byte(src, first_sig_token_span(&func.sig).start(), "signature")?;
+    let (_, block_end) = block_byte_span(src, &func.block)?;
+
+    let extra = au
+        .holes
+        .iter()
+        .map(|h| format!("{}: {}", h.name, h.ty))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let params = if func.sig.inputs.is_empty() {
+        extra
+    } else if func.sig.inputs.trailing_punct() {
+        format!(" {extra}")
+    } else {
+        format!(", {extra}")
+    };
+    let ident = &func.sig.ident;
+    let close = func.sig.paren_token.span.close().start();
+    let mut edits: Vec<(usize, usize, String)> = vec![
+        (
+            byte(src, ident.span().start(), "name")?,
+            byte(src, ident.span().end(), "name")?,
+            name.to_owned(),
+        ),
+        (
+            byte(src, close, "parameter list")?,
+            byte(src, close, "parameter list")?,
+            params,
+        ),
+    ];
+    for &(start, end, idx) in &au.left_sites {
+        let hole = au
+            .holes
+            .get(idx)
+            .ok_or_else(|| "hole index out of range".to_owned())?;
+        edits.push((start, end, hole.name.clone()));
+    }
+    edits.sort_by_key(|&(start, end, _)| std::cmp::Reverse((start, end)));
+
+    let mut text = src
+        .get(sig_start..block_end)
+        .ok_or_else(|| "function span is inconsistent".to_owned())?
+        .to_owned();
+    let mut prev_start = block_end;
+    for (start, end, replacement) in edits {
+        if start < sig_start || end > prev_start || start > end {
+            return Err("helper rewrite spans overlap or leave the function".to_owned());
+        }
+        text.replace_range(start - sig_start..end - sig_start, &replacement);
+        prev_start = start;
+    }
+
+    let mut attrs = String::new();
+    for attr in &func.attrs {
+        let copy = matches!(attr.style, syn::AttrStyle::Outer)
+            && attr_name(attr).is_some_and(|n| HELPER_ATTRS.contains(&n.as_str()));
+        if copy {
+            let start = byte(src, attr.pound_token.span.start(), "attribute")?;
+            let end = byte(src, attr.bracket_token.span.close().end(), "attribute")?;
+            let chunk = src
+                .get(start..end)
+                .ok_or_else(|| "attribute span is inconsistent".to_owned())?;
+            attrs.push_str(chunk);
+            attrs.push('\n');
+            attrs.push_str(indent);
+        }
+    }
+    Ok(format!("{attrs}{text}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fns(src: &str) -> (syn::ItemFn, syn::ItemFn) {
+        let file = syn::parse_file(src).unwrap();
+        let mut it = file.items.into_iter().filter_map(|i| match i {
+            syn::Item::Fn(f) => Some(f),
+            _ => None,
+        });
+        (it.next().unwrap(), it.next().unwrap())
+    }
+
+    fn unify(src: &str, max: usize) -> Result<AntiUnification, String> {
+        let (l, r) = fns(src);
+        anti_unify(src, &l, &r, max)
+    }
+
+    #[test]
+    fn string_holes_are_typed_and_deduplicated() {
+        let src = "fn a(x: u8) -> &'static str { if x == 0 { return \"empty\"; } if x == 1 { return \"empty\"; } \"zero\" }\nfn b(y: u8) -> &'static str { if y == 0 { return \"missing\"; } if y == 1 { return \"missing\"; } \"blank\" }\n";
+        let au = unify(src, 4).unwrap();
+        assert_eq!(au.holes.len(), 2);
+        assert_eq!(au.holes[0].ty, "&'static str");
+        assert_eq!(au.left_args(), vec!["\"empty\"", "\"zero\""]);
+        assert_eq!(au.right_args(), vec!["\"missing\"", "\"blank\""]);
+        assert_eq!(au.left_sites.len(), 3);
+        let (l, _) = fns(src);
+        let helper = render_helper(src, &l, "a_shared", &au, "").unwrap();
+        assert!(
+            helper.starts_with("fn a_shared(x: u8, param_0: &'static str, param_1: &'static str)"),
+            "{helper}"
+        );
+        assert!(!helper.contains('"'), "{helper}");
+        assert!(syn::parse_str::<syn::ItemFn>(&helper).is_ok());
+    }
+
+    #[test]
+    fn suffixed_numbers_chars_and_bytes_get_exact_types() {
+        let src = "fn a(x: u64) -> u64 { let c = 'a'; let d = b'q'; x.wrapping_mul(7u64).wrapping_add(c as u64 + d as u64) + 1.5f64 as u64 }\nfn b(y: u64) -> u64 { let c = 'z'; let d = b'r'; y.wrapping_mul(9u64).wrapping_add(c as u64 + d as u64) + 2.5f64 as u64 }\n";
+        let au = unify(src, 8).unwrap();
+        let tys: Vec<&str> = au.holes.iter().map(|h| h.ty.as_str()).collect();
+        assert_eq!(tys, vec!["char", "u8", "u64", "f64"]);
+    }
+
+    #[test]
+    fn unsafe_holes_are_rejected() {
+        let cases = [
+            // unsuffixed integers
+            "fn a(x: u64) -> u64 { x + 1 }\nfn b(y: u64) -> u64 { y + 2 }\n",
+            // mismatched suffixes
+            "fn a(x: u64) -> u64 { x + 1u64 as u64 + 1u8 as u64 }\nfn b(y: u64) -> u64 { y + 1u64 as u64 + 2u16 as u64 }\n",
+            // mixed kinds
+            "fn a() -> usize { \"ab\".len() }\nfn b() -> usize { 'c'.len_utf8() }\n",
+            // match pattern
+            "fn a(x: &str) -> u8 { match x { \"p\" => 1u8, _ => 0u8 } }\nfn b(y: &str) -> u8 { match y { \"q\" => 1u8, _ => 0u8 } }\n",
+            // macro input
+            "fn a() -> String { format!(\"{}\", \"p\") }\nfn b() -> String { format!(\"{}\", \"q\") }\n",
+            // array length
+            "fn a() -> usize { [0u8; 3usize].len() }\nfn b() -> usize { [0u8; 4usize].len() }\n",
+            // borrowed non-reference literal (static promotion)
+            "fn a() -> &'static u8 { &1u8 }\nfn b() -> &'static u8 { &2u8 }\n",
+            // non-`move` closure capture
+            "fn a() -> u8 { (|| 1u8)() }\nfn b() -> u8 { (|| 2u8)() }\n",
+            // value only valid under negation
+            "fn a() -> i8 { -128i8 }\nfn b() -> i8 { -127i8 }\n",
+            // self recursion
+            "fn a(n: u8) -> u8 { if n == 0u8 { 1u8 } else { a(n - 1u8) } }\nfn b(n: u8) -> u8 { if n == 0u8 { 2u8 } else { b(n - 1u8) } }\n",
+        ];
+        for src in cases {
+            assert!(unify(src, 8).is_err(), "{src}");
+        }
+        // Too many distinct holes.
+        let src = "fn a() -> u8 { 1u8 + 2u8 + 3u8 }\nfn b() -> u8 { 4u8 + 5u8 + 6u8 }\n";
+        assert!(unify(src, 2).is_err());
+        assert!(unify(src, 3).is_ok());
+    }
+
+    #[test]
+    fn parameter_names_avoid_existing_identifiers() {
+        let src = "fn a(param_0: u8) -> u8 { param_0 + 1u8 }\nfn b(x: u8) -> u8 { x + 2u8 }\n";
+        let au = unify(src, 4).unwrap();
+        assert_eq!(au.holes[0].name, "param__0");
+    }
+
+    #[test]
+    fn helper_name_skips_used_identifiers() {
+        let canon = syn::Ident::new("f", proc_macro2::Span::call_site());
+        let used: BTreeSet<String> = ["f_shared".to_owned()].into();
+        let planned: BTreeSet<String> = ["f_shared_1".to_owned()].into();
+        assert_eq!(helper_name(&canon, &used, &planned), "f_shared_2");
+    }
+}
