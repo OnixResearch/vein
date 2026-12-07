@@ -1,12 +1,19 @@
 //! Pure, zero-I/O layered extraction and refactoring planner for `vein-core`.
 //!
 //! Tier 1 (Auto-applicable mechanical edits):
-//! - Same-file exact alpha-equivalent top-level `Item::Fn` clones -> delegate duplicate
-//!   function body to the canonical function (preserving all external callers).
+//! - Same-file exact alpha-equivalent module-level `Item::Fn` clones (file root or the
+//!   same inline `mod`) -> delegate duplicate function body to the canonical function
+//!   (preserving all external callers).
 //! - Cross-file same-crate exact alpha-equivalent top-level `Item::Fn` clones when an
 //!   explicit `extract_to` target module is configured -> extract shared `pub(crate) fn`
 //!   into the target module, wire `mod <name>;` in the crate root if needed, and delegate
 //!   both call sites.
+//! - Opt-in ([`AutoParameterize::Enabled`]): same-file literal-only divergences ->
+//!   private parameterized helper plus two delegating wrappers.
+//! - Opt-in ([`MethodExtraction::SameImplDelegate`]): same inherent-`impl` method clones
+//!   -> delegate the duplicate method to the canonical method.
+//! - Opt-in ([`PrivateInlinePolicy::InlineSingleFilePrivate`]): a private same-file
+//!   duplicate referenced only by direct calls -> redirect the calls and delete it.
 //!
 //! Tier 2 (Structured manual plans & scaffolds):
 //! - Literal-only divergences (suggesting concrete parameterization), near-clones,
@@ -19,12 +26,16 @@
 //! - [`resolve`]: per-file import/item environments proving that free names resolve
 //!   identically across files and in the extraction target module.
 //! - [`edits`]: byte-addressed edit application and source slicing helpers.
+//! - [`anti_unify`]: literal hole discovery, type inference, and helper synthesis.
+//! - [`methods`]: module/`impl` item lookup, method views, and private-call analysis.
 //! - [`planner`]: match triage, canonical root selection, and action construction.
 //! - [`diff`]: unified diff previews.
 
+mod anti_unify;
 mod diff;
 mod edits;
 mod equivalence;
+mod methods;
 mod planner;
 mod resolve;
 
@@ -34,12 +45,53 @@ pub use diff::render_unified_diff;
 pub use edits::apply_file_edits;
 pub use planner::plan_extractions;
 
+/// Whether literal-only divergent same-file clones are anti-unified into a parameterized
+/// helper.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AutoParameterize {
+    /// Emit a Tier 2 `LiteralDivergence` plan (default).
+    #[default]
+    Disabled,
+    /// Synthesize a private helper taking at most `max_params` literal parameters.
+    Enabled { max_params: usize },
+}
+
+/// Whether `impl` method clones are auto-delegated.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MethodExtraction {
+    /// Emit a Tier 2 `MethodWithReceiver` plan (default).
+    #[default]
+    Disabled,
+    /// Delegate a duplicate method to its clone in the same file and inherent `impl` block.
+    SameImplDelegate,
+}
+
+/// What to do with a private same-file duplicate once it is proven equivalent.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PrivateInlinePolicy {
+    /// Keep the duplicate as a delegating wrapper (default).
+    #[default]
+    KeepWrappers,
+    /// Redirect direct calls to the canonical function and delete the duplicate when it is
+    /// private and referenced only by direct calls in its own module.
+    InlineSingleFilePrivate,
+}
+
 /// Configuration for the layered extraction planner (no bare booleans).
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct ExtractConfig {
     /// Optional crate-relative target module path for cross-file same-crate extractions
     /// (e.g. `"src/vein_shared.rs"` or `"crates/foo/src/vein_shared.rs"`).
     pub extract_to: Option<String>,
+    #[serde(default)]
+    pub auto_parameterize: AutoParameterize,
+    #[serde(default)]
+    pub method_extraction: MethodExtraction,
+    #[serde(default)]
+    pub inline_private: PrivateInlinePolicy,
 }
 
 /// Kind of automatic extraction action.
@@ -48,6 +100,12 @@ pub struct ExtractConfig {
 pub enum ExtractionActionKind {
     SameFileDelegate,
     SameCrateExtractToModule,
+    /// Same-file literal anti-unification into a private parameterized helper.
+    ParameterizedDelegate,
+    /// Same-file, same inherent-`impl` method delegation.
+    SameImplMethodDelegate,
+    /// Private duplicate whose direct calls are redirected and whose definition is deleted.
+    InlineAndRemovePrivate,
 }
 
 /// How a single file edit should be applied.
@@ -184,6 +242,7 @@ mod tests {
     fn shared_cfg() -> ExtractConfig {
         ExtractConfig {
             extract_to: Some("src/vein_shared.rs".to_owned()),
+            ..ExtractConfig::default()
         }
     }
 
@@ -389,6 +448,7 @@ pub async unsafe fn run_b(y: usize) -> usize {
             ],
             ExtractConfig {
                 extract_to: Some("src/vein_shared.rs".to_owned()),
+                ..ExtractConfig::default()
             },
         );
         assert_eq!(plan_exec.actions.len(), 1);
@@ -661,6 +721,7 @@ pub fn sum_b(raw: &[u8]) -> usize {
             ],
             ExtractConfig {
                 extract_to: Some("src/vein_shared.rs".to_owned()),
+                ..ExtractConfig::default()
             },
         );
         assert!(plan.actions.is_empty());
@@ -706,6 +767,7 @@ pub fn sum_a(bytes: &[u8]) -> usize {
             ],
             ExtractConfig {
                 extract_to: Some("src/vein_shared.rs".to_owned()),
+                ..ExtractConfig::default()
             },
         );
         assert_eq!(plan.actions.len(), 1, "{:?}", plan.manual_plans);

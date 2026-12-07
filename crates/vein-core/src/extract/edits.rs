@@ -311,13 +311,33 @@ pub(super) fn line_indent_at_offset(src: &str, byte_offset: usize) -> String {
 }
 
 /// Span of the first token of a signature (`const`/`async`/`unsafe`/`extern`/`fn`).
-fn first_sig_token_span(sig: &syn::Signature) -> Span {
+pub(super) fn first_sig_token_span(sig: &syn::Signature) -> Span {
     sig.constness
         .map(|t| t.span)
         .or(sig.asyncness.map(|t| t.span))
         .or(sig.unsafety.map(|t| t.span))
         .or(sig.abi.as_ref().map(|abi| abi.extern_token.span))
         .unwrap_or(sig.fn_token.span)
+}
+
+/// Byte offset where a function-like item starts: its first outer attribute (including
+/// doc comments), else its visibility, else its first signature token.
+pub(super) fn fn_item_start_byte(
+    src: &str,
+    attrs: &[syn::Attribute],
+    vis: &syn::Visibility,
+    sig: &syn::Signature,
+) -> Result<usize, String> {
+    let head = match vis {
+        syn::Visibility::Public(token) => token.span,
+        syn::Visibility::Restricted(r) => r.pub_token.span,
+        syn::Visibility::Inherited => first_sig_token_span(sig),
+    };
+    let first = attrs
+        .iter()
+        .find(|a| matches!(a.style, syn::AttrStyle::Outer))
+        .map_or(head, |a| a.pound_token.span);
+    span_start_byte(src, first, "item start")
 }
 
 /// Slice the exact original source of `func` (including its copyable outer attributes and
