@@ -306,3 +306,136 @@ pub fn sum_digest_gamma(slice: &[u8], hex_str: &str) -> Result<usize, String> {
     assert!(updated.contains("verify_digest_alpha(raw_data, target_digest)"));
     assert!(updated.contains("verify_digest_alpha(slice, hex_str)"));
 }
+
+/// Finding #7: `fn b(a: u8)` delegating to `fn a` must not call its `u8` parameter.
+#[test]
+fn parameter_named_like_canonical_fn_delegates_via_self_path_and_compiles() {
+    let root = TempRoot::new("param-shadow");
+    let crate_dir = root.path().join("shadow-crate");
+    write_file(&crate_dir.join("Cargo.toml"), MINIMAL_CARGO_TOML);
+    let lib = r#"pub fn a(x: u8) -> u8 {
+    let mut y = x;
+    y = y.wrapping_add(1);
+    y = y.wrapping_mul(3);
+    y = y.rotate_left(2);
+    y = y.wrapping_sub(7);
+    if y > 100 {
+        y = y.wrapping_div(2);
+    }
+    y
+}
+
+pub fn b(a: u8) -> u8 {
+    let mut z = a;
+    z = z.wrapping_add(1);
+    z = z.wrapping_mul(3);
+    z = z.rotate_left(2);
+    z = z.wrapping_sub(7);
+    if z > 100 {
+        z = z.wrapping_div(2);
+    }
+    z
+}
+"#;
+    let lib_path = crate_dir.join("src/lib.rs");
+    write_file(&lib_path, lib);
+
+    let applied = run_vein_json(&[
+        "--extract",
+        "--apply",
+        "--verify",
+        "--min-tokens",
+        "20",
+        crate_dir.to_str().unwrap(),
+    ]);
+    let outcomes = applied["outcomes"].as_array().unwrap();
+    assert_eq!(outcomes.len(), 1, "{applied}");
+    assert_eq!(outcomes[0]["status"], "applied", "{applied}");
+    assert_eq!(outcomes[0]["verified"], true);
+    let updated = fs::read_to_string(&lib_path).unwrap();
+    assert!(
+        updated.contains("pub fn b(a: u8) -> u8 {\n    self::a(a)\n}"),
+        "{updated}"
+    );
+}
+
+const PAIR_MAP: &str = r#"use std::collections::HashMap;
+
+pub fn NAME(VAR: &[u8]) -> usize {
+    let mut counts: HashMap<u8, usize> = HashMap::new();
+    for b in VAR {
+        *counts.entry(*b).or_insert(0) += 1;
+    }
+    let mut best = 0usize;
+    for (_, n) in &counts {
+        best = best.max(*n);
+    }
+    best.wrapping_add(counts.len())
+}
+"#;
+
+const PAIR_READ: &str = r#"use std::io::Read;
+
+pub fn NAME(VAR: &mut std::fs::File) -> usize {
+    let mut bytes = Vec::new();
+    let _ = VAR.read_to_end(&mut bytes);
+    let mut total = 0usize;
+    for b in &bytes {
+        total = total.wrapping_add((*b as usize).wrapping_mul(17));
+    }
+    total.wrapping_add(bytes.len())
+}
+"#;
+
+/// Findings #9 and #3: two clone pairs extracted into the same new module produce one
+/// header, deduplicated imports (including the `Read` trait needed by `read_to_end`),
+/// and compile under `cargo check`.
+#[test]
+fn two_extractions_into_one_new_module_compile_with_single_header_and_trait_import() {
+    let root = TempRoot::new("shared-module");
+    let crate_dir = root.path().join("shared-crate");
+    write_file(&crate_dir.join("Cargo.toml"), MINIMAL_CARGO_TOML);
+    write_file(
+        &crate_dir.join("src/lib.rs"),
+        "pub mod a;\npub mod b;\npub mod c;\npub mod d;\n",
+    );
+    let fill = |template: &str, name: &str, var: &str| {
+        template.replace("NAME", name).replace("VAR", var)
+    };
+    write_file(&crate_dir.join("src/a.rs"), &fill(PAIR_MAP, "mode_a", "xs"));
+    write_file(&crate_dir.join("src/b.rs"), &fill(PAIR_MAP, "mode_b", "ys"));
+    write_file(&crate_dir.join("src/c.rs"), &fill(PAIR_READ, "load_c", "file"));
+    write_file(&crate_dir.join("src/d.rs"), &fill(PAIR_READ, "load_d", "handle"));
+
+    let applied = run_vein_json(&[
+        "--extract",
+        "--extract-to",
+        "src/vein_shared.rs",
+        "--apply",
+        "--verify",
+        "--min-tokens",
+        "20",
+        crate_dir.to_str().unwrap(),
+    ]);
+    let outcomes = applied["outcomes"].as_array().unwrap();
+    assert_eq!(outcomes.len(), 2, "{applied}");
+    assert!(
+        outcomes
+            .iter()
+            .all(|o| o["status"] == "applied" && o["verified"] == true),
+        "{applied}"
+    );
+
+    let shared = fs::read_to_string(crate_dir.join("src/vein_shared.rs")).unwrap();
+    assert!(shared.starts_with("//! "), "{shared}");
+    assert_eq!(shared.matches("//!").count(), 1, "{shared}");
+    assert_eq!(shared.matches("use std::collections::HashMap;").count(), 1, "{shared}");
+    assert_eq!(shared.matches("use std::io::Read;").count(), 1, "{shared}");
+    assert!(shared.contains("pub(crate) fn mode_a("), "{shared}");
+    assert!(shared.contains("pub(crate) fn load_c("), "{shared}");
+    assert!(
+        fs::read_to_string(crate_dir.join("src/d.rs"))
+            .unwrap()
+            .contains("crate::vein_shared::load_c(handle)")
+    );
+}

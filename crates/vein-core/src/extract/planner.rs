@@ -1,17 +1,21 @@
 //! Match triage, canonical root selection, and Tier 1 action construction.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 use quote::ToTokens;
 
 use super::diff::render_unified_diff;
 use super::edits::{
-    apply_file_edits, block_byte_span, collect_needed_uses, extract_fn_source_as_pub_crate,
-    line_indent_at_offset,
+    TARGET_MODULE_HEADER, apply_file_edits, block_byte_span, collect_needed_uses,
+    extract_fn_source_as_pub_crate, line_indent_at_offset,
 };
 use super::equivalence::{
-    EquivalenceCheck, check_strict_alpha_equivalence, extract_simple_params,
-    has_impl_trait_in_inputs,
+    EquivalenceCheck, check_strict_alpha_equivalence, extract_simple_params, free_identifiers,
+    has_impl_trait_in_inputs, uses_method_calls,
+};
+use super::resolve::{
+    BodyNeeds, ExistingTarget, FileImportEnv, TargetModuleState, check_cross_file_resolution,
+    check_target_module, file_idents,
 };
 use super::{
     ExtractConfig, ExtractionAction, ExtractionActionKind, ExtractionPlan, FileEdit, FileEditKind,
@@ -28,19 +32,24 @@ pub fn plan_extractions(
     sources: &BTreeMap<SourceKey, String>,
     config: &ExtractConfig,
 ) -> ExtractionPlan {
-    let parsed_files: HashMap<SourceKey, syn::File> = sources
+    let parsed_files: BTreeMap<SourceKey, syn::File> = sources
         .iter()
         .filter_map(|(key, src)| syn::parse_file(src).ok().map(|file| (key.clone(), file)))
+        .collect();
+    let file_envs: BTreeMap<SourceKey, FileImportEnv> = parsed_files
+        .iter()
+        .map(|(key, file)| (key.clone(), FileImportEnv::from_file(file)))
         .collect();
 
     let mut planner = Planner {
         sources,
         parsed_files: &parsed_files,
+        file_envs: &file_envs,
         config,
         actions: Vec::new(),
         manual_plans: Vec::new(),
-        delegated_to: HashMap::new(),
-        planned_extracted_names: HashSet::new(),
+        delegated_to: BTreeMap::new(),
+        target_modules: BTreeMap::new(),
     };
     for idx in earliest_site_order(report) {
         planner.plan_match(&report.matches[idx]);
@@ -72,15 +81,17 @@ fn earliest_site_order(report: &AnalysisReport) -> Vec<usize> {
 /// Mutable planning state threaded across all matches.
 struct Planner<'a> {
     sources: &'a BTreeMap<SourceKey, String>,
-    parsed_files: &'a HashMap<SourceKey, syn::File>,
+    parsed_files: &'a BTreeMap<SourceKey, syn::File>,
+    file_envs: &'a BTreeMap<SourceKey, FileImportEnv>,
     config: &'a ExtractConfig,
     actions: Vec<ExtractionAction>,
     manual_plans: Vec<ManualExtractionPlan>,
     /// Units already rewritten to delegate to a canonical root, so clusters produce a
     /// clean star topology without overlapping byte spans.
-    delegated_to: HashMap<UnitIdentity, CodeUnitRef>,
-    /// Functions already extracted into a target module, to avoid duplicate definitions.
-    planned_extracted_names: HashSet<(String, String, String)>,
+    delegated_to: BTreeMap<UnitIdentity, CodeUnitRef>,
+    /// Names, imports, and globs already planned into each extraction target module, to
+    /// avoid duplicate definitions and conflicting or shadowing imports.
+    target_modules: BTreeMap<SourceKey, TargetModuleState>,
 }
 
 /// One side of a candidate extraction: the parsed function and its file.
@@ -88,6 +99,7 @@ struct FnSite<'a> {
     unit: &'a CodeUnitRef,
     func: &'a syn::ItemFn,
     file: &'a syn::File,
+    env: &'a FileImportEnv,
     src: &'a str,
 }
 
@@ -120,7 +132,7 @@ impl<'a> Planner<'a> {
     }
 
     fn lookup_fn(&self, u: &CodeUnitRef) -> Option<&'a syn::ItemFn> {
-        let parsed: &'a HashMap<SourceKey, syn::File> = self.parsed_files;
+        let parsed: &'a BTreeMap<SourceKey, syn::File> = self.parsed_files;
         let file = parsed.get(&(u.repo.clone(), u.path.clone()))?;
         find_top_level_fn(file, u)
     }
@@ -130,15 +142,18 @@ impl<'a> Planner<'a> {
         'a: 'u,
     {
         let key = (unit.repo.clone(), unit.path.clone());
-        let parsed: &'a HashMap<SourceKey, syn::File> = self.parsed_files;
+        let parsed: &'a BTreeMap<SourceKey, syn::File> = self.parsed_files;
+        let envs: &'a BTreeMap<SourceKey, FileImportEnv> = self.file_envs;
         let sources: &'a BTreeMap<SourceKey, String> = self.sources;
         let file = parsed.get(&key)?;
+        let env = envs.get(&key)?;
         let src = sources.get(&key)?;
         let func = find_top_level_fn(file, unit)?;
         Some(FnSite {
             unit,
             func,
             file,
+            env,
             src,
         })
     }
@@ -258,7 +273,12 @@ impl<'a> Planner<'a> {
         };
         let scaffold = format_signature_scaffold(canon.func);
 
-        match check_strict_alpha_equivalence(canon.func, dup.func) {
+        match check_strict_alpha_equivalence(
+            canon.func,
+            &canon.env.pattern_env(),
+            dup.func,
+            &dup.env.pattern_env(),
+        ) {
             EquivalenceCheck::StrictMatch => {}
             EquivalenceCheck::LiteralOnlyDivergence(diffs) => {
                 let diff_summary = diffs
@@ -354,11 +374,30 @@ impl<'a> Planner<'a> {
             crate_prefix: prefix_a,
             extract_to: &extract_to,
         };
+        let target_key = (canonical_ref.repo.clone(), extract_to.clone());
+        let existing_env = self.file_envs.get(&target_key);
+        let existing_idents = self.parsed_files.get(&target_key).map(file_idents);
+        let existing = match (existing_env, existing_idents.as_ref()) {
+            (Some(env), Some(idents)) => Some(ExistingTarget { env, idents }),
+            _ => None,
+        };
+        if existing.is_none() && self.sources.contains_key(&target_key) {
+            return self.manual(
+                m,
+                ManualPlanReason::NotAutoExtractable {
+                    detail: format!("existing target module `{extract_to}` failed to parse"),
+                },
+                Some(scaffold),
+                "Fix the target module before extracting into it.".to_owned(),
+            );
+        }
+        let target_state = self.target_modules.entry(target_key).or_default();
         match build_same_crate_module_action(
             self.actions.len() + 1,
             &ctx,
             self.sources,
-            &mut self.planned_extracted_names,
+            existing.as_ref(),
+            target_state,
         ) {
             Ok(action) => {
                 self.delegated_to
@@ -379,7 +418,7 @@ impl<'a> Planner<'a> {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct UnitIdentity {
     repo: String,
     path: String,
@@ -400,10 +439,10 @@ impl UnitIdentity {
 
 fn resolve_root(
     unit: &CodeUnitRef,
-    delegated_to: &HashMap<UnitIdentity, CodeUnitRef>,
+    delegated_to: &BTreeMap<UnitIdentity, CodeUnitRef>,
 ) -> CodeUnitRef {
     let mut current = unit.clone();
-    let mut visited = HashSet::new();
+    let mut visited = BTreeSet::new();
     while visited.insert(UnitIdentity::from_ref(&current)) {
         match delegated_to.get(&UnitIdentity::from_ref(&current)) {
             Some(parent) => current = parent.clone(),
@@ -416,7 +455,7 @@ fn resolve_root(
 fn choose_canonical_and_duplicate(
     left: &CodeUnitRef,
     right: &CodeUnitRef,
-    parsed_files: &HashMap<SourceKey, syn::File>,
+    parsed_files: &BTreeMap<SourceKey, syn::File>,
 ) -> (CodeUnitRef, CodeUnitRef) {
     let left_vis = visibility_rank(left, parsed_files);
     let right_vis = visibility_rank(right, parsed_files);
@@ -435,7 +474,7 @@ fn choose_canonical_and_duplicate(
     }
 }
 
-fn visibility_rank(u: &CodeUnitRef, parsed_files: &HashMap<SourceKey, syn::File>) -> u8 {
+fn visibility_rank(u: &CodeUnitRef, parsed_files: &BTreeMap<SourceKey, syn::File>) -> u8 {
     let func = parsed_files
         .get(&(u.repo.clone(), u.path.clone()))
         .and_then(|file| find_top_level_fn(file, u));
@@ -519,9 +558,9 @@ fn delegate_body_edit(
     })
 }
 
-/// Apply `edit` to `site`'s source and render its preview diff.
-fn preview(path: &str, original: Option<&str>, edit: &FileEdit) -> Result<String, String> {
-    let updated = apply_file_edits(original, &[edit])?;
+/// Apply `edits` (all for `path`) to `original` and render their preview diff.
+fn preview(path: &str, original: Option<&str>, edits: &[&FileEdit]) -> Result<String, String> {
+    let updated = apply_file_edits(original, edits)?;
     Ok(render_unified_diff(path, original.unwrap_or(""), &updated))
 }
 
@@ -530,8 +569,12 @@ fn build_same_file_delegate_action(
     canonical: &FnSite<'_>,
     duplicate: &FnSite<'_>,
 ) -> Result<ExtractionAction, String> {
-    let call_expr =
-        build_delegation_call(&canonical.func.sig.ident.to_string(), &duplicate.func.sig)?;
+    // `self::` always names the module-level function, even when a parameter of the
+    // duplicate shadows the canonical function's name (`fn b(a: u8) { self::a(a) }`).
+    let call_expr = build_delegation_call(
+        &format!("self::{}", canonical.func.sig.ident),
+        &duplicate.func.sig,
+    )?;
     let edit = delegate_body_edit(
         duplicate,
         &call_expr,
@@ -540,7 +583,7 @@ fn build_same_file_delegate_action(
             duplicate.unit.symbol, canonical.unit.symbol
         ),
     )?;
-    let preview_diff = preview(&duplicate.unit.path, Some(duplicate.src), &edit)?;
+    let preview_diff = preview(&duplicate.unit.path, Some(duplicate.src), &[&edit])?;
 
     Ok(ExtractionAction {
         id: format!("extract-{seq}"),
@@ -560,7 +603,8 @@ fn build_same_crate_module_action(
     seq: usize,
     ctx: &SameCrateExtractCtx<'_>,
     sources: &BTreeMap<SourceKey, String>,
-    planned_extracted_names: &mut HashSet<(String, String, String)>,
+    existing: Option<&ExistingTarget<'_>>,
+    target_state: &mut TargetModuleState,
 ) -> Result<ExtractionAction, String> {
     let (canonical, duplicate, extract_to) =
         (ctx.canonical.unit, ctx.duplicate.unit, ctx.extract_to);
@@ -580,60 +624,81 @@ fn build_same_crate_module_action(
     let existing_target_src = sources.get(&target_key).map(String::as_str);
 
     // Avoid name collisions in the target module.
-    let fn_key = (
-        canonical.repo.clone(),
-        extract_to.to_owned(),
-        shared_fn_name.clone(),
-    );
-    if planned_extracted_names.contains(&fn_key)
-        || existing_target_src.is_some_and(|s| s.contains(&format!("fn {shared_fn_name}(")))
-    {
+    let name_taken = target_state.fn_names.contains(&shared_fn_name)
+        || target_state.imports.contains_key(&shared_fn_name)
+        || target_state.unimported_free.contains(&shared_fn_name)
+        || existing.is_some_and(|e| e.idents.contains(&shared_fn_name))
+        || existing_target_src.is_some_and(|s| s.contains(&format!("fn {shared_fn_name}(")));
+    if name_taken {
         return Err(format!(
-            "target module `{extract_to}` already defines `fn {shared_fn_name}`"
+            "target module `{extract_to}` already defines or uses `{shared_fn_name}`"
         ));
     }
+
+    // Every free name of the body must resolve identically in both source files and in
+    // the target module (no local items, no differing imports/globs/trait imports).
+    let canon_env = ctx.canonical.env.pattern_env();
+    let dup_env = ctx.duplicate.env.pattern_env();
+    let mut free_idents = free_identifiers(ctx.canonical.func, &canon_env);
+    free_idents.extend(free_identifiers(ctx.duplicate.func, &dup_env));
+    let needs = BodyNeeds {
+        free_idents: &free_idents,
+        uses_methods: uses_method_calls(ctx.canonical.func),
+    };
+    check_cross_file_resolution(
+        (&canonical.path, ctx.canonical.env),
+        (&duplicate.path, ctx.duplicate.env),
+        &needs,
+    )?;
+    let added = check_target_module(ctx.canonical.env, &needs, existing, target_state)?;
 
     let target_call_path = format!("crate::{}::{shared_fn_name}", module_segments.join("::"));
     let canon_call = build_delegation_call(&target_call_path, &ctx.canonical.func.sig)?;
     let dup_call = build_delegation_call(&target_call_path, &ctx.duplicate.func.sig)?;
 
-    // Slice exact original source of canonical function (with attributes) and promote
-    // visibility to `pub(crate)`; carry over only the imports it actually needs.
-    let fn_source = extract_fn_source_as_pub_crate(ctx.canonical.src, ctx.canonical.func)?;
+    // Slice exact original source of canonical function (with copyable attributes) and
+    // promote visibility to `pub(crate)`; carry over only the imports it needs.
+    let mut fn_source = extract_fn_source_as_pub_crate(ctx.canonical.src, ctx.canonical.func)?;
+    if !fn_source.ends_with('\n') {
+        fn_source.push('\n');
+    }
     let needed_uses =
-        collect_needed_uses(ctx.canonical.file, ctx.canonical.func, existing_target_src)?;
+        collect_needed_uses(ctx.canonical.file, ctx.canonical.func, needs.uses_methods)?;
 
-    let mut module_chunk = String::new();
-    if existing_target_src.is_none() {
-        module_chunk.push_str("//! Extracted shared helpers generated by `vein --extract`.\n\n");
-    }
-    if !needed_uses.is_empty() {
-        for u in &needed_uses {
-            module_chunk.push_str(u);
-            module_chunk.push('\n');
-        }
-        module_chunk.push('\n');
-    }
-    module_chunk.push_str(&fn_source);
-    if !module_chunk.ends_with('\n') {
-        module_chunk.push('\n');
-    }
-
-    let mut edits = Vec::new();
-    let mut diffs = Vec::new();
-
-    // 1. Create or append to the target module file.
-    let target_edit = FileEdit {
+    let target_edit = |kind: FileEditKind, replacement: String, description: String| FileEdit {
         repo: canonical.repo.clone(),
         path: extract_to.to_owned(),
-        kind: FileEditKind::CreateOrAppendFile,
+        kind,
         start_byte: 0,
         end_byte: 0,
-        replacement: module_chunk,
-        description: format!("Extract `pub(crate) fn {shared_fn_name}` into `{extract_to}`"),
+        replacement,
+        description,
     };
-    diffs.push(preview(extract_to, existing_target_src, &target_edit)?);
-    edits.push(target_edit);
+
+    // 1. Structured, composable target-module edits: one `//!` header for a new module,
+    //    deduplicated imports below it, and the extracted function appended.
+    let mut edits = Vec::new();
+    if existing_target_src.is_none() {
+        edits.push(target_edit(
+            FileEditKind::EnsureHeader,
+            TARGET_MODULE_HEADER.to_owned(),
+            format!("Ensure module header in `{extract_to}`"),
+        ));
+    }
+    for u in needed_uses {
+        let description = format!("Ensure `{u}` in `{extract_to}`");
+        edits.push(target_edit(FileEditKind::EnsureImport, u, description));
+    }
+    edits.push(target_edit(
+        FileEditKind::CreateOrAppendFile,
+        fn_source,
+        format!("Extract `pub(crate) fn {shared_fn_name}` into `{extract_to}`"),
+    ));
+    let mut diffs = vec![preview(
+        extract_to,
+        existing_target_src,
+        &edits.iter().collect::<Vec<_>>(),
+    )?];
 
     // 2. Wire `pub(crate) mod <top_mod>;` in crate root if this is a single-level module
     //    under `<crate_prefix>src/<name>.rs` and not already declared.
@@ -651,7 +716,7 @@ fn build_same_crate_module_action(
             replacement: format!("pub(crate) mod {top_mod};\n"),
             description: format!("Declare `pub(crate) mod {top_mod};` in `{root_path}`"),
         };
-        diffs.push(preview(&root_path, Some(root_src), &decl_edit)?);
+        diffs.push(preview(&root_path, Some(root_src), &[&decl_edit])?);
         edits.push(decl_edit);
     }
 
@@ -662,11 +727,11 @@ fn build_same_crate_module_action(
             call,
             format!("Delegate `{}` to `{target_call_path}`", site.unit.symbol),
         )?;
-        diffs.push(preview(&site.unit.path, Some(site.src), &edit)?);
+        diffs.push(preview(&site.unit.path, Some(site.src), &[&edit])?);
         edits.push(edit);
     }
 
-    planned_extracted_names.insert(fn_key);
+    target_state.merge(shared_fn_name, added);
 
     Ok(ExtractionAction {
         id: format!("extract-{seq}"),

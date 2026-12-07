@@ -14,7 +14,10 @@
 //!   and whole-file matches.
 //!
 //! Module layout:
-//! - [`equivalence`]: scope-aware strict alpha-equivalence checking.
+//! - [`equivalence`]: scope-aware strict alpha-equivalence checking, body safety
+//!   (pure-macro and nested-item allowlists), and free-identifier analysis.
+//! - [`resolve`]: per-file import/item environments proving that free names resolve
+//!   identically across files and in the extraction target module.
 //! - [`edits`]: byte-addressed edit application and source slicing helpers.
 //! - [`planner`]: match triage, canonical root selection, and action construction.
 //! - [`diff`]: unified diff previews.
@@ -23,6 +26,7 @@ mod diff;
 mod edits;
 mod equivalence;
 mod planner;
+mod resolve;
 
 use crate::index::{CodeUnitRef, ExactMatchKind};
 
@@ -50,9 +54,17 @@ pub enum ExtractionActionKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum FileEditKind {
+    /// Replace `start_byte..end_byte` with `replacement`.
     ReplaceSpan,
+    /// Append `replacement` (an item) to the end of the file, creating it if absent.
     CreateOrAppendFile,
+    /// Append the line `replacement` unless the file already contains it.
     EnsureLine,
+    /// Ensure the file starts with the `//!` header line `replacement` (deduplicated).
+    EnsureHeader,
+    /// Ensure the `use` item `replacement` is present directly below the module header
+    /// (deduplicated and sorted across all edits of the file).
+    EnsureImport,
 }
 
 /// A deterministic, byte-addressed file edit.
@@ -150,13 +162,29 @@ mod tests {
         (report, plan, sources)
     }
 
-    fn target_module_chunk(plan: &ExtractionPlan) -> &str {
-        plan.actions[0]
-            .edits
-            .iter()
-            .find(|e| e.kind == FileEditKind::CreateOrAppendFile)
-            .map(|e| e.replacement.as_str())
-            .expect("target module edit")
+    /// Render the full target module file of `action` (from an absent original).
+    fn render_target(action: &ExtractionAction, target: &str) -> String {
+        let edits: Vec<&FileEdit> = action.edits.iter().filter(|e| e.path == target).collect();
+        apply_file_edits(None, &edits).unwrap()
+    }
+
+    fn target_module_chunk(plan: &ExtractionPlan) -> String {
+        render_target(&plan.actions[0], "src/vein_shared.rs")
+    }
+
+    fn not_auto_detail(plan: &ExtractionPlan) -> &str {
+        assert!(plan.actions.is_empty(), "{:?}", plan.actions);
+        assert_eq!(plan.manual_plans.len(), 1, "{:?}", plan.manual_plans);
+        match &plan.manual_plans[0].reason {
+            ManualPlanReason::NotAutoExtractable { detail } => detail,
+            other => panic!("unexpected reason: {other:?}"),
+        }
+    }
+
+    fn shared_cfg() -> ExtractConfig {
+        ExtractConfig {
+            extract_to: Some("src/vein_shared.rs".to_owned()),
+        }
     }
 
     #[test]
@@ -191,7 +219,7 @@ pub fn sum_b(raw: &[u8]) -> usize {
             &refs,
         )
         .unwrap();
-        assert!(rewritten.contains("pub fn sum_b(raw: &[u8]) -> usize {\n    sum_a(raw)\n}"));
+        assert!(rewritten.contains("pub fn sum_b(raw: &[u8]) -> usize {\n    self::sum_a(raw)\n}"));
         assert!(syn::parse_file(&rewritten).is_ok());
     }
 
@@ -313,7 +341,7 @@ pub async unsafe fn run_b(y: usize) -> usize {
         assert_eq!(plan.actions.len(), 1);
         let edits: Vec<&FileEdit> = plan.actions[0].edits.iter().collect();
         let rewritten = apply_file_edits(Some(src), &edits).unwrap();
-        assert!(rewritten.contains("unsafe { run_a(y) }.await"));
+        assert!(rewritten.contains("unsafe { self::run_a(y) }.await"));
         assert!(syn::parse_file(&rewritten).is_ok());
     }
 
@@ -368,14 +396,15 @@ pub async unsafe fn run_b(y: usize) -> usize {
             plan_exec.actions[0].kind,
             ExtractionActionKind::SameCrateExtractToModule
         );
-        assert_eq!(plan_exec.actions[0].edits.len(), 4);
+        // header + extracted fn + `mod` declaration + 2 delegations
+        assert_eq!(plan_exec.actions[0].edits.len(), 5);
     }
 
     #[test]
     fn cross_file_extract_preserves_attributes_and_copies_only_referenced_uses() {
         let lib_rs = "pub mod a;\npub mod b;\n";
-        let a_rs = r#"use std::collections::{BTreeMap, HashMap};
-use std::fmt::Display;
+        let a_rs = r#"use std::collections::HashMap;
+use std::mem;
 use std::io::*;
 
 /// Sums every byte into a keyed map.
@@ -390,6 +419,8 @@ pub fn sum_a(bytes: &[u8]) -> usize {
 }
 "#;
         let b_rs = r#"use std::collections::HashMap;
+use std::mem;
+use std::io::*;
 
 /// Different docs are fine.
 #[inline]
@@ -408,9 +439,7 @@ pub fn sum_b(raw: &[u8]) -> usize {
                 ("demo", "src/a.rs", a_rs),
                 ("demo", "src/b.rs", b_rs),
             ],
-            ExtractConfig {
-                extract_to: Some("src/vein_shared.rs".to_owned()),
-            },
+            shared_cfg(),
         );
         assert_eq!(plan.actions.len(), 1, "{:?}", plan.manual_plans);
         let chunk = target_module_chunk(&plan);
@@ -421,11 +450,183 @@ pub fn sum_b(raw: &[u8]) -> usize {
             "{chunk}"
         );
         assert!(chunk.contains("use std::collections::HashMap;"), "{chunk}");
-        assert!(!chunk.contains("BTreeMap"), "{chunk}");
-        assert!(!chunk.contains("Display"), "{chunk}");
+        assert!(!chunk.contains("mem"), "{chunk}");
         // Glob imports cannot be proven unused, so they are carried over.
         assert!(chunk.contains("use std::io::*;"), "{chunk}");
-        assert!(syn::parse_file(chunk).is_ok());
+        assert!(syn::parse_file(&chunk).is_ok());
+    }
+
+    const SUM_WITH_N_A: &str = "pub fn sum_a(bytes: &[u8]) -> usize {\n    let mut acc = 0usize;\n    for b in bytes {\n        acc = acc.wrapping_add(*b as usize + N);\n    }\n    acc\n}\n";
+    const SUM_WITH_N_B: &str = "pub fn sum_b(raw: &[u8]) -> usize {\n    let mut total = 0usize;\n    for item in raw {\n        total = total.wrapping_add(*item as usize + N);\n    }\n    total\n}\n";
+
+    #[test]
+    fn cross_file_names_imported_from_different_modules_are_rejected() {
+        let lib_rs = "pub mod a;\npub mod b;\npub mod m1 { pub const N: usize = 1; }\npub mod m2 { pub const N: usize = 2; }\n";
+        let a_rs = format!("use crate::m1::N;\n\n{SUM_WITH_N_A}");
+        let b_rs = format!("use crate::m2::N;\n\n{SUM_WITH_N_B}");
+        let (_, plan, _) = analyze_and_plan(
+            &[
+                ("demo", "src/lib.rs", lib_rs),
+                ("demo", "src/a.rs", &a_rs),
+                ("demo", "src/b.rs", &b_rs),
+            ],
+            shared_cfg(),
+        );
+        let detail = not_auto_detail(&plan);
+        assert!(
+            detail.contains("`N` resolves to `crate::m1::N`") && detail.contains("crate::m2::N"),
+            "{detail}"
+        );
+
+        // Identical imports are fine and are carried into the target module.
+        let b_same = format!("use crate::m1::N;\n\n{SUM_WITH_N_B}");
+        let (_, plan, _) = analyze_and_plan(
+            &[
+                ("demo", "src/lib.rs", lib_rs),
+                ("demo", "src/a.rs", &a_rs),
+                ("demo", "src/b.rs", &b_same),
+            ],
+            shared_cfg(),
+        );
+        assert_eq!(plan.actions.len(), 1, "{:?}", plan.manual_plans);
+        assert!(target_module_chunk(&plan).contains("use crate::m1::N;"));
+    }
+
+    #[test]
+    fn cross_file_references_to_file_local_items_are_rejected() {
+        let lib_rs = "pub mod a;\npub mod b;\n";
+        let a_rs = format!("const N: usize = 1;\n\n{SUM_WITH_N_A}");
+        let b_rs = format!("const N: usize = 1;\n\n{SUM_WITH_N_B}");
+        let (_, plan, _) = analyze_and_plan(
+            &[
+                ("demo", "src/lib.rs", lib_rs),
+                ("demo", "src/a.rs", &a_rs),
+                ("demo", "src/b.rs", &b_rs),
+            ],
+            shared_cfg(),
+        );
+        assert!(not_auto_detail(&plan).contains("declared locally"));
+    }
+
+    #[test]
+    fn cross_file_trait_imports_are_preserved_for_method_calls() {
+        let lib_rs = "pub mod a;\npub mod b;\n";
+        let body = |name: &str, r: &str, buf: &str| {
+            format!(
+                "use std::io::Read;\n\npub fn {name}({r}: &mut std::fs::File) -> usize {{\n    let mut {buf} = Vec::new();\n    let _ = {r}.read_to_end(&mut {buf});\n    {buf}.len().wrapping_add({buf}.capacity())\n}}\n"
+            )
+        };
+        let a_rs = body("load_a", "file", "bytes");
+        let b_rs = body("load_b", "handle", "data");
+        let files = [
+            ("demo", "src/lib.rs", lib_rs),
+            ("demo", "src/a.rs", a_rs.as_str()),
+            ("demo", "src/b.rs", b_rs.as_str()),
+        ];
+        let (_, plan, _) = analyze_and_plan(&files, shared_cfg());
+        assert_eq!(plan.actions.len(), 1, "{:?}", plan.manual_plans);
+        let chunk = target_module_chunk(&plan);
+        assert!(chunk.contains("use std::io::Read;"), "{chunk}");
+        assert!(syn::parse_file(&chunk).is_ok());
+
+        // A trait import present in only one file may change method resolution.
+        let b_without = b_rs.replace("use std::io::Read;\n", "use std::io::Write;\n");
+        let files = [
+            ("demo", "src/lib.rs", lib_rs),
+            ("demo", "src/a.rs", a_rs.as_str()),
+            ("demo", "src/b.rs", b_without.as_str()),
+        ];
+        let (_, plan, _) = analyze_and_plan(&files, shared_cfg());
+        assert!(not_auto_detail(&plan).contains("trait imports that differ"));
+    }
+
+    #[test]
+    fn parameter_shadowing_canonical_name_delegates_through_self_path() {
+        let src = "pub fn a(x: u8) -> u8 {\n    let mut y = x;\n    y = y.wrapping_add(1);\n    y = y.wrapping_mul(3);\n    y\n}\n\npub fn b(a: u8) -> u8 {\n    let mut z = a;\n    z = z.wrapping_add(1);\n    z = z.wrapping_mul(3);\n    z\n}\n";
+        let (_, plan, _) =
+            analyze_and_plan(&[("demo", "src/lib.rs", src)], ExtractConfig::default());
+        assert_eq!(plan.actions.len(), 1, "{:?}", plan.manual_plans);
+        let edits: Vec<&FileEdit> = plan.actions[0].edits.iter().collect();
+        let rewritten = apply_file_edits(Some(src), &edits).unwrap();
+        assert!(rewritten.contains("pub fn b(a: u8) -> u8 {\n    self::a(a)\n}"), "{rewritten}");
+        assert!(syn::parse_file(&rewritten).is_ok());
+    }
+
+    #[test]
+    fn bom_prefixed_single_line_file_rewrites_cleanly() {
+        let src = "\u{feff}pub fn f1(x: &[u8]) -> usize { let mut s = 0usize; for b in x { s += *b as usize; } s } pub fn f2(y: &[u8]) -> usize { let mut t = 0usize; for c in y { t += *c as usize; } t }\n";
+        let (_, plan, _) =
+            analyze_and_plan(&[("demo", "src/lib.rs", src)], ExtractConfig::default());
+        assert_eq!(plan.actions.len(), 1, "{:?}", plan.manual_plans);
+        let edits: Vec<&FileEdit> = plan.actions[0].edits.iter().collect();
+        let rewritten = apply_file_edits(Some(src), &edits).unwrap();
+        assert!(!rewritten.contains("}}"), "{rewritten}");
+        assert!(rewritten.starts_with('\u{feff}'));
+        assert!(rewritten.contains("self::f1(y)"), "{rewritten}");
+        assert!(syn::parse_file(&rewritten).is_ok(), "{rewritten}");
+    }
+
+    #[test]
+    fn unsafe_no_mangle_is_rejected_for_delegation_and_cross_file_extraction() {
+        let fa = "#[unsafe(no_mangle)]\npub fn sum_a(bytes: &[u8]) -> usize {\n    let mut acc = 0usize;\n    for b in bytes {\n        acc = acc.wrapping_add(*b as usize);\n    }\n    acc\n}\n";
+        let fb = fa.replace("sum_a", "sum_b").replace("bytes", "raw").replace("acc", "total");
+        let same_file = format!("{fa}\n{fb}");
+        let (_, plan, _) = analyze_and_plan(
+            &[("demo", "src/lib.rs", same_file.as_str())],
+            ExtractConfig::default(),
+        );
+        assert!(not_auto_detail(&plan).contains("allowlist"));
+
+        let (_, plan, _) = analyze_and_plan(
+            &[
+                ("demo", "src/lib.rs", "pub mod a;\npub mod b;\n"),
+                ("demo", "src/a.rs", fa),
+                ("demo", "src/b.rs", fb.as_str()),
+            ],
+            shared_cfg(),
+        );
+        assert!(not_auto_detail(&plan).contains("allowlist"));
+    }
+
+    #[test]
+    fn two_extractions_into_one_new_module_compose_for_every_subset() {
+        let lib_rs = "pub mod a;\npub mod b;\npub mod c;\npub mod d;\n";
+        let pair = |name: &str, x: &str, acc: &str, k: usize| {
+            format!(
+                "use std::collections::HashMap;\n\npub fn {name}({x}: &[u8]) -> usize {{\n    let mut {acc}: HashMap<u8, usize> = HashMap::new();\n    for b in {x} {{\n        *{acc}.entry(*b).or_insert({k}) += 1;\n    }}\n    {acc}.len()\n}}\n"
+            )
+        };
+        let (a, b) = (pair("one_a", "xs", "m", 0), pair("one_b", "ys", "n", 0));
+        let (c, d) = (pair("two_c", "zs", "p", 7), pair("two_d", "ws", "q", 7));
+        let (_, plan, _) = analyze_and_plan(
+            &[
+                ("demo", "src/lib.rs", lib_rs),
+                ("demo", "src/a.rs", &a),
+                ("demo", "src/b.rs", &b),
+                ("demo", "src/c.rs", &c),
+                ("demo", "src/d.rs", &d),
+            ],
+            shared_cfg(),
+        );
+        assert_eq!(plan.actions.len(), 2, "{:?}", plan.manual_plans);
+        let target = "src/vein_shared.rs";
+        let subsets: [Vec<&ExtractionAction>; 3] = [
+            vec![&plan.actions[0], &plan.actions[1]],
+            vec![&plan.actions[0]],
+            vec![&plan.actions[1]],
+        ];
+        for subset in subsets {
+            let edits: Vec<&FileEdit> = subset
+                .iter()
+                .flat_map(|a| a.edits.iter())
+                .filter(|e| e.path == target)
+                .collect();
+            let out = apply_file_edits(None, &edits).unwrap();
+            assert!(out.starts_with("//! "), "{out}");
+            assert_eq!(out.matches("//!").count(), 1, "{out}");
+            assert_eq!(out.matches("use std::collections::HashMap;").count(), 1, "{out}");
+            assert!(syn::parse_file(&out).is_ok(), "{out}");
+        }
     }
 
     #[test]
@@ -477,7 +678,9 @@ pub fn sum_b(raw: &[u8]) -> usize {
     #[test]
     fn cross_file_extract_skips_unreferenced_relative_import() {
         let lib_rs = "pub mod a;\npub mod b;\n";
-        let a_rs = r#"use super::helpers::Unused;
+        // A lowercase (module) import cannot provide trait methods; a PascalCase one may,
+        // and is covered by `cross_file_trait_imports_are_preserved_for_method_calls`.
+        let a_rs = r#"use super::helpers;
 
 pub fn sum_a(bytes: &[u8]) -> usize {
     let mut acc = 0usize;

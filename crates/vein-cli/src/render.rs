@@ -118,12 +118,7 @@ pub fn human_scan(
             writeln!(
                 out,
                 "  [{} {tag} ROI={:.1} copies={} repos={} crates={} dup_loc={}] {lead}",
-                c.id,
-                c.roi_score,
-                c.member_count,
-                c.repo_count,
-                c.crate_count,
-                c.duplicated_lines,
+                c.id, c.roi_score, c.member_count, c.repo_count, c.crate_count, c.duplicated_lines,
             )
             .map_err(io_err)?;
         }
@@ -196,6 +191,7 @@ fn status_tag(status: &ActionStatus) -> &'static str {
         ActionStatus::AppliedVerified => "APPLIED+VERIFIED",
         ActionStatus::RolledBack(_) => "ROLLED-BACK",
         ActionStatus::Failed(_) => "FAILED",
+        ActionStatus::RollbackFailed { .. } => "ROLLBACK-FAILED",
     }
 }
 
@@ -227,6 +223,7 @@ pub fn human_extraction(
     });
     let rolled_back = count(|s| matches!(s, ActionStatus::RolledBack(_)));
     let failed = count(|s| matches!(s, ActionStatus::Failed(_)));
+    let rollback_failed = count(|s| matches!(s, ActionStatus::RollbackFailed { .. }));
 
     let (summary, heading) = match mode {
         ExtractMode::Off => return Ok(()),
@@ -240,7 +237,7 @@ pub fn human_extraction(
         ),
         ExtractMode::Apply => (
             format!(
-                "  mode: apply | applied: {applied} | rolled-back: {rolled_back} | failed: {failed} | manual plans: {}",
+                "  mode: apply | applied: {applied} | rolled-back: {rolled_back} | failed: {failed} | rollback-failed: {rollback_failed} | manual plans: {}",
                 plan.manual_plans.len()
             ),
             "=== AUTO-EXTRACTION RESULTS ===",
@@ -264,6 +261,17 @@ pub fn human_extraction(
                 ActionStatus::RolledBack(err) | ActionStatus::Failed(err) => {
                     for line in err.lines() {
                         writeln!(out, "    ! {line}").map_err(io_err)?;
+                    }
+                }
+                ActionStatus::RollbackFailed {
+                    error,
+                    unrestored_paths,
+                } => {
+                    for line in error.lines() {
+                        writeln!(out, "    ! {line}").map_err(io_err)?;
+                    }
+                    for path in unrestored_paths {
+                        writeln!(out, "    ! unrestored: {path}").map_err(io_err)?;
                     }
                 }
                 ActionStatus::AppliedUnverified | ActionStatus::AppliedVerified => {}
