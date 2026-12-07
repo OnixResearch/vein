@@ -76,8 +76,35 @@ vein --fix --apply --verify-cmd "cargo test" /path/to/repo
 | `--inline-cross-file` | `--inline-private`, plus inline private duplicates delegated to a cross-file helper. |
 | `--cross-crate` | Extract exact clones spanning two workspace crates into the recommended shared crate and wire the path dependency. |
 
-Automatic extraction is Rust-only: with `--lang`, clones in other languages are reported
-and receive a Tier 2 plan, but their files are never rewritten.
+`--extract` is Rust-only: with `--lang`, clones in other languages are reported and receive
+a Tier 2 plan, but their files are never rewritten by it (see `--extract-nickel` below).
+
+### Nickel contract extraction (`--extract-nickel REL_PATH`)
+
+Lifts top-level `let <Name> = <Rhs> in` bindings that are token-identical (ignoring
+whitespace and `#` comments) in two or more `.ncl` files of one repository into ONE shared
+Nickel record module at the repository-relative `REL_PATH`, and rewrites each copy to
+`let <Name> = (import "<relative path>").<Name> in`. It implies `--lang nickel` and
+dry-run unless `--apply`, and plans Nickel only unless `--extract`/`--extract-to` is also
+given. `--min-tokens N` sets the minimum `Rhs` size (default 8).
+
+```bash
+vein --extract-nickel workflows/shared_contracts.ncl /path/to/repo
+vein --extract-nickel workflows/shared_contracts.ncl --apply \
+  --verify-cmd 'nickel typecheck workflows/a.ncl && nickel typecheck workflows/b.ncl' /path/to/repo
+```
+
+A binding is only rewritten when it provably means the same thing inside the shared module:
+every identifier its `Rhs` shares with a `let` of the consumer file must name an earlier
+top-level binding extracted into the same shared record (so `Node` referencing `Port` moves
+together with `Port`), no other identifier may be captured by a shared field, and the `Rhs`
+contains no `import`, string interpolation, or self-reference. Anything else becomes a
+Tier 2 manual plan naming the blocker. The target is created fresh; an existing target is
+only reused for bindings it already exports identically. Re-running is idempotent. All
+edits of one repository form one action, applied and rolled back together by the same
+verified runner. `--verify` (which runs `cargo check`) is refused for repositories without
+a `Cargo.toml`; verify Nickel with `--verify-cmd` instead (`nickel typecheck ...`,
+`lattice import --check ...`, or `kamacite verify-nickel-equivalence ...`).
 
 ### CI, planning, and memory outputs
 

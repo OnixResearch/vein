@@ -19,7 +19,8 @@ earned-abstraction seam finder with verified Rust auto-extraction.
 - **`crates/vein-core`**: pure, zero-I/O library (importable by `OnixResearch/octet`).
   Parses Rust with `syn` and Nix/Nickel/Python/TypeScript with total hand-written
   frontends, alpha-normalizes, shingles + BLAKE3-hashes AST units, scores
-  Jaccard/containment matches, plans extractions (Rust only), and emits SARIF, ratchet,
+  Jaccard/containment matches, plans extractions (Rust, plus duplicated top-level Nickel
+  `let` bindings via `extract/nickel.rs`), and emits SARIF, ratchet,
   Cairn, and Mneme output. It never touches `std::fs`, `std::net`, `std::env`,
   `std::process`, or `std::time`; every input arrives as `&str`/`syn::File` and every
   output is a value.
@@ -68,6 +69,8 @@ crates/vein-core/src/
     edits.rs        apply_file_edits, BOM-safe span->byte helpers, canonical single-leaf `use`s
     planner.rs      plan_extractions, canonical root selection, policy dispatch, delegation calls
     diff.rs         render_unified_diff
+    nickel.rs       Nickel lexer + `let`-chain scoping; duplicated top-level bindings ->
+                    one shared `.ncl` record module (`--extract-nickel`), Tier 2 otherwise
 crates/vein-cli/src/
   main.rs           orchestration + `vein mcp` dispatch
   cli.rs            clap parser -> resolved CliArgs (ExtractMode, VerifyMode, OutputFormat,
@@ -81,7 +84,7 @@ crates/vein-cli/src/
   mcp.rs            read-only JSON-RPC 2.0 stdio MCP server (`vein mcp`)
 crates/vein-core/tests/  proptest invariants (proptest_invariants.rs)
 crates/vein-cli/tests/   end-to-end binary tests (extract, apply_safety, cache_workspace, same_repo,
-                         wave3, wave4_6)
+                         wave3, wave4_6, wave7 `--extract-nickel`)
 workflows/               Lattice Nickel workflows (fleet-seam-audit.ncl)
 ```
 
@@ -96,6 +99,7 @@ cargo clippy --all-targets -- -D warnings
 cargo fmt --check            # format only files you own; legacy files are not yet fmt-clean
 nix flake check              # builds the `vein` package with Cargo.lock
 cargo run -p vein-cli -- --extract .   # dry-run extraction against this repo
+cargo run -p vein-cli -- --extract-nickel workflows/shared.ncl .   # dry-run Nickel extraction
 lattice import --check workflows/fleet-seam-audit.ncl   # validate the Lattice DAG
 ```
 

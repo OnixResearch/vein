@@ -37,6 +37,14 @@ pub enum VerifyMode {
     CustomCommand(String),
 }
 
+/// Whether the Rust extraction planner runs: `--extract`, `--extract-to`, or `--apply`
+/// without `--extract-nickel` request it; `--extract-nickel` alone plans Nickel only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RustExtraction {
+    Planned,
+    Skipped,
+}
+
 /// Anti-unification of divergent same-file clones (`--parameterize`,
 /// `--parameterize-closures`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -242,6 +250,11 @@ struct RawArgs {
     /// Crate-relative module path for cross-file same-crate extractions.
     #[arg(long, value_name = "REL_PATH")]
     extract_to: Option<String>,
+    /// Lift top-level Nickel `let` bindings duplicated across `.ncl` files into this
+    /// repository-relative shared module (implies `--lang nickel` and dry-run unless
+    /// `--apply`; plans Nickel only unless `--extract`/`--extract-to` is also given).
+    #[arg(long, value_name = "REL_PATH")]
+    extract_nickel: Option<String>,
     #[arg(long, value_name = "F")]
     min_jaccard: Option<f64>,
     #[arg(long, value_name = "F")]
@@ -372,6 +385,9 @@ pub struct CliArgs {
     pub extract_mode: ExtractMode,
     pub verify_mode: VerifyMode,
     pub extract_to: Option<String>,
+    /// Repository-relative shared Nickel module for `--extract-nickel`.
+    pub extract_nickel: Option<String>,
+    pub rust_extraction: RustExtraction,
     pub min_jaccard: f64,
     pub min_containment: f64,
     pub max_matches: usize,
@@ -419,11 +435,21 @@ impl From<RawArgs> for CliArgs {
         };
         let extract_mode = if raw.apply {
             ExtractMode::Apply
-        } else if raw.extract || raw.extract_to.is_some() {
+        } else if raw.extract || raw.extract_to.is_some() || raw.extract_nickel.is_some() {
             ExtractMode::DryRun
         } else {
             ExtractMode::Off
         };
+        let rust_extraction =
+            if raw.extract || raw.extract_to.is_some() || raw.extract_nickel.is_none() {
+                RustExtraction::Planned
+            } else {
+                RustExtraction::Skipped
+            };
+        let mut languages = resolve_languages(&raw.lang);
+        if raw.extract_nickel.is_some() {
+            languages.insert(SourceLanguage::Nickel);
+        }
         let verify_mode = match raw.verify_cmd {
             Some(cmd) => VerifyMode::CustomCommand(cmd),
             None if raw.verify => VerifyMode::CargoCheck,
@@ -442,6 +468,8 @@ impl From<RawArgs> for CliArgs {
             extract_mode,
             verify_mode,
             extract_to: raw.extract_to,
+            extract_nickel: raw.extract_nickel,
+            rust_extraction,
             min_jaccard: raw.min_jaccard.unwrap_or(0.30),
             min_containment: raw.min_containment.unwrap_or(0.55),
             max_matches: raw.max_matches.unwrap_or(40),
@@ -522,7 +550,7 @@ impl From<RawArgs> for CliArgs {
             baseline: raw.baseline,
             emit_cairn: raw.emit_cairn,
             max_cairn_proposals: usize::from(raw.max_cairn_proposals),
-            languages: resolve_languages(&raw.lang),
+            languages,
         }
     }
 }
@@ -561,6 +589,28 @@ mod tests {
 
     fn parse(args: &[&str]) -> CliArgs {
         parse_args_from(args.iter().map(|s| (*s).to_owned())).expect("valid CLI args")
+    }
+
+    #[test]
+    fn extract_nickel_implies_dry_run_nickel_scanning_and_skips_rust_planning() {
+        let cli = parse(&["--extract-nickel", "w/shared.ncl", "/tmp/repo-a"]);
+        assert_eq!(cli.extract_mode, ExtractMode::DryRun);
+        assert_eq!(cli.extract_nickel.as_deref(), Some("w/shared.ncl"));
+        assert_eq!(cli.rust_extraction, RustExtraction::Skipped);
+        assert!(cli.languages.contains(&SourceLanguage::Rust));
+        assert!(cli.languages.contains(&SourceLanguage::Nickel));
+
+        let cli = parse(&["--extract-nickel", "s.ncl", "--apply", "/tmp/repo-a"]);
+        assert_eq!(cli.extract_mode, ExtractMode::Apply);
+        assert_eq!(cli.rust_extraction, RustExtraction::Skipped);
+
+        let cli = parse(&["--extract-nickel", "s.ncl", "--extract", "/tmp/repo-a"]);
+        assert_eq!(cli.rust_extraction, RustExtraction::Planned);
+
+        let cli = parse(&["--apply", "/tmp/repo-a"]);
+        assert_eq!(cli.rust_extraction, RustExtraction::Planned);
+        assert!(cli.extract_nickel.is_none());
+        assert!(!cli.languages.contains(&SourceLanguage::Nickel));
     }
 
     #[test]

@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use vein_core::cairn::CairnProposal;
 use vein_core::diff_explain::{DivergenceKind, explain_divergence};
-use vein_core::extract::{ExtractionPlan, ManualPlanReason, SourceKey};
+use vein_core::extract::{ExtractionActionKind, ExtractionPlan, ManualPlanReason, SourceKey};
 use vein_core::index::AnalysisReport;
 use vein_core::ratchet::{BaselineSnapshot, RatchetDiff};
 use vein_core::workspace::SharedCrateRecommendation;
@@ -582,6 +582,17 @@ pub fn human_extraction(
                 "Tip: re-run with `--apply` (and `--verify` for cargo check rollback) to write these edits."
             )
             .map_err(io_err)?;
+            if plan
+                .actions
+                .iter()
+                .any(|a| a.kind == ExtractionActionKind::NickelContractExtract)
+            {
+                writeln!(
+                    out,
+                    "Tip: verify Nickel rewrites with `--verify-cmd`, e.g. `nickel typecheck <file>.ncl` or `lattice import --check <workflow>.ncl`."
+                )
+                .map_err(io_err)?;
+            }
         }
     }
 
