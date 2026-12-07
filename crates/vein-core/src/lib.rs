@@ -9,6 +9,7 @@
 
 pub mod blocks;
 pub mod cluster;
+pub mod config;
 pub mod diff_explain;
 pub mod extract;
 pub mod index;
@@ -16,6 +17,7 @@ pub mod intern;
 pub(crate) mod macro_ast;
 pub mod mneme;
 pub mod normalize;
+pub mod ratchet;
 pub mod types;
 pub mod workspace;
 
