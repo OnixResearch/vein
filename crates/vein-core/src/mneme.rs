@@ -128,7 +128,6 @@ pub fn build_workspace_command(
             ],
         ));
     }
-    drop(ensure_unit);
     records.extend(rel_records);
 
     json!({
