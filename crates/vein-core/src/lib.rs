@@ -8,6 +8,7 @@
 //! `(repo, path, source)` files, independent of ingestion order.
 
 pub mod blocks;
+pub mod cairn;
 pub mod cluster;
 pub mod config;
 pub mod diff_explain;
@@ -18,6 +19,7 @@ pub(crate) mod macro_ast;
 pub mod mneme;
 pub mod normalize;
 pub mod ratchet;
+pub mod sarif;
 pub mod types;
 pub mod workspace;
 
