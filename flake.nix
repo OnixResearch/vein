@@ -23,8 +23,9 @@
             version = "0.1.0";
             src = self;
             cargoLock.lockFile = ./Cargo.lock;
+            nativeCheckInputs = [ pkgs.nickel ];
             meta = {
-              description = "Cross-repo Rust structural similarity and earned-abstraction seam finder (importable by octet)";
+              description = "Cross-repo structural similarity and earned-abstraction seam finder (importable by octet)";
               license = with pkgs.lib.licenses; [ mit asl20 ];
               mainProgram = "vein";
             };
@@ -38,12 +39,12 @@
       apps = forAllSystems (pkgs: {
         default = {
           type = "app";
-          program = "${self.packages.${pkgs.system}.default}/bin/vein";
+          program = "${self.packages.${pkgs.stdenv.hostPlatform.system}.default}/bin/vein";
         };
       });
 
       checks = forAllSystems (pkgs: {
-        vein = self.packages.${pkgs.system}.default;
+        vein = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
       });
 
       devShells = forAllSystems (pkgs: {
@@ -54,6 +55,7 @@
             rustfmt
             clippy
             rust-analyzer
+            nickel
           ];
         };
       });
