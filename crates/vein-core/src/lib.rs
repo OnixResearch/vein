@@ -2,6 +2,10 @@
 //!
 //! Designed so static analyzers like `OnixResearch/octet` can import `vein-core` directly
 //! and feed already-parsed `syn::File` trees or `&str` sources with zero filesystem coupling.
+//!
+//! The crate reads no ambient input (no environment, clock, thread pool, or randomized
+//! hasher): a report is a pure function of the configuration and the *set* of ingested
+//! `(repo, path, source)` files, independent of ingestion order.
 
 pub mod cluster;
 pub mod extract;
@@ -15,11 +19,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::cluster::TypeShape as IndexedTypeShape;
 use crate::index::{AnalysisConfig, AnalysisReport, CodeUnitRef, score_index_fast};
-use crate::intern::{TokenInterner, compute_shingles_u32};
+use crate::intern::compute_shingles_tokens;
 use crate::normalize::extract_syn_file;
 
 pub use crate::cluster::{SeamCluster, StructuralTypeCluster, TypeMemberRef};
-pub use crate::index::{CloneMatch, CrossRepoPolicy, ExactMatchKind, RepeatedType, TestPolicy};
+pub use crate::index::{
+    CloneMatch, CrossRepoPolicy, ExactMatchKind, REPORT_SCHEMA_VERSION, RepeatedType, TestPolicy,
+};
 pub use crate::normalize::{TypeDecl, TypeDeclKind, UnitKind};
 pub use crate::types::TypeShape;
 
@@ -28,7 +34,6 @@ pub struct Analyzer {
     config: AnalysisConfig,
     files_indexed: usize,
     files_skipped_parse_error: usize,
-    interner: TokenInterner,
     units: Vec<CodeUnitRef>,
     shingles: Vec<Vec<u64>>,
     type_repos: BTreeMap<String, BTreeSet<String>>,
@@ -42,7 +47,6 @@ impl Analyzer {
             config,
             files_indexed: 0,
             files_skipped_parse_error: 0,
-            interner: TokenInterner::new(),
             units: Vec::new(),
             shingles: Vec::new(),
             type_repos: BTreeMap::new(),
@@ -97,8 +101,7 @@ impl Analyzer {
             }
         }
         for unit in extracted.units {
-            let token_ids = self.interner.intern_slice(&unit.normalized_tokens);
-            let sh = compute_shingles_u32(&token_ids, self.config.shingle_width);
+            let sh = compute_shingles_tokens(&unit.normalized_tokens, self.config.shingle_width);
             if sh.len() < self.config.min_shared_shingles {
                 continue;
             }
@@ -258,5 +261,71 @@ mod tests {
                 && m.right.repo == "only-repo"
                 && m.exact_ast_match == ExactMatchKind::ExactNormalizedAst
         }));
+    }
+
+    /// Deterministic family `k` of functions: method names are family-specific (so
+    /// families never match each other); `variant` renames bindings (1, an exact
+    /// clone) or adds a statement (2, a near clone).
+    fn family_fn(k: usize, variant: usize) -> String {
+        let (acc, item, src) = if variant == 1 { ("total", "x", "data") } else { ("acc", "v", "input") };
+        let m1 = format!("fold_{k}");
+        let steps: String = (0..3)
+            .map(|s| format!("        {acc} = {acc}.step_{k}_{s}({acc} >> {s}, *{item});\n"))
+            .collect();
+        let extra = if variant == 2 { format!("        let _ = {src}.len();\n") } else { String::new() };
+        format!(
+            "pub fn fam{k}_v{variant}({src}: &[u32], bias: u32) -> u32 {{\n\
+             \x20   let mut {acc} = bias;\n\
+             \x20   for {item} in {src}.iter() {{\n\
+             \x20       {acc} = {acc}.{m1}(*{item});\n\
+             {steps}\
+             \x20   }}\n\
+             {extra}\
+             \x20   {acc}\n\
+             }}\n"
+        )
+    }
+
+    #[test]
+    fn report_is_independent_of_ingestion_order_on_lsh_path() {
+        // 3 repos x 2 files x 4 families = 24 function units, well above the LSH threshold.
+        let mut files: Vec<(String, String, String)> = Vec::new();
+        for (variant, repo) in ["repo-a", "repo-b", "repo-c"].iter().enumerate() {
+            for half in 0..2 {
+                let src: String = (half * 4..half * 4 + 4).map(|k| family_fn(k, variant)).collect();
+                files.push(((*repo).to_owned(), format!("src/part{half}.rs"), src));
+            }
+        }
+        let cfg = AnalysisConfig {
+            min_fn_tokens: 20,
+            min_file_tokens: usize::MAX,
+            min_shared_shingles: 5,
+            lsh_threshold_units: 4,
+            ..Default::default()
+        };
+        let run = |order: &mut dyn Iterator<Item = &(String, String, String)>| {
+            let mut analyzer = Analyzer::new(cfg.clone());
+            for (repo, path, src) in order {
+                analyzer.ingest_source(repo, path, src);
+            }
+            analyzer.finish()
+        };
+        let forward = run(&mut files.iter());
+        let reversed = run(&mut files.iter().rev());
+
+        assert_eq!(forward.units_indexed, 24);
+        assert!(forward.units_indexed > cfg.lsh_threshold_units);
+        assert!(forward.matches.iter().any(|m| m.exact_ast_match == ExactMatchKind::NearClone));
+        assert!(
+            forward
+                .matches
+                .iter()
+                .any(|m| m.exact_ast_match == ExactMatchKind::ExactNormalizedAst)
+        );
+        assert!(forward.clusters.len() >= 4, "{:?}", forward.clusters.len());
+        let fwd_json = serde_json::to_string(&forward).unwrap_or_default();
+        let rev_json = serde_json::to_string(&reversed).unwrap_or_default();
+        assert!(!fwd_json.is_empty());
+        assert_eq!(fwd_json, rev_json);
     }
 }

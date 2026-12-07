@@ -9,15 +9,17 @@
 //!   Tier 2 never re-reports Tier 1 pairs. Small inputs (`units.len() <=
 //!   lsh_threshold_units`) use an exact inverted index; larger inputs use MinHash
 //!   (128 slots) with 16×8 LSH banding, then verify Jaccard/containment exactly.
+//!
+//! Scoring is single-threaded and uses only ordered collections, and units are
+//! visited in [`canonical_unit_order`], so the report is a pure function of the
+//! *set* of input units: ingestion order never changes matches, clusters, or order.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-
-use rayon::prelude::*;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::cluster::{
     ClusterEdge, DisjointSet, SeamCluster, StructuralTypeCluster, TypeShape,
-    build_seam_clusters, build_structural_type_clusters, member_order,
+    build_seam_clusters, build_structural_type_clusters, canonical_unit_order,
 };
 use crate::intern::{MinHashSignature, lsh_band_keys, sorted_intersection_count};
 use crate::normalize::UnitKind;
@@ -146,9 +148,25 @@ pub struct RepeatedType {
     pub repos: Vec<String>,
 }
 
+/// Current [`AnalysisReport`] JSON schema version.
+///
+/// * `1`: no `schema_version` field; `exact_ast_match` is `exact-normalized-ast` or
+///   `near-clone`.
+/// * `2`: adds `schema_version`, `clusters`, `structural_type_clusters`, per-unit
+///   `strict_blake3`/`literal_blake3`/`is_test`, and `literal-parameterized` matches.
+pub const REPORT_SCHEMA_VERSION: u32 = 2;
+
+/// Version assumed when deserializing a report without `schema_version` (v1 JSON).
+fn legacy_schema_version() -> u32 {
+    1
+}
+
 /// Full deterministic report produced by [`crate::Analyzer::finish`].
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct AnalysisReport {
+    /// JSON schema version; [`REPORT_SCHEMA_VERSION`] for new reports, `1` for legacy JSON.
+    #[serde(default = "legacy_schema_version")]
+    pub schema_version: u32,
     pub files_indexed: usize,
     pub files_skipped_parse_error: usize,
     pub units_indexed: usize,
@@ -158,6 +176,27 @@ pub struct AnalysisReport {
     pub clusters: Vec<SeamCluster>,
     #[serde(default)]
     pub structural_type_clusters: Vec<StructuralTypeCluster>,
+}
+
+impl AnalysisReport {
+    /// Downgrade to schema v1 semantics for legacy consumers: `schema_version = 1` and
+    /// every `literal-parameterized` tag (on matches and clusters) becomes
+    /// `exact-normalized-ast`, the v1 tag for literal-abstracted AST identity.
+    pub fn to_v1_compat(&self) -> Self {
+        let v1_kind = |kind: ExactMatchKind| match kind {
+            ExactMatchKind::LiteralParameterized => ExactMatchKind::ExactNormalizedAst,
+            other => other,
+        };
+        let mut report = self.clone();
+        report.schema_version = 1;
+        for m in &mut report.matches {
+            m.exact_ast_match = v1_kind(m.exact_ast_match);
+        }
+        for c in &mut report.clusters {
+            c.exact_kind = v1_kind(c.exact_kind);
+        }
+        report
+    }
 }
 
 const GENERIC_TYPE_STOPWORDS: &[&str] = &[
@@ -174,6 +213,9 @@ const EXACT_CLIQUE_MAX_MEMBERS: usize = 4;
 const EXACT_MAX_PAIRS_PER_BUCKET: usize = 8;
 
 /// Compute deterministic BLAKE3-based 64-bit hashes for all `width`-gram shingles.
+///
+/// Legacy API: the returned `HashSet` must never be iterated without sorting
+/// ([`score_index`] sorts it). New code uses [`crate::intern::compute_shingles_tokens`].
 pub fn compute_shingles(tokens: &[String], width: usize) -> HashSet<u64> {
     if tokens.len() < width || width == 0 {
         return HashSet::new();
@@ -252,9 +294,12 @@ pub fn score_index_fast(
         shingles: &shingles[..n],
         config,
     };
-    let active: Vec<usize> = (0..n)
+    let mut active: Vec<usize> = (0..n)
         .filter(|&i| config.test_policy.admits(units[i].is_test))
         .collect();
+    // Every later stage (groups, Tier 2 nodes, candidate pairs, edges) follows this
+    // order, so the input permutation of `units` cannot leak into the report.
+    active.sort_by(|&a, &b| ctx.unit_order(a, b));
 
     let groups = ctx.exact_groups(&active);
     let mut ranked: Vec<(usize, CloneMatch)> = Vec::new();
@@ -270,7 +315,7 @@ pub fn score_index_fast(
         ctx.lsh_candidates(&nodes)
     };
     let verified: Vec<(CloneMatch, ClusterEdge)> = candidates
-        .par_iter()
+        .iter()
         .filter_map(|&(p, q)| ctx.verify_near(&nodes[p], &nodes[q]))
         .collect();
     for (m, e) in verified {
@@ -283,6 +328,7 @@ pub fn score_index_fast(
     let matches = ranked.into_iter().map(|(_, m)| m).collect();
 
     AnalysisReport {
+        schema_version: REPORT_SCHEMA_VERSION,
         files_indexed,
         files_skipped_parse_error,
         units_indexed: units.len(),
@@ -314,14 +360,14 @@ impl Ctx<'_> {
     }
 
     fn unit_order(&self, a: usize, b: usize) -> Ordering {
-        member_order(&self.units[a], &self.units[b]).then_with(|| a.cmp(&b))
+        canonical_unit_order(&self.units[a], &self.units[b]).then_with(|| a.cmp(&b))
     }
 
     /// Connected components of units sharing a strict or literal (or legacy) hash
     /// within the same kind; each returned group has `>= 2` members sorted canonically.
     fn exact_groups(&self, active: &[usize]) -> Vec<Vec<usize>> {
         let mut dsu = DisjointSet::new(self.units.len());
-        let mut first_by_key: HashMap<(UnitKind, u8, &str), usize> = HashMap::new();
+        let mut first_by_key: BTreeMap<(UnitKind, u8, &str), usize> = BTreeMap::new();
         for &i in active {
             let u = &self.units[i];
             let legacy = u.strict_blake3.is_empty() && u.literal_blake3.is_empty();
@@ -345,7 +391,7 @@ impl Ctx<'_> {
             }
         }
 
-        let mut slot_by_root: HashMap<usize, usize> = HashMap::new();
+        let mut slot_by_root: BTreeMap<usize, usize> = BTreeMap::new();
         let mut groups: Vec<Vec<usize>> = Vec::new();
         for &i in active {
             let root = dsu.find(i);
@@ -444,7 +490,7 @@ impl Ctx<'_> {
 
     /// Canonical members of exact groups plus ungrouped active units, in unit order.
     fn tier2_nodes(&self, active: &[usize], groups: &[Vec<usize>]) -> Vec<Node> {
-        let mut group_of_rep: HashMap<usize, usize> = HashMap::new();
+        let mut group_of_rep: BTreeMap<usize, usize> = BTreeMap::new();
         let mut grouped = vec![false; self.units.len()];
         for (gi, g) in groups.iter().enumerate() {
             for &m in g {
@@ -481,66 +527,56 @@ impl Ctx<'_> {
 
     /// Exact candidate pairs `(p, q)`, `p < q`, sharing `>= min_shared_shingles` shingles.
     fn inverted_index_candidates(&self, nodes: &[Node]) -> Vec<(usize, usize)> {
-        let mut postings: HashMap<u64, Vec<usize>> = HashMap::new();
+        let mut postings: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
         for (ni, node) in nodes.iter().enumerate() {
             for &h in &self.shingles[node.rep] {
                 postings.entry(h).or_default().push(ni);
             }
         }
         let min_shared = self.config.min_shared_shingles.max(1);
-        let n = nodes.len();
-        let mut out: Vec<(usize, usize)> = (0..n)
-            .into_par_iter()
-            .map_init(
-                || (vec![0usize; n], Vec::new()),
-                |(counts, touched), p| {
-                    for h in &self.shingles[nodes[p].rep] {
-                        let Some(list) = postings.get(h) else { continue };
-                        let start = list.partition_point(|&q| q <= p);
-                        for &q in &list[start..] {
-                            if counts[q] == 0 {
-                                touched.push(q);
-                            }
-                            counts[q] += 1;
-                        }
+        let mut counts = vec![0usize; nodes.len()];
+        let mut touched: Vec<usize> = Vec::new();
+        let mut out: Vec<(usize, usize)> = Vec::new();
+        for (p, node) in nodes.iter().enumerate() {
+            for h in &self.shingles[node.rep] {
+                let Some(list) = postings.get(h) else { continue };
+                let start = list.partition_point(|&q| q <= p);
+                for &q in &list[start..] {
+                    if counts[q] == 0 {
+                        touched.push(q);
                     }
-                    let mut found = Vec::new();
-                    for q in touched.drain(..) {
-                        if counts[q] >= min_shared {
-                            found.push((p, q));
-                        }
-                        counts[q] = 0;
-                    }
-                    found
-                },
-            )
-            .flatten_iter()
-            .collect();
-        out.sort_unstable();
+                    counts[q] += 1;
+                }
+            }
+            touched.sort_unstable();
+            for q in touched.drain(..) {
+                if counts[q] >= min_shared {
+                    out.push((p, q));
+                }
+                counts[q] = 0;
+            }
+        }
         out
     }
 
     /// MinHash/LSH candidate pairs `(p, q)`, `p < q`, sharing at least one band bucket.
     fn lsh_candidates(&self, nodes: &[Node]) -> Vec<(usize, usize)> {
-        let sigs: Vec<MinHashSignature> = nodes
-            .par_iter()
-            .map(|node| MinHashSignature::from_shingles(&self.shingles[node.rep]))
-            .collect();
-        let mut entries: Vec<(u8, u64, usize)> = sigs
-            .par_iter()
+        let mut entries: Vec<(u8, u64, usize)> = nodes
+            .iter()
             .enumerate()
-            .flat_map_iter(|(ni, sig)| {
-                lsh_band_keys(sig).into_iter().map(move |(band, key)| (band, key, ni))
+            .flat_map(|(ni, node)| {
+                let sig = MinHashSignature::from_shingles(&self.shingles[node.rep]);
+                lsh_band_keys(&sig).into_iter().map(move |(band, key)| (band, key, ni))
             })
             .collect();
-        entries.par_sort_unstable();
+        entries.sort_unstable();
         let mut out: Vec<(usize, usize)> = Vec::new();
         for run in entries.chunk_by(|x, y| x.0 == y.0 && x.1 == y.1) {
             for (pi, &(_, _, p)) in run.iter().enumerate() {
                 out.extend(run[pi + 1..].iter().map(|&(_, _, q)| (p, q)));
             }
         }
-        out.par_sort_unstable();
+        out.sort_unstable();
         out.dedup();
         out
     }
@@ -588,15 +624,8 @@ impl Ctx<'_> {
     }
 }
 
-fn unit_key_order(a: &CodeUnitRef, b: &CodeUnitRef) -> Ordering {
-    member_order(a, b)
-        .then_with(|| a.end_line.cmp(&b.end_line))
-        .then_with(|| a.strict_blake3.cmp(&b.strict_blake3))
-        .then_with(|| a.blake3.cmp(&b.blake3))
-}
-
 /// Highest Jaccard, then containment, then per-group rank (so large exact groups
-/// interleave with other seams instead of crowding them out), then stable site order.
+/// interleave with other seams instead of crowding them out), then canonical site order.
 fn match_order(a: &(usize, CloneMatch), b: &(usize, CloneMatch)) -> Ordering {
     let (ra, ma) = a;
     let (rb, mb) = b;
@@ -604,8 +633,8 @@ fn match_order(a: &(usize, CloneMatch), b: &(usize, CloneMatch)) -> Ordering {
         .total_cmp(&ma.jaccard)
         .then_with(|| mb.containment.total_cmp(&ma.containment))
         .then_with(|| ra.cmp(rb))
-        .then_with(|| unit_key_order(&ma.left, &mb.left))
-        .then_with(|| unit_key_order(&ma.right, &mb.right))
+        .then_with(|| canonical_unit_order(&ma.left, &mb.left))
+        .then_with(|| canonical_unit_order(&ma.right, &mb.right))
 }
 
 fn repeated_types(
@@ -636,7 +665,7 @@ fn repeated_types(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::intern::{TokenInterner, compute_shingles_u32, mix64};
+    use crate::intern::{compute_shingles_tokens, mix64};
 
     fn tokens(seed: u64, len: usize) -> Vec<String> {
         (0..len as u64)
@@ -663,15 +692,13 @@ mod tests {
 
     #[derive(Default)]
     struct Fixture {
-        interner: TokenInterner,
         units: Vec<CodeUnitRef>,
         shingles: Vec<Vec<u64>>,
     }
 
     impl Fixture {
         fn add(&mut self, u: CodeUnitRef, toks: &[String]) {
-            let ids = self.interner.intern_slice(toks);
-            self.shingles.push(compute_shingles_u32(&ids, 5));
+            self.shingles.push(compute_shingles_tokens(toks, 5));
             self.units.push(u);
         }
 
@@ -886,5 +913,49 @@ mod tests {
             "matches":[],"repeated_types":[]}"#;
         let report: Result<AnalysisReport, _> = serde_json::from_str(json);
         assert!(report.is_ok_and(|r| r.clusters.is_empty()));
+    }
+
+    #[test]
+    fn v1_report_json_deserializes_as_schema_v1() {
+        let json = r#"{"files_indexed":2,"files_skipped_parse_error":0,"units_indexed":2,
+            "matches":[{"kind":"function","jaccard":1.0,"containment":1.0,"shared_shingles":12,
+              "exact_ast_match":"exact-normalized-ast",
+              "left":{"repo":"a","path":"src/lib.rs","kind":"function","symbol":"f",
+                "start_line":1,"end_line":9,"line_count":9,"token_count":60,"blake3":"h"},
+              "right":{"repo":"b","path":"src/lib.rs","kind":"function","symbol":"g",
+                "start_line":1,"end_line":9,"line_count":9,"token_count":60,"blake3":"h"}}],
+            "repeated_types":[]}"#;
+        let report: AnalysisReport = match serde_json::from_str(json) {
+            Ok(r) => r,
+            Err(e) => panic!("v1 JSON must deserialize: {e}"),
+        };
+        assert_eq!(report.schema_version, 1);
+        assert!(report.clusters.is_empty());
+        assert!(report.structural_type_clusters.is_empty());
+        let left = &report.matches[0].left;
+        assert!(left.strict_blake3.is_empty() && left.literal_blake3.is_empty() && !left.is_test);
+    }
+
+    #[test]
+    fn v1_compat_drops_literal_parameterized_tags() {
+        let mut fx = Fixture::default();
+        let body = tokens(3, 150);
+        for (repo, strict) in [("a", "s1"), ("b", "s2")] {
+            let mut u = unit(repo, "f", strict, 20);
+            u.literal_blake3 = "lit".to_owned();
+            fx.add(u, &body);
+        }
+        let report = fx.score(&AnalysisConfig::default());
+        assert_eq!(report.schema_version, REPORT_SCHEMA_VERSION);
+        let v2 = serde_json::to_string(&report).unwrap_or_default();
+        assert!(v2.contains("\"literal-parameterized\""), "{v2}");
+
+        let v1 = report.to_v1_compat();
+        assert_eq!(v1.schema_version, 1);
+        let json = serde_json::to_string(&v1).unwrap_or_default();
+        assert!(json.contains("\"schema_version\":1"), "{json}");
+        assert!(!json.contains("literal-parameterized"), "{json}");
+        assert_eq!(v1.matches[0].exact_ast_match, ExactMatchKind::ExactNormalizedAst);
+        assert_eq!(v1.clusters[0].exact_kind, ExactMatchKind::ExactNormalizedAst);
     }
 }

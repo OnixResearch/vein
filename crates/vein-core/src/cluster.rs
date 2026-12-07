@@ -16,7 +16,7 @@
 //! the path before its `src/` segment (or the parent directory when there is none).
 //! Clusters sort by `roi_score` desc, then `duplicated_lines` desc, then `id` asc.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::index::{CodeUnitRef, CrossRepoPolicy, ExactMatchKind};
 use crate::normalize::{TypeDeclKind, UnitKind};
@@ -139,12 +139,27 @@ fn kind_strength(kind: ExactMatchKind) -> u8 {
     }
 }
 
-pub(crate) fn member_order(a: &CodeUnitRef, b: &CodeUnitRef) -> std::cmp::Ordering {
+fn member_order(a: &CodeUnitRef, b: &CodeUnitRef) -> std::cmp::Ordering {
     a.repo
         .cmp(&b.repo)
         .then_with(|| a.path.cmp(&b.path))
         .then_with(|| a.start_line.cmp(&b.start_line))
         .then_with(|| a.symbol.cmp(&b.symbol))
+}
+
+/// Total, content-only order over unit metadata: site first (`repo`, `path`,
+/// `start_line`, `symbol`), then every remaining field. Units comparing `Equal` are
+/// indistinguishable in any report, so sorting by this key erases input order.
+pub(crate) fn canonical_unit_order(a: &CodeUnitRef, b: &CodeUnitRef) -> std::cmp::Ordering {
+    member_order(a, b)
+        .then_with(|| a.kind.cmp(&b.kind))
+        .then_with(|| a.end_line.cmp(&b.end_line))
+        .then_with(|| a.line_count.cmp(&b.line_count))
+        .then_with(|| a.token_count.cmp(&b.token_count))
+        .then_with(|| a.strict_blake3.cmp(&b.strict_blake3))
+        .then_with(|| a.literal_blake3.cmp(&b.literal_blake3))
+        .then_with(|| a.blake3.cmp(&b.blake3))
+        .then_with(|| a.is_test.cmp(&b.is_test))
 }
 
 /// Group units into seam clusters.
@@ -168,8 +183,8 @@ pub fn build_seam_clusters(
         dsu.union(e.left, e.right);
     }
 
-    // Root -> (edge jaccards, weakest kind); keyed lookups only, never iterated.
-    let mut stats: HashMap<usize, (Vec<f64>, ExactMatchKind)> = HashMap::new();
+    // Root -> (edge jaccards, weakest kind).
+    let mut stats: BTreeMap<usize, (Vec<f64>, ExactMatchKind)> = BTreeMap::new();
     for e in edges {
         let root = dsu.find(e.left);
         let entry = stats
@@ -213,7 +228,10 @@ fn make_cluster(
     exact_kind: ExactMatchKind,
 ) -> SeamCluster {
     let mut members: Vec<CodeUnitRef> = idxs.iter().map(|&i| units[i].clone()).collect();
-    members.sort_by(member_order);
+    members.sort_by(canonical_unit_order);
+    // Float sums depend on order; sort so `avg_jaccard` is independent of edge order.
+    let mut jaccards = jaccards.to_vec();
+    jaccards.sort_by(f64::total_cmp);
 
     let mut hasher = blake3::Hasher::new();
     for m in &members {

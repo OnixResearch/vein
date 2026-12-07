@@ -6,6 +6,9 @@
 //! bindings) become `$l0`, `$l1`, ... in binding order. Shadowing introduces a
 //! fresh name. Everything else is preserved verbatim: method names, field
 //! accesses, path segments, macro names, free functions, constants, and types.
+//! A bare identifier pattern naming a visible `const`/`static`/unit-struct item
+//! (declared in the file, an enclosing module, or an enclosing block) is a path
+//! pattern, not a binding, so it keeps its name even when lowercase.
 //! Calls back into the unit's own function become `$SELF_FN`.
 //!
 //! Two streams are produced per unit:
@@ -15,7 +18,7 @@
 //!
 //! Doc attributes are dropped everywhere so comments never perturb hashes.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use proc_macro2::{Delimiter, Ident, TokenStream, TokenTree};
 use quote::ToTokens;
@@ -25,7 +28,7 @@ use syn::visit::Visit;
 use crate::types::{TypeShape, extract_type_shapes};
 
 /// Granularity of an extracted code unit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum UnitKind {
     Function,
@@ -105,12 +108,12 @@ const RUST_KEYWORDS: &[&str] = &[
 /// uses the scope-aware normalizer; this is kept for callers holding only tokens.
 pub fn normalize_token_stream(stream: TokenStream) -> Vec<String> {
     let mut out = Vec::new();
-    let mut locals: HashMap<String, String> = HashMap::new();
+    let mut locals: BTreeMap<String, String> = BTreeMap::new();
     walk_legacy(stream, &mut locals, &mut out);
     out
 }
 
-fn walk_legacy(stream: TokenStream, locals: &mut HashMap<String, String>, out: &mut Vec<String>) {
+fn walk_legacy(stream: TokenStream, locals: &mut BTreeMap<String, String>, out: &mut Vec<String>) {
     let tokens: Vec<TokenTree> = stream.into_iter().collect();
     for (i, tt) in tokens.iter().enumerate() {
         match tt {
@@ -262,18 +265,23 @@ enum Rewrite {
 /// the identifier's source position.
 #[derive(Default)]
 struct Resolver {
-    scopes: Vec<HashMap<String, String>>,
+    scopes: Vec<BTreeMap<String, String>>,
+    /// Lexical stack of item names a bare identifier pattern resolves to instead of
+    /// binding (see [`pattern_item_names`]). Unlike `scopes`, it stays visible
+    /// inside nested items.
+    item_consts: Vec<BTreeSet<String>>,
     next_param: usize,
     next_local: usize,
     binding_params: bool,
     self_fn: Option<String>,
-    rewrites: HashMap<SpanKey, Rewrite>,
+    rewrites: BTreeMap<SpanKey, Rewrite>,
 }
 
 impl Resolver {
-    fn new(self_fn: Option<String>) -> Self {
+    fn new(self_fn: Option<String>, item_consts: Vec<BTreeSet<String>>) -> Self {
         Self {
             self_fn,
+            item_consts,
             ..Self::default()
         }
     }
@@ -295,9 +303,22 @@ impl Resolver {
     }
 
     fn with_scope(&mut self, f: impl FnOnce(&mut Self)) {
-        self.scopes.push(HashMap::new());
+        self.scopes.push(BTreeMap::new());
         f(self);
         self.scopes.pop();
+    }
+
+    /// Run `f` with `items`' pattern-resolvable names in scope.
+    fn with_items<'a>(&mut self, items: impl IntoIterator<Item = &'a syn::Item>, f: impl FnOnce(&mut Self)) {
+        self.item_consts.push(pattern_item_names(items));
+        f(self);
+        self.item_consts.pop();
+    }
+
+    /// `true` if a bare identifier pattern `name` resolves to a visible item, not a
+    /// fresh binding.
+    fn names_pattern_item(&self, name: &str) -> bool {
+        self.lookup(name).is_none() && self.item_consts.iter().any(|set| set.contains(name))
     }
 
     /// Run `f` in an item context that cannot see enclosing locals and numbers
@@ -313,7 +334,7 @@ impl Resolver {
 
     /// Bind every name introduced by `pat` into the innermost scope.
     fn bind_pattern(&mut self, pat: &syn::Pat) {
-        let mut pending = HashMap::new();
+        let mut pending = BTreeMap::new();
         self.collect_bindings(pat, &mut pending);
         match self.scopes.last_mut() {
             Some(top) => top.extend(pending),
@@ -321,7 +342,7 @@ impl Resolver {
         }
     }
 
-    fn bind_ident(&mut self, ident: &Ident, pending: &mut HashMap<String, String>) -> String {
+    fn bind_ident(&mut self, ident: &Ident, pending: &mut BTreeMap<String, String>) -> String {
         let name = ident.to_string();
         // Or-patterns (`A(x) | B(x)`) bind the same name once.
         if let Some(existing) = pending.get(&name) {
@@ -332,10 +353,12 @@ impl Resolver {
         canon
     }
 
-    fn collect_bindings(&mut self, pat: &syn::Pat, pending: &mut HashMap<String, String>) {
+    fn collect_bindings(&mut self, pat: &syn::Pat, pending: &mut BTreeMap<String, String>) {
         match pat {
             syn::Pat::Ident(pi) => {
-                if is_binding_name(&pi.ident) {
+                let bare = pi.by_ref.is_none() && pi.mutability.is_none() && pi.subpat.is_none();
+                let item_path = bare && self.names_pattern_item(&pi.ident.to_string());
+                if is_binding_name(&pi.ident) && !item_path {
                     let canon = self.bind_ident(&pi.ident, pending);
                     self.rewrites.insert(span_key(&pi.ident), Rewrite::Replace(canon));
                 }
@@ -347,6 +370,7 @@ impl Resolver {
                 for field in &ps.fields {
                     if field.colon_token.is_none()
                         && let syn::Pat::Ident(pi) = &*field.pat
+                        && !self.names_pattern_item(&pi.ident.to_string())
                     {
                         let binding = self.bind_ident(&pi.ident, pending);
                         self.rewrites.insert(
@@ -418,6 +442,28 @@ impl Resolver {
     }
 }
 
+/// Names declared directly in `items` that a bare identifier pattern resolves to
+/// (making it a path pattern rather than a binding): `const` and `static` items and
+/// unit structs.
+fn pattern_item_names<'a>(items: impl IntoIterator<Item = &'a syn::Item>) -> BTreeSet<String> {
+    items
+        .into_iter()
+        .filter_map(|item| match item {
+            syn::Item::Const(c) => Some(c.ident.to_string()),
+            syn::Item::Static(s) => Some(s.ident.to_string()),
+            syn::Item::Struct(s) if matches!(s.fields, syn::Fields::Unit) => Some(s.ident.to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn block_items(block: &syn::Block) -> impl Iterator<Item = &syn::Item> {
+    block.stmts.iter().filter_map(|stmt| match stmt {
+        syn::Stmt::Item(item) => Some(item),
+        _ => None,
+    })
+}
+
 fn is_binding_name(ident: &Ident) -> bool {
     ident
         .to_string()
@@ -443,8 +489,15 @@ impl<'ast> Visit<'ast> for Resolver {
         self.visit_fn_like(&node.sig, node.default.as_ref());
     }
 
+    fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
+        let items = node.content.iter().flat_map(|(_, items)| items.iter());
+        self.with_items(items, |r| syn::visit::visit_item_mod(r, node));
+    }
+
     fn visit_block(&mut self, node: &'ast syn::Block) {
-        self.with_scope(|r| node.stmts.iter().for_each(|s| r.visit_stmt(s)));
+        self.with_items(block_items(node), |r| {
+            r.with_scope(|r| node.stmts.iter().for_each(|s| r.visit_stmt(s)));
+        });
     }
 
     fn visit_local(&mut self, node: &'ast syn::Local) {
@@ -577,7 +630,7 @@ struct NormalizedUnit {
     literal_tokens: Vec<String>,
 }
 
-fn emit_unit(stream: TokenStream, rewrites: &HashMap<SpanKey, Rewrite>) -> NormalizedUnit {
+fn emit_unit(stream: TokenStream, rewrites: &BTreeMap<SpanKey, Rewrite>) -> NormalizedUnit {
     let mut unit = NormalizedUnit {
         strict_tokens: Vec::new(),
         literal_tokens: Vec::new(),
@@ -596,7 +649,7 @@ fn is_doc_attr(group: &proc_macro2::Group) -> bool {
         && matches!(group.stream().into_iter().next(), Some(TokenTree::Ident(id)) if id == "doc")
 }
 
-fn emit(stream: TokenStream, rewrites: &HashMap<SpanKey, Rewrite>, unit: &mut NormalizedUnit) {
+fn emit(stream: TokenStream, rewrites: &BTreeMap<SpanKey, Rewrite>, unit: &mut NormalizedUnit) {
     let tokens: Vec<TokenTree> = stream.into_iter().collect();
     let mut i = 0;
     while i < tokens.len() {
@@ -677,6 +730,8 @@ struct FileVisitor {
     current_impl: Option<String>,
     current_trait: Option<String>,
     in_test_cfg: usize,
+    /// Lexical stack of pattern-resolvable item names (file, modules, blocks).
+    item_consts: Vec<BTreeSet<String>>,
     units: Vec<ExtractedUnit>,
     type_decls: Vec<TypeDecl>,
 }
@@ -715,7 +770,7 @@ impl FileVisitor {
     }
 
     fn record_fn(&mut self, site: UnitSite, sig: &syn::Signature, body: &syn::Block, tokens: TokenStream) {
-        let mut resolver = Resolver::new(Some(sig.ident.to_string()));
+        let mut resolver = Resolver::new(Some(sig.ident.to_string()), self.item_consts.clone());
         resolver
             .rewrites
             .insert(span_key(&sig.ident), Rewrite::Replace(SELF_FN.to_owned()));
@@ -757,9 +812,18 @@ fn fn_lines(sig: &syn::Signature, body: &syn::Block) -> (usize, usize) {
 impl<'ast> Visit<'ast> for FileVisitor {
     fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
         let is_test = attrs_mark_test(&node.attrs);
+        let items = node.content.iter().flat_map(|(_, items)| items.iter());
+        self.item_consts.push(pattern_item_names(items));
         self.nested(Some(node.ident.to_string()), is_test, |v| {
             syn::visit::visit_item_mod(v, node);
         });
+        self.item_consts.pop();
+    }
+
+    fn visit_block(&mut self, node: &'ast syn::Block) {
+        self.item_consts.push(pattern_item_names(block_items(node)));
+        syn::visit::visit_block(self, node);
+        self.item_consts.pop();
     }
 
     fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
@@ -880,19 +944,21 @@ pub fn extract_syn_file(
     min_fn_tokens: usize,
     min_file_tokens: usize,
 ) -> FileExtraction {
+    let file_consts = vec![pattern_item_names(&file.items)];
     let mut visitor = FileVisitor {
         min_fn_tokens,
         path: Vec::new(),
         current_impl: None,
         current_trait: None,
         in_test_cfg: 0,
+        item_consts: file_consts.clone(),
         units: Vec::new(),
         type_decls: Vec::new(),
     };
     visitor.visit_file(file);
 
     // Whole-file unit without `use` items.
-    let mut resolver = Resolver::new(None);
+    let mut resolver = Resolver::new(None, file_consts);
     let mut file_tokens = TokenStream::new();
     for item in &file.items {
         if !matches!(item, syn::Item::Use(_)) {
@@ -1201,5 +1267,34 @@ mod tests {
         assert!(toks.contains("std : : cmp : : max"), "{toks}");
         assert!(toks.contains("println !"), "{toks}");
         assert!(toks.contains("fn $v0 ( $v1 : u8 )"), "{toks}");
+    }
+
+    #[test]
+    fn lowercase_const_patterns_are_not_fresh_bindings() {
+        let one = only_unit("const one: u8 = 1;\nfn f(x: u8) -> u8 { match x { one => 10, _ => 20 } }");
+        let two = only_unit("const two: u8 = 2;\nfn f(y: u8) -> u8 { match y { two => 10, _ => 20 } }");
+        assert_ne!(one.strict_blake3, two.strict_blake3);
+        assert_ne!(one.literal_blake3, two.literal_blake3);
+        assert!(one.strict_tokens.join(" ").contains("match $p0 { one = >"), "{:?}", one.strict_tokens);
+
+        // Block-local and enclosing-module consts are visible; statics too.
+        let block = only_unit("fn f(x: u8) -> u8 { const one: u8 = 1; match x { one => 10, _ => 20 } }");
+        let toks = block.strict_tokens.join(" ");
+        assert!(toks.contains("{ one = >"), "{toks}");
+        let units = units_of(
+            "static lim: u8 = 9;\nmod m { const one: u8 = 1; fn g(x: u8) -> u8 { match x { one => 1, lim => 2, _ => 3 } } }",
+        );
+        let toks = unit_named(&units, "m::g").strict_tokens.join(" ");
+        assert!(toks.contains("one = > LIT:1 , lim = >"), "{toks}");
+
+        // Without a visible const, the same pattern is an ordinary binding...
+        let free = only_unit("fn f(x: u8) -> u8 { match x { one => one, } }");
+        assert!(free.strict_tokens.join(" ").contains("{ $l0 = > $l0 , }"));
+        // ...including when the const lives in a sibling block that has ended.
+        let sibling = only_unit("fn f(x: u8) -> u8 { { const one: u8 = 1; } match x { one => one, } }");
+        assert!(sibling.strict_tokens.join(" ").contains("{ $l0 = > $l0 , }"));
+        // `ref`/`mut`/`@` forms are always bindings (they cannot name a const).
+        let by_ref = only_unit("const one: u8 = 1;\nfn f(x: u8) -> u8 { match x { ref one => *one } }");
+        assert!(by_ref.strict_tokens.join(" ").contains("ref $l0 = > * $l0"));
     }
 }

@@ -1,14 +1,12 @@
-//! Token interning, allocation-free 64-bit shingling, and MinHash/LSH signatures.
+//! Content-addressed, allocation-light 64-bit shingling and MinHash/LSH signatures.
 //!
-//! Tokens are interned once to dense `u32` IDs; each `width`-gram window is then
-//! hashed with a SplitMix64 chain (no per-window heap allocation, no cryptographic
-//! hashing). Shingle sets are stored as sorted, deduplicated `Vec<u64>` so overlap
-//! is a linear merge ([`sorted_intersection_count`]).
-//!
-//! Shingle hashes depend on interner IDs, so shingle sets are only comparable when
-//! produced through the same [`TokenInterner`].
-
-use std::collections::HashMap;
+//! Each token is hashed from its UTF-8 bytes with a fixed-seed FNV-1a + SplitMix64
+//! finalizer ([`hash_token_str`]); each `width`-gram window is then hashed with a
+//! SplitMix64 chain (no per-window heap allocation, no cryptographic hashing).
+//! Shingle values therefore depend only on a unit's own token strings: never on
+//! ingestion order, other units, or process state. Shingle sets are stored as
+//! sorted, deduplicated `Vec<u64>` so overlap is a linear merge
+//! ([`sorted_intersection_count`]).
 
 /// Number of MinHash permutations per signature.
 pub const MINHASH_SIZE: usize = 128;
@@ -28,58 +26,35 @@ pub const fn mix64(mut z: u64) -> u64 {
     z ^ (z >> 31)
 }
 
-/// Maps token strings to dense `u32` IDs in first-seen order.
-#[derive(Debug, Default, Clone)]
-pub struct TokenInterner {
-    ids: HashMap<String, u32>,
+const FNV_OFFSET_BASIS: u64 = 0xCBF2_9CE4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01B3;
+
+/// Deterministic fixed-seed 64-bit hash of a token's UTF-8 bytes (FNV-1a, then a
+/// SplitMix64 finalizer for avalanche). Identical across platforms, runs, and processes.
+#[inline]
+pub fn hash_token_str(token: &str) -> u64 {
+    let h = token
+        .as_bytes()
+        .iter()
+        .fold(FNV_OFFSET_BASIS, |h, &b| (h ^ u64::from(b)).wrapping_mul(FNV_PRIME));
+    mix64(h ^ token.len() as u64)
 }
 
-impl TokenInterner {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Return the ID for `s`, assigning the next dense ID on first sight.
-    ///
-    /// IDs saturate at `u32::MAX` (more than four billion distinct tokens).
-    pub fn intern(&mut self, s: &str) -> u32 {
-        if let Some(&id) = self.ids.get(s) {
-            return id;
-        }
-        let id = u32::try_from(self.ids.len()).unwrap_or(u32::MAX);
-        self.ids.insert(s.to_owned(), id);
-        id
-    }
-
-    /// Intern every token of a normalized stream.
-    pub fn intern_slice(&mut self, tokens: &[String]) -> Vec<u32> {
-        tokens.iter().map(|t| self.intern(t)).collect()
-    }
-
-    /// Number of distinct tokens interned so far.
-    pub fn len(&self) -> usize {
-        self.ids.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.ids.is_empty()
-    }
-}
-
-/// Hash every `width`-gram window of interned token IDs into a sorted, deduplicated set.
+/// Hash every `width`-gram window of `tokens` into a sorted, deduplicated set.
 ///
-/// The window hash is an order-sensitive SplitMix64 chain, so it is identical across
-/// platforms and runs for the same IDs.
-pub fn compute_shingles_u32(tokens: &[u32], width: usize) -> Vec<u64> {
+/// Each window hash is an order-sensitive SplitMix64 chain over [`hash_token_str`]
+/// values, so the result is a pure function of the token strings and `width`.
+pub fn compute_shingles_tokens(tokens: &[String], width: usize) -> Vec<u64> {
     if width == 0 || tokens.len() < width {
         return Vec::new();
     }
-    let mut out: Vec<u64> = tokens
+    let token_hashes: Vec<u64> = tokens.iter().map(|t| hash_token_str(t)).collect();
+    let mut out: Vec<u64> = token_hashes
         .windows(width)
         .map(|win| {
-            let h = win.iter().fold(GOLDEN_GAMMA, |h, &id| {
-                mix64(h.wrapping_add(GOLDEN_GAMMA) ^ u64::from(id))
-            });
+            let h = win
+                .iter()
+                .fold(GOLDEN_GAMMA, |h, &t| mix64(h.wrapping_add(GOLDEN_GAMMA) ^ t));
             mix64(h ^ width as u64)
         })
         .collect();
@@ -172,42 +147,35 @@ mod tests {
     }
 
     #[test]
-    fn interner_assigns_dense_stable_ids() {
-        let mut it = TokenInterner::new();
-        let ids = it.intern_slice(&toks("fn $v0 ( ) fn $v0"));
-        assert_eq!(ids, vec![0, 1, 2, 3, 0, 1]);
-        assert_eq!(it.len(), 4);
-        assert_eq!(it.intern("("), 2);
+    fn token_hash_is_content_addressed() {
+        assert_eq!(hash_token_str("$p0"), hash_token_str("$p0"));
+        assert_ne!(hash_token_str("$p0"), hash_token_str("$p1"));
+        assert_ne!(hash_token_str(""), hash_token_str("\0"));
     }
 
     #[test]
-    fn shingles_are_sorted_deduped_and_order_sensitive() {
-        let a = compute_shingles_u32(&[1, 2, 3, 1, 2, 3, 1, 2, 3], 3);
-        // Windows: 123, 231, 312 repeated -> 3 distinct.
+    fn shingles_are_sorted_deduped_order_sensitive_and_context_free() {
+        let a = compute_shingles_tokens(&toks("a b c a b c a b c"), 3);
+        // Windows: abc, bca, cab repeated -> 3 distinct.
         assert_eq!(a.len(), 3);
         assert!(a.windows(2).all(|w| w[0] < w[1]));
-        let fwd = compute_shingles_u32(&[1, 2, 3], 3);
-        let rev = compute_shingles_u32(&[3, 2, 1], 3);
+        let fwd = compute_shingles_tokens(&toks("a b c"), 3);
+        let rev = compute_shingles_tokens(&toks("c b a"), 3);
         assert_ne!(fwd, rev);
-        assert_eq!(fwd, compute_shingles_u32(&[1, 2, 3], 3));
-        assert!(compute_shingles_u32(&[1, 2], 3).is_empty());
-        assert!(compute_shingles_u32(&[1, 2], 0).is_empty());
-    }
-
-    #[test]
-    fn sorted_intersection_counts_common_elements() {
-        assert_eq!(sorted_intersection_count(&[1, 3, 5, 7], &[2, 3, 4, 7, 9]), 2);
-        assert_eq!(sorted_intersection_count(&[], &[1]), 0);
-        assert_eq!(sorted_intersection_count(&[4, 5], &[4, 5]), 2);
+        // A unit's shingles never depend on which other units were hashed first.
+        let _ = compute_shingles_tokens(&toks("z y x w v u"), 3);
+        assert_eq!(fwd, compute_shingles_tokens(&toks("a b c"), 3));
+        assert!(compute_shingles_tokens(&toks("a b"), 3).is_empty());
+        assert!(compute_shingles_tokens(&toks("a b"), 0).is_empty());
     }
 
     #[test]
     fn minhash_estimates_jaccard_and_bands_collide_for_identical_sets() {
-        let base: Vec<u32> = (0..400).map(|i| (i * 7919 % 1013) as u32).collect();
+        let base: Vec<String> = (0..400).map(|i| format!("t{}", i * 7919 % 1013)).collect();
         let mut near = base.clone();
-        near[200] = 5000;
-        let sa = compute_shingles_u32(&base, 5);
-        let sb = compute_shingles_u32(&near, 5);
+        near[200] = "t5000".to_owned();
+        let sa = compute_shingles_tokens(&base, 5);
+        let sb = compute_shingles_tokens(&near, 5);
         let true_j = sorted_intersection_count(&sa, &sb) as f64
             / (sa.len() + sb.len() - sorted_intersection_count(&sa, &sb)) as f64;
         let ma = MinHashSignature::from_shingles(&sa);

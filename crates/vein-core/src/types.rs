@@ -10,7 +10,7 @@
 //!
 //! `serde` attributes are part of the shape because they change the wire format.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use proc_macro2::{TokenStream, TokenTree};
 use quote::ToTokens;
@@ -122,16 +122,16 @@ struct Member {
 #[derive(Clone)]
 struct Canon {
     self_name: String,
-    types: HashMap<String, String>,
-    lifetimes: HashMap<String, String>,
+    types: BTreeMap<String, String>,
+    lifetimes: BTreeMap<String, String>,
 }
 
 impl Canon {
     fn new(self_name: &syn::Ident, generics: &syn::Generics) -> Self {
         let mut canon = Self {
             self_name: self_name.to_string(),
-            types: HashMap::new(),
-            lifetimes: HashMap::new(),
+            types: BTreeMap::new(),
+            lifetimes: BTreeMap::new(),
         };
         canon.bind_generics(generics, "$G", "$L");
         canon
