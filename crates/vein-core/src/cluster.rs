@@ -132,11 +132,7 @@ pub fn crate_prefix(path: &str) -> &str {
 }
 
 fn kind_strength(kind: ExactMatchKind) -> u8 {
-    match kind {
-        ExactMatchKind::ExactNormalizedAst => 2,
-        ExactMatchKind::LiteralParameterized => 1,
-        ExactMatchKind::NearClone => 0,
-    }
+    crate::vein_shared::kind_strength(kind)
 }
 
 fn member_order(a: &CodeUnitRef, b: &CodeUnitRef) -> std::cmp::Ordering {

@@ -468,7 +468,7 @@ fn referenced_idents(func: &syn::ItemFn) -> BTreeSet<String> {
 }
 
 fn is_relative_head(seg: &str) -> bool {
-    seg == "self" || seg == "super"
+    crate::vein_shared::is_relative_head(seg)
 }
 
 fn first_nonempty_segment<'a>(prefix: &'a [String], leaf: Option<&'a str>) -> Option<&'a str> {

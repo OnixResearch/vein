@@ -42,7 +42,7 @@ pub(super) struct FileImportEnv {
 }
 
 fn is_relative_head(seg: &str) -> bool {
-    seg == "self" || seg == "super"
+    crate::vein_shared::is_relative_head(seg)
 }
 
 fn starts_uppercase(name: &str) -> bool {

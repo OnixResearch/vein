@@ -366,3 +366,4 @@ mod tests {
         assert_eq!(fwd_json, rev_json);
     }
 }
+pub(crate) mod vein_shared;

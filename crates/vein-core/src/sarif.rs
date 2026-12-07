@@ -203,11 +203,7 @@ fn match_result(m: &CloneMatch) -> Value {
 }
 
 fn type_kind_str(kind: TypeDeclKind) -> &'static str {
-    match kind {
-        TypeDeclKind::Struct => "struct",
-        TypeDeclKind::Enum => "enum",
-        TypeDeclKind::Trait => "trait",
-    }
+    crate::vein_shared::type_kind_label(kind)
 }
 
 fn type_cluster_result(c: &StructuralTypeCluster) -> Option<Value> {

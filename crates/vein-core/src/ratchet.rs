@@ -164,11 +164,7 @@ fn unit_literal_hash(unit: &CodeUnitRef) -> &str {
 }
 
 fn exact_kind_tag(kind: ExactMatchKind) -> &'static str {
-    match kind {
-        ExactMatchKind::ExactNormalizedAst => "exact-normalized-ast",
-        ExactMatchKind::LiteralParameterized => "literal-parameterized",
-        ExactMatchKind::NearClone => "near-clone",
-    }
+    crate::vein_shared::exact_kind_str(kind)
 }
 
 /// Order-independent identity of a match: its exact tag plus the sorted pair of
@@ -198,12 +194,7 @@ fn cluster_member_hash(kind: ExactMatchKind, unit: &CodeUnitRef) -> &str {
 }
 
 fn unit_kind_tag(kind: UnitKind) -> &'static str {
-    match kind {
-        UnitKind::Function => "function",
-        UnitKind::Method => "method",
-        UnitKind::File => "file",
-        UnitKind::Block => "block",
-    }
+    crate::vein_shared::unit_kind_label(kind)
 }
 
 fn kind_qualified_key(kind: UnitKind, hash: &str) -> String {

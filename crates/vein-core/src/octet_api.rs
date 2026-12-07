@@ -306,11 +306,7 @@ fn push_units(
 }
 
 fn kind_strength(kind: ExactMatchKind) -> u8 {
-    match kind {
-        ExactMatchKind::ExactNormalizedAst => 2,
-        ExactMatchKind::LiteralParameterized => 1,
-        ExactMatchKind::NearClone => 0,
-    }
+    crate::vein_shared::kind_strength(kind)
 }
 
 fn candidate_match_order(a: &CloneMatch, b: &CloneMatch) -> Ordering {
@@ -495,20 +491,11 @@ fn candidate_type_diagnostics(
 }
 
 fn unit_kind_label(kind: UnitKind) -> &'static str {
-    match kind {
-        UnitKind::Function => "function",
-        UnitKind::Method => "method",
-        UnitKind::File => "file",
-        UnitKind::Block => "block",
-    }
+    crate::vein_shared::unit_kind_label(kind)
 }
 
 fn type_kind_label(kind: TypeDeclKind) -> &'static str {
-    match kind {
-        TypeDeclKind::Struct => "struct",
-        TypeDeclKind::Enum => "enum",
-        TypeDeclKind::Trait => "trait",
-    }
+    crate::vein_shared::type_kind_label(kind)
 }
 
 fn code_diagnostic(

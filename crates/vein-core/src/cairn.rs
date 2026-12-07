@@ -225,20 +225,11 @@ fn exact_kind_label(kind: ExactMatchKind) -> &'static str {
 }
 
 fn unit_kind_label(kind: UnitKind) -> &'static str {
-    match kind {
-        UnitKind::Function => "function",
-        UnitKind::Method => "method",
-        UnitKind::File => "file",
-        UnitKind::Block => "block",
-    }
+    crate::vein_shared::unit_kind_label(kind)
 }
 
 fn type_kind_label(kind: TypeDeclKind) -> &'static str {
-    match kind {
-        TypeDeclKind::Struct => "struct",
-        TypeDeclKind::Enum => "enum",
-        TypeDeclKind::Trait => "trait",
-    }
+    crate::vein_shared::type_kind_label(kind)
 }
 
 /// One duplicate site rendered into the markdown.

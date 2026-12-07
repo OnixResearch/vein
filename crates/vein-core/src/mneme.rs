@@ -271,20 +271,11 @@ pub struct MnemeLifecycleOutput {
 }
 
 fn exact_kind_str(kind: ExactMatchKind) -> &'static str {
-    match kind {
-        ExactMatchKind::ExactNormalizedAst => "exact-normalized-ast",
-        ExactMatchKind::LiteralParameterized => "literal-parameterized",
-        ExactMatchKind::NearClone => "near-clone",
-    }
+    crate::vein_shared::exact_kind_str(kind)
 }
 
 fn unit_kind_str(kind: UnitKind) -> &'static str {
-    match kind {
-        UnitKind::Function => "function",
-        UnitKind::Method => "method",
-        UnitKind::File => "file",
-        UnitKind::Block => "block",
-    }
+    crate::vein_shared::unit_kind_label(kind)
 }
 
 fn relation_lifecycle_id(relation_type: &str, from_rid: &str, to_rid: &str) -> String {
