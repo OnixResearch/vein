@@ -6,6 +6,7 @@ use proc_macro2::{LineColumn, Span, TokenStream, TokenTree};
 use quote::ToTokens;
 
 use super::equivalence::{COPYABLE_FN_ATTRS, attr_name};
+use super::resolve::FileImportEnv;
 use super::{FileEdit, FileEditKind};
 
 /// Header line written at the top of a newly created extraction target module.
@@ -88,11 +89,22 @@ pub fn apply_file_edits(original: Option<&str>, edits: &[&FileEdit]) -> Result<S
     }
 
     ensure_header(&mut content, &headers)?;
-    ensure_imports(&mut content, &imports);
+    ensure_imports(&mut content, &imports)?;
     Ok(content)
 }
 
-/// Place the (single) module header at the very top unless it is already there.
+/// Byte length of an optional leading UTF-8 BOM (`\u{feff}`).
+fn bom_len(src: &str) -> usize {
+    const BOM: char = '\u{feff}';
+    if src.starts_with(BOM) {
+        BOM.len_utf8()
+    } else {
+        0
+    }
+}
+
+/// Place the (single) module header at the very top (after any UTF-8 BOM) unless it is
+/// already there.
 fn ensure_header(content: &mut String, headers: &BTreeSet<&str>) -> Result<(), String> {
     let mut wanted = headers.iter().filter(|h| !h.is_empty());
     let Some(header) = wanted.next() else {
@@ -101,51 +113,128 @@ fn ensure_header(content: &mut String, headers: &BTreeSet<&str>) -> Result<(), S
     if wanted.next().is_some() {
         return Err("conflicting module headers requested for one file".to_owned());
     }
-    if content.lines().next().map(str::trim) == Some(*header) {
+    let start = bom_len(content);
+    if content[start..].lines().next().map(str::trim) == Some(*header) {
         return Ok(());
     }
-    let separator = if content.is_empty() { "\n" } else { "\n\n" };
-    content.insert_str(0, &format!("{header}{separator}"));
+    let separator = if content[start..].is_empty() {
+        "\n"
+    } else {
+        "\n\n"
+    };
+    content.insert_str(start, &format!("{header}{separator}"));
     Ok(())
 }
 
-/// Insert missing `use` lines (sorted, deduplicated) directly below the leading
-/// `//!` / `#![..]` prefix of the module.
-fn ensure_imports(content: &mut String, imports: &BTreeSet<&str>) {
-    let present = |text: &str| {
-        if text.contains('\n') {
-            content.contains(text)
-        } else {
-            content.lines().any(|line| line.trim() == text)
-        }
+/// Whether `text` (a rendered `use` statement) is already present in `content` either
+/// verbatim or semantically via `existing_env`.
+fn import_already_present(content: &str, existing_env: &FileImportEnv, text: &str) -> bool {
+    let text_present = if text.contains('\n') {
+        content.contains(text)
+    } else {
+        content.lines().any(|line| line.trim() == text)
     };
-    let missing: Vec<&str> = imports
-        .iter()
-        .copied()
-        .filter(|text| !text.is_empty() && !present(text))
-        .collect();
-    if missing.is_empty() {
-        return;
+    if text_present {
+        return true;
     }
-    let mut insert_at = 0usize;
-    for line in content.split_inclusive('\n') {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with("//!") || trimmed.starts_with("#![") {
-            insert_at += line.len();
+    syn::parse_str::<syn::ItemUse>(text).is_ok_and(|item_use| existing_env.covers_use(&item_use))
+}
+
+/// If `offset` is not already at the start of a new line and the rest of its line contains
+/// only horizontal whitespace and/or a `//` line comment, advance past that line's newline.
+fn skip_trailing_line_trivia(content: &str, offset: usize) -> usize {
+    if offset > 0 && content.get(..offset).is_some_and(|s| s.ends_with('\n')) {
+        return offset;
+    }
+    let Some(rest) = content.get(offset..) else {
+        return offset;
+    };
+    let (line_body, line_end) = match rest.find('\n') {
+        Some(nl) => (&rest[..nl], offset + nl + 1),
+        None => (rest, content.len()),
+    };
+    let trimmed = line_body.trim();
+    if trimmed.is_empty() || trimmed.starts_with("//") {
+        line_end
+    } else {
+        offset
+    }
+}
+
+/// Compute a safe byte offset after any UTF-8 BOM, shebang, inner attributes (`#![...]`),
+/// inner doc comments (`//!` / `/*! ... */`), and immediately following blank lines.
+fn import_insertion_offset(content: &str, parsed: &syn::File) -> Result<usize, String> {
+    let mut offset = bom_len(content);
+
+    if parsed.shebang.is_some()
+        && let Some(nl) = content[offset..].find('\n')
+    {
+        offset += nl + 1;
+    }
+
+    let mut last_attr_end: Option<usize> = None;
+    for attr in &parsed.attrs {
+        let attr_end = line_col_to_byte_offset(content, attr.bracket_token.span.close().end())
+            .ok_or_else(|| "unable to map inner attribute end offset".to_owned())?;
+        last_attr_end = Some(last_attr_end.map_or(attr_end, |prev| prev.max(attr_end)));
+    }
+    if let Some(attr_end) = last_attr_end {
+        if attr_end > offset {
+            offset = attr_end;
+        }
+        offset = skip_trailing_line_trivia(content, offset);
+    }
+
+    while let Some(rest) = content.get(offset..) {
+        let Some(line_len) = rest.find('\n').map(|i| i + 1) else {
+            if rest.trim().is_empty() {
+                offset = content.len();
+            }
+            break;
+        };
+        if rest[..line_len].trim().is_empty() {
+            offset += line_len;
         } else {
             break;
         }
     }
+
+    Ok(offset)
+}
+
+/// Insert missing `use` lines (sorted, deduplicated) directly below the leading
+/// BOM / shebang / inner attributes / inner doc comments of the module.
+fn ensure_imports(content: &mut String, imports: &BTreeSet<&str>) -> Result<(), String> {
+    let requested: Vec<&str> = imports
+        .iter()
+        .copied()
+        .filter(|text| !text.is_empty())
+        .collect();
+    if requested.is_empty() {
+        return Ok(());
+    }
+    let parsed = syn::parse_file(content)
+        .map_err(|e| format!("cannot insert imports into unparseable Rust file: {e}"))?;
+    let existing_env = FileImportEnv::from_file(&parsed);
+    let missing: Vec<&str> = requested
+        .into_iter()
+        .filter(|text| !import_already_present(content, &existing_env, text))
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let insert_at = import_insertion_offset(content, &parsed)?;
     let mut block = missing.join("\n");
     block.push('\n');
     let rest = &content[insert_at..];
     if !rest.is_empty() && !rest.starts_with('\n') {
         block.push('\n');
     }
-    if insert_at > 0 && !content[..insert_at].ends_with('\n') {
+    if insert_at > bom_len(content) && !content[..insert_at].ends_with('\n') {
         block.insert(0, '\n');
     }
     content.insert_str(insert_at, &block);
+    Ok(())
 }
 
 /// Byte span `[open_brace, close_brace_end)` of a function body block in `src`.
@@ -272,19 +361,41 @@ pub(super) fn extract_fn_source_as_pub_crate(
     Ok(format!("{attrs}pub(crate) {rest}"))
 }
 
-/// Collect the `use` items from `canon_file` that the extracted `canon_fn` needs.
+/// Kind of canonical single-leaf `use` statement emitted by [`collect_needed_uses`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum FlattenedUseKind {
+    /// Introduces a named binding (`use a::B;` or `use a::B as C;`).
+    Binding,
+    /// Anonymous trait import (`use a::Trait as _;`).
+    AnonymousTrait,
+    /// Glob import (`use a::*;`).
+    Glob,
+}
+
+/// One canonical single-leaf `use` item extracted from a source module.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct FlattenedUse {
+    /// Binding name introduced into scope, or `None` for `as _` and `*`.
+    pub binding: Option<String>,
+    /// Canonical key matching [`FileImportEnv`]'s import/trait/glob keys.
+    pub env_key: String,
+    pub kind: FlattenedUseKind,
+    /// Single-leaf Rust `use` statement (with any item attributes on preceding lines).
+    pub statement: String,
+}
+
+/// Collect the canonical single-leaf `use` items from `canon_file` that the extracted
+/// `canon_fn` needs.
 ///
-/// A `use` item is copied (filtered down to the needed leaves) when a leaf is a glob, an
-/// `as _` trait import, introduces an identifier referenced by `canon_fn`, or — when
-/// `include_trait_candidates` is set because the body calls methods — introduces a
-/// PascalCase name that may be a trait providing those methods. Relative
-/// `self::`/`super::` imports are skipped when unused and rejected when needed, because
-/// they would resolve differently inside the target module.
+/// Grouped `use` trees are flattened to one canonical single-leaf `use <path>;`,
+/// `use <path> as <alias>;`, or `use <path>::*;` per needed leaf (including rewriting
+/// `use foo::{self as bar};` to `use foo as bar;`), deduplicated deterministically.
+/// Relative `self::`/`super::` leaves are skipped when unused and rejected when needed.
 pub(super) fn collect_needed_uses(
     canon_file: &syn::File,
     canon_fn: &syn::ItemFn,
     include_trait_candidates: bool,
-) -> Result<Vec<String>, String> {
+) -> Result<Vec<FlattenedUse>, String> {
     let filter = UseFilter {
         referenced: referenced_idents(canon_fn),
         include_trait_candidates,
@@ -295,24 +406,25 @@ pub(super) fn collect_needed_uses(
         let syn::Item::Use(u) = item else {
             continue;
         };
-        let Some(filtered) = filter.filter(&u.tree, None) else {
-            continue;
-        };
-        if use_tree_is_relative(&u.tree) {
-            return Err(format!(
-                "extracted function relies on relative `super::`/`self::` import `use {};`; rewrite it as a `crate::` path before extracting",
-                render_use_tree(&u.tree)
-            ));
-        }
-        let mut line = String::new();
+        let mut attr_stmt = String::new();
+        let mut attr_key = String::new();
         for attr in &u.attrs {
-            line.push_str(&attr.to_token_stream().to_string());
-            line.push('\n');
+            let rendered = attr.to_token_stream().to_string();
+            attr_stmt.push_str(&rendered);
+            attr_stmt.push('\n');
+            attr_key.push_str(&rendered);
+            attr_key.push(' ');
         }
-        let leading = if u.leading_colon.is_some() { "::" } else { "" };
-        line.push_str(&format!("use {leading}{filtered};"));
-        if seen.insert(line.clone()) {
-            uses.push(line);
+        let mut prefix = Vec::new();
+        if u.leading_colon.is_some() {
+            prefix.push(String::new());
+        }
+        let mut leaves = Vec::new();
+        filter.flatten(&u.tree, &mut prefix, &attr_key, &attr_stmt, &mut leaves)?;
+        for leaf in leaves {
+            if seen.insert(leaf.statement.clone()) {
+                uses.push(leaf);
+            }
         }
     }
     Ok(uses)
@@ -335,12 +447,28 @@ fn referenced_idents(func: &syn::ItemFn) -> BTreeSet<String> {
     out
 }
 
-fn use_tree_is_relative(tree: &syn::UseTree) -> bool {
-    match tree {
-        syn::UseTree::Path(p) => p.ident == "self" || p.ident == "super",
-        syn::UseTree::Group(g) => g.items.iter().any(use_tree_is_relative),
-        syn::UseTree::Name(_) | syn::UseTree::Rename(_) | syn::UseTree::Glob(_) => false,
-    }
+fn is_relative_head(seg: &str) -> bool {
+    seg == "self" || seg == "super"
+}
+
+fn first_nonempty_segment<'a>(prefix: &'a [String], leaf: Option<&'a str>) -> Option<&'a str> {
+    prefix
+        .iter()
+        .map(String::as_str)
+        .find(|s| !s.is_empty())
+        .or(leaf)
+}
+
+fn join_use_path(prefix: &[String], leaf: &str) -> String {
+    let mut parts: Vec<&str> = prefix.iter().map(String::as_str).collect();
+    parts.push(leaf);
+    parts.join("::")
+}
+
+fn relative_import_err(rendered: &str) -> String {
+    format!(
+        "extracted function relies on relative `super::`/`self::` import `use {rendered};`; rewrite it as a `crate::` path before extracting"
+    )
 }
 
 /// Which `use` leaves an extracted function needs.
@@ -350,67 +478,107 @@ struct UseFilter {
 }
 
 impl UseFilter {
-    fn needs(&self, introduced: &syn::Ident) -> bool {
-        let name = introduced.to_string();
-        self.referenced.contains(&name)
+    fn needs_name(&self, name: &str) -> bool {
+        self.referenced.contains(name)
             || (self.include_trait_candidates
                 && name.chars().next().is_some_and(|c| c.is_ascii_uppercase()))
     }
 
-    /// Render only the needed leaves of `tree`, or `None` when nothing is needed.
-    fn filter(&self, tree: &syn::UseTree, parent: Option<&syn::Ident>) -> Option<String> {
+    fn flatten(
+        &self,
+        tree: &syn::UseTree,
+        prefix: &mut Vec<String>,
+        attr_key: &str,
+        attr_stmt: &str,
+        out: &mut Vec<FlattenedUse>,
+    ) -> Result<(), String> {
         match tree {
-            syn::UseTree::Path(p) => self.filter(&p.tree, Some(&p.ident)).map(|rest| {
-                // `a::{self}` reduced to a lone `self` leaf is spelled `a`.
-                if rest == "self" {
-                    p.ident.to_string()
-                } else {
-                    format!("{}::{rest}", p.ident)
-                }
-            }),
-            syn::UseTree::Name(n) => {
-                let introduced = if n.ident == "self" {
-                    parent
-                } else {
-                    Some(&n.ident)
-                };
-                introduced
-                    .is_some_and(|ident| self.needs(ident))
-                    .then(|| n.ident.to_string())
+            syn::UseTree::Path(p) => {
+                prefix.push(p.ident.to_string());
+                let res = self.flatten(&p.tree, prefix, attr_key, attr_stmt, out);
+                prefix.pop();
+                res
             }
-            syn::UseTree::Rename(r) => (r.rename == "_" || self.needs(&r.rename))
-                .then(|| format!("{} as {}", r.ident, r.rename)),
-            syn::UseTree::Glob(_) => Some("*".to_owned()),
             syn::UseTree::Group(g) => {
-                let kept: Vec<String> = g
-                    .items
-                    .iter()
-                    .filter_map(|t| self.filter(t, parent))
-                    .collect();
-                match kept.len() {
-                    0 => None,
-                    1 => kept.into_iter().next(),
-                    _ => Some(format!("{{{}}}", kept.join(", "))),
+                for item in &g.items {
+                    self.flatten(item, prefix, attr_key, attr_stmt, out)?;
                 }
+                Ok(())
+            }
+            syn::UseTree::Name(n) => {
+                let leaf = n.ident.to_string();
+                let (introduced, path) = if leaf == "self" {
+                    let Some(parent) = prefix.last().filter(|s| !s.is_empty()) else {
+                        return Ok(());
+                    };
+                    (parent.clone(), prefix.join("::"))
+                } else {
+                    let path = join_use_path(prefix, &leaf);
+                    (leaf, path)
+                };
+                if !self.needs_name(&introduced) {
+                    return Ok(());
+                }
+                if first_nonempty_segment(prefix, Some(&introduced)).is_some_and(is_relative_head) {
+                    return Err(relative_import_err(&path));
+                }
+                out.push(FlattenedUse {
+                    binding: Some(introduced),
+                    env_key: format!("{attr_key}{path}"),
+                    kind: FlattenedUseKind::Binding,
+                    statement: format!("{attr_stmt}use {path};"),
+                });
+                Ok(())
+            }
+            syn::UseTree::Rename(r) => {
+                let orig = r.ident.to_string();
+                let rename = r.rename.to_string();
+                if rename != "_" && !self.needs_name(&rename) {
+                    return Ok(());
+                }
+                let (target_path, relative) = if orig == "self" {
+                    if prefix.iter().all(String::is_empty) {
+                        (join_use_path(prefix, &orig), true)
+                    } else {
+                        let rel = first_nonempty_segment(prefix, None).is_some_and(is_relative_head);
+                        (prefix.join("::"), rel)
+                    }
+                } else {
+                    let rel =
+                        first_nonempty_segment(prefix, Some(&orig)).is_some_and(is_relative_head);
+                    (join_use_path(prefix, &orig), rel)
+                };
+                let rendered = format!("{target_path} as {rename}");
+                if relative {
+                    return Err(relative_import_err(&rendered));
+                }
+                let (binding, kind) = if rename == "_" {
+                    (None, FlattenedUseKind::AnonymousTrait)
+                } else {
+                    (Some(rename), FlattenedUseKind::Binding)
+                };
+                out.push(FlattenedUse {
+                    binding,
+                    env_key: format!("{attr_key}{rendered}"),
+                    kind,
+                    statement: format!("{attr_stmt}use {rendered};"),
+                });
+                Ok(())
+            }
+            syn::UseTree::Glob(_) => {
+                let path = join_use_path(prefix, "*");
+                if first_nonempty_segment(prefix, None).is_some_and(is_relative_head) {
+                    return Err(relative_import_err(&path));
+                }
+                out.push(FlattenedUse {
+                    binding: None,
+                    env_key: format!("{attr_key}{path}"),
+                    kind: FlattenedUseKind::Glob,
+                    statement: format!("{attr_stmt}use {path};"),
+                });
+                Ok(())
             }
         }
-    }
-}
-
-fn render_use_tree(tree: &syn::UseTree) -> String {
-    match tree {
-        syn::UseTree::Path(p) => format!("{}::{}", p.ident, render_use_tree(&p.tree)),
-        syn::UseTree::Name(n) => n.ident.to_string(),
-        syn::UseTree::Rename(r) => format!("{} as {}", r.ident, r.rename),
-        syn::UseTree::Glob(_) => "*".to_owned(),
-        syn::UseTree::Group(g) => format!(
-            "{{{}}}",
-            g.items
-                .iter()
-                .map(render_use_tree)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
     }
 }
 
@@ -459,11 +627,16 @@ mod tests {
     fn needed_uses_are_filtered_to_referenced_leaves() {
         let src = "use std::collections::{BTreeMap, HashMap, hash_map::{self, Entry}};\nuse std::fmt::Display;\nuse std::io::Write as _;\nuse ::serde::Serialize as Ser;\n\nfn f(m: &mut HashMap<u8, u8>) -> Option<Ser> { let _ = hash_map::DefaultHasher::new(); None }\n";
         let file = syn::parse_file(src).unwrap();
-        let uses = collect_needed_uses(&file, first_fn(&file), false).unwrap();
+        let uses: Vec<String> = collect_needed_uses(&file, first_fn(&file), false)
+            .unwrap()
+            .into_iter()
+            .map(|u| u.statement)
+            .collect();
         assert_eq!(
             uses,
             vec![
-                "use std::collections::{HashMap, hash_map};".to_owned(),
+                "use std::collections::HashMap;".to_owned(),
+                "use std::collections::hash_map;".to_owned(),
                 "use std::io::Write as _;".to_owned(),
                 "use ::serde::Serialize as Ser;".to_owned(),
             ]
@@ -479,10 +652,12 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        assert_eq!(
-            collect_needed_uses(&file, first_fn(&file), true).unwrap(),
-            vec!["use std::io::Read;".to_owned()]
-        );
+        let uses: Vec<String> = collect_needed_uses(&file, first_fn(&file), true)
+            .unwrap()
+            .into_iter()
+            .map(|u| u.statement)
+            .collect();
+        assert_eq!(uses, vec!["use std::io::Read;".to_owned()]);
     }
 
     fn module_edit(kind: FileEditKind, replacement: &str) -> FileEdit {
@@ -582,5 +757,57 @@ mod tests {
         let file = syn::parse_file(src).unwrap();
         let err = collect_needed_uses(&file, first_fn(&file), false).unwrap_err();
         assert!(err.contains("`use super::Thing;`"), "{err}");
+    }
+
+    #[test]
+    fn self_as_rename_flattens_without_invalid_self_segment() {
+        let src = "use std::collections::{self as col, hash_map};\nfn f() -> col::HashMap<u8, u8> { col::HashMap::new() }\n";
+        let file = syn::parse_file(src).unwrap();
+        let uses: Vec<String> = collect_needed_uses(&file, first_fn(&file), false)
+            .unwrap()
+            .into_iter()
+            .map(|u| u.statement)
+            .collect();
+        assert_eq!(uses, vec!["use std::collections as col;".to_owned()]);
+        assert!(syn::parse_file(&uses[0]).is_ok(), "{}", uses[0]);
+    }
+
+    #[test]
+    fn ensure_imports_handles_multiline_inner_attrs_block_docs_comments_and_bom() {
+        let import_edit = module_edit(FileEditKind::EnsureImport, "use std::collections::HashMap;");
+        let cases = [
+            // Multi-line inner attribute
+            "#![allow(\n    dead_code,\n)]\n\npub fn existing() {}\n",
+            // Multi-line inner block doc comment
+            "/*!\n * Module documentation.\n */\npub fn existing() {}\n",
+            // Leading `//` comment before inner attribute
+            "// Copyright header\n#![allow(dead_code)]\npub fn existing() {}\n",
+            // UTF-8 BOM before inner doc comment
+            "\u{feff}//! Module doc with BOM.\n\npub fn existing() {}\n",
+            // UTF-8 BOM without inner attributes
+            "\u{feff}pub fn existing() {}\n",
+            // Code on the same line after an inner attribute
+            "#![allow(dead_code)] pub fn existing() {}\n",
+        ];
+        for src in cases {
+            let out = apply_file_edits(Some(src), &[&import_edit]).unwrap();
+            assert!(
+                syn::parse_file(&out).is_ok(),
+                "invalid Rust produced for input {src:?}:\n{out}"
+            );
+            assert!(out.contains("use std::collections::HashMap;"), "{out}");
+            if src.starts_with('\u{feff}') {
+                assert!(out.starts_with('\u{feff}'), "BOM was displaced:\n{out}");
+            }
+        }
+
+        // Existing grouped `use` already covering `HashMap` is not duplicated.
+        let grouped = "use std::collections::{BTreeMap, HashMap};\n\npub fn existing() {}\n";
+        let out = apply_file_edits(Some(grouped), &[&import_edit]).unwrap();
+        assert_eq!(out, grouped);
+
+        // Unparseable Rust file fails safely with `Err`.
+        let err = apply_file_edits(Some("pub fn broken( {"), &[&import_edit]).unwrap_err();
+        assert!(err.contains("unparseable Rust file"), "{err}");
     }
 }

@@ -15,6 +15,7 @@ use quote::ToTokens;
 use syn::visit::Visit;
 
 use super::resolve::PatternEnv;
+use crate::macro_ast::{FormatMacroArg, ParsedMacroBody, parse_known_macro};
 
 /// Outcome of comparing two candidate functions for safe mechanical delegation.
 pub(super) enum EquivalenceCheck {
@@ -138,10 +139,45 @@ fn check_macro_path(path: &syn::Path) -> Result<(), String> {
     if std_qualified && PURE_MACROS.contains(&name) {
         Ok(())
     } else {
+        let prefix = if path.leading_colon.is_some() {
+            "::"
+        } else {
+            ""
+        };
         Err(format!(
-            "body uses macro `{}!`, which is not on the pure-macro allowlist (its expansion may depend on token spelling, location, or environment)",
+            "body uses macro `{prefix}{}!`, which is not on the pure-macro allowlist (its expansion may depend on token spelling, location, or environment)",
             segments.join("::")
         ))
+    }
+}
+
+/// Reconstruct the full macro path preceding `trees[idx]` by walking back across every
+/// `::` + `Ident` segment (plus any leading `::`).
+fn reconstruct_macro_path(trees: &[TokenTree], idx: usize, tail: &Ident) -> syn::Path {
+    let is_colon =
+        |i: usize| matches!(trees.get(i), Some(TokenTree::Punct(p)) if p.as_char() == ':');
+    let mut rev_segments = vec![tail.clone()];
+    let mut leading_colon = None;
+    let mut pos = idx;
+    while pos >= 2 && is_colon(pos - 1) && is_colon(pos - 2) {
+        if pos >= 3
+            && let Some(TokenTree::Ident(seg)) = trees.get(pos - 3)
+        {
+            rev_segments.push(seg.clone());
+            pos -= 3;
+        } else {
+            leading_colon = Some(syn::Token![::](tail.span()));
+            break;
+        }
+    }
+    rev_segments.reverse();
+    let mut segments = syn::punctuated::Punctuated::new();
+    for seg in rev_segments {
+        segments.push(syn::PathSegment::from(seg));
+    }
+    syn::Path {
+        leading_colon,
+        segments,
     }
 }
 
@@ -156,19 +192,7 @@ fn check_macro_tokens(stream: TokenStream) -> Result<(), String> {
                     matches!(trees.get(idx + 1), Some(TokenTree::Punct(p)) if p.as_char() == '!');
                 let group = matches!(trees.get(idx + 2), Some(TokenTree::Group(_)));
                 if bang && group && !is_keyword(&id.to_string()) {
-                    let mut path = syn::Path::from(id.clone());
-                    if idx >= 3
-                        && let (
-                            Some(TokenTree::Ident(root)),
-                            Some(TokenTree::Punct(c1)),
-                            Some(TokenTree::Punct(c2)),
-                        ) = (trees.get(idx - 3), trees.get(idx - 2), trees.get(idx - 1))
-                        && c1.as_char() == ':'
-                        && c2.as_char() == ':'
-                    {
-                        path = syn::Path::from(root.clone());
-                        path.segments.push(syn::PathSegment::from(id.clone()));
-                    }
+                    let path = reconstruct_macro_path(&trees, idx, id);
                     check_macro_path(&path)?;
                 }
             }
@@ -179,11 +203,45 @@ fn check_macro_tokens(stream: TokenStream) -> Result<(), String> {
 }
 
 /// Finds constructs whose behavior is not determined by the normalized token stream:
-/// impure/location-sensitive macros and identity-bearing items declared in the body.
+/// impure/location-sensitive macros, unparseable macro bodies, and identity-bearing items
+/// declared in the body.
 #[derive(Default)]
 struct BodySafety {
     violation: Option<String>,
     body_consts: BTreeSet<String>,
+}
+
+impl BodySafety {
+    fn visit_parsed_macro(&mut self, body: &ParsedMacroBody) {
+        match body {
+            ParsedMacroBody::VecRepeat { elem, len } => {
+                self.visit_expr(elem);
+                self.visit_expr(len);
+            }
+            ParsedMacroBody::ExprList(exprs) => {
+                for expr in exprs {
+                    self.visit_expr(expr);
+                }
+            }
+            ParsedMacroBody::Matches { expr, pat, guard } => {
+                self.visit_expr(expr);
+                self.visit_pat(pat);
+                if let Some(g) = guard {
+                    self.visit_expr(g);
+                }
+            }
+            ParsedMacroBody::FormatCall { args, .. } => {
+                for arg in args {
+                    match arg {
+                        FormatMacroArg::Positional(expr)
+                        | FormatMacroArg::Named { value: expr, .. } => {
+                            self.visit_expr(expr);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl<'ast> Visit<'ast> for BodySafety {
@@ -224,6 +282,23 @@ impl<'ast> Visit<'ast> for BodySafety {
             check_macro_path(&node.path).and_then(|()| check_macro_tokens(node.tokens.clone()))
         {
             self.violation = Some(e);
+            return;
+        }
+        match parse_known_macro(node) {
+            Some(Ok(body)) => self.visit_parsed_macro(&body),
+            Some(Err(e)) => self.violation = Some(e),
+            None => {
+                let path_str = node
+                    .path
+                    .segments
+                    .iter()
+                    .map(|s| s.ident.to_string())
+                    .collect::<Vec<_>>()
+                    .join("::");
+                self.violation = Some(format!(
+                    "body uses macro `{path_str}!`, whose syntax is not AST-parsed for safe extraction"
+                ));
+            }
         }
     }
 }
@@ -312,8 +387,14 @@ pub(super) fn check_strict_alpha_equivalence(
         (Ok(l), Ok(r)) => (l, r),
         (Err(e), _) | (_, Err(e)) => return EquivalenceCheck::NotEquivalent(e),
     };
-    let left_norm = strict_normalize_body(left, &left_env);
-    let right_norm = strict_normalize_body(right, &right_env);
+    let left_norm = match strict_normalize_body(left, &left_env) {
+        Ok(n) => n,
+        Err(e) => return EquivalenceCheck::NotEquivalent(e),
+    };
+    let right_norm = match strict_normalize_body(right, &right_env) {
+        Ok(n) => n,
+        Err(e) => return EquivalenceCheck::NotEquivalent(e),
+    };
 
     if left_norm.tokens_with_literals == right_norm.tokens_with_literals {
         return EquivalenceCheck::StrictMatch;
@@ -448,8 +529,15 @@ struct ScopeResolver {
     scopes: Vec<Vec<Binding>>,
     next_local: usize,
     resolved: BTreeMap<SpanKey, String>,
-    /// Inline format captures (`"{NAME}"`) that do not resolve to a local binding.
+    /// Inline format captures (`"{NAME}"`, `"{:NAME$}"`, `"{:.NAME$}"`) that do not resolve
+    /// to a local binding or named format argument.
     unbound_captures: BTreeSet<String>,
+    /// Spans of non-value identifier labels (such as named format argument labels `name = expr`)
+    /// that must neither be renamed nor treated as free item references.
+    non_free_spans: BTreeSet<SpanKey>,
+    /// First macro body that failed AST parsing (blocks auto-extraction rather than falling back
+    /// to flat token renaming).
+    unparseable_macro: Option<String>,
 }
 
 impl ScopeResolver {
@@ -501,9 +589,16 @@ impl ScopeResolver {
             binders: Vec::new(),
         };
         collector.visit_pat(pat);
+        let mut pat_tags: BTreeMap<String, String> = BTreeMap::new();
         for (ident, shorthand) in collector.binders {
-            let tag = format!("$local{}", self.next_local);
-            self.next_local += 1;
+            let tag = pat_tags
+                .entry(ident.to_string())
+                .or_insert_with(|| {
+                    let tag = format!("$local{}", self.next_local);
+                    self.next_local += 1;
+                    tag
+                })
+                .clone();
             self.bind(&ident, tag, shorthand);
         }
     }
@@ -516,36 +611,73 @@ impl ScopeResolver {
         }
     }
 
-    /// Resolve identifiers inside unparsed macro token trees against the current scope.
-    fn resolve_macro_tokens(&mut self, stream: TokenStream) {
-        let trees: Vec<TokenTree> = stream.into_iter().collect();
-        for (idx, tree) in trees.iter().enumerate() {
-            match tree {
-                TokenTree::Group(g) => self.resolve_macro_tokens(g.stream()),
-                TokenTree::Ident(id) => {
-                    let ctx = IdentContext::at(&trees, idx);
-                    if !ctx.is_path_or_member() && !ctx.next_is_bang && !ctx.next_is_single_colon {
-                        self.resolve_use(id, false);
+    /// Visit an AST-parsed allowed macro body so struct shorthands, `vec![elem; len]`,
+    /// `matches!` pattern bindings/guards, and format-string captures are resolved accurately.
+    fn visit_parsed_macro(&mut self, body: &ParsedMacroBody) {
+        match body {
+            ParsedMacroBody::VecRepeat { elem, len } => {
+                self.visit_expr(elem);
+                self.visit_expr(len);
+            }
+            ParsedMacroBody::ExprList(exprs) => {
+                for expr in exprs {
+                    self.visit_expr(expr);
+                }
+            }
+            ParsedMacroBody::Matches { expr, pat, guard } => {
+                self.visit_expr(expr);
+                self.push_scope();
+                self.bind_pat(pat, true);
+                if let Some(g) = guard {
+                    self.visit_expr(g);
+                }
+                self.pop_scope();
+            }
+            ParsedMacroBody::FormatCall {
+                fmt_arg_index,
+                args,
+            } => {
+                let mut named_args = BTreeSet::new();
+                for arg in args {
+                    if let FormatMacroArg::Named { name, .. } = arg {
+                        named_args.insert(name.to_string());
+                        self.non_free_spans.insert(span_key(name.span()));
                     }
                 }
-                TokenTree::Literal(lit) => self.resolve_format_captures(lit),
-                TokenTree::Punct(_) => {}
+                if let Some(FormatMacroArg::Positional(syn::Expr::Lit(syn::ExprLit {
+                    lit: syn::Lit::Str(lit_str),
+                    attrs,
+                }))) = args.get(*fmt_arg_index)
+                    && attrs.is_empty()
+                {
+                    self.resolve_format_captures(lit_str, &named_args);
+                }
+                for arg in args {
+                    match arg {
+                        FormatMacroArg::Positional(expr)
+                        | FormatMacroArg::Named { value: expr, .. } => {
+                            self.visit_expr(expr);
+                        }
+                    }
+                }
             }
         }
     }
 
-    /// Attach resolved tags of inline format captures (`"{name}"`) to the literal token so
-    /// that captures of differently-bound locals never compare equal.
-    fn resolve_format_captures(&mut self, lit: &proc_macro2::Literal) {
-        let text = lit.to_string();
-        if !(text.starts_with('"') || text.starts_with('r')) {
-            return;
-        }
+    /// Attach resolved tags of inline format captures (`"{name}"`, `"{:w$}"`, `"{:.p$}"`)
+    /// to the format string literal token so captures of differently-bound locals never
+    /// compare equal, and record unbound captures for cross-file resolution checks.
+    fn resolve_format_captures(&mut self, lit: &syn::LitStr, named_args: &BTreeSet<String>) {
+        let text = lit.value();
         let mut tags = Vec::new();
         for name in inline_format_captures(&text) {
+            if named_args.contains(&name) {
+                continue;
+            }
             match self.lookup(&name) {
                 Some(tag) => tags.push(tag.to_owned()),
                 None => {
+                    tags.push(format!("FREE:{name}"));
                     self.unbound_captures.insert(name);
                 }
             }
@@ -557,12 +689,44 @@ impl ScopeResolver {
     }
 }
 
-/// Names captured inline by a format string literal (`{name}` / `{name:?}`).
+fn is_fmt_ident_start(c: char) -> bool {
+    c.is_alphabetic() || c == '_'
+}
+
+fn is_fmt_ident_continue(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn read_fmt_ident(chars: &[char], start: usize) -> Option<(String, usize)> {
+    if !chars.get(start).is_some_and(|c| is_fmt_ident_start(*c)) {
+        return None;
+    }
+    let mut end = start + 1;
+    while chars.get(end).is_some_and(|c| is_fmt_ident_continue(*c)) {
+        end += 1;
+    }
+    let ident: String = chars[start..end].iter().collect();
+    if ident == "_" {
+        return None;
+    }
+    Some((ident, end))
+}
+
+fn is_fmt_align(c: char) -> bool {
+    matches!(c, '<' | '^' | '>')
+}
+
+/// Names captured inline by a decoded format string (`{name}`, `{name:?}`, `{:w$}`,
+/// `{:.p$}`, `{x:0>w$.p$}`, etc.).
 fn inline_format_captures(text: &str) -> Vec<String> {
     let chars: Vec<char> = text.chars().collect();
     let mut names = Vec::new();
     let mut i = 0usize;
     while i < chars.len() {
+        if chars[i] == '}' {
+            i += if chars.get(i + 1) == Some(&'}') { 2 } else { 1 };
+            continue;
+        }
         if chars[i] != '{' {
             i += 1;
             continue;
@@ -571,18 +735,82 @@ fn inline_format_captures(text: &str) -> Vec<String> {
             i += 2;
             continue;
         }
-        let start = i + 1;
-        let mut end = start;
-        while end < chars.len() && (chars[end].is_ascii_alphanumeric() || chars[end] == '_') {
-            end += 1;
+        let mut p = i + 1;
+        if let Some((arg, next)) = read_fmt_ident(&chars, p) {
+            if matches!(chars.get(next), Some('}' | ':')) {
+                names.push(arg);
+            }
+            p = next;
+        } else {
+            while chars.get(p).is_some_and(char::is_ascii_digit) {
+                p += 1;
+            }
         }
-        let is_ident_start = chars
-            .get(start)
-            .is_some_and(|c| c.is_ascii_alphabetic() || *c == '_');
-        if end > start && is_ident_start && matches!(chars.get(end), Some('}' | ':')) {
-            names.push(chars[start..end].iter().collect());
+        if chars.get(p) == Some(&'}') {
+            i = p + 1;
+            continue;
         }
-        i = end.max(i + 1);
+        if chars.get(p) != Some(&':') {
+            i = p.max(i + 1);
+            continue;
+        }
+        // Format spec after `:`: [[fill]align][sign]['#']['0'][width]['.' precision]type
+        p += 1;
+        if chars.get(p + 1).is_some_and(|c| is_fmt_align(*c)) {
+            p += 2;
+        } else if chars.get(p).is_some_and(|c| is_fmt_align(*c)) {
+            p += 1;
+        }
+        if matches!(chars.get(p), Some('+' | '-')) {
+            p += 1;
+        }
+        if chars.get(p) == Some(&'#') {
+            p += 1;
+        }
+        if chars.get(p) == Some(&'0') {
+            p += 1;
+        }
+        // Optional dynamic width `<ident>$` or numeric width `<digits>[$]`.
+        if let Some((w_ident, next)) = read_fmt_ident(&chars, p)
+            && chars.get(next) == Some(&'$')
+        {
+            names.push(w_ident);
+            p = next + 1;
+        } else {
+            while chars.get(p).is_some_and(char::is_ascii_digit) {
+                p += 1;
+            }
+            if chars.get(p) == Some(&'$') {
+                p += 1;
+            }
+        }
+        // Optional precision: `.` followed by `*`, `<ident>$`, or `<digits>[$]`.
+        if chars.get(p) == Some(&'.') {
+            p += 1;
+            if chars.get(p) == Some(&'*') {
+                p += 1;
+            } else if let Some((pr_ident, next)) = read_fmt_ident(&chars, p)
+                && chars.get(next) == Some(&'$')
+            {
+                names.push(pr_ident);
+                p = next + 1;
+            } else {
+                while chars.get(p).is_some_and(char::is_ascii_digit) {
+                    p += 1;
+                }
+                if chars.get(p) == Some(&'$') {
+                    p += 1;
+                }
+            }
+        }
+        while p < chars.len() && chars[p] != '}' {
+            p += 1;
+        }
+        i = if chars.get(p) == Some(&'}') {
+            p + 1
+        } else {
+            p.max(i + 1)
+        };
     }
     names
 }
@@ -683,7 +911,26 @@ impl<'ast> Visit<'ast> for ScopeResolver {
     }
 
     fn visit_macro(&mut self, node: &'ast syn::Macro) {
-        self.resolve_macro_tokens(node.tokens.clone());
+        match parse_known_macro(node) {
+            Some(Ok(body)) => self.visit_parsed_macro(&body),
+            Some(Err(e)) => {
+                self.unparseable_macro.get_or_insert(e);
+            }
+            None => {
+                let path_str = node
+                    .path
+                    .segments
+                    .iter()
+                    .map(|s| s.ident.to_string())
+                    .collect::<Vec<_>>()
+                    .join("::");
+                self.unparseable_macro.get_or_insert_with(|| {
+                    format!(
+                        "body uses macro `{path_str}!`, whose syntax cannot be parsed as AST"
+                    )
+                });
+            }
+        }
     }
 }
 
@@ -711,10 +958,6 @@ impl IdentContext {
             next_is_bang: punct_at(1, '!'),
             next_is_single_colon: punct_at(1, ':') && !next_is_path,
         }
-    }
-
-    fn is_path_or_member(&self) -> bool {
-        self.prev_is_dot || self.prev_is_path || self.next_is_path
     }
 }
 
@@ -802,15 +1045,21 @@ fn resolve_bindings(func: &syn::ItemFn, env: &PatternEnv) -> ScopeResolver {
     resolver
 }
 
-fn strict_normalize_body(func: &syn::ItemFn, env: &PatternEnv) -> StrictNormalizedBody {
+fn strict_normalize_body(
+    func: &syn::ItemFn,
+    env: &PatternEnv,
+) -> Result<StrictNormalizedBody, String> {
     let resolver = resolve_bindings(func, env);
+    if let Some(err) = resolver.unparseable_macro {
+        return Err(err);
+    }
     let mut ctx = StrictNormContext {
         self_fn_name: func.sig.ident.to_string(),
         resolved: &resolver.resolved,
         out: StrictNormalizedBody::default(),
     };
     ctx.walk(func.block.to_token_stream());
-    ctx.out
+    Ok(ctx.out)
 }
 
 /// Free (unbound) names `func` refers to in its signature types and body: path heads,
@@ -833,18 +1082,27 @@ pub(super) fn free_identifiers(func: &syn::ItemFn, env: &PatternEnv) -> BTreeSet
     excluded.insert(func.sig.ident.to_string());
 
     let mut out = resolver.unbound_captures.clone();
-    let mut collect = |stream: TokenStream| {
-        collect_free_idents(stream, &resolver.resolved, &excluded, &mut out);
+    let mut collect = |stream: TokenStream, skip_before_colon: bool| {
+        collect_free_idents(
+            stream,
+            &resolver.resolved,
+            &resolver.non_free_spans,
+            &excluded,
+            skip_before_colon,
+            &mut out,
+        );
     };
-    collect(func.sig.generics.to_token_stream());
-    collect(func.sig.generics.where_clause.to_token_stream());
+    // In signature / generic / `where`-clause type streams, an identifier before a single
+    // `:` (e.g. `where Tag: Check<T>`) is a type head, never a struct field name.
+    collect(func.sig.generics.to_token_stream(), false);
+    collect(func.sig.generics.where_clause.to_token_stream(), false);
     for input in &func.sig.inputs {
         if let syn::FnArg::Typed(pat_ty) = input {
-            collect(pat_ty.ty.to_token_stream());
+            collect(pat_ty.ty.to_token_stream(), false);
         }
     }
-    collect(func.sig.output.to_token_stream());
-    collect(func.block.to_token_stream());
+    collect(func.sig.output.to_token_stream(), false);
+    collect(func.block.to_token_stream(), true);
     out.retain(|name| !excluded.contains(name));
     out
 }
@@ -852,13 +1110,22 @@ pub(super) fn free_identifiers(func: &syn::ItemFn, env: &PatternEnv) -> BTreeSet
 fn collect_free_idents(
     stream: TokenStream,
     resolved: &BTreeMap<SpanKey, String>,
+    non_free_spans: &BTreeSet<SpanKey>,
     excluded: &BTreeSet<String>,
+    skip_before_colon: bool,
     out: &mut BTreeSet<String>,
 ) {
     let trees: Vec<TokenTree> = stream.into_iter().collect();
     for (idx, tree) in trees.iter().enumerate() {
         match tree {
-            TokenTree::Group(g) => collect_free_idents(g.stream(), resolved, excluded, out),
+            TokenTree::Group(g) => collect_free_idents(
+                g.stream(),
+                resolved,
+                non_free_spans,
+                excluded,
+                skip_before_colon,
+                out,
+            ),
             TokenTree::Ident(id) => {
                 let ctx = IdentContext::at(&trees, idx);
                 let lifetime = idx
@@ -866,12 +1133,14 @@ fn collect_free_idents(
                     .and_then(|i| trees.get(i))
                     .is_some_and(|t| matches!(t, TokenTree::Punct(p) if p.as_char() == '\''));
                 let name = id.to_string();
-                if resolved.contains_key(&span_key(id.span()))
+                let key = span_key(id.span());
+                if resolved.contains_key(&key)
+                    || non_free_spans.contains(&key)
                     || lifetime
                     || ctx.prev_is_dot
                     || ctx.prev_is_path
                     || ctx.next_is_bang
-                    || ctx.next_is_single_colon
+                    || (skip_before_colon && ctx.next_is_single_colon)
                     || is_keyword(&name)
                     || excluded.contains(&name)
                 {
@@ -1131,5 +1400,112 @@ mod tests {
         let left = "fn a(p: Option<u8>, d: u8) -> u8 { if let Some(v) = p { v } else { d } }";
         let right = "fn b(q: Option<u8>, e: u8) -> u8 { if let Some(w) = q { w } else { e } }";
         assert!(is_strict(&check(left, right)));
+    }
+
+    #[test]
+    fn dynamic_format_width_and_precision_captures_are_parsed_and_resolved() {
+        assert_eq!(inline_format_captures("{:w$}"), vec!["w"]);
+        assert_eq!(inline_format_captures("{:.p$}"), vec!["p"]);
+        assert_eq!(inline_format_captures("{x:w$.p$}"), vec!["x", "w", "p"]);
+        assert_eq!(inline_format_captures("{:0>w$.p$}"), vec!["w", "p"]);
+        assert_eq!(inline_format_captures("{:0w$.p$}"), vec!["w", "p"]);
+        assert_eq!(inline_format_captures("{:a<b$.c$}"), vec!["b", "c"]);
+        assert_eq!(inline_format_captures("{:}<w$}"), vec!["w"]);
+        assert_eq!(inline_format_captures("{:+#0w$.p$x?}"), vec!["w", "p"]);
+        assert_eq!(inline_format_captures("{:0>+#0w$.p$x?}"), vec!["w", "p"]);
+        assert_eq!(inline_format_captures("{{:w$}} {:x} {0:1$.2$}"), Vec::<String>::new());
+
+        // Finding #1 repro: swapped locals `w`/`z` captured via `{:w$}` must NOT match.
+        let left = r#"fn a(x: u32) -> String { let w = 4usize; let z = 8usize; format!("{:w$} {:z$}", x, x) }"#;
+        let right = r#"fn b(y: u32) -> String { let z = 4usize; let w = 8usize; format!("{:w$} {:z$}", y, y) }"#;
+        assert!(!is_strict(&check(left, right)));
+
+        // Dynamic precision `{:.p$}` and combined `{val:0>w$.p$}` with swapped locals.
+        let left_prec = r#"fn a(x: f64) -> String { let p = 2usize; let q = 5usize; format!("{:.p$}", x) }"#;
+        let right_prec = r#"fn b(y: f64) -> String { let q = 2usize; let p = 5usize; format!("{:.p$}", y) }"#;
+        assert!(!is_strict(&check(left_prec, right_prec)));
+
+        // Unbound dynamic width/precision captures show up in `free_identifiers`.
+        let f: syn::ItemFn =
+            syn::parse_str(r#"fn f(x: f64) -> String { format!("{:0>WIDTH$.PREC$}", x) }"#)
+                .unwrap();
+        let free = free_identifiers(&f, &PatternEnv::default());
+        assert!(free.contains("WIDTH"), "{free:?}");
+        assert!(free.contains("PREC"), "{free:?}");
+    }
+
+    #[test]
+    fn allowed_macro_bodies_are_ast_parsed_for_shorthands_matches_and_named_args() {
+        // Finding #2 repro: `vec![Pair { a, b }; 3]` vs `vec![Pair { b, a }; 3]` with swapped locals.
+        let left = "fn a(x: u8, y: u8) -> Vec<Pair> { let a = x; let b = y; vec![Pair { a, b }; 3] }";
+        let right = "fn b(x: u8, y: u8) -> Vec<Pair> { let b = x; let a = y; vec![Pair { b, a }; 3] }";
+        assert!(!is_strict(&check(left, right)));
+
+        // Swapped bindings with identical shorthand field order also differ.
+        let swapped = "fn c(x: u8, y: u8) -> Vec<Pair> { let b = x; let a = y; vec![Pair { a, b }; 3] }";
+        assert!(!is_strict(&check(left, swapped)));
+
+        // Same bindings and shorthand order match strictly.
+        let same = "fn d(p: u8, q: u8) -> Vec<Pair> { let a = p; let b = q; vec![Pair { a, b }; 3] }";
+        assert!(is_strict(&check(left, same)));
+
+        // `matches!` binds pattern variables visible in the `if` guard.
+        let m_left = "fn a(x: Option<u8>) -> bool { matches!(x, Some(v) if v > 0) }";
+        let m_right = "fn b(y: Option<u8>) -> bool { matches!(y, Some(w) if w > 0) }";
+        assert!(is_strict(&check(m_left, m_right)));
+
+        let m_or_left = "fn a(x: Result<u8, u8>) -> bool { matches!(x, Ok(v) | Err(v) if v > 0) }";
+        let m_or_right = "fn b(y: Result<u8, u8>) -> bool { matches!(y, Ok(w) | Err(w) if w > 0) }";
+        assert!(is_strict(&check(m_or_left, m_or_right)));
+
+        let m_bad = "fn c(y: Option<u8>, z: u8) -> bool { matches!(y, Some(w) if z > 0) }";
+        let m_good = "fn d(x: Option<u8>, t: u8) -> bool { matches!(x, Some(v) if v > 0) }";
+        assert!(!is_strict(&check(m_good, m_bad)));
+
+        // Named format arguments preserve label unrenamed while resolving RHS and avoiding false free idents.
+        let fmt_l = r#"fn a(p: u8) -> String { let val = 9u8; let x = p; format!("{val}", val = x) }"#;
+        let fmt_r = r#"fn b(q: u8) -> String { let tmp = 9u8; let y = q; format!("{val}", val = y) }"#;
+        assert!(is_strict(&check(fmt_l, fmt_r)));
+        let fmt_fn: syn::ItemFn = syn::parse_str(fmt_l).unwrap();
+        let free = free_identifiers(&fmt_fn, &PatternEnv::default());
+        assert!(!free.contains("val"), "{free:?}");
+
+        // Unparseable allowed macro body is rejected instead of falling back to flat token scanning.
+        let bad_l = "fn a(x: u8) -> Vec<u8> { vec![x; 2; 3] }";
+        let bad_r = "fn b(y: u8) -> Vec<u8> { vec![y; 2; 3] }";
+        assert!(
+            rejection(&check(bad_l, bad_r)).contains("failed to parse `vec!`"),
+            "{}",
+            rejection(&check(bad_l, bad_r))
+        );
+    }
+
+    #[test]
+    fn where_clause_free_type_heads_and_deep_macro_paths_are_handled() {
+        // Finding #6a: `where Tag: Check<T>` captures `Tag` as a free identifier.
+        let f: syn::ItemFn =
+            syn::parse_str("fn f<T>(_x: T) -> usize where Tag: Check<T> { 42 }").unwrap();
+        let free = free_identifiers(&f, &PatternEnv::default());
+        assert!(free.contains("Tag"), "{free:?}");
+        assert!(free.contains("Check"), "{free:?}");
+        assert!(!free.contains("T"), "{free:?}");
+
+        // Finding #6b: arbitrary-depth macro paths inside macro bodies are reconstructed fully.
+        let deep_l = r#"fn a(p: u8) -> String { format!("{:?}", my_crate::std::vec![p]) }"#;
+        let deep_r = r#"fn b(q: u8) -> String { format!("{:?}", my_crate::std::vec![q]) }"#;
+        let deep_res = check(deep_l, deep_r);
+        let msg = rejection(&deep_res);
+        assert!(msg.contains("`my_crate::std::vec!`"), "{msg}");
+
+        let leading_l = r#"fn a(p: u8) -> String { format!("{:?}", ::vec![p]) }"#;
+        let leading_r = r#"fn b(q: u8) -> String { format!("{:?}", ::vec![q]) }"#;
+        let leading_res = check(leading_l, leading_r);
+        let msg = rejection(&leading_res);
+        assert!(msg.contains("`::vec!`"), "{msg}");
+
+        // Rooted `::std::vec!` remains allowed.
+        let std_l = r#"fn a(p: u8) -> String { format!("{:?}", ::std::vec![p]) }"#;
+        let std_r = r#"fn b(q: u8) -> String { format!("{:?}", ::std::vec![q]) }"#;
+        assert!(is_strict(&check(std_l, std_r)));
     }
 }

@@ -25,6 +25,7 @@ use quote::ToTokens;
 use syn::punctuated::Punctuated;
 use syn::visit::Visit;
 
+use crate::macro_ast::{FormatMacroArg, ParsedMacroBody, parse_known_macro};
 use crate::types::{TypeShape, extract_type_shapes};
 
 /// Granularity of an extracted code unit.
@@ -418,6 +419,41 @@ impl Resolver {
         self.self_fn.as_deref().is_some_and(|name| ident == name)
     }
 
+    /// Visit an AST-parsed standard macro body so struct shorthands, `vec![elem; len]`,
+    /// `matches!` pattern guards, and named format arguments are resolved accurately.
+    fn visit_parsed_macro(&mut self, body: &ParsedMacroBody) {
+        match body {
+            ParsedMacroBody::VecRepeat { elem, len } => {
+                self.visit_expr(elem);
+                self.visit_expr(len);
+            }
+            ParsedMacroBody::ExprList(exprs) => {
+                for expr in exprs {
+                    self.visit_expr(expr);
+                }
+            }
+            ParsedMacroBody::Matches { expr, pat, guard } => {
+                self.visit_expr(expr);
+                self.with_scope(|r| {
+                    r.bind_pattern(pat);
+                    if let Some(g) = guard {
+                        r.visit_expr(g);
+                    }
+                });
+            }
+            ParsedMacroBody::FormatCall { args, .. } => {
+                for arg in args {
+                    match arg {
+                        FormatMacroArg::Positional(expr)
+                        | FormatMacroArg::Named { value: expr, .. } => {
+                            self.visit_expr(expr);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Fallback for macro bodies that are not comma-separated expressions:
     /// rename identifiers that resolve to bindings and are not in name position.
     fn scan_macro_tokens(&mut self, stream: TokenStream) {
@@ -613,6 +649,10 @@ impl<'ast> Visit<'ast> for Resolver {
     }
 
     fn visit_macro(&mut self, node: &'ast syn::Macro) {
+        if let Some(Ok(body)) = parse_known_macro(node) {
+            self.visit_parsed_macro(&body);
+            return;
+        }
         match node.parse_body_with(Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated) {
             Ok(exprs) => exprs.iter().for_each(|e| Visit::visit_expr(self, e)),
             Err(_) => self.scan_macro_tokens(node.tokens.clone()),
@@ -1296,5 +1336,22 @@ mod tests {
         // `ref`/`mut`/`@` forms are always bindings (they cannot name a const).
         let by_ref = only_unit("const one: u8 = 1;\nfn f(x: u8) -> u8 { match x { ref one => *one } }");
         assert!(by_ref.strict_tokens.join(" ").contains("ref $l0 = > * $l0"));
+    }
+
+    #[test]
+    fn ast_parsed_macros_pin_shorthands_matches_guards_and_named_format_args() {
+        let left = only_unit("fn a(x: u8, y: u8) -> Vec<Pair> { let a = x; let b = y; vec![Pair { a, b }; 3] }");
+        let right = only_unit("fn b(x: u8, y: u8) -> Vec<Pair> { let b = x; let a = y; vec![Pair { b, a }; 3] }");
+        assert_ne!(left.strict_blake3, right.strict_blake3);
+        assert_ne!(left.literal_blake3, right.literal_blake3);
+
+        let m1 = only_unit("fn a(x: Option<u8>) -> bool { matches!(x, Some(v) if v > 0) }");
+        let m2 = only_unit("fn b(y: Option<u8>) -> bool { matches!(y, Some(w) if w > 0) }");
+        assert_eq!(m1.strict_blake3, m2.strict_blake3);
+
+        let f1 = only_unit(r#"fn a(p: u8) -> String { let val = 1u8; let x = p; format!("{val}", val = x) }"#);
+        let f2 = only_unit(r#"fn b(q: u8) -> String { let tmp = 1u8; let y = q; format!("{val}", val = y) }"#);
+        assert_eq!(f1.strict_blake3, f2.strict_blake3);
+        assert!(f1.strict_tokens.join(" ").contains("val = $l1"), "{:?}", f1.strict_tokens);
     }
 }

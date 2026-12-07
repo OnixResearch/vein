@@ -712,4 +712,142 @@ pub fn sum_a(bytes: &[u8]) -> usize {
         let chunk = target_module_chunk(&plan);
         assert!(!chunk.contains("use "), "{chunk}");
     }
+
+    #[test]
+    fn overlapping_grouped_and_flat_uses_dedup_cleanly_across_actions_and_existing_target() {
+        let lib_rs = "pub mod a;\npub mod b;\npub mod c;\npub mod d;\npub mod vein_shared;\n";
+        let a_rs = r#"use std::collections::HashMap;
+pub fn count_a(bytes: &[u8]) -> usize {
+    let mut m: HashMap<u8, usize> = HashMap::new();
+    for b in bytes { *m.entry(*b).or_insert(0) += 1; }
+    m.len().wrapping_add(bytes.len())
+}
+"#;
+        let b_rs = r#"use std::collections::HashMap;
+pub fn count_b(raw: &[u8]) -> usize {
+    let mut t: HashMap<u8, usize> = HashMap::new();
+    for x in raw { *t.entry(*x).or_insert(0) += 1; }
+    t.len().wrapping_add(raw.len())
+}
+"#;
+        let c_rs = r#"use std::collections::{BTreeMap, HashMap};
+pub fn both_a(bytes: &[u8]) -> usize {
+    let mut h: HashMap<u8, usize> = HashMap::new();
+    let mut b: BTreeMap<u8, usize> = BTreeMap::new();
+    for x in bytes { *h.entry(*x).or_insert(0) += 1; *b.entry(*x).or_insert(0) += 1; }
+    h.len().wrapping_add(b.len())
+}
+"#;
+        let d_rs = r#"use std::collections::{BTreeMap, HashMap};
+pub fn both_b(raw: &[u8]) -> usize {
+    let mut m1: HashMap<u8, usize> = HashMap::new();
+    let mut m2: BTreeMap<u8, usize> = BTreeMap::new();
+    for y in raw { *m1.entry(*y).or_insert(0) += 1; *m2.entry(*y).or_insert(0) += 1; }
+    m1.len().wrapping_add(m2.len())
+}
+"#;
+        // 1. New target module: flattened single-leaf `use` lines deduplicate `HashMap`.
+        let (_, plan_new, _) = analyze_and_plan(
+            &[
+                ("demo", "src/lib.rs", "pub mod a;\npub mod b;\npub mod c;\npub mod d;\n"),
+                ("demo", "src/a.rs", a_rs),
+                ("demo", "src/b.rs", b_rs),
+                ("demo", "src/c.rs", c_rs),
+                ("demo", "src/d.rs", d_rs),
+            ],
+            shared_cfg(),
+        );
+        assert_eq!(plan_new.actions.len(), 2, "{:?}", plan_new.manual_plans);
+        let all_target_edits: Vec<&FileEdit> = plan_new
+            .actions
+            .iter()
+            .flat_map(|a| a.edits.iter())
+            .filter(|e| e.path == "src/vein_shared.rs")
+            .collect();
+        let rendered = apply_file_edits(None, &all_target_edits).unwrap();
+        assert_eq!(rendered.matches("use std::collections::HashMap;").count(), 1, "{rendered}");
+        assert_eq!(rendered.matches("use std::collections::BTreeMap;").count(), 1, "{rendered}");
+        assert!(syn::parse_file(&rendered).is_ok(), "{rendered}");
+
+        // 2. Existing target module with grouped `use` omits already-imported leaves.
+        let existing_shared = "#![allow(\n    dead_code,\n)]\nuse std::collections::{BTreeMap, HashMap};\n\npub(crate) fn keep() {}\n";
+        let (_, plan_existing, _) = analyze_and_plan(
+            &[
+                ("demo", "src/lib.rs", lib_rs),
+                ("demo", "src/a.rs", a_rs),
+                ("demo", "src/b.rs", b_rs),
+                ("demo", "src/vein_shared.rs", existing_shared),
+            ],
+            shared_cfg(),
+        );
+        assert_eq!(plan_existing.actions.len(), 1, "{:?}", plan_existing.manual_plans);
+        let edits: Vec<&FileEdit> = plan_existing.actions[0]
+            .edits
+            .iter()
+            .filter(|e| e.path == "src/vein_shared.rs")
+            .collect();
+        let rendered = apply_file_edits(Some(existing_shared), &edits).unwrap();
+        assert_eq!(rendered.matches("HashMap").count(), 3, "{rendered}"); // 1 in existing use, 2 in count_a body
+        assert!(!rendered.contains("use std::collections::HashMap;"), "{rendered}");
+        assert!(syn::parse_file(&rendered).is_ok(), "{rendered}");
+
+        // 3. Conflicting import path in existing target falls back safely to a manual plan.
+        let conflicting_shared = "use crate::custom::HashMap;\n\npub(crate) fn keep() {}\n";
+        let (_, plan_conflict, _) = analyze_and_plan(
+            &[
+                ("demo", "src/lib.rs", lib_rs),
+                ("demo", "src/a.rs", a_rs),
+                ("demo", "src/b.rs", b_rs),
+                ("demo", "src/vein_shared.rs", conflicting_shared),
+            ],
+            shared_cfg(),
+        );
+        let detail = not_auto_detail(&plan_conflict);
+        assert!(detail.contains("HashMap"), "{detail}");
+    }
+
+    #[test]
+    fn cross_file_where_clause_free_type_head_conflict_is_rejected() {
+        let lib_rs = "pub mod m1;\npub mod m2;\npub mod a;\npub mod b;\n";
+        let a_rs = r#"use crate::m1::Tag;
+use crate::m1::Check;
+
+pub fn check_a<T>(_x: T) -> usize
+where
+    Tag: Check<T>,
+{
+    let mut acc = 1usize;
+    acc = acc + 2;
+    acc = acc * 3;
+    acc = acc + 4;
+    acc = acc * 5;
+    acc
+}
+"#;
+        let b_rs = r#"use crate::m2::Tag;
+use crate::m1::Check;
+
+pub fn check_b<T>(_y: T) -> usize
+where
+    Tag: Check<T>,
+{
+    let mut total = 1usize;
+    total = total + 2;
+    total = total * 3;
+    total = total + 4;
+    total = total * 5;
+    total
+}
+"#;
+        let (_, plan, _) = analyze_and_plan(
+            &[
+                ("demo", "src/lib.rs", lib_rs),
+                ("demo", "src/a.rs", a_rs),
+                ("demo", "src/b.rs", b_rs),
+            ],
+            shared_cfg(),
+        );
+        let detail = not_auto_detail(&plan);
+        assert!(detail.contains("`Tag`"), "{detail}");
+    }
 }

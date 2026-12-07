@@ -439,3 +439,222 @@ fn two_extractions_into_one_new_module_compile_with_single_header_and_trait_impo
             .contains("crate::vein_shared::load_c(handle)")
     );
 }
+
+/// Round 2 Finding #1 & #2: dynamic format width captures (`{:w$}`) and `vec![Pair { a, b }; 3]`
+/// shorthand struct fields with swapped locals must NEVER be auto-extracted.
+#[test]
+fn dynamic_format_width_and_vec_repeat_shorthand_swaps_are_not_auto_extracted() {
+    let root = TempRoot::new("macro-soundness");
+    let crate_dir = root.path().join("macro-crate");
+    write_file(&crate_dir.join("Cargo.toml"), MINIMAL_CARGO_TOML);
+    let lib = r#"#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pair {
+    pub a: u32,
+    pub b: u32,
+}
+
+pub fn fmt_a(x: u32) -> String {
+    let w = 4usize;
+    let z = 8usize;
+    let mut out = String::new();
+    out.push_str(&format!("{:w$}", x));
+    out.push_str(&format!("{:z$}", x));
+    out
+}
+
+pub fn fmt_b(x: u32) -> String {
+    let z = 4usize;
+    let w = 8usize;
+    let mut out = String::new();
+    out.push_str(&format!("{:w$}", x));
+    out.push_str(&format!("{:z$}", x));
+    out
+}
+
+pub fn pairs_a(x: u32, y: u32) -> Vec<Pair> {
+    let a = x.wrapping_add(1);
+    let b = y.wrapping_add(2);
+    let mut v = vec![Pair { a, b }; 3];
+    v.push(Pair { a, b });
+    v
+}
+
+pub fn pairs_b(x: u32, y: u32) -> Vec<Pair> {
+    let b = x.wrapping_add(1);
+    let a = y.wrapping_add(2);
+    let mut v = vec![Pair { b, a }; 3];
+    v.push(Pair { b, a });
+    v
+}
+"#;
+    let lib_path = crate_dir.join("src/lib.rs");
+    write_file(&lib_path, lib);
+
+    let res = run_vein_json(&[
+        "--extract",
+        "--apply",
+        "--verify",
+        "--min-tokens",
+        "15",
+        crate_dir.to_str().unwrap(),
+    ]);
+    assert!(
+        res["plan"]["actions"].as_array().unwrap().is_empty(),
+        "expected no auto-extractions, got: {res}"
+    );
+    assert_eq!(fs::read_to_string(&lib_path).unwrap(), lib);
+}
+
+/// Round 2 Findings #3, #4, #5: grouped vs flat `use` flattening, `use foo::{self as bar}`,
+/// and inserting into an existing target module with multi-line `#![allow(...)]` + `/*! ... */`
+/// + grouped `use` all compile cleanly under real `cargo check --all-targets`.
+#[test]
+fn flattened_uses_self_as_alias_and_multiline_existing_target_compile() {
+    let root = TempRoot::new("import-hygiene");
+    let crate_dir = root.path().join("import-crate");
+    write_file(&crate_dir.join("Cargo.toml"), MINIMAL_CARGO_TOML);
+    write_file(
+        &crate_dir.join("src/lib.rs"),
+        "pub mod a;\npub mod b;\npub mod c;\npub mod d;\npub mod vein_shared;\n",
+    );
+    let existing_shared = r#"/*!
+ * Existing shared helpers.
+ */
+// Leading comment before multi-line inner attribute
+#![allow(
+    dead_code,
+)]
+use std::collections::{BTreeMap, HashMap};
+
+pub(crate) fn existing_helper() -> usize {
+    let mut m: HashMap<u8, usize> = HashMap::new();
+    m.insert(1, 2);
+    m.len()
+}
+"#;
+    write_file(&crate_dir.join("src/vein_shared.rs"), existing_shared);
+
+    let pair1 = r#"use std::collections::{BTreeMap, HashMap};
+
+pub fn NAME(VAR: &[u8]) -> usize {
+    let mut hm: HashMap<u8, usize> = HashMap::new();
+    let mut bm: BTreeMap<u8, usize> = BTreeMap::new();
+    for b in VAR {
+        *hm.entry(*b).or_insert(0) += 1;
+        *bm.entry(*b).or_insert(0) += 2;
+    }
+    hm.len().wrapping_add(bm.len())
+}
+"#;
+    let pair2 = r#"use std::collections::{self as col, hash_map};
+
+pub fn NAME(VAR: &[u8]) -> usize {
+    let mut out: col::BTreeSet<u8> = col::BTreeSet::new();
+    for b in VAR {
+        out.insert(b.wrapping_add(1));
+    }
+    out.len().wrapping_mul(3).wrapping_add(VAR.len())
+}
+"#;
+    let fill = |t: &str, name: &str, var: &str| t.replace("NAME", name).replace("VAR", var);
+    write_file(&crate_dir.join("src/a.rs"), &fill(pair1, "both_a", "xs"));
+    write_file(&crate_dir.join("src/b.rs"), &fill(pair1, "both_b", "ys"));
+    write_file(&crate_dir.join("src/c.rs"), &fill(pair2, "alias_c", "xs"));
+    write_file(&crate_dir.join("src/d.rs"), &fill(pair2, "alias_d", "ys"));
+
+    let applied = run_vein_json(&[
+        "--extract",
+        "--extract-to",
+        "src/vein_shared.rs",
+        "--apply",
+        "--verify",
+        "--min-tokens",
+        "15",
+        crate_dir.to_str().unwrap(),
+    ]);
+    let outcomes = applied["outcomes"].as_array().unwrap();
+    assert_eq!(outcomes.len(), 2, "{applied}");
+    assert!(
+        outcomes
+            .iter()
+            .all(|o| o["status"] == "applied" && o["verified"] == true),
+        "{applied}"
+    );
+    let shared = fs::read_to_string(crate_dir.join("src/vein_shared.rs")).unwrap();
+    assert!(shared.contains("use std::collections as col;"), "{shared}");
+    assert!(!shared.contains("std::collections::self as col"), "{shared}");
+    assert!(!shared.contains("use std::collections::HashMap;"), "{shared}");
+    assert!(!shared.contains("use std::collections::BTreeMap;"), "{shared}");
+}
+
+/// Round 2 Finding #6: differing `where Tag: Check<T>` type heads across files (with no
+/// method calls) must be rejected instead of producing `E0277`.
+#[test]
+fn cross_file_where_clause_conflict_is_rejected_without_broken_extract() {
+    let root = TempRoot::new("where-conflict");
+    let crate_dir = root.path().join("where-crate");
+    write_file(&crate_dir.join("Cargo.toml"), MINIMAL_CARGO_TOML);
+    write_file(
+        &crate_dir.join("src/lib.rs"),
+        "pub mod m1;\npub mod m2;\npub mod a;\npub mod b;\n",
+    );
+    write_file(
+        &crate_dir.join("src/m1.rs"),
+        "pub trait Check<T> {}\npub struct Tag;\nimpl Check<u8> for Tag {}\n",
+    );
+    write_file(
+        &crate_dir.join("src/m2.rs"),
+        "use crate::m1::Check;\npub struct Tag;\nimpl Check<u16> for Tag {}\n",
+    );
+    write_file(
+        &crate_dir.join("src/a.rs"),
+        r#"use crate::m1::{Check, Tag};
+
+pub fn eval_a<T>(_x: T) -> usize
+where
+    Tag: Check<T>,
+{
+    let mut acc = 1usize;
+    acc = acc + 2;
+    acc = acc * 3;
+    acc = acc + 4;
+    acc = acc * 5;
+    acc
+}
+"#,
+    );
+    write_file(
+        &crate_dir.join("src/b.rs"),
+        r#"use crate::m1::Check;
+use crate::m2::Tag;
+
+pub fn eval_b<T>(_y: T) -> usize
+where
+    Tag: Check<T>,
+{
+    let mut total = 1usize;
+    total = total + 2;
+    total = total * 3;
+    total = total + 4;
+    total = total * 5;
+    total
+}
+"#,
+    );
+
+    let res = run_vein_json(&[
+        "--extract",
+        "--extract-to",
+        "src/vein_shared.rs",
+        "--apply",
+        "--verify",
+        "--min-tokens",
+        "15",
+        crate_dir.to_str().unwrap(),
+    ]);
+    assert!(
+        res["plan"]["actions"].as_array().unwrap().is_empty(),
+        "expected manual plan for conflicting `where` Tag, got: {res}"
+    );
+    assert!(!crate_dir.join("src/vein_shared.rs").exists());
+}

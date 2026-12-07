@@ -151,8 +151,20 @@ impl FileImportEnv {
                 self.record_import(name, key, relative);
             }
             syn::UseTree::Rename(r) => {
-                let key = format!("{} as {}", render(prefix, &r.ident.to_string()), r.rename);
+                let orig = r.ident.to_string();
                 let rename = r.rename.to_string();
+                let (target_path, relative) = if orig == "self" {
+                    if prefix.iter().all(String::is_empty) {
+                        (render(prefix, &orig), true)
+                    } else {
+                        (format!("{attrs}{}", prefix.join("::")), relative)
+                    }
+                } else {
+                    let rel = relative
+                        || (prefix.iter().all(String::is_empty) && is_relative_head(&orig));
+                    (render(prefix, &orig), rel)
+                };
+                let key = format!("{target_path} as {rename}");
                 if rename == "_" {
                     self.trait_candidates.insert(key);
                     self.relative_trait_candidate |= relative;
@@ -181,6 +193,24 @@ impl FileImportEnv {
             self.relative_trait_candidate |= relative;
         }
         self.imports.entry(name).or_default().insert(key);
+    }
+
+    /// Whether every leaf introduced by `u` is already imported in `self` with the exact same
+    /// canonical path and attributes.
+    pub(super) fn covers_use(&self, u: &syn::ItemUse) -> bool {
+        let mut req = Self::default();
+        req.record_item(&syn::Item::Use(u.clone()));
+        let has_any =
+            !req.imports.is_empty() || !req.trait_candidates.is_empty() || !req.globs.is_empty();
+        if !has_any {
+            return false;
+        }
+        req.imports.iter().all(|(name, keys)| {
+            self.imports
+                .get(name)
+                .is_some_and(|have| keys.is_subset(have))
+        }) && req.trait_candidates.is_subset(&self.trait_candidates)
+            && req.globs.is_subset(&self.globs)
     }
 
     /// Pattern environment: file constants/statics plus every lowercase imported name
@@ -471,5 +501,14 @@ mod tests {
             "{err}"
         );
         assert!(check_cross_file_resolution(("src/x.rs", &a), ("src/y.rs", &a), &needs).is_ok());
+    }
+
+    #[test]
+    fn self_as_alias_matches_direct_module_alias() {
+        let grouped = env("use std::collections::{self as col, HashMap};\n");
+        let direct = env("use std::collections as col;\n");
+        assert_eq!(grouped.imports.get("col"), direct.imports.get("col"));
+        let item_use: syn::ItemUse = syn::parse_str("use std::collections as col;").unwrap();
+        assert!(grouped.covers_use(&item_use));
     }
 }

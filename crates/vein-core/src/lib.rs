@@ -11,6 +11,7 @@ pub mod cluster;
 pub mod extract;
 pub mod index;
 pub mod intern;
+pub(crate) mod macro_ast;
 pub mod mneme;
 pub mod normalize;
 pub mod types;

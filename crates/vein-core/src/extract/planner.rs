@@ -6,7 +6,7 @@ use quote::ToTokens;
 
 use super::diff::render_unified_diff;
 use super::edits::{
-    TARGET_MODULE_HEADER, apply_file_edits, block_byte_span, collect_needed_uses,
+    FlattenedUseKind, TARGET_MODULE_HEADER, apply_file_edits, block_byte_span, collect_needed_uses,
     extract_fn_source_as_pub_crate, line_indent_at_offset,
 };
 use super::equivalence::{
@@ -650,20 +650,80 @@ fn build_same_crate_module_action(
         (&duplicate.path, ctx.duplicate.env),
         &needs,
     )?;
-    let added = check_target_module(ctx.canonical.env, &needs, existing, target_state)?;
+    let mut added = check_target_module(ctx.canonical.env, &needs, existing, target_state)?;
 
     let target_call_path = format!("crate::{}::{shared_fn_name}", module_segments.join("::"));
     let canon_call = build_delegation_call(&target_call_path, &ctx.canonical.func.sig)?;
     let dup_call = build_delegation_call(&target_call_path, &ctx.duplicate.func.sig)?;
 
     // Slice exact original source of canonical function (with copyable attributes) and
-    // promote visibility to `pub(crate)`; carry over only the imports it needs.
+    // promote visibility to `pub(crate)`; carry over only the canonical single-leaf imports
+    // it needs, omitting leaves already imported in `existing.env` and failing safely on
+    // any conflicting binding.
     let mut fn_source = extract_fn_source_as_pub_crate(ctx.canonical.src, ctx.canonical.func)?;
     if !fn_source.ends_with('\n') {
         fn_source.push('\n');
     }
     let needed_uses =
         collect_needed_uses(ctx.canonical.file, ctx.canonical.func, needs.uses_methods)?;
+    let mut emit_uses = Vec::new();
+    for leaf in needed_uses {
+        match leaf.kind {
+            FlattenedUseKind::Binding => {
+                if let Some(name) = &leaf.binding {
+                    if let Some(existing_target) = existing {
+                        if existing_target.env.local_items.contains(name) {
+                            return Err(format!(
+                                "target module `{extract_to}` already defines `{name}`, conflicting with `{}`",
+                                leaf.statement
+                            ));
+                        }
+                        if let Some(existing_keys) = existing_target.env.imports.get(name) {
+                            if existing_keys.contains(&leaf.env_key) {
+                                continue;
+                            }
+                            return Err(format!(
+                                "target module `{extract_to}` already imports `{name}` from a different path than `{}`",
+                                leaf.statement
+                            ));
+                        }
+                    }
+                    if target_state.fn_names.contains(name) {
+                        return Err(format!(
+                            "target module `{extract_to}` already defines `{name}`, conflicting with `{}`",
+                            leaf.statement
+                        ));
+                    }
+                    if let Some(planned_keys) = target_state.imports.get(name)
+                        && !planned_keys.contains(&leaf.env_key)
+                    {
+                        return Err(format!(
+                            "target module `{extract_to}` already plans to import `{name}` from a different path than `{}`",
+                            leaf.statement
+                        ));
+                    }
+                    added
+                        .imports
+                        .entry(name.clone())
+                        .or_default()
+                        .insert(leaf.env_key);
+                }
+                emit_uses.push(leaf.statement);
+            }
+            FlattenedUseKind::AnonymousTrait => {
+                if existing.is_some_and(|e| e.env.trait_candidates.contains(&leaf.env_key)) {
+                    continue;
+                }
+                emit_uses.push(leaf.statement);
+            }
+            FlattenedUseKind::Glob => {
+                if existing.is_some_and(|e| e.env.globs.contains(&leaf.env_key)) {
+                    continue;
+                }
+                emit_uses.push(leaf.statement);
+            }
+        }
+    }
 
     let target_edit = |kind: FileEditKind, replacement: String, description: String| FileEdit {
         repo: canonical.repo.clone(),
@@ -685,7 +745,7 @@ fn build_same_crate_module_action(
             format!("Ensure module header in `{extract_to}`"),
         ));
     }
-    for u in needed_uses {
+    for u in emit_uses {
         let description = format!("Ensure `{u}` in `{extract_to}`");
         edits.push(target_edit(FileEditKind::EnsureImport, u, description));
     }
