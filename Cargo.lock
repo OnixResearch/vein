@@ -799,7 +799,6 @@ dependencies = [
  "proc-macro2",
  "proptest",
  "quote",
- "rayon",
  "serde",
  "serde_json",
  "syn 2.0.119",
