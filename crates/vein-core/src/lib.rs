@@ -34,7 +34,7 @@ use crate::index::{AnalysisConfig, AnalysisReport, CodeUnitRef, score_index_fast
 use crate::intern::compute_shingles_tokens;
 use crate::normalize::{FileExtraction, extract_syn_file};
 
-pub use crate::cluster::{SeamCluster, StructuralTypeCluster, TypeMemberRef};
+pub use crate::cluster::{SeamCategory, SeamCluster, StructuralTypeCluster, TypeMemberRef};
 pub use crate::index::{
     BlockDetectionPolicy, CloneMatch, CrossRepoPolicy, ExactMatchKind, REPORT_SCHEMA_VERSION,
     RepeatedType, TestPolicy,
@@ -84,7 +84,7 @@ impl Analyzer {
                 if lang != SourceLanguage::Rust && lang.is_test_path(path) {
                     lang::mark_all_test(&mut extracted);
                 }
-                self.ingest_extraction(repo, path, &extracted);
+                self.ingest_extraction_in(Some(lang), repo, path, &extracted);
             }
             None => self.record_parse_error(),
         }
@@ -108,7 +108,7 @@ impl Analyzer {
     /// Ingest an already-parsed `syn::File` (zero double-parsing when imported by `octet`).
     pub fn ingest_syn_file(&mut self, repo: &str, path: &str, file: &syn::File, total_lines: usize) {
         let extracted = self.extract_syn_file_with_config(file, total_lines);
-        self.ingest_extraction(repo, path, &extracted);
+        self.ingest_extraction_in(Some(SourceLanguage::Rust), repo, path, &extracted);
     }
 
     /// Parse and extract one source with this analyzer's configuration without ingesting
@@ -141,8 +141,19 @@ impl Analyzer {
     }
 
     /// Ingest a file extraction produced by [`Analyzer::extract_source`] (or restored from
-    /// a cache keyed by the same configuration).
+    /// a cache keyed by the same configuration). Type shapes take their language from
+    /// `path` ([`SourceLanguage::from_path`]).
     pub fn ingest_extraction(&mut self, repo: &str, path: &str, extracted: &FileExtraction) {
+        self.ingest_extraction_in(SourceLanguage::from_path(path), repo, path, extracted);
+    }
+
+    fn ingest_extraction_in(
+        &mut self,
+        language: Option<SourceLanguage>,
+        repo: &str,
+        path: &str,
+        extracted: &FileExtraction,
+    ) {
         self.files_indexed += 1;
         for td in &extracted.type_decls {
             self.type_repos
@@ -167,6 +178,7 @@ impl Analyzer {
                     canonical_signature: ts.canonical_signature.clone(),
                     field_count: ts.member_count,
                     serde_attrs: ts.serde_attrs.clone(),
+                    language,
                 });
             }
         }
@@ -285,6 +297,35 @@ mod tests {
         assert_eq!(report.structural_type_clusters.len(), 1);
         assert_eq!(report.structural_type_clusters[0].member_count, 2);
         assert_eq!(report.structural_type_clusters[0].repo_count, 2);
+        assert_eq!(report.structural_type_clusters[0].language, Some(SourceLanguage::Rust));
+    }
+
+    #[test]
+    fn rust_struct_never_clusters_with_same_shaped_nickel_record() {
+        let rust = "pub struct Pair { pub key: String, pub value: String }";
+        let nickel = "let EnvVar = { key | String, value | String } in\n{ env | EnvVar = { key = \"a\", value = \"b\" } }\n";
+        let analyzer = Analyzer::new(AnalysisConfig::default());
+        let rust_shape = analyzer
+            .extract_source(rust)
+            .and_then(|ex| ex.type_shapes.into_iter().next())
+            .expect("rust shape");
+        let nickel_shape = analyzer
+            .extract_source_for_language(SourceLanguage::Nickel, nickel)
+            .and_then(|ex| ex.type_shapes.into_iter().next())
+            .expect("nickel shape");
+        // Precondition: without language scoping these two would share one cluster.
+        assert_eq!(rust_shape.shape_blake3, nickel_shape.shape_blake3);
+
+        let mut analyzer = Analyzer::new(AnalysisConfig::default());
+        analyzer.ingest_source("repo-rs", "src/pair.rs", rust);
+        analyzer.ingest_source_for_language(SourceLanguage::Nickel, "repo-a", "env.ncl", nickel);
+        analyzer.ingest_source_for_language(SourceLanguage::Nickel, "repo-b", "env.ncl", nickel);
+        let report = analyzer.finish();
+        assert_eq!(report.structural_type_clusters.len(), 1, "{:?}", report.structural_type_clusters);
+        let cluster = &report.structural_type_clusters[0];
+        assert_eq!(cluster.language, Some(SourceLanguage::Nickel));
+        assert_eq!(cluster.member_count, 2);
+        assert!(cluster.members.iter().all(|m| m.name == "EnvVar"));
     }
 
     #[test]

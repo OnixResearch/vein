@@ -475,6 +475,7 @@ mod tests {
             avg_jaccard: 1.0,
             roi_score: roi,
             members,
+            category: Default::default(),
         }
     }
 
@@ -496,6 +497,7 @@ mod tests {
                     serde_attrs: Vec::new(),
                 })
                 .collect(),
+            language: None,
         }
     }
 

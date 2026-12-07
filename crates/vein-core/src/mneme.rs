@@ -490,6 +490,7 @@ mod tests {
             avg_jaccard: 1.0,
             roi_score: 20.25,
             members,
+            category: Default::default(),
         }
     }
 

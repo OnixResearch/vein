@@ -404,6 +404,7 @@ mod tests {
                     member("b", "src/t.rs", "JobB", 4),
                     member("c", "src/t.rs", "JobC", 9),
                 ],
+                language: None,
             }],
         }
     }
