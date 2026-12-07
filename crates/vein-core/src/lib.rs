@@ -3,8 +3,10 @@
 //! Designed so static analyzers like `OnixResearch/octet` can import `vein-core` directly
 //! and feed already-parsed `syn::File` trees or `&str` sources with zero filesystem coupling.
 
+pub mod cluster;
 pub mod extract;
 pub mod index;
+pub mod intern;
 pub mod mneme;
 pub mod normalize;
 
@@ -79,6 +81,9 @@ impl Analyzer {
                 line_count: unit.line_count,
                 token_count: unit.normalized_tokens.len(),
                 blake3: unit.blake3_hex,
+                strict_blake3: String::new(),
+                literal_blake3: String::new(),
+                is_test: false,
             });
             self.shingles.push(sh);
         }

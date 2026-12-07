@@ -1,6 +1,25 @@
-//! BLAKE3 5-gram shingle inverted index and cross-repo similarity scoring.
+//! Two-tier clone discovery over 64-bit shingle sets.
+//!
+//! * **Tier 1 (exact):** units are bucketed by `(kind, strict_blake3)` and
+//!   `(kind, literal_blake3)` (legacy `blake3` when neither is set). Every bucket of
+//!   `>= 2` eligible units is an exact equivalence group regardless of its size; all
+//!   members land in one [`SeamCluster`] while `report.matches` gets a capped set of
+//!   representative pairs.
+//! * **Tier 2 (near clones):** each exact group collapses to its canonical member, so
+//!   Tier 2 never re-reports Tier 1 pairs. Small inputs (`units.len() <=
+//!   lsh_threshold_units`) use an exact inverted index; larger inputs use MinHash
+//!   (128 slots) with 16×8 LSH banding, then verify Jaccard/containment exactly.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use rayon::prelude::*;
+
+use crate::cluster::{
+    ClusterEdge, DisjointSet, SeamCluster, StructuralTypeCluster, TypeShape,
+    build_seam_clusters, build_structural_type_clusters, member_order,
+};
+use crate::intern::{MinHashSignature, lsh_band_keys, sorted_intersection_count};
 use crate::normalize::UnitKind;
 
 /// Controls whether similarity matches must cross repository boundaries.
@@ -11,6 +30,26 @@ pub enum CrossRepoPolicy {
     IncludeSameRepo,
 }
 
+/// Controls whether test code participates in analysis.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TestPolicy {
+    #[default]
+    ExcludeTests,
+    IncludeTests,
+    TestsOnly,
+}
+
+impl TestPolicy {
+    fn admits(self, is_test: bool) -> bool {
+        match self {
+            TestPolicy::ExcludeTests => !is_test,
+            TestPolicy::IncludeTests => true,
+            TestPolicy::TestsOnly => is_test,
+        }
+    }
+}
+
 /// Configuration for the structural similarity analyzer (no bare booleans).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct AnalysisConfig {
@@ -18,12 +57,23 @@ pub struct AnalysisConfig {
     pub min_fn_tokens: usize,
     pub min_file_tokens: usize,
     pub min_shared_shingles: usize,
+    /// Retained for configuration compatibility; candidate discovery no longer
+    /// prunes shingles by document frequency.
     pub max_shingle_doc_freq: usize,
     pub min_jaccard: f64,
     pub min_containment: f64,
     pub min_type_repos: usize,
     pub max_matches: usize,
     pub cross_repo: CrossRepoPolicy,
+    #[serde(default)]
+    pub test_policy: TestPolicy,
+    /// Above this many units, Tier 2 switches from the exact inverted index to MinHash/LSH.
+    #[serde(default = "default_lsh_threshold_units")]
+    pub lsh_threshold_units: usize,
+}
+
+fn default_lsh_threshold_units() -> usize {
+    256
 }
 
 impl Default for AnalysisConfig {
@@ -39,6 +89,8 @@ impl Default for AnalysisConfig {
             min_type_repos: 3,
             max_matches: 100,
             cross_repo: CrossRepoPolicy::CrossRepoOnly,
+            test_policy: TestPolicy::ExcludeTests,
+            lsh_threshold_units: default_lsh_threshold_units(),
         }
     }
 }
@@ -55,6 +107,14 @@ pub struct CodeUnitRef {
     pub line_count: usize,
     pub token_count: usize,
     pub blake3: String,
+    /// Hash of the normalized stream with literal values preserved.
+    #[serde(default)]
+    pub strict_blake3: String,
+    /// Hash of the normalized stream with literals parameterized.
+    #[serde(default)]
+    pub literal_blake3: String,
+    #[serde(default)]
+    pub is_test: bool,
 }
 
 /// One discovered structural similarity seam between two code units.
@@ -74,6 +134,7 @@ pub struct CloneMatch {
 #[serde(rename_all = "kebab-case")]
 pub enum ExactMatchKind {
     ExactNormalizedAst,
+    LiteralParameterized,
     NearClone,
 }
 
@@ -93,6 +154,10 @@ pub struct AnalysisReport {
     pub units_indexed: usize,
     pub matches: Vec<CloneMatch>,
     pub repeated_types: Vec<RepeatedType>,
+    #[serde(default)]
+    pub clusters: Vec<SeamCluster>,
+    #[serde(default)]
+    pub structural_type_clusters: Vec<StructuralTypeCluster>,
 }
 
 const GENERIC_TYPE_STOPWORDS: &[&str] = &[
@@ -102,6 +167,11 @@ const GENERIC_TYPE_STOPWORDS: &[&str] = &[
     "Index", "Cache", "Store", "Node", "Edge", "Graph", "Command", "Input", "Output", "Request",
     "Response", "Message", "Model", "Block", "Window", "Label",
 ];
+
+/// Exact groups up to this size emit every pair; larger groups emit a star.
+const EXACT_CLIQUE_MAX_MEMBERS: usize = 4;
+/// Cap on `report.matches` pairs contributed by one exact group.
+const EXACT_MAX_PAIRS_PER_BUCKET: usize = 8;
 
 /// Compute deterministic BLAKE3-based 64-bit hashes for all `width`-gram shingles.
 pub fn compute_shingles(tokens: &[String], width: usize) -> HashSet<u64> {
@@ -125,6 +195,20 @@ pub fn compute_shingles(tokens: &[String], width: usize) -> HashSet<u64> {
     set
 }
 
+/// Classify the exact-identity level of a pair from its hashes.
+pub fn classify_exact(a: &CodeUnitRef, b: &CodeUnitRef) -> ExactMatchKind {
+    if !a.strict_blake3.is_empty() && a.strict_blake3 == b.strict_blake3 {
+        ExactMatchKind::ExactNormalizedAst
+    } else if !a.literal_blake3.is_empty() && a.literal_blake3 == b.literal_blake3 {
+        ExactMatchKind::LiteralParameterized
+    } else if a.strict_blake3.is_empty() && !a.blake3.is_empty() && a.blake3 == b.blake3 {
+        ExactMatchKind::ExactNormalizedAst
+    } else {
+        ExactMatchKind::NearClone
+    }
+}
+
+/// Score with legacy `HashSet` shingles; converts to sorted sets and runs [`score_index_fast`].
 pub fn score_index(
     units: &[CodeUnitRef],
     shingles: &[HashSet<u64>],
@@ -133,79 +217,402 @@ pub fn score_index(
     files_skipped_parse_error: usize,
     config: &AnalysisConfig,
 ) -> AnalysisReport {
-    // Inverted index: shingle -> unit indices
-    let mut inv: HashMap<u64, Vec<usize>> = HashMap::new();
-    for (idx, set) in shingles.iter().enumerate() {
-        for &h in set {
-            inv.entry(h).or_default().push(idx);
-        }
+    let sorted: Vec<Vec<u64>> = shingles
+        .iter()
+        .map(|set| {
+            let mut v: Vec<u64> = set.iter().copied().collect();
+            v.sort_unstable();
+            v
+        })
+        .collect();
+    score_index_fast(
+        units,
+        &sorted,
+        type_repos,
+        &[],
+        files_indexed,
+        files_skipped_parse_error,
+        config,
+    )
+}
+
+/// Two-tier scoring over sorted, deduplicated shingle sets (`shingles[i]` belongs to `units[i]`).
+pub fn score_index_fast(
+    units: &[CodeUnitRef],
+    shingles: &[Vec<u64>],
+    type_repos: &BTreeMap<String, BTreeSet<String>>,
+    type_shapes: &[TypeShape],
+    files_indexed: usize,
+    files_skipped_parse_error: usize,
+    config: &AnalysisConfig,
+) -> AnalysisReport {
+    let n = units.len().min(shingles.len());
+    let ctx = Ctx {
+        units: &units[..n],
+        shingles: &shingles[..n],
+        config,
+    };
+    let active: Vec<usize> = (0..n)
+        .filter(|&i| config.test_policy.admits(units[i].is_test))
+        .collect();
+
+    let groups = ctx.exact_groups(&active);
+    let mut ranked: Vec<(usize, CloneMatch)> = Vec::new();
+    let mut edges: Vec<ClusterEdge> = Vec::new();
+    for group in &groups {
+        ctx.emit_exact_group(group, &mut ranked, &mut edges);
     }
 
-    let mut pair_shared: HashMap<(usize, usize), usize> = HashMap::new();
-    for idxs in inv.values() {
-        if idxs.len() < 2 || idxs.len() > config.max_shingle_doc_freq {
-            continue;
-        }
-        for a in 0..idxs.len() {
-            let i = idxs[a];
-            for &j in &idxs[(a + 1)..] {
-                if units[i].kind != units[j].kind {
+    let nodes = ctx.tier2_nodes(&active, &groups);
+    let candidates = if units.len() <= config.lsh_threshold_units {
+        ctx.inverted_index_candidates(&nodes)
+    } else {
+        ctx.lsh_candidates(&nodes)
+    };
+    let verified: Vec<(CloneMatch, ClusterEdge)> = candidates
+        .par_iter()
+        .filter_map(|&(p, q)| ctx.verify_near(&nodes[p], &nodes[q]))
+        .collect();
+    for (m, e) in verified {
+        edges.push(e);
+        ranked.push((0, m));
+    }
+
+    ranked.sort_by(match_order);
+    ranked.truncate(config.max_matches);
+    let matches = ranked.into_iter().map(|(_, m)| m).collect();
+
+    AnalysisReport {
+        files_indexed,
+        files_skipped_parse_error,
+        units_indexed: units.len(),
+        matches,
+        repeated_types: repeated_types(type_repos, config),
+        clusters: build_seam_clusters(ctx.units, &groups, &edges),
+        structural_type_clusters: build_structural_type_clusters(type_shapes, config.cross_repo),
+    }
+}
+
+/// Tier 2 participant: an exact group (collapsed to its canonical member) or a singleton.
+struct Node {
+    rep: usize,
+    members: Vec<usize>,
+    /// `Some(repo)` when every member lives in the same repo.
+    single_repo: Option<String>,
+}
+
+struct Ctx<'a> {
+    units: &'a [CodeUnitRef],
+    shingles: &'a [Vec<u64>],
+    config: &'a AnalysisConfig,
+}
+
+impl Ctx<'_> {
+    fn cross_ok(&self, a: usize, b: usize) -> bool {
+        self.config.cross_repo == CrossRepoPolicy::IncludeSameRepo
+            || self.units[a].repo != self.units[b].repo
+    }
+
+    fn unit_order(&self, a: usize, b: usize) -> Ordering {
+        member_order(&self.units[a], &self.units[b]).then_with(|| a.cmp(&b))
+    }
+
+    /// Connected components of units sharing a strict or literal (or legacy) hash
+    /// within the same kind; each returned group has `>= 2` members sorted canonically.
+    fn exact_groups(&self, active: &[usize]) -> Vec<Vec<usize>> {
+        let mut dsu = DisjointSet::new(self.units.len());
+        let mut first_by_key: HashMap<(UnitKind, u8, &str), usize> = HashMap::new();
+        for &i in active {
+            let u = &self.units[i];
+            let legacy = u.strict_blake3.is_empty() && u.literal_blake3.is_empty();
+            let keys = [
+                (0u8, u.strict_blake3.as_str()),
+                (1u8, u.literal_blake3.as_str()),
+                (2u8, if legacy { u.blake3.as_str() } else { "" }),
+            ];
+            for (tag, key) in keys {
+                if key.is_empty() {
                     continue;
                 }
-                if config.cross_repo == CrossRepoPolicy::CrossRepoOnly
-                    && units[i].repo == units[j].repo
-                {
-                    continue;
+                match first_by_key.get(&(u.kind, tag, key)) {
+                    Some(&first) => {
+                        dsu.union(first, i);
+                    }
+                    None => {
+                        first_by_key.insert((u.kind, tag, key), i);
+                    }
                 }
-                let pair = if i < j { (i, j) } else { (j, i) };
-                *pair_shared.entry(pair).or_insert(0) += 1;
             }
         }
+
+        let mut slot_by_root: HashMap<usize, usize> = HashMap::new();
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        for &i in active {
+            let root = dsu.find(i);
+            let slot = *slot_by_root.entry(root).or_insert_with(|| {
+                groups.push(Vec::new());
+                groups.len() - 1
+            });
+            groups[slot].push(i);
+        }
+        groups.retain(|g| g.len() >= 2);
+        for g in &mut groups {
+            g.sort_by(|&a, &b| self.unit_order(a, b));
+        }
+        groups
     }
 
-    let mut matches = Vec::new();
-    for ((i, j), shared) in pair_shared {
-        if shared < config.min_shared_shingles {
-            continue;
-        }
-        let len_i = shingles[i].len();
-        let len_j = shingles[j].len();
-        let union = len_i + len_j - shared;
+    fn overlap(&self, a: usize, b: usize) -> (usize, f64, f64) {
+        let (sa, sb) = (&self.shingles[a], &self.shingles[b]);
+        let shared = sorted_intersection_count(sa, sb);
+        let union = sa.len() + sb.len() - shared;
         if union == 0 {
-            continue;
+            return (0, 1.0, 1.0);
         }
         let jaccard = shared as f64 / union as f64;
-        let containment = shared as f64 / len_i.min(len_j).max(1) as f64;
-        if jaccard >= config.min_jaccard || containment >= config.min_containment {
-            let exact = if units[i].blake3 == units[j].blake3 {
-                ExactMatchKind::ExactNormalizedAst
-            } else {
-                ExactMatchKind::NearClone
-            };
-            matches.push(CloneMatch {
-                kind: units[i].kind,
-                jaccard,
-                containment,
-                shared_shingles: shared,
-                exact_ast_match: exact,
-                left: units[i].clone(),
-                right: units[j].clone(),
-            });
+        let containment = shared as f64 / sa.len().min(sb.len()).max(1) as f64;
+        (shared, jaccard, containment)
+    }
+
+    fn make_match(&self, a: usize, b: usize, shared: usize, jaccard: f64, containment: f64) -> CloneMatch {
+        let (l, r) = if self.unit_order(a, b) == Ordering::Greater { (b, a) } else { (a, b) };
+        CloneMatch {
+            kind: self.units[l].kind,
+            jaccard,
+            containment,
+            shared_shingles: shared,
+            exact_ast_match: classify_exact(&self.units[l], &self.units[r]),
+            left: self.units[l].clone(),
+            right: self.units[r].clone(),
         }
     }
 
-    // Deterministic ranking: highest Jaccard, then Containment, then stable path order
-    matches.sort_by(|a, b| {
-        b.jaccard
-            .total_cmp(&a.jaccard)
-            .then_with(|| b.containment.total_cmp(&a.containment))
-            .then_with(|| a.left.repo.cmp(&b.left.repo))
-            .then_with(|| a.left.path.cmp(&b.left.path))
-            .then_with(|| a.left.symbol.cmp(&b.left.symbol))
-    });
-    matches.truncate(config.max_matches);
+    /// Emit cluster edges (a star covering every member) and capped representative
+    /// match pairs for one exact group.
+    fn emit_exact_group(
+        &self,
+        group: &[usize],
+        ranked: &mut Vec<(usize, CloneMatch)>,
+        edges: &mut Vec<ClusterEdge>,
+    ) {
+        let Some((&canon, rest)) = group.split_first() else {
+            return;
+        };
+        let alt = group
+            .iter()
+            .copied()
+            .find(|&m| self.units[m].repo != self.units[canon].repo);
+        if self.config.cross_repo == CrossRepoPolicy::CrossRepoOnly && alt.is_none() {
+            return;
+        }
+        // Under CrossRepoOnly, members sharing the canonical's repo attach to `alt`.
+        let star: Vec<(usize, usize)> = rest
+            .iter()
+            .filter_map(|&m| {
+                if self.cross_ok(canon, m) {
+                    Some((canon, m))
+                } else {
+                    alt.map(|a| (a, m))
+                }
+            })
+            .collect();
+        for &(a, b) in &star {
+            let (_, jaccard, _) = self.overlap(a, b);
+            edges.push(ClusterEdge {
+                left: a,
+                right: b,
+                jaccard,
+                exact_kind: classify_exact(&self.units[a], &self.units[b]),
+            });
+        }
 
-    let mut repeated_types: Vec<RepeatedType> = type_repos
+        let pairs: Vec<(usize, usize)> = if group.len() <= EXACT_CLIQUE_MAX_MEMBERS {
+            group
+                .iter()
+                .enumerate()
+                .flat_map(|(pi, &a)| group[pi + 1..].iter().map(move |&b| (a, b)))
+                .filter(|&(a, b)| self.cross_ok(a, b))
+                .collect()
+        } else {
+            star
+        };
+        for (rank, (a, b)) in pairs.into_iter().take(EXACT_MAX_PAIRS_PER_BUCKET).enumerate() {
+            let (shared, jaccard, containment) = self.overlap(a, b);
+            ranked.push((rank, self.make_match(a, b, shared, jaccard, containment)));
+        }
+    }
+
+    /// Canonical members of exact groups plus ungrouped active units, in unit order.
+    fn tier2_nodes(&self, active: &[usize], groups: &[Vec<usize>]) -> Vec<Node> {
+        let mut group_of_rep: HashMap<usize, usize> = HashMap::new();
+        let mut grouped = vec![false; self.units.len()];
+        for (gi, g) in groups.iter().enumerate() {
+            for &m in g {
+                grouped[m] = true;
+            }
+            if let Some(&canon) = g.first() {
+                group_of_rep.insert(canon, gi);
+            }
+        }
+        active
+            .iter()
+            .filter_map(|&i| {
+                if self.shingles[i].is_empty() {
+                    return None;
+                }
+                let members = match group_of_rep.get(&i) {
+                    Some(&gi) => groups[gi].clone(),
+                    None if grouped[i] => return None,
+                    None => vec![i],
+                };
+                let repo = &self.units[i].repo;
+                let single_repo = members
+                    .iter()
+                    .all(|&m| &self.units[m].repo == repo)
+                    .then(|| repo.clone());
+                Some(Node {
+                    rep: i,
+                    members,
+                    single_repo,
+                })
+            })
+            .collect()
+    }
+
+    /// Exact candidate pairs `(p, q)`, `p < q`, sharing `>= min_shared_shingles` shingles.
+    fn inverted_index_candidates(&self, nodes: &[Node]) -> Vec<(usize, usize)> {
+        let mut postings: HashMap<u64, Vec<usize>> = HashMap::new();
+        for (ni, node) in nodes.iter().enumerate() {
+            for &h in &self.shingles[node.rep] {
+                postings.entry(h).or_default().push(ni);
+            }
+        }
+        let min_shared = self.config.min_shared_shingles.max(1);
+        let n = nodes.len();
+        let mut out: Vec<(usize, usize)> = (0..n)
+            .into_par_iter()
+            .map_init(
+                || (vec![0usize; n], Vec::new()),
+                |(counts, touched), p| {
+                    for h in &self.shingles[nodes[p].rep] {
+                        let Some(list) = postings.get(h) else { continue };
+                        let start = list.partition_point(|&q| q <= p);
+                        for &q in &list[start..] {
+                            if counts[q] == 0 {
+                                touched.push(q);
+                            }
+                            counts[q] += 1;
+                        }
+                    }
+                    let mut found = Vec::new();
+                    for q in touched.drain(..) {
+                        if counts[q] >= min_shared {
+                            found.push((p, q));
+                        }
+                        counts[q] = 0;
+                    }
+                    found
+                },
+            )
+            .flatten_iter()
+            .collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// MinHash/LSH candidate pairs `(p, q)`, `p < q`, sharing at least one band bucket.
+    fn lsh_candidates(&self, nodes: &[Node]) -> Vec<(usize, usize)> {
+        let sigs: Vec<MinHashSignature> = nodes
+            .par_iter()
+            .map(|node| MinHashSignature::from_shingles(&self.shingles[node.rep]))
+            .collect();
+        let mut entries: Vec<(u8, u64, usize)> = sigs
+            .par_iter()
+            .enumerate()
+            .flat_map_iter(|(ni, sig)| {
+                lsh_band_keys(sig).into_iter().map(move |(band, key)| (band, key, ni))
+            })
+            .collect();
+        entries.par_sort_unstable();
+        let mut out: Vec<(usize, usize)> = Vec::new();
+        for run in entries.chunk_by(|x, y| x.0 == y.0 && x.1 == y.1) {
+            for (pi, &(_, _, p)) in run.iter().enumerate() {
+                out.extend(run[pi + 1..].iter().map(|&(_, _, q)| (p, q)));
+            }
+        }
+        out.par_sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Pick concrete endpoints for a node pair honoring the cross-repo policy.
+    fn endpoints(&self, p: &Node, q: &Node) -> Option<(usize, usize)> {
+        if self.cross_ok(p.rep, q.rep) {
+            return Some((p.rep, q.rep));
+        }
+        if let Some(&m) = q.members.iter().find(|&&m| self.cross_ok(p.rep, m)) {
+            return Some((p.rep, m));
+        }
+        p.members
+            .iter()
+            .find(|&&m| self.cross_ok(m, q.rep))
+            .map(|&m| (m, q.rep))
+    }
+
+    fn verify_near(&self, p: &Node, q: &Node) -> Option<(CloneMatch, ClusterEdge)> {
+        if self.units[p.rep].kind != self.units[q.rep].kind {
+            return None;
+        }
+        if self.config.cross_repo == CrossRepoPolicy::CrossRepoOnly
+            && p.single_repo.is_some()
+            && p.single_repo == q.single_repo
+        {
+            return None;
+        }
+        let (a, b) = self.endpoints(p, q)?;
+        let (shared, jaccard, containment) = self.overlap(a, b);
+        if shared < self.config.min_shared_shingles.max(1) {
+            return None;
+        }
+        if jaccard < self.config.min_jaccard && containment < self.config.min_containment {
+            return None;
+        }
+        let m = self.make_match(a, b, shared, jaccard, containment);
+        let edge = ClusterEdge {
+            left: a,
+            right: b,
+            jaccard,
+            exact_kind: m.exact_ast_match,
+        };
+        Some((m, edge))
+    }
+}
+
+fn unit_key_order(a: &CodeUnitRef, b: &CodeUnitRef) -> Ordering {
+    member_order(a, b)
+        .then_with(|| a.end_line.cmp(&b.end_line))
+        .then_with(|| a.strict_blake3.cmp(&b.strict_blake3))
+        .then_with(|| a.blake3.cmp(&b.blake3))
+}
+
+/// Highest Jaccard, then containment, then per-group rank (so large exact groups
+/// interleave with other seams instead of crowding them out), then stable site order.
+fn match_order(a: &(usize, CloneMatch), b: &(usize, CloneMatch)) -> Ordering {
+    let (ra, ma) = a;
+    let (rb, mb) = b;
+    mb.jaccard
+        .total_cmp(&ma.jaccard)
+        .then_with(|| mb.containment.total_cmp(&ma.containment))
+        .then_with(|| ra.cmp(rb))
+        .then_with(|| unit_key_order(&ma.left, &mb.left))
+        .then_with(|| unit_key_order(&ma.right, &mb.right))
+}
+
+fn repeated_types(
+    type_repos: &BTreeMap<String, BTreeSet<String>>,
+    config: &AnalysisConfig,
+) -> Vec<RepeatedType> {
+    let mut repeated: Vec<RepeatedType> = type_repos
         .iter()
         .filter(|(name, repos)| {
             repos.len() >= config.min_type_repos
@@ -218,17 +625,266 @@ pub fn score_index(
             repos: repos.iter().cloned().collect(),
         })
         .collect();
-    repeated_types.sort_by(|a, b| {
+    repeated.sort_by(|a, b| {
         b.repo_count
             .cmp(&a.repo_count)
             .then_with(|| a.name.cmp(&b.name))
     });
+    repeated
+}
 
-    AnalysisReport {
-        files_indexed,
-        files_skipped_parse_error,
-        units_indexed: units.len(),
-        matches,
-        repeated_types,
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::intern::{TokenInterner, compute_shingles_u32, mix64};
+
+    fn tokens(seed: u64, len: usize) -> Vec<String> {
+        (0..len as u64)
+            .map(|i| format!("t{}", mix64(seed.wrapping_mul(1_000_003).wrapping_add(i)) % 512))
+            .collect()
+    }
+
+    fn unit(repo: &str, symbol: &str, strict: &str, lines: usize) -> CodeUnitRef {
+        CodeUnitRef {
+            repo: repo.to_owned(),
+            path: "src/lib.rs".to_owned(),
+            kind: UnitKind::Function,
+            symbol: symbol.to_owned(),
+            start_line: 1,
+            end_line: lines,
+            line_count: lines,
+            token_count: 0,
+            blake3: String::new(),
+            strict_blake3: strict.to_owned(),
+            literal_blake3: String::new(),
+            is_test: false,
+        }
+    }
+
+    #[derive(Default)]
+    struct Fixture {
+        interner: TokenInterner,
+        units: Vec<CodeUnitRef>,
+        shingles: Vec<Vec<u64>>,
+    }
+
+    impl Fixture {
+        fn add(&mut self, u: CodeUnitRef, toks: &[String]) {
+            let ids = self.interner.intern_slice(toks);
+            self.shingles.push(compute_shingles_u32(&ids, 5));
+            self.units.push(u);
+        }
+
+        fn score(&self, cfg: &AnalysisConfig) -> AnalysisReport {
+            score_index_fast(&self.units, &self.shingles, &BTreeMap::new(), &[], 0, 0, cfg)
+        }
+    }
+
+    fn strict_of(m: &CloneMatch) -> (&str, &str) {
+        (m.left.strict_blake3.as_str(), m.right.strict_blake3.as_str())
+    }
+
+    #[test]
+    fn twenty_five_copies_form_one_cluster_without_crowding_out_other_pairs() {
+        let mut fx = Fixture::default();
+        let big = tokens(1, 120);
+        for r in 0..25 {
+            fx.add(unit(&format!("r{r:02}"), "helper", "big", 30), &big);
+        }
+        let small = tokens(2, 120);
+        fx.add(unit("x", "other", "pair", 30), &small);
+        fx.add(unit("y", "other", "pair", 30), &small);
+
+        let cfg = AnalysisConfig::default();
+        assert!(cfg.max_shingle_doc_freq < 25);
+        let report = fx.score(&cfg);
+
+        let big_cluster = report
+            .clusters
+            .iter()
+            .find(|c| c.members[0].strict_blake3 == "big")
+            .expect("25-copy cluster");
+        assert_eq!(big_cluster.member_count, 25);
+        assert_eq!(big_cluster.repo_count, 25);
+        assert_eq!(big_cluster.exact_kind, ExactMatchKind::ExactNormalizedAst);
+        assert_eq!(report.clusters.len(), 2);
+
+        let big_pairs = report.matches.iter().filter(|m| strict_of(m).0 == "big").count();
+        assert_eq!(big_pairs, EXACT_MAX_PAIRS_PER_BUCKET);
+        assert!(report.matches.iter().any(|m| strict_of(m) == ("pair", "pair")));
+
+        // Even with a tiny match budget, the second seam is not crowded out.
+        let tight = fx.score(&AnalysisConfig {
+            max_matches: 2,
+            ..Default::default()
+        });
+        assert_eq!(tight.matches.len(), 2);
+        assert!(tight.matches.iter().any(|m| strict_of(m) == ("pair", "pair")));
+        assert_eq!(tight.clusters[0].member_count, 25);
+    }
+
+    fn near_clone_fixture() -> Fixture {
+        let mut fx = Fixture::default();
+        for k in 0..10u64 {
+            let base = tokens(100 + k, 200);
+            let mut variant = base.clone();
+            variant[100] = "MUTATED".to_owned();
+            fx.add(unit(&format!("a{k}"), &format!("f{k}"), &format!("s{k}a"), 40), &base);
+            fx.add(unit(&format!("b{k}"), &format!("f{k}"), &format!("s{k}b"), 40), &variant);
+        }
+        fx
+    }
+
+    #[test]
+    fn lsh_path_finds_near_clones_beyond_threshold() {
+        let fx = near_clone_fixture();
+        let lsh_cfg = AnalysisConfig {
+            lsh_threshold_units: 4,
+            ..Default::default()
+        };
+        let lsh = fx.score(&lsh_cfg);
+        assert_eq!(lsh.matches.len(), 10);
+        for m in &lsh.matches {
+            assert_eq!(m.exact_ast_match, ExactMatchKind::NearClone);
+            assert_eq!(m.left.symbol, m.right.symbol);
+            assert!(m.jaccard > 0.9, "jaccard {}", m.jaccard);
+        }
+        assert_eq!(lsh.clusters.len(), 10);
+
+        // The exact inverted-index path agrees.
+        let exact = fx.score(&AnalysisConfig::default());
+        assert_eq!(
+            serde_json::to_string(&exact.matches).ok(),
+            serde_json::to_string(&lsh.matches).ok()
+        );
+    }
+
+    #[test]
+    fn roi_ranks_wide_large_seam_above_tiny_perfect_pair() {
+        let mut fx = Fixture::default();
+        let big = tokens(7, 300);
+        for r in 0..5 {
+            fx.add(unit(&format!("big{r}"), "big", "big", 80), &big);
+        }
+        let tiny = tokens(8, 40);
+        fx.add(unit("t1", "tiny", "tiny", 10), &tiny);
+        fx.add(unit("t2", "tiny", "tiny", 10), &tiny);
+        let report = fx.score(&AnalysisConfig::default());
+        assert_eq!(report.clusters.len(), 2);
+        assert_eq!(report.clusters[0].member_count, 5);
+        assert_eq!(report.clusters[0].duplicated_lines, 320);
+        assert!((report.clusters[1].min_jaccard - 1.0).abs() < 1e-12);
+        assert!(report.clusters[0].roi_score > report.clusters[1].roi_score);
+    }
+
+    #[test]
+    fn exact_kind_classification() {
+        let mut a = unit("a", "f", "s1", 10);
+        let mut b = unit("b", "f", "s1", 10);
+        assert_eq!(classify_exact(&a, &b), ExactMatchKind::ExactNormalizedAst);
+        a.literal_blake3 = "L".to_owned();
+        b.literal_blake3 = "L".to_owned();
+        b.strict_blake3 = "s2".to_owned();
+        assert_eq!(classify_exact(&a, &b), ExactMatchKind::LiteralParameterized);
+        b.literal_blake3 = "M".to_owned();
+        assert_eq!(classify_exact(&a, &b), ExactMatchKind::NearClone);
+
+        let mut legacy_a = unit("a", "f", "", 10);
+        let mut legacy_b = unit("b", "f", "", 10);
+        legacy_a.blake3 = "h".to_owned();
+        legacy_b.blake3 = "h".to_owned();
+        assert_eq!(classify_exact(&legacy_a, &legacy_b), ExactMatchKind::ExactNormalizedAst);
+        legacy_b.blake3 = "g".to_owned();
+        assert_eq!(classify_exact(&legacy_a, &legacy_b), ExactMatchKind::NearClone);
+    }
+
+    #[test]
+    fn literal_groups_and_near_clones_merge_without_tier2_duplicates() {
+        let mut fx = Fixture::default();
+        let body = tokens(3, 150);
+        for (repo, strict) in [("a", "s1"), ("b", "s1"), ("c", "s2")] {
+            let mut u = unit(repo, "f", strict, 20);
+            u.literal_blake3 = "lit".to_owned();
+            fx.add(u, &body);
+        }
+        let mut near = body.clone();
+        near[75] = "DIFF".to_owned();
+        fx.add(unit("d", "g", "s3", 20), &near);
+
+        let report = fx.score(&AnalysisConfig::default());
+        let kinds: Vec<ExactMatchKind> = report.matches.iter().map(|m| m.exact_ast_match).collect();
+        // Clique of 3 (one strict pair, two literal pairs) + exactly one Tier 2 pair.
+        assert_eq!(report.matches.len(), 4);
+        assert_eq!(kinds.iter().filter(|k| **k == ExactMatchKind::ExactNormalizedAst).count(), 1);
+        assert_eq!(kinds.iter().filter(|k| **k == ExactMatchKind::LiteralParameterized).count(), 2);
+        assert_eq!(kinds.iter().filter(|k| **k == ExactMatchKind::NearClone).count(), 1);
+        assert_eq!(report.clusters.len(), 1);
+        assert_eq!(report.clusters[0].member_count, 4);
+        assert_eq!(report.clusters[0].exact_kind, ExactMatchKind::NearClone);
+    }
+
+    #[test]
+    fn test_policy_filters_units() {
+        let mut fx = Fixture::default();
+        let prod = tokens(4, 100);
+        let test = tokens(5, 100);
+        fx.add(unit("a", "p", "prod", 10), &prod);
+        fx.add(unit("b", "p", "prod", 10), &prod);
+        for repo in ["a", "b"] {
+            let mut u = unit(repo, "t", "test", 10);
+            u.is_test = true;
+            fx.add(u, &test);
+        }
+        let run = |test_policy| {
+            let report = fx.score(&AnalysisConfig {
+                test_policy,
+                ..Default::default()
+            });
+            report
+                .matches
+                .iter()
+                .map(|m| m.left.strict_blake3.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(run(TestPolicy::ExcludeTests), vec!["prod"]);
+        assert_eq!(run(TestPolicy::IncludeTests), vec!["prod", "test"]);
+        assert_eq!(run(TestPolicy::TestsOnly), vec!["test"]);
+    }
+
+    #[test]
+    fn cross_repo_only_rejects_single_repo_groups() {
+        let mut fx = Fixture::default();
+        let body = tokens(6, 100);
+        fx.add(unit("a", "f", "same", 10), &body);
+        fx.add(unit("a", "g", "same", 10), &body);
+        let report = fx.score(&AnalysisConfig::default());
+        assert!(report.matches.is_empty());
+        assert!(report.clusters.is_empty());
+    }
+
+    #[test]
+    fn repeated_runs_produce_identical_json() {
+        let mut fx = near_clone_fixture();
+        let big = tokens(9, 120);
+        for r in 0..25 {
+            fx.add(unit(&format!("r{r:02}"), "helper", "big", 30), &big);
+        }
+        let cfg = AnalysisConfig {
+            lsh_threshold_units: 4,
+            ..Default::default()
+        };
+        let first = serde_json::to_string(&fx.score(&cfg)).ok();
+        assert!(first.is_some());
+        for _ in 0..3 {
+            assert_eq!(serde_json::to_string(&fx.score(&cfg)).ok(), first);
+        }
+    }
+
+    #[test]
+    fn report_json_without_new_fields_still_deserializes() {
+        let json = r#"{"files_indexed":1,"files_skipped_parse_error":0,"units_indexed":0,
+            "matches":[],"repeated_types":[]}"#;
+        let report: Result<AnalysisReport, _> = serde_json::from_str(json);
+        assert!(report.is_ok_and(|r| r.clusters.is_empty()));
     }
 }
