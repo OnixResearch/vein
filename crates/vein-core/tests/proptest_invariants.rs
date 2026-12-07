@@ -466,6 +466,7 @@ impl DupCase {
                 PrivateInlinePolicy::KeepWrappers
             },
             cross_crate: CrossCrateExtraction::Disabled,
+            ..ExtractConfig::default()
         }
     }
 }

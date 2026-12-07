@@ -320,6 +320,7 @@ fn build_extract_config(cli: &CliArgs) -> ExtractConfig {
         method_extraction,
         inline_private,
         cross_crate,
+        ..ExtractConfig::default()
     }
 }
 

@@ -14,9 +14,18 @@
 //!   recommended shared crate's `vein_shared` module, declare it, add the `Cargo.toml`
 //!   path dependency where missing, and delegate both call sites.
 //! - Opt-in ([`AutoParameterize::Enabled`]): same-file literal-only divergences ->
-//!   private parameterized helper plus two delegating wrappers.
+//!   private parameterized helper plus two delegating wrappers. With
+//!   [`SemanticInferencePolicy::Enabled`], unsuffixed numeric literals whose primitive type
+//!   is fixed by local context become typed parameters too.
+//! - Opt-in ([`AutoParameterize::WithClosures`]): additionally, same-file near-clones
+//!   differing only in operators/primitive methods -> generic helper taking closures.
 //! - Opt-in ([`MethodExtraction::SameImplDelegate`]): same inherent-`impl` method clones
 //!   -> delegate the duplicate method to the canonical method.
+//! - Opt-in ([`MethodExtraction::CrossStructAndTrait`]): additionally, same-module method
+//!   clones on two structs -> shared field helper (one method) or shared trait with
+//!   default methods (two or more methods).
+//! - Opt-in ([`BlockExtractionPolicy::Enabled`]): identical inner blocks of same-file
+//!   functions -> private helper taking the captured locals.
 //! - Opt-in ([`PrivateInlinePolicy::InlineSingleFilePrivate`]): a private same-file
 //!   duplicate referenced only by direct calls -> redirect the calls and delete it.
 //! - Opt-in ([`PrivateInlinePolicy::InlineCrossFilePrivate`]): additionally, a private
@@ -81,6 +90,27 @@ pub enum AutoParameterize {
     Disabled,
     /// Synthesize a private helper taking at most `max_params` literal parameters.
     Enabled { max_params: usize },
+    /// [`Self::Enabled`], plus lift operator/method-only divergences of same-file
+    /// near-clones into at most `max_params` closure parameters of a generic helper.
+    WithClosures { max_params: usize },
+}
+
+impl AutoParameterize {
+    /// Literal-hole limit when literal anti-unification is enabled.
+    pub(super) fn literal_max_params(self) -> Option<usize> {
+        match self {
+            Self::Disabled => None,
+            Self::Enabled { max_params } | Self::WithClosures { max_params } => Some(max_params),
+        }
+    }
+
+    /// Closure-parameter limit when closure anti-unification is enabled.
+    pub(super) fn closure_max_params(self) -> Option<usize> {
+        match self {
+            Self::WithClosures { max_params } => Some(max_params),
+            Self::Disabled | Self::Enabled { .. } => None,
+        }
+    }
 }
 
 /// Whether `impl` method clones are auto-delegated.
@@ -92,6 +122,38 @@ pub enum MethodExtraction {
     Disabled,
     /// Delegate a duplicate method to its clone in the same file and inherent `impl` block.
     SameImplDelegate,
+    /// [`Self::SameImplDelegate`], plus same-module method clones on two different structs
+    /// -> shared field helper or shared trait with default methods.
+    CrossStructAndTrait,
+}
+
+impl MethodExtraction {
+    /// Whether same inherent-`impl` method clones are delegated.
+    pub(super) fn delegates_same_impl(self) -> bool {
+        matches!(self, Self::SameImplDelegate | Self::CrossStructAndTrait)
+    }
+}
+
+/// Whether identical sub-function blocks of same-file functions are auto-extracted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BlockExtractionPolicy {
+    /// Emit a Tier 2 `NotAutoExtractable` plan for block clones (default).
+    #[default]
+    Disabled,
+    /// Extract both blocks into one private helper taking the captured locals.
+    Enabled,
+}
+
+/// Whether local type inference types unsuffixed numeric literals for anti-unification.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SemanticInferencePolicy {
+    /// Unsuffixed numeric literal differences are never parameterized (default).
+    #[default]
+    Disabled,
+    /// Parameterize unsuffixed numeric literals whose primitive type is fixed locally.
+    Enabled,
 }
 
 /// What to do with a private same-file duplicate once it is proven equivalent.
@@ -151,6 +213,10 @@ pub struct ExtractConfig {
     pub inline_private: PrivateInlinePolicy,
     #[serde(default)]
     pub cross_crate: CrossCrateExtraction,
+    #[serde(default)]
+    pub block_extraction: BlockExtractionPolicy,
+    #[serde(default)]
+    pub semantic_inference: SemanticInferencePolicy,
 }
 
 /// Kind of automatic extraction action.
@@ -167,6 +233,14 @@ pub enum ExtractionActionKind {
     InlineAndRemovePrivate,
     /// Cross-crate extraction of a `pub fn` into a shared workspace crate.
     CrossCrateExtract,
+    /// Same-file operator/method anti-unification into a generic closure-taking helper.
+    ClosureParameterizedDelegate,
+    /// Same-file identical inner blocks extracted into a private helper.
+    SubBlockExtract,
+    /// Same-module method clones on two structs extracted into a free field helper.
+    CrossStructFieldHelper,
+    /// Same-module method clones on two structs extracted into a shared trait.
+    CrossStructTraitExtract,
 }
 
 /// How a single file edit should be applied.
@@ -1044,5 +1118,165 @@ where
             assert!(syn::parse_file(&out).is_ok());
         }
         assert_eq!(target_module_chunk(&plan).matches("fn ").count(), 1);
+    }
+
+    /// [`analyze_and_plan`] with a sub-function block detection policy.
+    fn analyze_blocks_and_plan(
+        src: &str,
+        block_detection: crate::index::BlockDetectionPolicy,
+        extract_cfg: ExtractConfig,
+    ) -> ExtractionPlan {
+        let mut analyzer = Analyzer::new(AnalysisConfig {
+            min_fn_tokens: 15,
+            min_shared_shingles: 4,
+            cross_repo: CrossRepoPolicy::IncludeSameRepo,
+            block_detection,
+            ..Default::default()
+        });
+        analyzer.ingest_source("demo", "src/lib.rs", src);
+        let sources = BTreeMap::from([(
+            ("demo".to_owned(), "src/lib.rs".to_owned()),
+            src.to_owned(),
+        )]);
+        plan_extractions(&analyzer.finish(), &sources, &extract_cfg)
+    }
+
+    /// Apply every action of a single-file `plan` to `src` and require it to parse.
+    fn apply_all_single_file(src: &str, plan: &ExtractionPlan) -> String {
+        let edits: Vec<&FileEdit> = plan.actions.iter().flat_map(|a| a.edits.iter()).collect();
+        let out = apply_file_edits(Some(src), &edits).unwrap();
+        assert!(syn::parse_file(&out).is_ok(), "{out}");
+        out
+    }
+
+    fn action_kinds(plan: &ExtractionPlan) -> Vec<ExtractionActionKind> {
+        plan.actions.iter().map(|a| a.kind).collect()
+    }
+
+    #[test]
+    fn semantic_inference_parameterizes_unsuffixed_integer_literals() {
+        let src = "pub fn hash_a(bytes: &[u8]) -> usize {\n    let mut acc: usize = 0;\n    for b in bytes {\n        acc = acc.wrapping_mul(31).wrapping_add(*b as usize);\n    }\n    acc\n}\n\npub fn hash_b(raw: &[u8]) -> usize {\n    let mut total: usize = 0;\n    for item in raw {\n        total = total.wrapping_mul(37).wrapping_add(*item as usize);\n    }\n    total\n}\n";
+        let enabled = ExtractConfig {
+            auto_parameterize: AutoParameterize::Enabled { max_params: 2 },
+            ..ExtractConfig::default()
+        };
+        // Without inference, an unsuffixed integer literal has no provable type.
+        let (_, plan, _) = analyze_and_plan(&[("demo", "src/lib.rs", src)], enabled.clone());
+        assert!(plan.actions.is_empty(), "{:?}", plan.actions);
+        assert!(matches!(
+            plan.manual_plans[0].reason,
+            ManualPlanReason::LiteralDivergence { .. }
+        ));
+
+        let cfg = ExtractConfig {
+            semantic_inference: SemanticInferencePolicy::Enabled,
+            ..enabled
+        };
+        let (_, plan, _) = analyze_and_plan(&[("demo", "src/lib.rs", src)], cfg);
+        assert_eq!(
+            action_kinds(&plan),
+            vec![ExtractionActionKind::ParameterizedDelegate],
+            "{:?}",
+            plan.manual_plans
+        );
+        let out = apply_all_single_file(src, &plan);
+        assert!(out.contains("fn hash_a_shared(bytes: &[u8], param_0: usize) -> usize"), "{out}");
+        assert!(out.contains("acc.wrapping_mul(param_0)"), "{out}");
+        assert!(out.contains("self::hash_a_shared(bytes, 31)"), "{out}");
+        assert!(out.contains("self::hash_a_shared(raw, 37)"), "{out}");
+    }
+
+    #[test]
+    fn with_closures_lifts_differing_method_calls_into_generic_helper() {
+        let src = "pub fn add_all(bytes: &[u8]) -> usize {\n    let mut acc: usize = 0;\n    for b in bytes {\n        acc = acc.wrapping_add(*b as usize);\n    }\n    acc\n}\n\npub fn sub_all(raw: &[u8]) -> usize {\n    let mut total: usize = 0;\n    for item in raw {\n        total = total.wrapping_sub(*item as usize);\n    }\n    total\n}\n";
+        let cfg = ExtractConfig {
+            auto_parameterize: AutoParameterize::WithClosures { max_params: 2 },
+            ..ExtractConfig::default()
+        };
+        let (_, plan, _) = analyze_and_plan(&[("demo", "src/lib.rs", src)], cfg);
+        assert_eq!(
+            action_kinds(&plan),
+            vec![ExtractionActionKind::ClosureParameterizedDelegate],
+            "{:?}",
+            plan.manual_plans
+        );
+        assert!(plan.manual_plans.is_empty(), "{:?}", plan.manual_plans);
+        let out = apply_all_single_file(src, &plan);
+        assert!(out.contains("fn add_all_shared<F: Fn(usize, usize) -> usize>("), "{out}");
+        assert!(out.contains("acc = op_0(acc, *b as usize);"), "{out}");
+        assert!(out.contains("self::add_all_shared(bytes, |a, b| a.wrapping_add(b))"), "{out}");
+        assert!(out.contains("self::add_all_shared(raw, |a, b| a.wrapping_sub(b))"), "{out}");
+    }
+
+    #[test]
+    fn block_extraction_extracts_identical_inner_loops_of_different_functions() {
+        let src = "fn total(items: &[u64], bias: u64) -> u64 {\n    let mut sum: u64 = bias;\n    for v in items {\n        sum = sum.wrapping_add(*v);\n        sum ^= v.rotate_left(3);\n        sum = sum.wrapping_mul(0x9e37);\n    }\n    if sum > 1000 {\n        sum -= bias.count_ones() as u64;\n    }\n    let label = format!(\"{sum}\");\n    label.len() as u64 + sum\n}\n\nfn checksum(data: &[u64]) -> u64 {\n    let names = [\"a\", \"b\", \"c\"];\n    let mut acc = 7u64;\n    for x in data {\n        acc = acc.wrapping_add(*x);\n        acc ^= x.rotate_left(3);\n        acc = acc.wrapping_mul(0x9e37);\n    }\n    names.iter().map(|n| n.len() as u64).sum::<u64>() ^ acc\n}\n";
+        let detection = crate::index::BlockDetectionPolicy::Enabled {
+            min_block_tokens: 10,
+        };
+        // Default policy: Tier 2 plan only.
+        let plan = analyze_blocks_and_plan(src, detection, ExtractConfig::default());
+        assert!(plan.actions.is_empty(), "{:?}", plan.actions);
+        assert!(plan.manual_plans.iter().any(|p| p.left.kind == crate::normalize::UnitKind::Block));
+
+        let cfg = ExtractConfig {
+            block_extraction: BlockExtractionPolicy::Enabled,
+            ..ExtractConfig::default()
+        };
+        let plan = analyze_blocks_and_plan(src, detection, cfg);
+        assert_eq!(
+            action_kinds(&plan),
+            vec![ExtractionActionKind::SubBlockExtract],
+            "{:?}",
+            plan.manual_plans
+        );
+        let out = apply_all_single_file(src, &plan);
+        assert!(out.contains("fn total_block_shared("), "{out}");
+        assert_eq!(out.matches("total_block_shared(").count(), 3, "{out}");
+        assert_eq!(out.matches("rotate_left(3)").count(), 1, "{out}");
+    }
+
+    #[test]
+    fn cross_struct_policy_extracts_field_helper_and_shared_trait() {
+        let src = "pub struct Left {\n    items: Vec<u32>,\n    scale: u32,\n    tag: u8,\n}\n\npub struct Right {\n    name: String,\n    items: Vec<u32>,\n    scale: u32,\n}\n\nimpl Left {\n    pub fn weighted(&self, bias: u32) -> u32 {\n        let mut out = bias;\n        for s in &self.items {\n            out = out.wrapping_add(s.wrapping_mul(self.scale));\n        }\n        out\n    }\n\n    pub fn peak(&self) -> u32 {\n        let mut best = 0u32;\n        for s in &self.items {\n            if *s > best {\n                best = *s;\n            }\n        }\n        best.wrapping_mul(self.scale)\n    }\n}\n\nimpl Right {\n    pub fn weighted(&self, offset: u32) -> u32 {\n        let mut acc = offset;\n        for v in &self.items {\n            acc = acc.wrapping_add(v.wrapping_mul(self.scale));\n        }\n        acc\n    }\n\n    pub fn peak(&self) -> u32 {\n        let mut top = 0u32;\n        for v in &self.items {\n            if *v > top {\n                top = *v;\n            }\n        }\n        top.wrapping_mul(self.scale)\n    }\n}\n\npub struct Meter {\n    values: Vec<u16>,\n    weight: u64,\n}\n\npub struct Gauge {\n    weight: u64,\n    values: Vec<u16>,\n    unit: String,\n}\n\nimpl Meter {\n    pub fn total(&self) -> u64 {\n        let mut sum = 0u64;\n        for v in &self.values {\n            sum = sum.wrapping_add(u64::from(*v) ^ self.weight);\n        }\n        sum\n    }\n}\n\nimpl Gauge {\n    pub fn total(&self) -> u64 {\n        let mut all = 0u64;\n        for x in &self.values {\n            all = all.wrapping_add(u64::from(*x) ^ self.weight);\n        }\n        all\n    }\n}\n";
+        // Default policy: every cross-struct clone stays a `MethodWithReceiver` plan.
+        let (_, plan, _) =
+            analyze_and_plan(&[("demo", "src/lib.rs", src)], ExtractConfig::default());
+        assert!(plan.actions.is_empty(), "{:?}", plan.actions);
+        assert!(
+            plan.manual_plans
+                .iter()
+                .all(|p| p.reason == ManualPlanReason::MethodWithReceiver),
+            "{:?}",
+            plan.manual_plans
+        );
+
+        let cfg = ExtractConfig {
+            method_extraction: MethodExtraction::CrossStructAndTrait,
+            ..ExtractConfig::default()
+        };
+        let (_, plan, _) = analyze_and_plan(&[("demo", "src/lib.rs", src)], cfg);
+        let mut kinds = action_kinds(&plan);
+        kinds.sort_by_key(|k| format!("{k:?}"));
+        assert_eq!(
+            kinds,
+            vec![
+                ExtractionActionKind::CrossStructFieldHelper,
+                ExtractionActionKind::CrossStructTraitExtract,
+            ],
+            "{:?}",
+            plan.manual_plans
+        );
+        let field = plan
+            .actions
+            .iter()
+            .find(|a| a.kind == ExtractionActionKind::CrossStructFieldHelper)
+            .unwrap();
+        assert!(field.canonical.symbol.ends_with("Meter::total"), "{field:?}");
+        assert!(field.duplicate.symbol.ends_with("Gauge::total"), "{field:?}");
+        let out = apply_all_single_file(src, &plan);
+        assert!(out.contains("fn total_shared("), "{out}");
+        assert!(out.contains("trait "), "{out}");
+        assert!(out.contains("impl") && out.contains("for Right"), "{out}");
     }
 }

@@ -5,8 +5,16 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use quote::ToTokens;
 
-use super::anti_unify::{AntiUnification, anti_unify, helper_name, idents_in, render_helper};
+use super::anti_unify::{
+    AntiUnification, anti_unify, anti_unify_with_closures, anti_unify_with_inferred, helper_name,
+    idents_in, node_byte_span, node_pos_span, render_helper,
+};
+use super::block_extract::plan_same_file_block_extraction;
 use super::cluster_plan::{GroupMode, GroupTarget, PlannedHelper};
+use super::cross_struct::{
+    CrossStructPlan, CrossStructTarget, plan_cross_struct_field_helper,
+    plan_cross_struct_trait_extract,
+};
 use super::diff::render_unified_diff;
 use super::edits::{apply_file_edits, block_byte_span, fn_item_start_byte, line_indent_at_offset};
 use super::equivalence::{
@@ -19,12 +27,13 @@ use super::methods::{
 };
 use super::resolve::{FileImportEnv, TargetModuleState};
 use super::{
-    AutoParameterize, CrossCrateExtraction, ExtractConfig, ExtractionAction,
+    BlockExtractionPolicy, CrossCrateExtraction, ExtractConfig, ExtractionAction,
     ExtractionActionKind, ExtractionPlan, FileEdit, FileEditKind, ManualExtractionPlan,
-    ManualPlanReason, MethodExtraction, SourceKey,
+    ManualPlanReason, MethodExtraction, SemanticInferencePolicy, SourceKey,
 };
 use crate::index::{AnalysisReport, CloneMatch, CodeUnitRef, ExactMatchKind};
 use crate::normalize::UnitKind;
+use crate::semantic;
 use crate::workspace::WorkspaceGraph;
 
 /// Plan safe Tier 1 mechanical extractions and Tier 2 manual refactoring plans.
@@ -83,8 +92,11 @@ pub fn plan_extractions_with_workspace(
         helper_names: BTreeMap::new(),
     };
     planner.plan_clusters(report);
+    let handled = planner.plan_cross_struct_traits(report);
     for idx in earliest_site_order(report) {
-        planner.plan_match(&report.matches[idx]);
+        if !handled.contains(&idx) {
+            planner.plan_match(&report.matches[idx]);
+        }
     }
 
     ExtractionPlan {
@@ -342,12 +354,26 @@ impl<'a> Planner<'a> {
                 );
             }
             UnitKind::Method => {
-                if self.config.method_extraction == MethodExtraction::SameImplDelegate {
+                if self.config.method_extraction == MethodExtraction::CrossStructAndTrait
+                    && let Some(pair) = self.cross_struct_pair(m)
+                {
+                    return self.plan_field_helper_match(m, &pair);
+                }
+                if self.config.method_extraction.delegates_same_impl() {
                     return self.plan_method_match(m);
                 }
                 return self.manual_method(m, None);
             }
             UnitKind::Block => {
+                if self.config.block_extraction == BlockExtractionPolicy::Enabled
+                    && m.exact_ast_match == ExactMatchKind::ExactNormalizedAst
+                    && same_file(&m.left, &m.right)
+                {
+                    if let Err(detail) = self.plan_block_match(m) {
+                        self.not_auto(m, detail, None);
+                    }
+                    return;
+                }
                 return self.manual(
                     m,
                     ManualPlanReason::NotAutoExtractable {
@@ -366,15 +392,21 @@ impl<'a> Planner<'a> {
             ExactMatchKind::ExactNormalizedAst | ExactMatchKind::LiteralParameterized
         ) {
             let sig = self.lookup_fn(&m.left).map(format_signature_scaffold);
-            return self.manual(
-                m,
-                ManualPlanReason::NearCloneDivergence,
-                sig,
-                format!(
-                    "Near-clone (Jaccard={:.2}, Containment={:.2}): inspect diverging branches and parameterize differences before extracting a shared helper.",
-                    m.jaccard, m.containment
-                ),
+            let mut guidance = format!(
+                "Near-clone (Jaccard={:.2}, Containment={:.2}): inspect diverging branches and parameterize differences before extracting a shared helper.",
+                m.jaccard, m.containment
             );
+            if let Some(max_params) = self.config.auto_parameterize.closure_max_params()
+                && same_file(&m.left, &m.right)
+            {
+                match self.plan_closure_match(m, max_params) {
+                    Ok(()) => return,
+                    Err(why) => {
+                        guidance.push_str(&format!(" Closure anti-unification skipped: {why}."));
+                    }
+                }
+            }
+            return self.manual(m, ManualPlanReason::NearCloneDivergence, sig, guidance);
         }
 
         // Cross-repo seams are always Tier 2 plans (require shared crate / Cargo.toml wiring).
@@ -531,7 +563,19 @@ impl<'a> Planner<'a> {
         if ids.iter().any(|id| self.rewritten.contains(id)) {
             return Err("an earlier extraction already rewrites one of the functions".to_owned());
         }
-        let au = anti_unify(canon.src, canon.func, dup.func, max_params)?;
+        let au = match self.config.semantic_inference {
+            SemanticInferencePolicy::Enabled => anti_unify_with_inferred(
+                canon.src,
+                canon.func,
+                dup.func,
+                max_params,
+                &semantic::infer_literal_types(canon.func),
+                &semantic::infer_literal_types(dup.func),
+            )?,
+            SemanticInferencePolicy::Disabled => {
+                anti_unify(canon.src, canon.func, dup.func, max_params)?
+            }
+        };
         let key = (canon.unit.repo.clone(), canon.unit.path.clone());
         let mut file_idents = BTreeSet::new();
         idents_in(canon.file.to_token_stream(), &mut file_idents);
@@ -544,6 +588,300 @@ impl<'a> Planner<'a> {
         self.delegated_to
             .insert(UnitIdentity::from_ref(dup.unit), canon.unit.clone());
         self.rewritten.extend(ids);
+        Ok(())
+    }
+
+    /// Reject `name` when an earlier action already planned a helper of that name in `key`.
+    fn check_helper_name(&self, key: &SourceKey, name: &str) -> Result<(), String> {
+        if self
+            .helper_names
+            .get(key)
+            .is_some_and(|names| names.contains(name))
+        {
+            return Err(format!(
+                "helper name `{name}` is already planned by an earlier extraction"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Lift the operator/method-only divergences of a same-module near-clone pair into
+    /// closure parameters of one generic private helper.
+    fn plan_closure_match(&mut self, m: &CloneMatch, max_params: usize) -> Result<(), String> {
+        let (canonical_ref, duplicate_ref) = self
+            .roots(m)
+            .ok_or_else(|| "both functions already share a canonical root".to_owned())?;
+        let (Some(canon), Some(dup)) = (self.site(&canonical_ref), self.site(&duplicate_ref))
+        else {
+            return Err(
+                "one or both functions are not uniquely located module-level items".to_owned(),
+            );
+        };
+        if !same_file(canon.unit, dup.unit) {
+            return Err("functions live in different files".to_owned());
+        }
+        if canon.module != dup.module {
+            return Err("functions live in different modules of the same file".to_owned());
+        }
+        let ids = identity_pair(canon.unit, dup.unit);
+        if ids
+            .iter()
+            .any(|id| self.rewritten.contains(id) || self.removed.contains(id))
+        {
+            return Err("an earlier extraction already rewrites one of the functions".to_owned());
+        }
+        let cu = anti_unify_with_closures(canon.src, canon.file, canon.func, dup.func, max_params)?;
+        let key = (canon.unit.repo.clone(), canon.unit.path.clone());
+        self.check_helper_name(&key, &cu.helper_name)?;
+        let edits = span_edits(
+            canon.unit,
+            &cu.edits,
+            &format!(
+                "Lift differing operations into closure helper `{}`",
+                cu.helper_name
+            ),
+        );
+        let preview_diff = checked_preview(&canon.unit.path, canon.src, &edits)?;
+        let action = ExtractionAction {
+            id: format!("extract-{}", self.next_seq()),
+            kind: ExtractionActionKind::ClosureParameterizedDelegate,
+            canonical: canon.unit.clone(),
+            duplicate: dup.unit.clone(),
+            summary: format!(
+                "Closure-parameterize {}/{}::{} & {} -> {}({} closure parameter(s))",
+                canon.unit.repo,
+                canon.unit.path,
+                canon.unit.symbol,
+                dup.unit.symbol,
+                cu.helper_name,
+                cu.ops.len()
+            ),
+            edits,
+            preview_diff,
+        };
+        self.commit(action)?;
+        self.helper_names
+            .entry(key)
+            .or_default()
+            .insert(cu.helper_name);
+        self.delegated_to
+            .insert(UnitIdentity::from_ref(dup.unit), canon.unit.clone());
+        self.rewritten.extend(ids);
+        Ok(())
+    }
+
+    /// Extract two identical inner blocks of same-file module-level functions into one
+    /// private helper taking the captured locals.
+    fn plan_block_match(&mut self, m: &CloneMatch) -> Result<(), String> {
+        let (left, right) =
+            if (m.left.start_line, m.left.end_line) <= (m.right.start_line, m.right.end_line) {
+                (&m.left, &m.right)
+            } else {
+                (&m.right, &m.left)
+            };
+        let key = (left.repo.clone(), left.path.clone());
+        let parsed: &'a BTreeMap<SourceKey, syn::File> = self.parsed_files;
+        let sources: &'a BTreeMap<SourceKey, String> = self.sources;
+        let (Some(file), Some(src)) = (parsed.get(&key), sources.get(&key)) else {
+            return Err("source file unavailable or failed to parse".to_owned());
+        };
+        let (left_fn, left_span) = locate_block(file, src, left)?;
+        let (right_fn, right_span) = locate_block(file, src, right)?;
+        let ex =
+            plan_same_file_block_extraction(src, file, left_fn, left_span, right_fn, right_span)?;
+        self.check_helper_name(&key, &ex.helper_name)?;
+        let edits = span_edits(
+            left,
+            &ex.edits,
+            &format!("Extract shared block into helper `{}`", ex.helper_name),
+        );
+        let preview_diff = checked_preview(&left.path, src, &edits)?;
+        let action = ExtractionAction {
+            id: format!("extract-{}", self.next_seq()),
+            kind: ExtractionActionKind::SubBlockExtract,
+            canonical: left.clone(),
+            duplicate: right.clone(),
+            summary: format!(
+                "Extract block {}/{}::{} & {} -> {}({} capture(s))",
+                left.repo,
+                left.path,
+                left.symbol,
+                right.symbol,
+                ex.helper_name,
+                ex.captures.len()
+            ),
+            edits,
+            preview_diff,
+        };
+        self.commit(action)?;
+        self.helper_names
+            .entry(key)
+            .or_default()
+            .insert(ex.helper_name);
+        Ok(())
+    }
+
+    /// `m` as an exact same-module clone of inherent methods on two different structs.
+    fn cross_struct_pair(&self, m: &CloneMatch) -> Option<CrossStructPair> {
+        if m.kind != UnitKind::Method
+            || m.exact_ast_match != ExactMatchKind::ExactNormalizedAst
+            || !same_file(&m.left, &m.right)
+        {
+            return None;
+        }
+        let file = self
+            .parsed_files
+            .get(&(m.left.repo.clone(), m.left.path.clone()))?;
+        let left = find_impl_method(file, &m.left)?;
+        let right = find_impl_method(file, &m.right)?;
+        if left.imp.trait_.is_some() || right.imp.trait_.is_some() || left.module != right.module {
+            return None;
+        }
+        let (left_struct, right_struct) = (plain_self_ty(left.imp)?, plain_self_ty(right.imp)?);
+        if left_struct == right_struct {
+            return None;
+        }
+        let left_side = (&m.left, left.method, left_struct);
+        let right_side = (&m.right, right.method, right_struct);
+        let (a, b) = if m.left.start_line <= m.right.start_line {
+            (left_side, right_side)
+        } else {
+            (right_side, left_side)
+        };
+        Some(CrossStructPair {
+            module: left.module,
+            struct_a: a.2,
+            struct_b: b.2,
+            method_a: a.1.sig.ident.to_string(),
+            method_b: b.1.sig.ident.to_string(),
+            unit_a: a.0.clone(),
+            unit_b: b.0.clone(),
+        })
+    }
+
+    /// Group exact cross-struct method clones by struct pair and extract every pair with
+    /// two or more same-named methods into a shared trait. Returns the handled matches.
+    fn plan_cross_struct_traits(&mut self, report: &AnalysisReport) -> BTreeSet<usize> {
+        let mut handled = BTreeSet::new();
+        if self.config.method_extraction != MethodExtraction::CrossStructAndTrait {
+            return handled;
+        }
+        type GroupKey = (String, String, Vec<String>, String, String);
+        let mut groups: BTreeMap<GroupKey, Vec<(usize, CrossStructPair)>> = BTreeMap::new();
+        for idx in earliest_site_order(report) {
+            let Some(pair) = self.cross_struct_pair(&report.matches[idx]) else {
+                continue;
+            };
+            let (lo, hi) = if pair.struct_a <= pair.struct_b {
+                (pair.struct_a.clone(), pair.struct_b.clone())
+            } else {
+                (pair.struct_b.clone(), pair.struct_a.clone())
+            };
+            let key = (
+                pair.unit_a.repo.clone(),
+                pair.unit_a.path.clone(),
+                pair.module.clone(),
+                lo,
+                hi,
+            );
+            groups.entry(key).or_default().push((idx, pair));
+        }
+        let sources: &'a BTreeMap<SourceKey, String> = self.sources;
+        for ((repo, path, module, _, _), pairs) in &groups {
+            if pairs.len() < 2 {
+                continue;
+            }
+            let Some((_, first)) = pairs.iter().min_by_key(|(_, p)| p.unit_a.start_line) else {
+                continue;
+            };
+            let mut names: Vec<&str> = Vec::new();
+            let mut members: Vec<usize> = Vec::new();
+            for (idx, p) in pairs {
+                if p.method_a == p.method_b && !names.contains(&p.method_a.as_str()) {
+                    names.push(&p.method_a);
+                    members.push(*idx);
+                }
+            }
+            let key = (repo.clone(), path.clone());
+            let Some(src) = sources.get(&key) else {
+                continue;
+            };
+            if names.len() < 2 {
+                continue;
+            }
+            let target = CrossStructTarget {
+                repo,
+                path,
+                src,
+                module,
+                struct_a: &first.struct_a,
+                struct_b: &first.struct_b,
+            };
+            let Ok(plan) = plan_cross_struct_trait_extract(&target, &names) else {
+                continue;
+            };
+            if self.check_helper_name(&key, &plan.generated).is_err() {
+                continue;
+            }
+            let generated = plan.generated.clone();
+            let action = build_cross_struct_action(
+                self.next_seq(),
+                ExtractionActionKind::CrossStructTraitExtract,
+                (&first.unit_a, &first.unit_b),
+                src,
+                plan,
+            );
+            if self.commit(action).is_err() {
+                continue;
+            }
+            self.helper_names.entry(key).or_default().insert(generated);
+            for (idx, p) in pairs {
+                if members.contains(idx) {
+                    self.rewritten.insert(UnitIdentity::from_ref(&p.unit_a));
+                    self.rewritten.insert(UnitIdentity::from_ref(&p.unit_b));
+                }
+            }
+            handled.extend(members);
+        }
+        handled
+    }
+
+    /// Extract one cross-struct method clone into a free helper over the shared fields,
+    /// falling back to a `MethodWithReceiver` plan.
+    fn plan_field_helper_match(&mut self, m: &CloneMatch, pair: &CrossStructPair) {
+        if let Err(why) = self.try_field_helper(pair) {
+            self.manual_method(m, Some(&why));
+        }
+    }
+
+    fn try_field_helper(&mut self, pair: &CrossStructPair) -> Result<(), String> {
+        let key = (pair.unit_a.repo.clone(), pair.unit_a.path.clone());
+        let sources: &'a BTreeMap<SourceKey, String> = self.sources;
+        let src = sources
+            .get(&key)
+            .ok_or_else(|| "source file unavailable".to_owned())?;
+        let target = CrossStructTarget {
+            repo: &key.0,
+            path: &key.1,
+            src,
+            module: &pair.module,
+            struct_a: &pair.struct_a,
+            struct_b: &pair.struct_b,
+        };
+        let plan = plan_cross_struct_field_helper(&target, &pair.method_a, &pair.method_b)?;
+        self.check_helper_name(&key, &plan.generated)?;
+        let generated = plan.generated.clone();
+        let action = build_cross_struct_action(
+            self.next_seq(),
+            ExtractionActionKind::CrossStructFieldHelper,
+            (&pair.unit_a, &pair.unit_b),
+            src,
+            plan,
+        );
+        self.commit(action)?;
+        self.helper_names.entry(key).or_default().insert(generated);
+        self.rewritten.insert(UnitIdentity::from_ref(&pair.unit_a));
+        self.rewritten.insert(UnitIdentity::from_ref(&pair.unit_b));
         Ok(())
     }
 
@@ -623,7 +961,7 @@ impl<'a> Planner<'a> {
                 let mut guidance = format!(
                     "Identical AST except literals ({diff_summary}): extract a shared helper parameterized over the differing literal values."
                 );
-                if let AutoParameterize::Enabled { max_params } = self.config.auto_parameterize {
+                if let Some(max_params) = self.config.auto_parameterize.literal_max_params() {
                     match self.parameterize(&canon, &dup, max_params) {
                         Ok(()) => return,
                         Err(why) => {
@@ -743,6 +1081,172 @@ impl<'a> Planner<'a> {
             );
         }
     }
+}
+
+/// An exact same-module clone of inherent methods on two different structs; side `a` is
+/// declared first.
+struct CrossStructPair {
+    module: Vec<String>,
+    struct_a: String,
+    struct_b: String,
+    method_a: String,
+    method_b: String,
+    unit_a: CodeUnitRef,
+    unit_b: CodeUnitRef,
+}
+
+fn same_file(a: &CodeUnitRef, b: &CodeUnitRef) -> bool {
+    a.repo == b.repo && a.path == b.path
+}
+
+/// The bare struct name of an `impl` block's self type (`impl Foo`), if it is one.
+fn plain_self_ty(imp: &syn::ItemImpl) -> Option<String> {
+    match imp.self_ty.as_ref() {
+        syn::Type::Path(p) if p.qself.is_none() => p.path.get_ident().map(ToString::to_string),
+        _ => None,
+    }
+}
+
+/// `ReplaceSpan` file edits of `unit`'s file from `(start, end, replacement)` byte edits.
+fn span_edits(
+    unit: &CodeUnitRef,
+    edits: &[(usize, usize, String)],
+    description: &str,
+) -> Vec<FileEdit> {
+    edits
+        .iter()
+        .map(|(start, end, replacement)| FileEdit {
+            repo: unit.repo.clone(),
+            path: unit.path.clone(),
+            kind: FileEditKind::ReplaceSpan,
+            start_byte: *start,
+            end_byte: *end,
+            replacement: replacement.clone(),
+            description: description.to_owned(),
+        })
+        .collect()
+}
+
+fn build_cross_struct_action(
+    seq: usize,
+    kind: ExtractionActionKind,
+    (canonical, duplicate): (&CodeUnitRef, &CodeUnitRef),
+    src: &str,
+    plan: CrossStructPlan,
+) -> ExtractionAction {
+    ExtractionAction {
+        id: format!("extract-{seq}"),
+        kind,
+        canonical: canonical.clone(),
+        duplicate: duplicate.clone(),
+        preview_diff: render_unified_diff(&canonical.path, src, &plan.rewritten),
+        summary: plan.summary,
+        edits: plan.edits,
+    }
+}
+
+/// Every module-level function of `items` (recursing into inline modules) with its
+/// `mod::path::name` symbol.
+fn collect_module_fns<'f>(
+    items: &'f [syn::Item],
+    module: &mut Vec<String>,
+    out: &mut Vec<(String, &'f syn::ItemFn)>,
+) {
+    for item in items {
+        match item {
+            syn::Item::Fn(f) => {
+                let mut path = module.clone();
+                path.push(f.sig.ident.to_string());
+                out.push((path.join("::"), f));
+            }
+            syn::Item::Mod(m) => {
+                if let Some((_, inner)) = &m.content {
+                    module.push(m.ident.to_string());
+                    collect_module_fns(inner, module, out);
+                    module.pop();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn stmt_block_kind(expr: &syn::Expr) -> Option<&'static str> {
+    match expr {
+        syn::Expr::Block(_) => Some("block"),
+        syn::Expr::Match(_) => Some("match"),
+        syn::Expr::ForLoop(_) => Some("for"),
+        syn::Expr::While(_) => Some("while"),
+        syn::Expr::Loop(_) => Some("loop"),
+        syn::Expr::If(_) => Some("if"),
+        _ => None,
+    }
+}
+
+/// Statement-position block expressions of one kind spanning exactly `lines`.
+struct BlockStmtFinder<'ast, 'k> {
+    kind: &'k str,
+    lines: (usize, usize),
+    found: Vec<&'ast syn::Expr>,
+}
+
+impl<'ast> syn::visit::Visit<'ast> for BlockStmtFinder<'ast, '_> {
+    fn visit_stmt(&mut self, stmt: &'ast syn::Stmt) {
+        if let syn::Stmt::Expr(expr, _) = stmt
+            && stmt_block_kind(expr) == Some(self.kind)
+            && node_pos_span(expr).is_some_and(|(start, end)| (start.0, end.0) == self.lines)
+        {
+            self.found.push(expr);
+        }
+        syn::visit::visit_stmt(self, stmt);
+    }
+
+    fn visit_item(&mut self, _: &'ast syn::Item) {}
+}
+
+/// The module-level function enclosing block unit `u` (symbol
+/// `<fn symbol>#<kind>@L<start>-L<end>`) and the exact byte span of its statement-position
+/// block expression.
+fn locate_block<'f>(
+    file: &'f syn::File,
+    src: &str,
+    u: &CodeUnitRef,
+) -> Result<(&'f syn::ItemFn, (usize, usize)), String> {
+    let (enclosing, rest) = u
+        .symbol
+        .rsplit_once('#')
+        .ok_or_else(|| format!("block unit `{}` names no enclosing function", u.symbol))?;
+    let kind = rest.split('@').next().unwrap_or(rest);
+    let mut fns = Vec::new();
+    collect_module_fns(&file.items, &mut Vec::new(), &mut fns);
+    let candidates: Vec<&syn::ItemFn> = fns
+        .into_iter()
+        .filter(|(symbol, f)| {
+            symbol == enclosing
+                && node_pos_span(*f)
+                    .is_some_and(|(start, end)| start.0 <= u.start_line && u.end_line <= end.0)
+        })
+        .map(|(_, f)| f)
+        .collect();
+    let [func] = candidates.as_slice() else {
+        return Err(format!(
+            "enclosing function `{enclosing}` of block `{}` is not a unique module-level function",
+            u.symbol
+        ));
+    };
+    let mut finder = BlockStmtFinder {
+        kind,
+        lines: (u.start_line, u.end_line),
+        found: Vec::new(),
+    };
+    syn::visit::Visit::visit_block(&mut finder, &func.block);
+    let [expr] = finder.found.as_slice() else {
+        return Err(format!(
+            "block `{}` is not a unique statement-position `{kind}` expression",
+            u.symbol
+        ));
+    };
+    Ok((func, node_byte_span(src, *expr)?))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
