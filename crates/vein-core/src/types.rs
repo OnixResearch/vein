@@ -17,7 +17,8 @@ use quote::ToTokens;
 use syn::punctuated::Punctuated;
 use syn::visit::Visit;
 
-use crate::normalize::{TypeDeclKind, attrs_mark_test};
+use crate::normalize::TypeDeclKind;
+use crate::scope::has_test_attr;
 
 /// Canonical structural fingerprint of one `struct`, `enum`, or `trait`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -52,14 +53,14 @@ struct ShapeVisitor {
 
 impl ShapeVisitor {
     fn in_test_scope(&mut self, attrs: &[syn::Attribute], f: impl FnOnce(&mut Self)) {
-        let is_test = attrs_mark_test(attrs);
+        let is_test = has_test_attr(attrs);
         self.in_test_cfg += usize::from(is_test);
         f(self);
         self.in_test_cfg -= usize::from(is_test);
     }
 
     fn push(&mut self, ident: &syn::Ident, attrs: &[syn::Attribute], shape: Shape) {
-        let is_test = self.in_test_cfg > 0 || attrs_mark_test(attrs);
+        let is_test = self.in_test_cfg > 0 || has_test_attr(attrs);
         self.shapes.push(TypeShape {
             kind: shape.kind,
             name: ident.to_string(),
