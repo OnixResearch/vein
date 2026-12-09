@@ -129,7 +129,11 @@ impl MinHashSignature {
 /// Hash each band of `LSH_ROWS` signature slots into a 64-bit bucket key, tagged by band index.
 pub fn lsh_band_keys(sig: &MinHashSignature) -> [(u8, u64); LSH_BANDS] {
     let mut keys = [(0u8, 0u64); LSH_BANDS];
-    for (band, (key, rows)) in keys.iter_mut().zip(sig.0.chunks_exact(LSH_ROWS)).enumerate() {
+    for (band, (key, rows)) in keys
+        .iter_mut()
+        .zip(sig.0.as_chunks::<LSH_ROWS>().0)
+        .enumerate()
+    {
         let seed = mix64(GOLDEN_GAMMA.wrapping_mul(band as u64 + 1));
         let h = rows.iter().fold(seed, |h, &v| mix64(h.wrapping_add(GOLDEN_GAMMA) ^ v));
         // `band < LSH_BANDS == 16`, so the narrowing is lossless.

@@ -321,3 +321,89 @@ fn human_dry_run_names_nickel_verifiers() {
     assert!(stdout.contains("nickel typecheck"), "{stdout}");
     assert!(!repo.join("workflows/shared_contracts.ncl").exists());
 }
+
+#[test]
+fn extract_nickel_skips_synced_mirror_roots_and_extracts_regular_files() {
+    let root = TempRoot::new("mirror-guard");
+    let repo = workflow_repo(&root);
+
+    let policy_only = "let PolicyOnly = { retention_days | Number, enforce | Bool } in\n{ policy | PolicyOnly = { retention_days = 30, enforce = true } }\n";
+    let mirrored_default = format!("# Upstream mirror\n{CONTRACTS}{BODY_A}");
+    let mirrored_upstream = format!("# Upstream default\n{CONTRACTS}{policy_only}");
+    let third_party_a = format!("# Third-party A\n{CONTRACTS}{BODY_A}");
+    let third_party_b = format!("# Third-party B\n{CONTRACTS}{BODY_B}");
+
+    write_file(&repo.join("cairn-policy/default.ncl"), &mirrored_default);
+    write_file(
+        &repo.join("cairn-policy/upstream-default.ncl"),
+        &mirrored_upstream,
+    );
+    write_file(
+        &repo.join("cairn-policy/shared-policy-fields.ncl"),
+        policy_only,
+    );
+    write_file(&repo.join("third_party/ext/a.ncl"), &third_party_a);
+    write_file(&repo.join("third_party/ext/b.ncl"), &third_party_b);
+    write_file(&repo.join("workflows/solo.ncl"), policy_only);
+
+    // Reject a target path placed inside a synced mirror root before touching anything.
+    let bad_target = run_vein(&[
+        "--extract-nickel",
+        "cairn-policy/shared_contracts.ncl",
+        repo.to_str().unwrap(),
+    ]);
+    assert!(!bad_target.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_target.stderr).contains("synced mirror root"),
+        "{}",
+        String::from_utf8_lossy(&bad_target.stderr)
+    );
+
+    let verify_cmd = if nickel_available() {
+        "nickel export workflows/a.ncl >/dev/null && nickel export workflows/sub/b.ncl >/dev/null"
+    } else {
+        "grep -q 'Port = ' workflows/shared_contracts.ncl"
+    };
+    let doc = run_vein_json(&[
+        "--extract-nickel",
+        "workflows/shared_contracts.ncl",
+        "--apply",
+        "--verify-cmd",
+        verify_cmd,
+        repo.to_str().unwrap(),
+    ]);
+    assert_eq!(doc["outcomes"][0]["status"], "applied", "{doc}");
+    assert_eq!(doc["outcomes"][0]["verified"], true, "{doc}");
+    assert!(doc["plan"]["manual_plans"].as_array().unwrap().is_empty());
+
+    // Non-mirrored duplicated files extract cleanly.
+    assert_eq!(
+        read(&repo.join("workflows/shared_contracts.ncl")),
+        shared_module()
+    );
+    assert_eq!(
+        read(&repo.join("workflows/a.ncl")),
+        rewritten("# Workflow A", "./shared_contracts.ncl", BODY_A)
+    );
+    assert_eq!(
+        read(&repo.join("workflows/sub/b.ncl")),
+        rewritten("# Workflow B", "../shared_contracts.ncl", BODY_B)
+    );
+
+    // Every mirrored file and the solo workflow sharing only with a mirror remain untouched.
+    assert_eq!(
+        read(&repo.join("cairn-policy/default.ncl")),
+        mirrored_default
+    );
+    assert_eq!(
+        read(&repo.join("cairn-policy/upstream-default.ncl")),
+        mirrored_upstream
+    );
+    assert_eq!(
+        read(&repo.join("cairn-policy/shared-policy-fields.ncl")),
+        policy_only
+    );
+    assert_eq!(read(&repo.join("third_party/ext/a.ncl")), third_party_a);
+    assert_eq!(read(&repo.join("third_party/ext/b.ncl")), third_party_b);
+    assert_eq!(read(&repo.join("workflows/solo.ncl")), policy_only);
+}

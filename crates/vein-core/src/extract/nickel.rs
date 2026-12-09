@@ -23,10 +23,14 @@
 //!   it already exports with an identical definition.
 //! - The target itself and bindings already of the form `(import "...").Name` are
 //!   skipped, so re-running is idempotent.
+//! - Files under synced mirror roots (`cairn-policy`, `vendor`, `.cairn`, `third_party`)
+//!   are never scanned as extraction candidates or permitted as targets, so upstream-
+//!   mirrored policies remain untouched.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
+use crate::cluster::synced_mirror_root;
 use crate::index::{CodeUnitRef, ExactMatchKind};
 use crate::normalize::UnitKind;
 
@@ -78,6 +82,11 @@ pub fn validate_nickel_target(target: &str) -> Result<String, String> {
     {
         return Err(format!(
             "target module `{target}` contains characters that cannot appear in a Nickel import path"
+        ));
+    }
+    if let Some(root) = synced_mirror_root(trimmed) {
+        return Err(format!(
+            "target module `{target}` must not reside under synced mirror root `{root}`"
         ));
     }
     Ok(trimmed.to_owned())
@@ -1192,6 +1201,7 @@ fn has_top_level_annotation(rhs: &[Tok<'_>]) -> bool {
 fn plan_repo(ctx: &RepoCtx<'_>, files: &[(&str, &str)], plan: &mut ExtractionPlan) {
     let parsed: Vec<ParsedFile<'_>> = files
         .iter()
+        .filter(|(path, _)| synced_mirror_root(path).is_none())
         .filter(|(path, _)| ctx.target.is_err() || Ok(path.trim_start_matches("./")) != ctx.target)
         .filter_map(|(path, src)| parse_file(path, src).ok())
         .collect();
@@ -1550,10 +1560,19 @@ mod tests {
             "a//b.ncl",
             "x.nix",
             "we\"ird.ncl",
+            "cairn-policy/shared.ncl",
+            "vendor/shared.ncl",
+            ".cairn/shared.ncl",
+            "third_party/shared.ncl",
+            "nested/cairn-policy/shared.ncl",
         ] {
             assert!(validate_nickel_target(bad).is_err(), "{bad}");
         }
         assert_eq!(validate_nickel_target("./w/s.ncl").unwrap(), "w/s.ncl");
+        assert_eq!(
+            validate_nickel_target("cairn-policy.ncl").unwrap(),
+            "cairn-policy.ncl"
+        );
         let src = format!("let Edge = {EDGE} in\n{{}}\n");
         let plan = plan_nickel_extractions(
             &sources(&[("a.ncl", &src), ("b.ncl", &src)]),
@@ -1561,5 +1580,61 @@ mod tests {
         );
         assert!(plan.actions.is_empty());
         assert_eq!(plan.manual_plans.len(), 1);
+    }
+
+    #[test]
+    fn synced_mirror_root_files_are_never_rewritten_while_regular_files_extract() {
+        let policy_only =
+            "let PolicyOnly = { retention_days | Number, enforce | Bool } in\n{}\n";
+        let shared = workflow("{ nodes | Array Node = [] }");
+
+        // Mirror-only duplicates across every synced mirror root produce zero actions/plans.
+        let mirror_only = sources(&[
+            ("cairn-policy/default.ncl", &shared),
+            ("cairn-policy/upstream-default.ncl", &shared),
+            ("cairn-policy/shared-policy-fields.ncl", policy_only),
+            ("vendor/dep/a.ncl", &shared),
+            ("vendor/dep/b.ncl", &shared),
+            (".cairn/policy/a.ncl", &shared),
+            (".cairn/policy/b.ncl", &shared),
+            ("third_party/ext/a.ncl", &shared),
+            ("third_party/ext/b.ncl", &shared),
+            ("nested/cairn-policy/other.ncl", policy_only),
+        ]);
+        let mirror_plan = plan_nickel_extractions(&mirror_only, &config("workflows/shared.ncl"));
+        assert!(mirror_plan.actions.is_empty(), "{:?}", mirror_plan.actions);
+        assert!(
+            mirror_plan.manual_plans.is_empty(),
+            "{:?}",
+            details(&mirror_plan)
+        );
+
+        // Mixed repo: regular workflow files extract cleanly; mirrored files stay untouched,
+        // and a binding appearing once outside mirror roots plus inside `cairn-policy/` is not extracted.
+        let mut mixed = sources(&[
+            ("cairn-policy/default.ncl", &shared),
+            ("cairn-policy/upstream-default.ncl", policy_only),
+            ("workflows/a.ncl", &shared),
+            ("workflows/b.ncl", &shared),
+            ("workflows/solo.ncl", policy_only),
+        ]);
+        let plan = plan_nickel_extractions(&mixed, &config("workflows/shared.ncl"));
+        assert!(plan.manual_plans.is_empty(), "{:?}", details(&plan));
+        assert_eq!(plan.actions.len(), 1);
+        let touched: BTreeSet<&str> = plan.actions[0]
+            .edits
+            .iter()
+            .map(|e| e.path.as_str())
+            .collect();
+        assert_eq!(
+            touched,
+            BTreeSet::from(["workflows/a.ncl", "workflows/b.ncl", "workflows/shared.ncl"])
+        );
+        apply(&mut mixed, &plan);
+        assert_eq!(get(&mixed, "cairn-policy/default.ncl"), shared);
+        assert_eq!(get(&mixed, "cairn-policy/upstream-default.ncl"), policy_only);
+        assert_eq!(get(&mixed, "workflows/solo.ncl"), policy_only);
+        assert!(!get(&mixed, "workflows/shared.ncl").contains("PolicyOnly"));
+        assert!(get(&mixed, "workflows/a.ncl").contains("(import \"./shared.ncl\").Port"));
     }
 }

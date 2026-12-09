@@ -584,10 +584,8 @@ fn raw_hash(hex: &str) -> Option<[u8; 32]> {
         _ => None,
     };
     let mut raw = [0u8; 32];
-    for (byte, pair) in raw.iter_mut().zip(digits.chunks_exact(2)) {
-        if let [hi, lo] = pair {
-            *byte = (nibble(*hi)? << 4) | nibble(*lo)?;
-        }
+    for (byte, &[hi, lo]) in raw.iter_mut().zip(digits.as_chunks::<2>().0) {
+        *byte = (nibble(hi)? << 4) | nibble(lo)?;
     }
     Some(raw)
 }
@@ -794,7 +792,7 @@ impl Budget {
 
     fn draw(&self, amount: u64) -> Option<()> {
         self.0
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
                 left.checked_sub(amount)
             })
             .ok()
