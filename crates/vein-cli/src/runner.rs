@@ -395,7 +395,9 @@ fn resolve_verify_target_dir(working_dir: &Path, host: &HostEnvSnapshot) -> Path
     let hash_hex = blake3::hash(canonical.to_string_lossy().as_bytes()).to_hex();
     let short_hash = &hash_hex[..16];
     let dir_name = format!("vein-verify-{short_hash}");
-    if let Some(home) = &host.home {
+    if let Some(home) = &host.home
+        && home.is_dir()
+    {
         home.join(".cache").join(dir_name)
     } else {
         env::temp_dir().join(dir_name)
