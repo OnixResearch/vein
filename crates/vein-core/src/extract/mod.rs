@@ -70,6 +70,8 @@ mod nickel;
 mod planner;
 mod resolve;
 
+use std::collections::BTreeSet;
+
 use crate::index::{CodeUnitRef, ExactMatchKind};
 
 pub use anti_unify::{ClosureUnification, LiftedOp, anti_unify_with_closures};
@@ -87,7 +89,9 @@ pub use nickel::{
     DEFAULT_NICKEL_MIN_TOKENS, NICKEL_MODULE_HEADER, NickelExtractConfig, plan_nickel_extractions,
     validate_nickel_target,
 };
-pub use planner::{plan_extractions, plan_extractions_with_workspace};
+pub use planner::{
+    plan_extractions, plan_extractions_with_unit_graph, plan_extractions_with_workspace,
+};
 
 /// Whether literal-only divergent same-file clones are anti-unified into a parameterized
 /// helper.
@@ -208,6 +212,18 @@ pub enum CrossCrateExtraction {
     Enabled,
 }
 
+/// Whether cross-crate extraction may scaffold a new workspace shared library crate
+/// when no existing acyclic library crate can host the extracted code.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CreateSharedCratePolicy {
+    /// Emit a Tier 2 plan when a new shared crate is needed (default).
+    #[default]
+    Disabled,
+    /// Scaffold `crates/<name>/` and wire workspace and consumer manifests.
+    Enabled,
+}
+
 /// Configuration for the layered extraction planner (no bare booleans).
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct ExtractConfig {
@@ -226,6 +242,11 @@ pub struct ExtractConfig {
     pub block_extraction: BlockExtractionPolicy,
     #[serde(default)]
     pub semantic_inference: SemanticInferencePolicy,
+    /// Repositories that must never be modified by Tier 1 auto-extractions.
+    #[serde(default)]
+    pub read_only_repos: BTreeSet<String>,
+    #[serde(default)]
+    pub create_shared_crate: CreateSharedCratePolicy,
 }
 
 /// Kind of automatic extraction action.
@@ -242,6 +263,8 @@ pub enum ExtractionActionKind {
     InlineAndRemovePrivate,
     /// Cross-crate extraction of a `pub fn` into a shared workspace crate.
     CrossCrateExtract,
+    /// Cross-crate extraction that scaffolds a new workspace shared library crate.
+    NewSharedCrateExtract,
     /// Same-file operator/method anti-unification into a generic closure-taking helper.
     ClosureParameterizedDelegate,
     /// Same-file identical inner blocks extracted into a private helper.
@@ -260,6 +283,8 @@ pub enum ExtractionActionKind {
 pub enum FileEditKind {
     /// Replace `start_byte..end_byte` with `replacement`.
     ReplaceSpan,
+    /// Create a brand-new file with `replacement` (errors if the file already exists).
+    CreateFile,
     /// Append `replacement` (an item) to the end of the file, creating it if absent.
     CreateOrAppendFile,
     /// Append the line `replacement` unless the file already contains it.
@@ -269,6 +294,9 @@ pub enum FileEditKind {
     /// Ensure the `use` item `replacement` is present directly below the module header
     /// (deduplicated and sorted across all edits of the file).
     EnsureImport,
+    /// Ensure the `Cargo.toml` dependency entry `replacement` is present under
+    /// `[dependencies]` (creating `[dependencies]` if absent, deduplicated and sorted).
+    EnsureDependency,
 }
 
 /// A deterministic, byte-addressed file edit.
@@ -309,6 +337,14 @@ pub enum ManualPlanReason {
     NearCloneDivergence,
     MethodWithReceiver,
     WholeFileMatch,
+    /// First-party code duplicates a read-only dependency: reuse the dependency symbol.
+    ReplaceWithDependency {
+        package: String,
+        version: Option<String>,
+        symbol: String,
+        already_direct_dep: bool,
+        detail: String,
+    },
     NotAutoExtractable {
         detail: String,
     },
@@ -782,7 +818,10 @@ pub fn sum_b(raw: &[u8]) -> usize {
         assert_eq!(plan.actions.len(), 1, "{:?}", plan.manual_plans);
         let edits: Vec<&FileEdit> = plan.actions[0].edits.iter().collect();
         let rewritten = apply_file_edits(Some(src), &edits).unwrap();
-        assert!(rewritten.contains("pub fn b(a: u8) -> u8 {\n    self::a(a)\n}"), "{rewritten}");
+        assert!(
+            rewritten.contains("pub fn b(a: u8) -> u8 {\n    self::a(a)\n}"),
+            "{rewritten}"
+        );
         assert!(syn::parse_file(&rewritten).is_ok());
     }
 
@@ -803,7 +842,10 @@ pub fn sum_b(raw: &[u8]) -> usize {
     #[test]
     fn unsafe_no_mangle_is_rejected_for_delegation_and_cross_file_extraction() {
         let fa = "#[unsafe(no_mangle)]\npub fn sum_a(bytes: &[u8]) -> usize {\n    let mut acc = 0usize;\n    for b in bytes {\n        acc = acc.wrapping_add(*b as usize);\n    }\n    acc\n}\n";
-        let fb = fa.replace("sum_a", "sum_b").replace("bytes", "raw").replace("acc", "total");
+        let fb = fa
+            .replace("sum_a", "sum_b")
+            .replace("bytes", "raw")
+            .replace("acc", "total");
         let same_file = format!("{fa}\n{fb}");
         let (_, plan, _) = analyze_and_plan(
             &[("demo", "src/lib.rs", same_file.as_str())],
@@ -858,7 +900,11 @@ pub fn sum_b(raw: &[u8]) -> usize {
             let out = apply_file_edits(None, &edits).unwrap();
             assert!(out.starts_with("//! "), "{out}");
             assert_eq!(out.matches("//!").count(), 1, "{out}");
-            assert_eq!(out.matches("use std::collections::HashMap;").count(), 1, "{out}");
+            assert_eq!(
+                out.matches("use std::collections::HashMap;").count(),
+                1,
+                "{out}"
+            );
             assert!(syn::parse_file(&out).is_ok(), "{out}");
         }
     }
@@ -985,7 +1031,11 @@ pub fn both_b(raw: &[u8]) -> usize {
         // 1. New target module: flattened single-leaf `use` lines deduplicate `HashMap`.
         let (_, plan_new, _) = analyze_and_plan(
             &[
-                ("demo", "src/lib.rs", "pub mod a;\npub mod b;\npub mod c;\npub mod d;\n"),
+                (
+                    "demo",
+                    "src/lib.rs",
+                    "pub mod a;\npub mod b;\npub mod c;\npub mod d;\n",
+                ),
                 ("demo", "src/a.rs", a_rs),
                 ("demo", "src/b.rs", b_rs),
                 ("demo", "src/c.rs", c_rs),
@@ -1001,8 +1051,16 @@ pub fn both_b(raw: &[u8]) -> usize {
             .filter(|e| e.path == "src/vein_shared.rs")
             .collect();
         let rendered = apply_file_edits(None, &all_target_edits).unwrap();
-        assert_eq!(rendered.matches("use std::collections::HashMap;").count(), 1, "{rendered}");
-        assert_eq!(rendered.matches("use std::collections::BTreeMap;").count(), 1, "{rendered}");
+        assert_eq!(
+            rendered.matches("use std::collections::HashMap;").count(),
+            1,
+            "{rendered}"
+        );
+        assert_eq!(
+            rendered.matches("use std::collections::BTreeMap;").count(),
+            1,
+            "{rendered}"
+        );
         assert!(syn::parse_file(&rendered).is_ok(), "{rendered}");
 
         // 2. Existing target module with grouped `use` omits already-imported leaves.
@@ -1016,7 +1074,12 @@ pub fn both_b(raw: &[u8]) -> usize {
             ],
             shared_cfg(),
         );
-        assert_eq!(plan_existing.actions.len(), 1, "{:?}", plan_existing.manual_plans);
+        assert_eq!(
+            plan_existing.actions.len(),
+            1,
+            "{:?}",
+            plan_existing.manual_plans
+        );
         let edits: Vec<&FileEdit> = plan_existing.actions[0]
             .edits
             .iter()
@@ -1024,7 +1087,10 @@ pub fn both_b(raw: &[u8]) -> usize {
             .collect();
         let rendered = apply_file_edits(Some(existing_shared), &edits).unwrap();
         assert_eq!(rendered.matches("HashMap").count(), 3, "{rendered}"); // 1 in existing use, 2 in count_a body
-        assert!(!rendered.contains("use std::collections::HashMap;"), "{rendered}");
+        assert!(
+            !rendered.contains("use std::collections::HashMap;"),
+            "{rendered}"
+        );
         assert!(syn::parse_file(&rendered).is_ok(), "{rendered}");
 
         // 3. Conflicting import path in existing target falls back safely to a manual plan.
@@ -1089,18 +1155,25 @@ where
 
     #[test]
     fn legacy_extract_config_json_still_parses_and_new_policies_use_kebab_names() {
-        let legacy: ExtractConfig =
-            serde_json::from_str(r#"{"extract_to":"src/vein_shared.rs","inline_private":"inline-single-file-private"}"#)
-                .unwrap();
+        let legacy: ExtractConfig = serde_json::from_str(
+            r#"{"extract_to":"src/vein_shared.rs","inline_private":"inline-single-file-private"}"#,
+        )
+        .unwrap();
         assert_eq!(legacy.cross_crate, CrossCrateExtraction::Disabled);
-        assert_eq!(legacy.inline_private, PrivateInlinePolicy::InlineSingleFilePrivate);
+        assert_eq!(
+            legacy.inline_private,
+            PrivateInlinePolicy::InlineSingleFilePrivate
+        );
 
         let opted_in: ExtractConfig = serde_json::from_str(
             r#"{"extract_to":null,"inline_private":"inline-cross-file-private","cross_crate":"enabled"}"#,
         )
         .unwrap();
         assert_eq!(opted_in.cross_crate, CrossCrateExtraction::Enabled);
-        assert_eq!(opted_in.inline_private, PrivateInlinePolicy::InlineCrossFilePrivate);
+        assert_eq!(
+            opted_in.inline_private,
+            PrivateInlinePolicy::InlineCrossFilePrivate
+        );
     }
 
     #[test]
@@ -1112,7 +1185,10 @@ where
         };
         let (_, plan, _) = analyze_and_plan(&[("demo", "src/lib.rs", src)], cfg);
         assert_eq!(plan.actions.len(), 1, "{:?}", plan.manual_plans);
-        assert_eq!(plan.actions[0].kind, ExtractionActionKind::InlineAndRemovePrivate);
+        assert_eq!(
+            plan.actions[0].kind,
+            ExtractionActionKind::InlineAndRemovePrivate
+        );
         let edits: Vec<&FileEdit> = plan.actions[0].edits.iter().collect();
         let rewritten = apply_file_edits(Some(src), &edits).unwrap();
         assert!(!rewritten.contains("fn sum_b"), "{rewritten}");
@@ -1127,7 +1203,11 @@ where
                 "fn {name}({x}: &[u8]) -> usize {{\n    let mut acc = 0usize;\n    for b in {x} {{\n        acc = acc.wrapping_add(*b as usize);\n    }}\n    acc\n}}\n\npub fn {caller}() -> usize {{\n    {name}(&[7])\n}}\n"
             )
         };
-        let (a, b, c) = (file("sum_a", "xs", "ca"), file("sum_b", "ys", "cb"), file("sum_c", "zs", "cc"));
+        let (a, b, c) = (
+            file("sum_a", "xs", "ca"),
+            file("sum_b", "ys", "cb"),
+            file("sum_c", "zs", "cc"),
+        );
         let cfg = ExtractConfig {
             inline_private: PrivateInlinePolicy::InlineCrossFilePrivate,
             ..shared_cfg()
@@ -1143,14 +1223,21 @@ where
         );
         assert_eq!(plan.actions.len(), 1, "{:?}", plan.manual_plans);
         assert!(
-            plan.manual_plans.iter().all(|p| !p.left.symbol.starts_with("sum_")),
+            plan.manual_plans
+                .iter()
+                .all(|p| !p.left.symbol.starts_with("sum_")),
             "{:?}",
             plan.manual_plans
         );
         for path in ["src/a.rs", "src/b.rs", "src/c.rs"] {
-            let edits: Vec<&FileEdit> =
-                plan.actions[0].edits.iter().filter(|e| e.path == path).collect();
-            let original = sources.get(&("demo".to_owned(), path.to_owned())).map(String::as_str);
+            let edits: Vec<&FileEdit> = plan.actions[0]
+                .edits
+                .iter()
+                .filter(|e| e.path == path)
+                .collect();
+            let original = sources
+                .get(&("demo".to_owned(), path.to_owned()))
+                .map(String::as_str);
             let out = apply_file_edits(original, &edits).unwrap();
             assert!(out.contains("crate::vein_shared::sum_a(&[7])"), "{out}");
             assert!(!out.contains("fn sum_"), "{out}");
@@ -1173,10 +1260,8 @@ where
             ..Default::default()
         });
         analyzer.ingest_source("demo", "src/lib.rs", src);
-        let sources = BTreeMap::from([(
-            ("demo".to_owned(), "src/lib.rs".to_owned()),
-            src.to_owned(),
-        )]);
+        let sources =
+            BTreeMap::from([(("demo".to_owned(), "src/lib.rs".to_owned()), src.to_owned())]);
         plan_extractions(&analyzer.finish(), &sources, &extract_cfg)
     }
 
@@ -1219,7 +1304,10 @@ where
             plan.manual_plans
         );
         let out = apply_all_single_file(src, &plan);
-        assert!(out.contains("fn hash_a_shared(bytes: &[u8], param_0: usize) -> usize"), "{out}");
+        assert!(
+            out.contains("fn hash_a_shared(bytes: &[u8], param_0: usize) -> usize"),
+            "{out}"
+        );
         assert!(out.contains("acc.wrapping_mul(param_0)"), "{out}");
         assert!(out.contains("self::hash_a_shared(bytes, 31)"), "{out}");
         assert!(out.contains("self::hash_a_shared(raw, 37)"), "{out}");
@@ -1241,10 +1329,19 @@ where
         );
         assert!(plan.manual_plans.is_empty(), "{:?}", plan.manual_plans);
         let out = apply_all_single_file(src, &plan);
-        assert!(out.contains("fn add_all_shared<F: Fn(usize, usize) -> usize>("), "{out}");
+        assert!(
+            out.contains("fn add_all_shared<F: Fn(usize, usize) -> usize>("),
+            "{out}"
+        );
         assert!(out.contains("acc = op_0(acc, *b as usize);"), "{out}");
-        assert!(out.contains("self::add_all_shared(bytes, |a, b| a.wrapping_add(b))"), "{out}");
-        assert!(out.contains("self::add_all_shared(raw, |a, b| a.wrapping_sub(b))"), "{out}");
+        assert!(
+            out.contains("self::add_all_shared(bytes, |a, b| a.wrapping_add(b))"),
+            "{out}"
+        );
+        assert!(
+            out.contains("self::add_all_shared(raw, |a, b| a.wrapping_sub(b))"),
+            "{out}"
+        );
     }
 
     #[test]
@@ -1256,7 +1353,11 @@ where
         // Default policy: Tier 2 plan only.
         let plan = analyze_blocks_and_plan(src, detection, ExtractConfig::default());
         assert!(plan.actions.is_empty(), "{:?}", plan.actions);
-        assert!(plan.manual_plans.iter().any(|p| p.left.kind == crate::normalize::UnitKind::Block));
+        assert!(
+            plan.manual_plans
+                .iter()
+                .any(|p| p.left.kind == crate::normalize::UnitKind::Block)
+        );
 
         let cfg = ExtractConfig {
             block_extraction: BlockExtractionPolicy::Enabled,
@@ -1311,11 +1412,207 @@ where
             .iter()
             .find(|a| a.kind == ExtractionActionKind::CrossStructFieldHelper)
             .unwrap();
-        assert!(field.canonical.symbol.ends_with("Meter::total"), "{field:?}");
-        assert!(field.duplicate.symbol.ends_with("Gauge::total"), "{field:?}");
+        assert!(
+            field.canonical.symbol.ends_with("Meter::total"),
+            "{field:?}"
+        );
+        assert!(
+            field.duplicate.symbol.ends_with("Gauge::total"),
+            "{field:?}"
+        );
         let out = apply_all_single_file(src, &plan);
         assert!(out.contains("fn total_shared("), "{out}");
         assert!(out.contains("trait "), "{out}");
         assert!(out.contains("impl") && out.contains("for Right"), "{out}");
+    }
+
+    #[test]
+    fn read_only_dependency_guard_blocks_tier1_and_emits_replace_with_dependency() {
+        use crate::index::{DepMatchScope, SourceRole};
+        use crate::unit_graph::UnitGraph;
+
+        let fn_a = "pub fn hash_bytes(bytes: &[u8]) -> usize {\n    let mut acc = 0usize;\n    for b in bytes {\n        acc = acc.wrapping_mul(31).wrapping_add(*b as usize);\n    }\n    acc\n}\n";
+        let fn_b = "pub fn hash_slice(raw: &[u8]) -> usize {\n    let mut total = 0usize;\n    for item in raw {\n        total = total.wrapping_mul(31).wrapping_add(*item as usize);\n    }\n    total\n}\n";
+
+        // 1. Same-repo dependency match (both sides are inside `dep:cargo:hashlib@1.2.3`)
+        // must NEVER emit a Tier 1 action even with IncludeSameRepo + IncludeDepVsDep.
+        let same_dep_src = format!("{fn_a}\n{fn_b}");
+        let dep_repo = "dep:cargo:hashlib@1.2.3";
+        let mut analyzer = Analyzer::new(AnalysisConfig {
+            min_fn_tokens: 15,
+            min_shared_shingles: 4,
+            cross_repo: CrossRepoPolicy::IncludeSameRepo,
+            dep_match_scope: DepMatchScope::IncludeDepVsDep,
+            ..Default::default()
+        });
+        analyzer.set_repo_role(dep_repo, SourceRole::DirectDependency, None);
+        analyzer.ingest_source(dep_repo, "src/lib.rs", &same_dep_src);
+        let report = analyzer.finish();
+        assert!(!report.matches.is_empty());
+        let mut sources = BTreeMap::new();
+        sources.insert((dep_repo.to_owned(), "src/lib.rs".to_owned()), same_dep_src);
+        let plan = plan_extractions(&report, &sources, &ExtractConfig::default());
+        assert!(
+            plan.actions.is_empty(),
+            "must never edit dep: {:?}",
+            plan.actions
+        );
+        assert_eq!(plan.manual_plans.len(), 1);
+        assert!(matches!(
+            &plan.manual_plans[0].reason,
+            ManualPlanReason::NotAutoExtractable { detail } if detail.contains("read-only")
+        ));
+
+        // 2. FirstParty vs DirectDependency and TransitiveDependency with UnitGraph.
+        let mut analyzer = Analyzer::new(AnalysisConfig {
+            min_fn_tokens: 15,
+            min_shared_shingles: 4,
+            cross_repo: CrossRepoPolicy::CrossRepoOnly,
+            dep_match_scope: DepMatchScope::FirstPartyVsDeps,
+            ..Default::default()
+        });
+        analyzer.set_repo_role(
+            dep_repo,
+            SourceRole::DirectDependency,
+            Some("hashlib".to_owned()),
+        );
+        analyzer.set_repo_role(
+            "dep:cargo:translib@0.4.0",
+            SourceRole::TransitiveDependency,
+            Some("translib".to_owned()),
+        );
+        analyzer.ingest_source("myapp", "src/lib.rs", fn_a);
+        analyzer.ingest_source(dep_repo, "src/lib.rs", fn_b);
+        analyzer.ingest_source("dep:cargo:translib@0.4.0", "src/lib.rs", fn_b);
+        let report = analyzer.finish();
+
+        let meta = serde_json::json!({
+            "workspace_root": "/ws/myapp",
+            "workspace_members": ["myapp-id"],
+            "packages": [
+                {
+                    "name": "myapp",
+                    "version": "0.1.0",
+                    "id": "myapp-id",
+                    "source": null,
+                    "manifest_path": "/ws/myapp/Cargo.toml",
+                    "dependencies": [{"name": "hashlib", "req": "^1.2", "kind": null, "target": null}],
+                    "targets": [{"kind": ["lib"]}]
+                },
+                {
+                    "name": "hashlib",
+                    "version": "1.2.3",
+                    "id": "hashlib-id",
+                    "source": "registry+https://github.com/rust-lang/crates.io-index",
+                    "manifest_path": "/cargo/hashlib/Cargo.toml",
+                    "dependencies": [{"name": "translib", "req": "^0.4", "kind": null, "target": null}],
+                    "targets": [{"kind": ["lib"]}]
+                },
+                {
+                    "name": "translib",
+                    "version": "0.4.0",
+                    "id": "translib-id",
+                    "source": "registry+https://github.com/rust-lang/crates.io-index",
+                    "manifest_path": "/cargo/translib/Cargo.toml",
+                    "dependencies": [],
+                    "targets": [{"kind": ["lib"]}]
+                }
+            ],
+            "resolve": {
+                "nodes": [
+                    {
+                        "id": "myapp-id",
+                        "deps": [{"name": "hashlib", "pkg": "hashlib-id", "dep_kinds": [{"kind": null, "target": null}]}],
+                        "features": []
+                    },
+                    {
+                        "id": "hashlib-id",
+                        "deps": [{"name": "translib", "pkg": "translib-id", "dep_kinds": [{"kind": null, "target": null}]}],
+                        "features": []
+                    },
+                    {
+                        "id": "translib-id",
+                        "deps": [],
+                        "features": []
+                    }
+                ]
+            }
+        });
+        let ug =
+            UnitGraph::from_cargo_metadata_json(&[("myapp", &meta.to_string())], &BTreeMap::new())
+                .unwrap();
+
+        let mut sources = BTreeMap::new();
+        sources.insert(
+            ("myapp".to_owned(), "src/lib.rs".to_owned()),
+            fn_a.to_owned(),
+        );
+        sources.insert(
+            (dep_repo.to_owned(), "src/lib.rs".to_owned()),
+            fn_b.to_owned(),
+        );
+        sources.insert(
+            (
+                "dep:cargo:translib@0.4.0".to_owned(),
+                "src/lib.rs".to_owned(),
+            ),
+            fn_b.to_owned(),
+        );
+        let plan = plan_extractions_with_unit_graph(
+            &report,
+            &sources,
+            &BTreeMap::new(),
+            Some(&ug),
+            &ExtractConfig::default(),
+        );
+        assert!(plan.actions.is_empty(), "{:?}", plan.actions);
+        let direct_plan = plan
+            .manual_plans
+            .iter()
+            .find(|p| matches!(&p.reason, ManualPlanReason::ReplaceWithDependency { package, .. } if package == "hashlib"))
+            .expect("expected ReplaceWithDependency for hashlib");
+        assert_eq!(
+            direct_plan.reason,
+            ManualPlanReason::ReplaceWithDependency {
+                package: "hashlib".to_owned(),
+                version: Some("1.2.3".to_owned()),
+                symbol: "hash_slice".to_owned(),
+                already_direct_dep: true,
+                detail: match &direct_plan.reason {
+                    ManualPlanReason::ReplaceWithDependency { detail, .. } => detail.clone(),
+                    _ => unreachable!(),
+                },
+            }
+        );
+        let trans_plan = plan
+            .manual_plans
+            .iter()
+            .find(|p| matches!(&p.reason, ManualPlanReason::ReplaceWithDependency { package, .. } if package == "translib"))
+            .expect("expected ReplaceWithDependency for translib");
+        assert!(matches!(
+            &trans_plan.reason,
+            ManualPlanReason::ReplaceWithDependency {
+                package,
+                version: Some(ver),
+                symbol,
+                already_direct_dep: false,
+                ..
+            } if package == "translib" && ver == "0.4.0" && symbol == "hash_slice"
+        ));
+
+        // 3. Explicit `read_only_repos` blocks even same-file Tier 1 extraction.
+        let mut ro_repos = BTreeSet::new();
+        ro_repos.insert("locked-repo".to_owned());
+        let ro_cfg = ExtractConfig {
+            extract_to: Some("src/vein_shared.rs".to_owned()),
+            read_only_repos: ro_repos,
+            ..ExtractConfig::default()
+        };
+        let (_, plan, _) = analyze_and_plan(
+            &[("locked-repo", "src/lib.rs", &format!("{fn_a}\n{fn_b}"))],
+            ro_cfg,
+        );
+        assert!(plan.actions.is_empty(), "{:?}", plan.actions);
+        assert_eq!(plan.manual_plans.len(), 1);
     }
 }

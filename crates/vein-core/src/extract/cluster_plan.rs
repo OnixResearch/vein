@@ -76,6 +76,9 @@ pub(super) enum CallStyle {
         target_prefix: String,
         /// Member crate directory prefix -> Rust identifier naming the target crate there.
         dep_idents: BTreeMap<String, String>,
+        /// External crate root identifiers verified as unconditionally compatible across
+        /// source crates and the target crate.
+        allowed_external_roots: BTreeSet<String>,
     },
 }
 
@@ -120,6 +123,7 @@ impl GroupTarget {
             CallStyle::CrossCrate {
                 target_prefix,
                 dep_idents,
+                ..
             } => {
                 let prefix = split_crate_src_prefix(member_path)
                     .map(|(prefix, _)| prefix)
@@ -191,6 +195,9 @@ impl<'a> Planner<'a> {
             let exact = cluster.exact_kind == ExactMatchKind::ExactNormalizedAst;
             let mut groups: BTreeMap<(&str, &str, &str), Vec<CodeUnitRef>> = BTreeMap::new();
             for member in &cluster.members {
+                if self.is_read_only(member) {
+                    continue;
+                }
                 let strict = if exact {
                     ""
                 } else {
@@ -264,6 +271,14 @@ impl<'a> Planner<'a> {
         target: &GroupTarget,
         mode: GroupMode,
     ) -> Result<(), String> {
+        if members.iter().any(|m| self.is_read_only(m))
+            || self.config.read_only_repos.contains(&target.repo)
+        {
+            return Err(format!(
+                "refusing to auto-extract involving read-only repository `{}`",
+                target.repo
+            ));
+        }
         let (reference, others) = members
             .split_first()
             .ok_or_else(|| "empty clone group".to_owned())?;
@@ -519,12 +534,17 @@ impl<'a> Planner<'a> {
         let needs = BodyNeeds::for_fn(&free_idents, reference.func);
         let mut added = check_target_module(&reference.env, &needs, existing, target_state)?;
         let needed_uses = collect_needed_uses(reference.file, reference.func, needs.uses_methods)?;
-        if matches!(target.calls, CallStyle::CrossCrate { .. }) {
+        if let CallStyle::CrossCrate {
+            allowed_external_roots,
+            ..
+        } = &target.calls
+        {
             super::cross_crate::check_crate_independent(
                 reference.func,
                 &needed_uses,
                 &free_idents,
                 &reference.env,
+                allowed_external_roots,
             )?;
         }
 
@@ -606,11 +626,19 @@ impl<'a> Planner<'a> {
         // One `//!` header for a new module, deduplicated imports below it, and the helper.
         let mut edits = Vec::new();
         if target_src.is_none() {
-            edits.push(target_edit(
-                FileEditKind::EnsureHeader,
-                TARGET_MODULE_HEADER.to_owned(),
-                format!("Ensure module header in `{path}`"),
-            ));
+            if target.kind == ExtractionActionKind::NewSharedCrateExtract {
+                edits.push(target_edit(
+                    FileEditKind::CreateFile,
+                    format!("{TARGET_MODULE_HEADER}\n"),
+                    format!("Create `{path}` with module header"),
+                ));
+            } else {
+                edits.push(target_edit(
+                    FileEditKind::EnsureHeader,
+                    TARGET_MODULE_HEADER.to_owned(),
+                    format!("Ensure module header in `{path}`"),
+                ));
+            }
         }
         for u in emit_uses {
             let description = format!("Ensure `{u}` in `{path}`");
@@ -776,6 +804,9 @@ impl<'a> Planner<'a> {
             if key.1.ends_with(".rs") {
                 syn::parse_file(&updated)
                     .map_err(|e| format!("rewritten `{}` does not parse: {e}", key.1))?;
+            } else if key.1.ends_with(".toml") {
+                toml::from_str::<toml::Value>(&updated)
+                    .map_err(|e| format!("rewritten `{}` is not valid TOML: {e}", key.1))?;
             }
             diffs.push(render_unified_diff(
                 &key.1,
@@ -839,6 +870,7 @@ fn is_delegation_to_target(site: &FnSite<'_>, target: &GroupTarget) -> bool {
         CallStyle::CrossCrate {
             target_prefix,
             dep_idents,
+            ..
         } => {
             let Some((prefix, _)) = split_crate_src_prefix(&site.unit.path) else {
                 return false;
@@ -1268,16 +1300,10 @@ mod tests {
         // Feed the post-Run-1 files into Run 2 with the exact same config.
         let mut round2_files: Vec<(&str, String)> = Vec::new();
         for (path, orig) in &files {
-            let text = updated
-                .get(*path)
-                .cloned()
-                .unwrap_or_else(|| orig.clone());
+            let text = updated.get(*path).cloned().unwrap_or_else(|| orig.clone());
             round2_files.push((*path, text));
         }
-        round2_files.push((
-            "src/vein_shared.rs",
-            updated["src/vein_shared.rs"].clone(),
-        ));
+        round2_files.push(("src/vein_shared.rs", updated["src/vein_shared.rs"].clone()));
         let (plan2, _) = run_plan(&round2_files, &cfg);
         assert!(plan2.actions.is_empty(), "{:#?}", plan2.actions);
         assert!(
@@ -1303,7 +1329,10 @@ mod tests {
             "use std::collections::BTreeMap as HashMap;",
         );
         let files = vec![
-            ("src/lib.rs", "pub mod a;\npub mod b;\npub mod c;\n".to_owned()),
+            (
+                "src/lib.rs",
+                "pub mod a;\npub mod b;\npub mod c;\n".to_owned(),
+            ),
             ("src/a.rs", private("count_a", "xs", "m", "use_a")),
             ("src/b.rs", private("count_b", "ys", "n", "use_b")),
             ("src/c.rs", bad_c),
@@ -1312,8 +1341,16 @@ mod tests {
             run_plan(&files, &shared(PrivateInlinePolicy::InlineCrossFilePrivate));
         assert_eq!(plan.actions.len(), 1, "{:#?}", plan.manual_plans);
         let out = apply_all(&plan, &sources);
-        assert!(!out["src/a.rs"].contains("fn count_a"), "{}", out["src/a.rs"]);
-        assert!(!out["src/b.rs"].contains("fn count_b"), "{}", out["src/b.rs"]);
+        assert!(
+            !out["src/a.rs"].contains("fn count_a"),
+            "{}",
+            out["src/a.rs"]
+        );
+        assert!(
+            !out["src/b.rs"].contains("fn count_b"),
+            "{}",
+            out["src/b.rs"]
+        );
         assert!(
             !plan.manual_plans.is_empty(),
             "incompatible member `c` must still get a manual plan even when `a` was inlined"

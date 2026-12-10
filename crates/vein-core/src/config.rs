@@ -23,9 +23,12 @@
 
 use std::collections::BTreeSet;
 
-use crate::cluster::{SeamCluster, StructuralTypeCluster, TypeMemberRef, crate_prefix, roi_score};
+use crate::cluster::{
+    SeamCluster, StructuralTypeCluster, TypeMemberRef, classify_seam, crate_prefix, roi_score,
+};
 use crate::index::{
-    AnalysisConfig, AnalysisReport, BlockDetectionPolicy, CodeUnitRef, CrossRepoPolicy, TestPolicy,
+    AnalysisConfig, AnalysisReport, BlockDetectionPolicy, CodeUnitRef, CrossRepoPolicy,
+    DepMatchScope, TestPolicy,
 };
 
 /// Length of a full BLAKE3 hex digest.
@@ -181,35 +184,58 @@ impl VeinFileConfig {
 
     /// Remove allowlisted duplication from `report` while enforcing `cross_repo`.
     ///
-    /// * A match is dropped when either side is allowlisted.
-    /// * Allowlisted members are removed from seam and structural type clusters; a
-    ///   cluster left with fewer than two members — or fewer than two distinct
-    ///   repositories under [`CrossRepoPolicy::CrossRepoOnly`] — is dropped, otherwise
-    ///   its counts and ROI are recomputed (its `id` keeps the unfiltered seam identity,
-    ///   and the edge statistics `min_jaccard`/`avg_jaccard` are unchanged). A type
-    ///   cluster whose `shape_blake3` is allowlisted is dropped whole.
-    /// * Clusters are re-sorted with the analyzer's ordering, so output stays
-    ///   deterministic.
+    /// Equivalent to [`VeinFileConfig::filter_report_for_policies`] with
+    /// [`DepMatchScope::FirstPartyVsDeps`].
     pub fn filter_report_for_policy(
         &self,
         report: AnalysisReport,
         cross_repo: CrossRepoPolicy,
     ) -> AnalysisReport {
+        self.filter_report_for_policies(report, cross_repo, DepMatchScope::FirstPartyVsDeps)
+    }
+
+    /// Remove allowlisted duplication from `report` while enforcing `cross_repo` and
+    /// `dep_match_scope`.
+    ///
+    /// * A match is dropped when either side is allowlisted, or when both sides are
+    ///   dependencies under [`DepMatchScope::FirstPartyVsDeps`].
+    /// * Allowlisted members are removed from seam and structural type clusters; a
+    ///   cluster left with fewer than two members — or fewer than two distinct
+    ///   repositories under [`CrossRepoPolicy::CrossRepoOnly`], or zero first-party
+    ///   members under [`DepMatchScope::FirstPartyVsDeps`] — is dropped, otherwise
+    ///   its counts, category, and category-weighted ROI are recomputed (its `id`
+    ///   keeps the unfiltered seam identity, and the edge statistics
+    ///   `min_jaccard`/`avg_jaccard` are unchanged). A type cluster whose
+    ///   `shape_blake3` is allowlisted is dropped whole.
+    /// * Clusters are re-sorted with the analyzer's ordering, so output stays
+    ///   deterministic.
+    pub fn filter_report_for_policies(
+        &self,
+        report: AnalysisReport,
+        cross_repo: CrossRepoPolicy,
+        dep_match_scope: DepMatchScope,
+    ) -> AnalysisReport {
         let allow = Allowlist::new(&self.allowlist);
-        if allow.is_empty() && cross_repo == CrossRepoPolicy::IncludeSameRepo {
+        if allow.is_empty()
+            && cross_repo == CrossRepoPolicy::IncludeSameRepo
+            && dep_match_scope == DepMatchScope::IncludeDepVsDep
+        {
             return report;
         }
         let mut report = report;
-        if !allow.is_empty() {
-            report
-                .matches
-                .retain(|m| !allow.admits_unit(&m.left) && !allow.admits_unit(&m.right));
+        if !allow.is_empty() || dep_match_scope == DepMatchScope::FirstPartyVsDeps {
+            report.matches.retain(|m| {
+                let scope_ok = dep_match_scope == DepMatchScope::IncludeDepVsDep
+                    || m.left.role.is_first_party()
+                    || m.right.role.is_first_party();
+                scope_ok && !allow.admits_unit(&m.left) && !allow.admits_unit(&m.right)
+            });
         }
 
         report.clusters = report
             .clusters
             .into_iter()
-            .filter_map(|c| filter_seam_cluster(c, &allow, cross_repo))
+            .filter_map(|c| filter_seam_cluster(c, &allow, cross_repo, dep_match_scope))
             .collect();
         report.clusters.sort_by(|a, b| {
             b.roi_score
@@ -221,7 +247,7 @@ impl VeinFileConfig {
         report.structural_type_clusters = report
             .structural_type_clusters
             .into_iter()
-            .filter_map(|c| filter_type_cluster(c, &allow, cross_repo))
+            .filter_map(|c| filter_type_cluster(c, &allow, cross_repo, dep_match_scope))
             .collect();
         report.structural_type_clusters.sort_by(|a, b| {
             b.member_count
@@ -299,11 +325,17 @@ fn filter_seam_cluster(
     cluster: SeamCluster,
     allow: &Allowlist<'_>,
     cross_repo: CrossRepoPolicy,
+    dep_match_scope: DepMatchScope,
 ) -> Option<SeamCluster> {
     let mut cluster = cluster;
     let before = cluster.members.len();
     cluster.members.retain(|m| !allow.admits_unit(m));
     if cluster.members.len() < 2 {
+        return None;
+    }
+    if dep_match_scope == DepMatchScope::FirstPartyVsDeps
+        && !cluster.members.iter().any(|m| m.role.is_first_party())
+    {
         return None;
     }
     if cluster.members.len() == before {
@@ -329,13 +361,14 @@ fn filter_seam_cluster(
         .len();
     cluster.avg_lines = members.iter().map(|m| m.line_count).sum::<usize>() / members.len();
     cluster.duplicated_lines = (cluster.member_count - 1) * cluster.avg_lines;
+    cluster.category = classify_seam(members);
     cluster.roi_score = roi_score(
         cluster.exact_kind,
         cluster.avg_jaccard,
         cluster.duplicated_lines,
         cluster.repo_count,
         cluster.crate_count,
-    );
+    ) * cluster.category.roi_multiplier();
     Some(cluster)
 }
 
@@ -343,6 +376,7 @@ fn filter_type_cluster(
     cluster: StructuralTypeCluster,
     allow: &Allowlist<'_>,
     cross_repo: CrossRepoPolicy,
+    dep_match_scope: DepMatchScope,
 ) -> Option<StructuralTypeCluster> {
     if allow.admits_hash(&cluster.shape_blake3) {
         return None;
@@ -350,6 +384,11 @@ fn filter_type_cluster(
     let mut cluster = cluster;
     cluster.members.retain(|m| !allow.admits_type_member(m));
     if cluster.members.len() < 2 {
+        return None;
+    }
+    if dep_match_scope == DepMatchScope::FirstPartyVsDeps
+        && !cluster.members.iter().any(|m| m.role.is_first_party())
+    {
         return None;
     }
     cluster.member_count = cluster.members.len();
@@ -742,5 +781,167 @@ fail_on_cluster_growth = false
         let filtered = cfg.filter_report_for_policy(report.clone(), CrossRepoPolicy::CrossRepoOnly);
         assert_eq!(filtered.matches.len(), report.matches.len());
         assert_eq!(filtered.clusters.len(), report.clusters.len());
+    }
+
+    #[test]
+    fn filter_seam_cluster_reclassifies_and_applies_category_roi_multiplier() {
+        use crate::cluster::SeamCategory;
+        use crate::index::SourceRole;
+
+        let mut analyzer = Analyzer::new(low_threshold_config());
+        analyzer.set_repo_role(
+            "dep:cargo:hashlib@1.0.0",
+            SourceRole::DirectDependency,
+            Some("hashlib".to_owned()),
+        );
+        analyzer.ingest_source("alpha", "src/lib.rs", SHARED_FN);
+        analyzer.ingest_source("beta", "src/lib.rs", SHARED_FN);
+        analyzer.ingest_source("dep:cargo:hashlib@1.0.0", "src/lib.rs", SHARED_FN);
+        let report = analyzer.finish();
+        assert_eq!(report.clusters.len(), 1);
+        assert_eq!(report.clusters[0].category, SeamCategory::DependencyReuse);
+
+        // Allowlisting the dependency member shrinks the cluster to two first-party
+        // repos, reclassifying it from DependencyReuse (1.35x) to Logic (1.0x).
+        let cfg = VeinFileConfig {
+            allowlist: AllowlistConfig {
+                hashes: Vec::new(),
+                symbols: vec!["dep:cargo:hashlib@1.0.0::src/lib.rs::checksum".to_owned()],
+            },
+            ..VeinFileConfig::default()
+        };
+        let filtered = cfg.filter_report_for_policies(
+            report,
+            CrossRepoPolicy::CrossRepoOnly,
+            DepMatchScope::FirstPartyVsDeps,
+        );
+        assert_eq!(filtered.clusters.len(), 1);
+        let c = &filtered.clusters[0];
+        assert_eq!(c.category, SeamCategory::Logic);
+        let expected_roi = roi_score(
+            c.exact_kind,
+            c.avg_jaccard,
+            c.duplicated_lines,
+            c.repo_count,
+            c.crate_count,
+        ) * SeamCategory::Logic.roi_multiplier();
+        assert!((c.roi_score - expected_roi).abs() < 1e-9);
+
+        // A TraitBoilerplate cluster retains its 0.20x ROI multiplier after shrinking.
+        let disp = |ty: &str| {
+            format!(
+                "use std::fmt;\npub struct {ty}(pub u64, pub u64);\nimpl fmt::Display for {ty} {{\n    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {{\n        let mut acc = self.0.wrapping_mul(31);\n        acc = acc.wrapping_add(self.1 ^ 7);\n        write!(f, \"{{acc}}-{{}}\", self.0)\n    }}\n}}\n"
+            )
+        };
+        let mut boiler_analyzer = Analyzer::new(low_threshold_config());
+        boiler_analyzer.ingest_source("a", "src/lib.rs", &disp("Alpha"));
+        boiler_analyzer.ingest_source("b", "src/lib.rs", &disp("Beta"));
+        boiler_analyzer.ingest_source("c", "src/lib.rs", &disp("Gamma"));
+        let boiler_report = boiler_analyzer.finish();
+        assert_eq!(boiler_report.clusters.len(), 1);
+        assert_eq!(
+            boiler_report.clusters[0].category,
+            SeamCategory::TraitBoilerplate
+        );
+        let gamma_sym = boiler_report.clusters[0]
+            .members
+            .iter()
+            .find(|m| m.repo == "c")
+            .unwrap()
+            .symbol
+            .clone();
+        let cfg = VeinFileConfig {
+            allowlist: AllowlistConfig {
+                hashes: Vec::new(),
+                symbols: vec![format!("c::src/lib.rs::{gamma_sym}")],
+            },
+            ..VeinFileConfig::default()
+        };
+        let filtered = cfg.filter_report_for_policies(
+            boiler_report,
+            CrossRepoPolicy::CrossRepoOnly,
+            DepMatchScope::FirstPartyVsDeps,
+        );
+        assert_eq!(filtered.clusters.len(), 1);
+        let c = &filtered.clusters[0];
+        assert_eq!(c.category, SeamCategory::TraitBoilerplate);
+        let expected_boiler_roi = roi_score(
+            c.exact_kind,
+            c.avg_jaccard,
+            c.duplicated_lines,
+            c.repo_count,
+            c.crate_count,
+        ) * SeamCategory::TraitBoilerplate.roi_multiplier();
+        assert!((c.roi_score - expected_boiler_roi).abs() < 1e-9);
+    }
+
+    #[test]
+    fn filter_report_for_policies_drops_dep_only_ghost_clusters() {
+        use crate::index::SourceRole;
+
+        let ty_fp = "pub struct RecordA { pub x: i64, pub y: i64, pub label: String }\n";
+        let ty_d1 = "pub struct RecordB { pub x: i64, pub y: i64, pub label: String }\n";
+        let ty_d2 = "pub struct RecordC { pub x: i64, pub y: i64, pub label: String }\n";
+        let mut analyzer = Analyzer::new(AnalysisConfig {
+            dep_match_scope: DepMatchScope::FirstPartyVsDeps,
+            ..low_threshold_config()
+        });
+        analyzer.set_repo_role(
+            "dep:cargo:lib1@1.0.0",
+            SourceRole::DirectDependency,
+            Some("lib1".to_owned()),
+        );
+        analyzer.set_repo_role(
+            "dep:cargo:lib2@1.0.0",
+            SourceRole::DirectDependency,
+            Some("lib2".to_owned()),
+        );
+        analyzer.ingest_source("app", "src/lib.rs", &format!("{SHARED_FN}\n{ty_fp}"));
+        analyzer.ingest_source(
+            "dep:cargo:lib1@1.0.0",
+            "src/lib.rs",
+            &format!("{SHARED_FN}\n{ty_d1}"),
+        );
+        analyzer.ingest_source(
+            "dep:cargo:lib2@1.0.0",
+            "src/lib.rs",
+            &format!("{SHARED_FN}\n{ty_d2}"),
+        );
+        let report = analyzer.finish();
+        assert_eq!(report.clusters.len(), 1);
+        assert_eq!(report.clusters[0].member_count, 3);
+        assert_eq!(report.structural_type_clusters.len(), 1);
+        assert_eq!(report.structural_type_clusters[0].member_count, 3);
+
+        // Allowlisting the only first-party member leaves only dependency members.
+        let cfg = VeinFileConfig {
+            allowlist: AllowlistConfig {
+                hashes: Vec::new(),
+                symbols: vec![
+                    "app::src/lib.rs::checksum".to_owned(),
+                    "app::src/lib.rs::RecordA".to_owned(),
+                ],
+            },
+            ..VeinFileConfig::default()
+        };
+        let fp_vs_deps = cfg.filter_report_for_policies(
+            report.clone(),
+            CrossRepoPolicy::CrossRepoOnly,
+            DepMatchScope::FirstPartyVsDeps,
+        );
+        assert!(fp_vs_deps.matches.is_empty());
+        assert!(fp_vs_deps.clusters.is_empty());
+        assert!(fp_vs_deps.structural_type_clusters.is_empty());
+
+        // Under IncludeDepVsDep, the two remaining dependency members survive.
+        let inc_dep = cfg.filter_report_for_policies(
+            report,
+            CrossRepoPolicy::CrossRepoOnly,
+            DepMatchScope::IncludeDepVsDep,
+        );
+        assert_eq!(inc_dep.clusters.len(), 1);
+        assert_eq!(inc_dep.clusters[0].member_count, 2);
+        assert_eq!(inc_dep.structural_type_clusters.len(), 1);
+        assert_eq!(inc_dep.structural_type_clusters[0].member_count, 2);
     }
 }
