@@ -97,6 +97,10 @@ pub struct ResolvedDepSet {
 pub struct DepResolveOptions {
     pub mode: DepsMode,
     pub offline: bool,
+    /// When `true`, ALWAYS pass `--locked` to `cargo metadata` (even if `Cargo.lock` is
+    /// absent) so strictly read-only callers such as `vein mcp` can never create or mutate
+    /// `Cargo.lock`.
+    pub require_locked: bool,
     /// Organization/owner names whose git or local-path dependencies are promoted to
     /// [`DepDepth::OwnedFirstParty`] (matched case-insensitively on URL owner or path segment).
     pub owned_orgs: Vec<String>,
@@ -108,6 +112,7 @@ impl Default for DepResolveOptions {
         Self {
             mode: DepsMode::None,
             offline: false,
+            require_locked: false,
             owned_orgs: Vec::new(),
             languages: BTreeSet::from([SourceLanguage::Rust]),
         }
@@ -1204,13 +1209,17 @@ fn read_checked_in_unit2nix_plan(repo_dir: &Path) -> Option<String> {
     is_valid_unit2nix_v2_plan(&text).then_some(text)
 }
 
-fn run_cargo_metadata(repo_dir: &Path, offline: bool) -> Result<String, String> {
+fn run_cargo_metadata(
+    repo_dir: &Path,
+    offline: bool,
+    require_locked: bool,
+) -> Result<String, String> {
     let manifest_path = repo_dir.join("Cargo.toml");
     let mut cmd = Command::new(cargo_program());
     cmd.args(["metadata", "--format-version", "1", "--manifest-path"])
         .arg(&manifest_path)
         .current_dir(repo_dir);
-    if repo_dir.join("Cargo.lock").is_file() {
+    if require_locked || repo_dir.join("Cargo.lock").is_file() {
         cmd.arg("--locked");
     }
     if offline {
@@ -1304,7 +1313,7 @@ pub fn resolve_dependencies(
                     .push((repo_name.clone(), plan.clone()));
             }
             if repo_dir.join("Cargo.toml").is_file() {
-                match run_cargo_metadata(repo_dir, opts.offline) {
+                match run_cargo_metadata(repo_dir, opts.offline, opts.require_locked) {
                     Ok(metadata_json) => {
                         // In Direct mode with owned_orgs, parse Transitive candidates first so
                         // out-of-tree local path deps whose git `origin` matches `owned_orgs`
@@ -1544,6 +1553,7 @@ mod tests {
         DepResolveOptions {
             mode,
             offline: true,
+            require_locked: false,
             owned_orgs: Vec::new(),
             languages: BTreeSet::from([SourceLanguage::Rust]),
         }
@@ -1977,6 +1987,7 @@ mod tests {
         let mut opts = DepResolveOptions {
             mode: DepsMode::Transitive,
             offline: true,
+            require_locked: false,
             owned_orgs: vec!["OnixResearch".to_owned()],
             languages: BTreeSet::from([SourceLanguage::Nix]),
         };
@@ -2208,6 +2219,7 @@ mod tests {
             &DepResolveOptions {
                 mode: DepsMode::Direct,
                 offline: true,
+                require_locked: false,
                 owned_orgs: Vec::new(),
                 languages: BTreeSet::from([SourceLanguage::Rust]),
             },
@@ -2232,6 +2244,7 @@ mod tests {
             &DepResolveOptions {
                 mode: DepsMode::Transitive,
                 offline: true,
+                require_locked: false,
                 owned_orgs: vec!["OnixResearch".to_owned()],
                 languages: BTreeSet::from([SourceLanguage::Rust]),
             },
@@ -2257,6 +2270,7 @@ mod tests {
             &DepResolveOptions {
                 mode: DepsMode::Direct,
                 offline: true,
+                require_locked: false,
                 owned_orgs: Vec::new(),
                 languages: BTreeSet::from([SourceLanguage::Rust]),
             },
@@ -2289,6 +2303,7 @@ mod tests {
             &DepResolveOptions {
                 mode: DepsMode::Direct,
                 offline: true,
+                require_locked: true,
                 owned_orgs: Vec::new(),
                 languages: BTreeSet::from([SourceLanguage::Rust]),
             },
@@ -2356,6 +2371,7 @@ mod tests {
             &DepResolveOptions {
                 mode: DepsMode::Direct,
                 offline: true,
+                require_locked: false,
                 owned_orgs: vec!["OnixResearch".to_owned()],
                 languages: BTreeSet::from([SourceLanguage::Rust]),
             },

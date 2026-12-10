@@ -21,8 +21,6 @@
 
 mod cache;
 mod cli;
-// Wired into CLI in Stage 2; compiled, linted, and tested via test target in Stage 1.
-#[cfg(test)]
 mod deps;
 mod mcp;
 mod render;

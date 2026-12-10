@@ -75,6 +75,16 @@ fn language_of(path: &Path, languages: &BTreeSet<SourceLanguage>) -> Option<Sour
     languages.contains(&lang).then_some(lang)
 }
 
+/// Whether `dir` at `depth > 0` is a nested Cargo crate root (contains its own
+/// `Cargo.toml`) that should be skipped when scanning a dependency package checkout.
+pub fn is_nested_cargo_crate_dir(dir: &Path, depth: usize) -> bool {
+    if depth == 0 {
+        return false;
+    }
+    fs::symlink_metadata(dir.join("Cargo.toml"))
+        .is_ok_and(|meta| meta.file_type().is_file() || meta.file_type().is_symlink())
+}
+
 /// Collect every source file of `languages` under `root`, paired with its language, in
 /// sorted relative-path order.
 ///
@@ -90,7 +100,24 @@ pub fn walk_source_files(
     opts: &WalkOptions,
     languages: &BTreeSet<SourceLanguage>,
 ) -> Result<Vec<(SourceFile, SourceLanguage)>, String> {
-    let files = walk_and_read(root, opts, |path| language_of(path, languages))?;
+    walk_dep_source_files(root, opts, languages, false)
+}
+
+/// Like [`walk_source_files`], with optional nested Cargo crate skipping for dependency
+/// package roots.
+///
+/// When `skip_nested_cargo_crates` is `true`, any subdirectory at `depth > 0` containing
+/// its own `Cargo.toml` is skipped so monorepo git checkouts do not double-scan sibling
+/// workspace crates.
+pub fn walk_dep_source_files(
+    root: &Path,
+    opts: &WalkOptions,
+    languages: &BTreeSet<SourceLanguage>,
+    skip_nested_cargo_crates: bool,
+) -> Result<Vec<(SourceFile, SourceLanguage)>, String> {
+    let files = walk_and_read(root, opts, skip_nested_cargo_crates, |path| {
+        language_of(path, languages)
+    })?;
     Ok(files
         .into_iter()
         .map(|(rel_path, source, lang)| (SourceFile { rel_path, source }, lang))
@@ -103,7 +130,7 @@ pub fn walk_cargo_manifests(
     root: &Path,
     opts: &WalkOptions,
 ) -> Result<Vec<(String, String)>, String> {
-    let manifests = walk_and_read(root, opts, |path| {
+    let manifests = walk_and_read(root, opts, false, |path| {
         (path.file_name().and_then(|n| n.to_str()) == Some("Cargo.toml")).then_some(())
     })?;
     Ok(manifests
@@ -117,6 +144,7 @@ pub fn walk_cargo_manifests(
 fn walk_and_read<T: Send>(
     root: &Path,
     opts: &WalkOptions,
+    skip_nested_cargo_crates: bool,
     keep: impl Fn(&Path) -> Option<T>,
 ) -> Result<Vec<(String, String, T)>, String> {
     if !fs::metadata(root).is_ok_and(|meta| meta.is_dir()) {
@@ -147,12 +175,17 @@ fn walk_and_read<T: Send>(
         .overrides(overrides)
         .filter_entry(move |entry| {
             let is_dir = entry.file_type().is_some_and(|t| t.is_dir());
-            entry.depth() == 0
-                || !is_dir
-                || !entry
-                    .file_name()
-                    .to_str()
-                    .is_some_and(|name| should_skip_dir(name, &filter_opts))
+            if entry.depth() == 0 || !is_dir {
+                return true;
+            }
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| should_skip_dir(name, &filter_opts))
+            {
+                return false;
+            }
+            !(skip_nested_cargo_crates && is_nested_cargo_crate_dir(entry.path(), entry.depth()))
         })
         .build();
 
@@ -435,5 +468,71 @@ mod tests {
         let found = walk_cargo_manifests(&root.0, &opts).unwrap();
         let paths: Vec<&str> = found.iter().map(|(p, _)| p.as_str()).collect();
         assert_eq!(paths, ["Cargo.toml", "crates/a/Cargo.toml"]);
+    }
+
+    #[test]
+    fn walk_dep_source_files_skips_nested_cargo_crates_only_when_requested() {
+        let root = TempDir::new("dep-nested");
+        fs::write(root.0.join("Cargo.toml"), "[package]\nname = \"root\"\n").unwrap();
+        write(&root.0.join("src/lib.rs"));
+        write(&root.0.join("src/sub/mod.rs"));
+        write(&root.0.join("build.rs"));
+
+        // Nested sibling crate directly under root and deeply under `crates/`.
+        fs::create_dir_all(root.0.join("subcrate/src")).unwrap();
+        fs::write(
+            root.0.join("subcrate/Cargo.toml"),
+            "[package]\nname = \"subcrate\"\n",
+        )
+        .unwrap();
+        write(&root.0.join("subcrate/src/lib.rs"));
+
+        fs::create_dir_all(root.0.join("crates/sibling/src")).unwrap();
+        fs::write(
+            root.0.join("crates/sibling/Cargo.toml"),
+            "[package]\nname = \"sibling\"\n",
+        )
+        .unwrap();
+        write(&root.0.join("crates/sibling/src/lib.rs"));
+        write(&root.0.join("crates/sibling/src/deep/helper.rs"));
+
+        // A non-crate directory under `crates/` without its own Cargo.toml is still scanned.
+        write(&root.0.join("crates/plain_mod/util.rs"));
+
+        let langs = BTreeSet::from([SourceLanguage::Rust]);
+        let skipped: Vec<String> =
+            walk_dep_source_files(&root.0, &WalkOptions::default(), &langs, true)
+                .unwrap()
+                .into_iter()
+                .map(|(f, _)| f.rel_path)
+                .collect();
+        assert_eq!(
+            skipped,
+            vec![
+                "build.rs".to_owned(),
+                "crates/plain_mod/util.rs".to_owned(),
+                "src/lib.rs".to_owned(),
+                "src/sub/mod.rs".to_owned(),
+            ]
+        );
+
+        let full: Vec<String> =
+            walk_dep_source_files(&root.0, &WalkOptions::default(), &langs, false)
+                .unwrap()
+                .into_iter()
+                .map(|(f, _)| f.rel_path)
+                .collect();
+        assert_eq!(
+            full,
+            vec![
+                "build.rs".to_owned(),
+                "crates/plain_mod/util.rs".to_owned(),
+                "crates/sibling/src/deep/helper.rs".to_owned(),
+                "crates/sibling/src/lib.rs".to_owned(),
+                "src/lib.rs".to_owned(),
+                "src/sub/mod.rs".to_owned(),
+                "subcrate/src/lib.rs".to_owned(),
+            ]
+        );
     }
 }

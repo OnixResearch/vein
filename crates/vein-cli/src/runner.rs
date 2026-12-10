@@ -306,30 +306,34 @@ impl Applier<'_, '_> {
 
     fn try_group(&mut self, group: &[usize]) -> Result<(), GroupFailure> {
         let rendered = self.render(group).map_err(GroupFailure::Rejected)?;
+        let verify_dirs = collect_verify_dirs(self.actions, group, self.ctx.repo_roots)
+            .map_err(GroupFailure::Rejected)?;
         // Check every destination before writing any of them.
         let snapshots = rendered
             .iter()
             .map(check_disk_state)
             .collect::<Result<Vec<_>, _>>()
             .map_err(GroupFailure::Rejected)?;
+        // Whenever verification is enabled and a group edits or creates any `Cargo.toml`,
+        // snapshot `<repo_root>/Cargo.lock` (present or absent) so rollback restores or
+        // removes lockfile mutations produced by `cargo check`.
+        let lockfile_snapshots = if self.verifier.is_some() {
+            let rendered_paths: BTreeSet<&Path> =
+                rendered.iter().map(|r| r.abs_path.as_path()).collect();
+            snapshot_cargo_lockfiles(self.actions, group, self.ctx.repo_roots, &rendered_paths)
+                .map_err(GroupFailure::Rejected)?
+        } else {
+            Vec::new()
+        };
 
         let mut journal = WriteJournal::default();
         if let Err(err) = write_files(&rendered, snapshots, &mut journal) {
             return Err(rollback(&journal, err));
         }
+        journal.files.extend(lockfile_snapshots);
 
-        let dirs: BTreeSet<PathBuf> = group
-            .iter()
-            .map(|&idx| {
-                self.ctx
-                    .repo_roots
-                    .get(&self.actions[idx].canonical.repo)
-                    .cloned()
-                    .unwrap_or_else(|| PathBuf::from("."))
-            })
-            .collect();
         if let Some(verifier) = self.verifier.as_mut() {
-            for dir in &dirs {
+            for dir in &verify_dirs {
                 self.verify_runs += 1;
                 if let Err(err) = verifier.verify(dir) {
                     return Err(rollback(&journal, err));
@@ -353,11 +357,12 @@ impl Applier<'_, '_> {
         new_edits
             .into_iter()
             .map(|(key, edits)| {
-                let root = self
-                    .ctx
-                    .repo_roots
-                    .get(&key.0)
-                    .ok_or_else(|| format!("unknown repository root for `{}`", key.0))?;
+                let root = self.ctx.repo_roots.get(&key.0).ok_or_else(|| {
+                    format!(
+                        "refusing to edit repository `{}`: unknown or read-only repository root",
+                        key.0
+                    )
+                })?;
                 let abs_path = safe_destination(root, &key.1)?;
                 let mut combined: Vec<&FileEdit> = self
                     .accepted
@@ -380,6 +385,67 @@ impl Applier<'_, '_> {
             })
             .collect()
     }
+}
+
+/// Collect the unique writable repository roots touched by every edit in `group`.
+///
+/// Fails with a clear error if any edit targets a repository missing from `repo_roots`
+/// (acting as a defense-in-depth guard against writing to read-only dependencies).
+fn collect_verify_dirs(
+    actions: &[ExtractionAction],
+    group: &[usize],
+    repo_roots: &BTreeMap<String, PathBuf>,
+) -> Result<BTreeSet<PathBuf>, String> {
+    let mut dirs = BTreeSet::new();
+    for &idx in group {
+        for edit in &actions[idx].edits {
+            let root = repo_roots.get(&edit.repo).ok_or_else(|| {
+                format!(
+                    "refusing to verify or edit repository `{}`: unknown or read-only repository root",
+                    edit.repo
+                )
+            })?;
+            dirs.insert(root.clone());
+        }
+    }
+    Ok(dirs)
+}
+
+fn is_cargo_manifest_path(rel_path: &str) -> bool {
+    Path::new(rel_path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        == Some("Cargo.toml")
+}
+
+/// Snapshot `<repo_root>/Cargo.lock` for every repository in `group` whose edits touch or
+/// create any `Cargo.toml` file (unless `Cargo.lock` is already in `rendered_paths`).
+fn snapshot_cargo_lockfiles(
+    actions: &[ExtractionAction],
+    group: &[usize],
+    repo_roots: &BTreeMap<String, PathBuf>,
+    rendered_paths: &BTreeSet<&Path>,
+) -> Result<Vec<(PathBuf, PreWriteSnapshot)>, String> {
+    let mut manifest_roots = BTreeSet::new();
+    for &idx in group {
+        for edit in &actions[idx].edits {
+            if is_cargo_manifest_path(&edit.path)
+                && let Some(root) = repo_roots.get(&edit.repo)
+            {
+                manifest_roots.insert(root.clone());
+            }
+        }
+    }
+    let mut snapshots = Vec::with_capacity(manifest_roots.len());
+    for root in manifest_roots {
+        let lock_path = safe_destination(&root, "Cargo.lock")?;
+        if rendered_paths.contains(lock_path.as_path()) {
+            continue;
+        }
+        let snapshot = read_snapshot(&lock_path)?;
+        snapshots.push((lock_path, snapshot));
+    }
+    Ok(snapshots)
 }
 
 /// Resolve `rel` under `root`, rejecting absolute paths and `..` components, and refusing
@@ -969,5 +1035,248 @@ mod tests {
         for status in &statuses[2..] {
             assert_eq!(*status, ActionStatus::Failed(NOT_ATTEMPTED.to_owned()));
         }
+    }
+
+    #[derive(Default)]
+    struct RecordingVerifier {
+        visited: Vec<PathBuf>,
+        fail_dir: Option<PathBuf>,
+    }
+
+    impl Verifier for RecordingVerifier {
+        fn verify(&mut self, dir: &Path) -> Result<(), String> {
+            self.visited.push(dir.to_path_buf());
+            if self.fail_dir.as_deref() == Some(dir) {
+                Err(format!("failed in {}", dir.display()))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[test]
+    fn multi_repo_action_verifies_every_edited_repo_and_rolls_back_all() {
+        let alpha = TempDir::new("multi-alpha");
+        let beta = TempDir::new("multi-beta");
+        fs::write(alpha.0.join("src/lib.rs"), ORIGINAL).unwrap();
+        fs::write(beta.0.join("src/lib.rs"), ORIGINAL).unwrap();
+
+        let repo_roots = BTreeMap::from([
+            ("alpha".to_owned(), alpha.0.clone()),
+            ("beta".to_owned(), beta.0.clone()),
+        ]);
+        let original_sources = BTreeMap::from([
+            (
+                ("alpha".to_owned(), "src/lib.rs".to_owned()),
+                ORIGINAL.to_owned(),
+            ),
+            (
+                ("beta".to_owned(), "src/lib.rs".to_owned()),
+                ORIGINAL.to_owned(),
+            ),
+        ]);
+
+        // canonical.repo is "alpha", while edits touch BOTH "alpha" and "beta".
+        let mut cross_action = action(0, "ok0");
+        cross_action.canonical.repo = "alpha".to_owned();
+        cross_action.edits[0].repo = "alpha".to_owned();
+        cross_action.edits.push(FileEdit {
+            repo: "beta".to_owned(),
+            path: "src/lib.rs".to_owned(),
+            kind: FileEditKind::ReplaceSpan,
+            start_byte: 0,
+            end_byte: 5,
+            replacement: "ok0".to_owned(),
+            description: String::new(),
+        });
+
+        let ctx = ApplyCtx {
+            repo_roots: &repo_roots,
+            original_sources: &original_sources,
+        };
+
+        // Failure in `beta` rolls back both `alpha` and `beta`.
+        let mut failing_verifier = RecordingVerifier {
+            visited: Vec::new(),
+            fail_dir: Some(beta.0.clone()),
+        };
+        let (outcomes, runs) = apply_actions(
+            std::slice::from_ref(&cross_action),
+            &ctx,
+            Some(&mut failing_verifier),
+        );
+        assert!(matches!(outcomes[0].status, ActionStatus::RolledBack(_)));
+        assert_eq!(runs, failing_verifier.visited.len());
+        assert!(failing_verifier.visited.contains(&beta.0));
+        assert_eq!(
+            fs::read_to_string(alpha.0.join("src/lib.rs")).unwrap(),
+            ORIGINAL
+        );
+        assert_eq!(
+            fs::read_to_string(beta.0.join("src/lib.rs")).unwrap(),
+            ORIGINAL
+        );
+
+        // Passing verification visits BOTH `alpha` and `beta` (never only canonical.repo).
+        let mut ok_verifier = RecordingVerifier::default();
+        let (outcomes, runs) = apply_actions(&[cross_action], &ctx, Some(&mut ok_verifier));
+        assert_eq!(outcomes[0].status, ActionStatus::AppliedVerified);
+        assert_eq!(runs, 2);
+        let visited_set: BTreeSet<PathBuf> = ok_verifier.visited.into_iter().collect();
+        assert_eq!(
+            visited_set,
+            BTreeSet::from([alpha.0.clone(), beta.0.clone()])
+        );
+    }
+
+    #[test]
+    fn refuses_to_edit_repo_missing_from_repo_roots_read_only_guard() {
+        let fixture = Fixture::new("ro-dep");
+        let dep_dir = TempDir::new("ro-dep-ext");
+        fs::write(dep_dir.0.join("src/lib.rs"), ORIGINAL).unwrap();
+
+        // Action edits both writable `demo` and read-only `dep:cargo:ext@0.1.0` (absent from repo_roots).
+        let mut bad = action(0, "ok0");
+        bad.edits.push(FileEdit {
+            repo: "dep:cargo:ext@0.1.0".to_owned(),
+            path: "src/lib.rs".to_owned(),
+            kind: FileEditKind::ReplaceSpan,
+            start_byte: 0,
+            end_byte: 5,
+            replacement: "hack".to_owned(),
+            description: String::new(),
+        });
+
+        let mut verifier = MarkerVerifier::default();
+        let (statuses, runs) = fixture.apply(&[bad], Some(&mut verifier));
+        assert_eq!(runs, 0);
+        assert!(
+            matches!(&statuses[0], ActionStatus::Failed(e) if e.contains("dep:cargo:ext@0.1.0")),
+            "{statuses:?}"
+        );
+        // Writable `demo` was untouched too because rejection happened pre-write.
+        assert_eq!(
+            fs::read_to_string(fixture.path("src/lib.rs")).unwrap(),
+            ORIGINAL
+        );
+        assert_eq!(
+            fs::read_to_string(dep_dir.0.join("src/lib.rs")).unwrap(),
+            ORIGINAL
+        );
+    }
+
+    /// Simulates `cargo check` mutating or creating `Cargo.lock` before failing.
+    struct LockMutatingVerifier {
+        lock_content: String,
+        should_fail: bool,
+    }
+
+    impl Verifier for LockMutatingVerifier {
+        fn verify(&mut self, dir: &Path) -> Result<(), String> {
+            fs::write(dir.join("Cargo.lock"), &self.lock_content).unwrap();
+            if self.should_fail {
+                Err("simulated cargo check failure".to_owned())
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[test]
+    fn cargo_lock_is_restored_or_removed_on_failed_verify_rollback() {
+        let manifest_orig = "[workspace]\nmembers = []\n";
+        let lock_orig = "# original lockfile\nversion = 4\n";
+
+        // Case 1: existing Cargo.lock is restored byte-for-byte on rollback.
+        let mut fixture = Fixture::new("lock-present");
+        fs::write(fixture.path("Cargo.toml"), manifest_orig).unwrap();
+        fs::write(fixture.path("Cargo.lock"), lock_orig).unwrap();
+        fixture.original_sources.insert(
+            ("demo".to_owned(), "Cargo.toml".to_owned()),
+            manifest_orig.to_owned(),
+        );
+        let mut edit_manifest = action(0, "ok0");
+        edit_manifest.edits.push(FileEdit {
+            repo: "demo".to_owned(),
+            path: "Cargo.toml".to_owned(),
+            kind: FileEditKind::EnsureLine,
+            start_byte: 0,
+            end_byte: 0,
+            replacement: "# added by action".to_owned(),
+            description: String::new(),
+        });
+
+        let mut verifier = LockMutatingVerifier {
+            lock_content: "# dirty lockfile from failed cargo check\n".to_owned(),
+            should_fail: true,
+        };
+        let (statuses, runs) = fixture.apply(&[edit_manifest], Some(&mut verifier));
+        assert_eq!(runs, 1);
+        assert!(matches!(statuses[0], ActionStatus::RolledBack(_)));
+        assert_eq!(
+            fs::read_to_string(fixture.path("Cargo.lock")).unwrap(),
+            lock_orig
+        );
+        assert_eq!(
+            fs::read_to_string(fixture.path("Cargo.toml")).unwrap(),
+            manifest_orig
+        );
+
+        // Case 2: absent Cargo.lock created during failed verify is deleted cleanly,
+        // and newly created crate directories (`crates/new-lib/src`, `crates/new-lib`, `crates`)
+        // are removed cleanly on rollback.
+        let mut fixture = Fixture::new("lock-absent-new-crate");
+        fs::write(fixture.path("Cargo.toml"), manifest_orig).unwrap();
+        fixture.original_sources.insert(
+            ("demo".to_owned(), "Cargo.toml".to_owned()),
+            manifest_orig.to_owned(),
+        );
+        let mut new_crate_action = action(0, "ok0");
+        new_crate_action.edits.push(FileEdit {
+            repo: "demo".to_owned(),
+            path: "crates/new-lib/Cargo.toml".to_owned(),
+            kind: FileEditKind::CreateOrAppendFile,
+            start_byte: 0,
+            end_byte: 0,
+            replacement: "[package]\nname = \"new-lib\"\nversion = \"0.1.0\"\n".to_owned(),
+            description: String::new(),
+        });
+        new_crate_action.edits.push(FileEdit {
+            repo: "demo".to_owned(),
+            path: "crates/new-lib/src/lib.rs".to_owned(),
+            kind: FileEditKind::CreateOrAppendFile,
+            start_byte: 0,
+            end_byte: 0,
+            replacement: "pub mod vein_shared;\n".to_owned(),
+            description: String::new(),
+        });
+        new_crate_action.edits.push(FileEdit {
+            repo: "demo".to_owned(),
+            path: "crates/new-lib/src/vein_shared.rs".to_owned(),
+            kind: FileEditKind::CreateOrAppendFile,
+            start_byte: 0,
+            end_byte: 0,
+            replacement: "pub fn shared() {}\n".to_owned(),
+            description: String::new(),
+        });
+
+        let mut verifier = LockMutatingVerifier {
+            lock_content: "# generated by cargo check\n".to_owned(),
+            should_fail: true,
+        };
+        let (statuses, runs) = fixture.apply(&[new_crate_action], Some(&mut verifier));
+        assert_eq!(runs, 1);
+        assert!(matches!(statuses[0], ActionStatus::RolledBack(_)));
+        assert!(!fixture.path("Cargo.lock").exists());
+        assert!(!fixture.path("crates/new-lib/src/vein_shared.rs").exists());
+        assert!(!fixture.path("crates/new-lib/src/lib.rs").exists());
+        assert!(!fixture.path("crates/new-lib/Cargo.toml").exists());
+        assert!(!fixture.path("crates/new-lib/src").exists());
+        assert!(!fixture.path("crates/new-lib").exists());
+        assert!(!fixture.path("crates").exists());
+        assert_eq!(
+            fs::read_to_string(fixture.path("src/lib.rs")).unwrap(),
+            ORIGINAL
+        );
     }
 }

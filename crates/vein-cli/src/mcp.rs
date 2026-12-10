@@ -33,13 +33,20 @@ use vein_core::index::{AnalysisConfig, BlockDetectionPolicy};
 use vein_core::intern::compute_shingles_tokens;
 use vein_core::normalize::FileExtraction;
 use vein_core::octet_api::{
-    OctetSeamCheckConfig, check_candidate_against_corpus, snippet_has_top_level_receiver_fn,
+    OctetSeamCheckConfig, RULE_TYPE_SHAPE_CLONE, check_candidate_against_corpus,
+    snippet_has_top_level_receiver_fn,
 };
 use vein_core::workspace::WorkspaceGraph;
-use vein_core::{Analyzer, CrossRepoPolicy, TestPolicy};
+use vein_core::{
+    Analyzer, CrossRepoPolicy, DepMatchScope, SourceLanguage, SourceRole, TestPolicy, Visibility,
+};
 
 use crate::cache::CacheKey;
-use crate::walk::resolve_repo_name;
+use crate::deps::{
+    DepDepth, DepEcosystem, DepResolveOptions, DepsMode, ResolvedDep, parse_deps_mode,
+    resolve_dependencies,
+};
+use crate::walk::{is_nested_cargo_crate_dir, resolve_repo_name};
 
 /// MCP protocol revision this server implements.
 const PROTOCOL_VERSION: &str = "2024-11-05";
@@ -65,6 +72,10 @@ const MAX_INDEXED_REPOS: usize = 64;
 const MAX_INDEXED_FILES: usize = 50_000;
 /// Most file-content bytes the session index retains.
 const MAX_INDEXED_SOURCE_BYTES: u64 = 512 * 1024 * 1024;
+/// Most dependency packages the separate dependency digest cache retains.
+const MAX_DEP_PACKAGES: usize = 512;
+/// Most dependency file digests/extractions retained across cached dependency packages.
+const MAX_DEP_FILES: usize = 50_000;
 /// A file modified this recently may change again within the same timestamp tick, so
 /// its `(mtime, len)` stamp alone does not prove the contents unchanged.
 const RACY_WINDOW: Duration = Duration::from_secs(2);
@@ -353,7 +364,18 @@ impl McpServer {
 
     fn find_similar(&mut self, args: &Args) -> Result<Value, String> {
         let started = Instant::now();
-        check_keys(args, &["snippet", "repos", "min_tokens", "max_results"])?;
+        check_keys(
+            args,
+            &[
+                "snippet",
+                "repos",
+                "min_tokens",
+                "max_results",
+                "include_deps",
+                "include_private_deps",
+                "offline",
+            ],
+        )?;
         let snippet = str_arg(args, "snippet")?;
         let repos = repos_arg(args)?;
         let min_tokens = usize_arg(
@@ -363,18 +385,24 @@ impl McpServer {
             MAX_SNIPPET_MIN_TOKENS,
         )?;
         let max_results = usize_arg(args, "max_results", DEFAULT_MAX_RESULTS, MAX_RESULTS_CAP)?;
+        let deps_mode = deps_mode_arg(args)?;
+        let include_private_deps = bool_arg(args, "include_private_deps")?;
+        let offline = bool_arg_default(args, "offline", true)?;
+        let dep_public_only = deps_mode != DepsMode::None && !include_private_deps;
 
         let defaults = AnalysisConfig::default();
         // A unit needs `min_shared_shingles` shingles to be indexed at all, so small
         // `min_tokens` lowers it to what such a unit can have.
         let reachable_shingles = min_tokens.saturating_sub(defaults.shingle_width - 1).max(1);
-        let config = OctetSeamCheckConfig {
+        let mut config = OctetSeamCheckConfig {
             analysis: AnalysisConfig {
                 min_fn_tokens: min_tokens,
                 min_file_tokens: usize::MAX,
                 min_shared_shingles: defaults.min_shared_shingles.min(reachable_shingles),
                 max_matches: max_results,
                 cross_repo: CrossRepoPolicy::CrossRepoOnly,
+                dep_match_scope: DepMatchScope::FirstPartyVsDeps,
+                dep_public_only,
                 ..defaults
             },
             include_type_shapes: true,
@@ -388,7 +416,7 @@ impl McpServer {
 
         let views = self.index.refresh_sources(&repos, false)?;
         let fingerprint = format!("{}:w{width}", extraction_fingerprint(&config.analysis));
-        let reparsed = self.index.ensure_derived(
+        let mut reparsed = self.index.ensure_derived(
             &views,
             |derived| &mut derived.similar,
             &fingerprint,
@@ -414,8 +442,93 @@ impl McpServer {
                 }
             }
         }
-        let hits = files_scanned - reparsed.min(files_scanned);
+        let mut hits = files_scanned - reparsed.min(files_scanned);
+
+        let mut deps_scanned = 0usize;
+        let mut dep_public_only_repos: BTreeSet<String> = BTreeSet::new();
+        let mut dep_public_units: BTreeMap<(String, String), BTreeSet<(String, usize)>> =
+            BTreeMap::new();
+        if deps_mode != DepsMode::None {
+            let resolved_deps = resolve_mcp_deps(&views, deps_mode, offline)?;
+            deps_scanned = resolved_deps.len();
+            let now = SystemTime::now();
+            let clock = self.index.tick();
+            let refresh_ctx = DepRefreshCtx {
+                clock,
+                now,
+                include_tests: false,
+                fingerprint: &fingerprint,
+            };
+            for dep in &resolved_deps {
+                let role = source_role_for_dep(dep.depth);
+                let enforce_public = dep_public_only && role.is_dependency();
+                let (paths, dep_hits, dep_misses) = self.index.dep_cache.refresh_slot(
+                    dep,
+                    &refresh_ctx,
+                    |derived| &mut derived.similar,
+                    |source| {
+                        DepSimilarityEntry::of(extractor.extract_source(source).as_ref(), width)
+                    },
+                );
+                hits += dep_hits;
+                reparsed += dep_misses;
+                let pkg_key = dep_package_key(dep);
+                let Some(pkg) = self.index.dep_cache.packages.get(&pkg_key) else {
+                    continue;
+                };
+                for rel in &paths {
+                    files_scanned += 1;
+                    let Some(file) = pkg.files.get(rel) else {
+                        continue;
+                    };
+                    let Some((fp, entry)) = &file.derived.similar else {
+                        continue;
+                    };
+                    if fp != &fingerprint {
+                        continue;
+                    }
+                    let relevant = if enforce_public {
+                        entry.public_digest.overlaps(&candidate_digest)
+                    } else {
+                        entry.all_digest.overlaps(&candidate_digest)
+                    };
+                    if !relevant {
+                        continue;
+                    }
+                    // Lazily read ONLY matching dependency files from disk; never retain
+                    // raw dependency source strings in memory.
+                    let abs_path = dep.root_dir.join(rel);
+                    let text = match fs::read_to_string(&abs_path) {
+                        Ok(text) => text,
+                        Err(e) => {
+                            eprintln!(
+                                "vein mcp: failed to read matching dep file {}: {e}",
+                                abs_path.display()
+                            );
+                            continue;
+                        }
+                    };
+                    if enforce_public {
+                        let lazy_hash = *blake3::hash(text.as_bytes()).as_bytes();
+                        let public_units = if lazy_hash == file.blake3 {
+                            entry.public_units.clone()
+                        } else {
+                            DepSimilarityEntry::of(extractor.extract_source(&text).as_ref(), width)
+                                .public_units
+                        };
+                        dep_public_only_repos.insert(dep.repo_id.clone());
+                        dep_public_units.insert((dep.repo_id.clone(), rel.clone()), public_units);
+                    }
+                    corpus.push((dep.repo_id.clone(), rel.clone(), text));
+                }
+            }
+        }
+
         self.index.record(hits, reparsed);
+        if !dep_public_only_repos.is_empty() {
+            // Avoid truncating before filtering out private/restricted dep matches.
+            config.analysis.max_matches = usize::MAX;
+        }
         let mut diagnostics = check_candidate_against_corpus(
             SNIPPET_REPO,
             SNIPPET_PATH,
@@ -423,10 +536,28 @@ impl McpServer {
             &corpus,
             &config,
         );
+        if !dep_public_only_repos.is_empty() {
+            diagnostics.retain(|diag| {
+                if !dep_public_only_repos.contains(&diag.counterpart_repo)
+                    || diag.rule_id == RULE_TYPE_SHAPE_CLONE
+                {
+                    return true;
+                }
+                dep_public_units
+                    .get(&(diag.counterpart_repo.clone(), diag.counterpart_path.clone()))
+                    .is_some_and(|allowed| {
+                        allowed.contains(&(
+                            diag.counterpart_symbol.clone(),
+                            diag.counterpart_start_line,
+                        ))
+                    })
+            });
+        }
         diagnostics.truncate(max_results);
         Ok(json!({
             "snippet_wrapped_as": wrap.as_str(),
             "files_scanned": files_scanned,
+            "deps_scanned": deps_scanned,
             "result_count": diagnostics.len(),
             "results": diagnostics,
             "corpus_files_checked": corpus.len(),
@@ -445,12 +576,19 @@ impl McpServer {
                 "include_same_repo",
                 "include_tests",
                 "max_clusters",
+                "include_deps",
+                "include_private_deps",
+                "offline",
             ],
         )?;
         let repos = repos_arg(args)?;
         let include_same_repo = bool_arg(args, "include_same_repo")?;
         let include_tests = bool_arg(args, "include_tests")?;
         let max_clusters = usize_arg(args, "max_clusters", DEFAULT_MAX_CLUSTERS, MAX_CLUSTERS_CAP)?;
+        let deps_mode = deps_mode_arg(args)?;
+        let include_private_deps = bool_arg(args, "include_private_deps")?;
+        let offline = bool_arg_default(args, "offline", true)?;
+        let dep_public_only = deps_mode != DepsMode::None && !include_private_deps;
 
         let config = AnalysisConfig {
             cross_repo: if include_same_repo {
@@ -463,12 +601,14 @@ impl McpServer {
             } else {
                 TestPolicy::ExcludeTests
             },
+            dep_match_scope: DepMatchScope::FirstPartyVsDeps,
+            dep_public_only,
             ..AnalysisConfig::default()
         };
         let fingerprint = extraction_fingerprint(&config);
         let mut analyzer = Analyzer::new(config);
         let views = self.index.refresh_sources(&repos, include_tests)?;
-        let reparsed = self.index.ensure_derived(
+        let mut reparsed = self.index.ensure_derived(
             &views,
             |derived| &mut derived.scan,
             &fingerprint,
@@ -491,7 +631,50 @@ impl McpServer {
                 }
             }
         }
-        let hits = files - reparsed.min(files);
+        let mut hits = files - reparsed.min(files);
+
+        let mut deps_scanned = 0usize;
+        if deps_mode != DepsMode::None {
+            let resolved_deps = resolve_mcp_deps(&views, deps_mode, offline)?;
+            deps_scanned = resolved_deps.len();
+            let now = SystemTime::now();
+            let clock = self.index.tick();
+            let refresh_ctx = DepRefreshCtx {
+                clock,
+                now,
+                include_tests,
+                fingerprint: &fingerprint,
+            };
+            for dep in &resolved_deps {
+                let role = source_role_for_dep(dep.depth);
+                analyzer.set_repo_role(&dep.repo_id, role, Some(dep.package_name.clone()));
+                let (paths, dep_hits, dep_misses) = self.index.dep_cache.refresh_slot(
+                    dep,
+                    &refresh_ctx,
+                    |derived| &mut derived.scan,
+                    |source| analyzer.extract_source(source),
+                );
+                hits += dep_hits;
+                reparsed += dep_misses;
+                let pkg_key = dep_package_key(dep);
+                let Some(pkg) = self.index.dep_cache.packages.get(&pkg_key) else {
+                    continue;
+                };
+                for rel in &paths {
+                    let Some(file) = pkg.files.get(rel) else {
+                        continue;
+                    };
+                    match &file.derived.scan {
+                        Some((fp, Some(extraction))) if *fp == fingerprint => {
+                            analyzer.ingest_extraction(&dep.repo_id, rel, extraction);
+                        }
+                        Some((fp, None)) if *fp == fingerprint => analyzer.record_parse_error(),
+                        _ => {}
+                    }
+                }
+            }
+        }
+
         self.index.record(hits, reparsed);
         let report = analyzer.finish();
         let seams: Vec<_> = report.clusters.iter().take(max_clusters).collect();
@@ -504,6 +687,7 @@ impl McpServer {
             "files_indexed": report.files_indexed,
             "files_skipped_parse_error": report.files_skipped_parse_error,
             "units_indexed": report.units_indexed,
+            "deps_scanned": deps_scanned,
             "match_count": report.matches.len(),
             "seam_cluster_count": report.clusters.len(),
             "structural_type_cluster_count": report.structural_type_clusters.len(),
@@ -561,11 +745,50 @@ impl McpServer {
             "cached_files": index.repos.values().map(|r| r.files.len()).sum::<usize>(),
             "cached_manifests": index.repos.values().map(|r| r.manifests.len()).sum::<usize>(),
             "cached_source_bytes": index.repos.values().map(IndexedRepo::text_bytes).sum::<u64>(),
+            "cached_dep_packages": index.dep_cache.package_count(),
+            "cached_dep_files": index.dep_cache.file_count(),
             "total_hits": index.total_hits,
             "total_misses": index.total_misses,
             "cleared": clear,
         }))
     }
+}
+
+fn source_role_for_dep(depth: DepDepth) -> SourceRole {
+    match depth {
+        DepDepth::OwnedFirstParty => SourceRole::FirstParty,
+        DepDepth::Direct => SourceRole::DirectDependency,
+        DepDepth::Transitive => SourceRole::TransitiveDependency,
+    }
+}
+
+fn dep_package_key(dep: &ResolvedDep) -> DepPackageKey {
+    (dep.root_dir.clone(), dep.cache_key.clone())
+}
+
+/// Strictly read-only dependency resolution for MCP: always passes `require_locked: true`
+/// so `Cargo.lock` is never created or modified, and logs non-fatal warnings to stderr.
+fn resolve_mcp_deps(
+    views: &[RepoView],
+    mode: DepsMode,
+    offline: bool,
+) -> Result<Vec<ResolvedDep>, String> {
+    let repo_pairs: Vec<(String, PathBuf)> = views
+        .iter()
+        .map(|v| (v.name.clone(), v.key.clone()))
+        .collect();
+    let opts = DepResolveOptions {
+        mode,
+        offline,
+        require_locked: true,
+        owned_orgs: Vec::new(),
+        languages: BTreeSet::from([SourceLanguage::Rust]),
+    };
+    let dep_set = resolve_dependencies(&repo_pairs, &opts)?;
+    for warning in &dep_set.warnings {
+        eprintln!("vein mcp: dep warning: {warning}");
+    }
+    Ok(dep_set.deps)
 }
 
 fn elapsed_ms(started: Instant) -> f64 {
@@ -590,6 +813,10 @@ fn extraction_fingerprint(config: &AnalysisConfig) -> String {
 #[derive(Default)]
 struct McpServerState {
     repos: BTreeMap<PathBuf, IndexedRepo>,
+    /// Separate bounded LRU cache for dependency packages storing only lightweight
+    /// digests/extractions (never raw source strings) so dependencies never evict or
+    /// thrash first-party repositories in `repos`.
+    dep_cache: DepIndexCache,
     /// Incremented per refresh; orders repositories for least-recently-used eviction.
     clock: u64,
     /// Files reused without extraction, summed over `vein_find_similar` and
@@ -597,6 +824,260 @@ struct McpServerState {
     total_hits: u64,
     /// Files (re-)extracted, summed over the same calls.
     total_misses: u64,
+}
+
+type DepPackageKey = (PathBuf, String);
+
+#[derive(Default)]
+struct DepIndexCache {
+    packages: BTreeMap<DepPackageKey, CachedDepPackage>,
+}
+
+#[derive(Default)]
+struct CachedDepPackage {
+    last_used: u64,
+    files: BTreeMap<String, CachedDepFile>,
+}
+
+/// One cached dependency file: stamp, content hash, and derived data only (NO raw text).
+struct CachedDepFile {
+    stamp: FileStamp,
+    racy: bool,
+    blake3: [u8; 32],
+    derived: DepFileDerived,
+}
+
+#[derive(Default)]
+struct DepFileDerived {
+    scan: Option<(String, Option<FileExtraction>)>,
+    similar: Option<(String, DepSimilarityEntry)>,
+}
+
+#[derive(Default)]
+struct DepSimilarityEntry {
+    all_digest: SimilarityDigest,
+    public_digest: SimilarityDigest,
+    public_units: BTreeSet<(String, usize)>,
+}
+
+impl DepSimilarityEntry {
+    fn of(extraction: Option<&FileExtraction>, shingle_width: usize) -> Self {
+        let Some(extraction) = extraction else {
+            return Self::default();
+        };
+        let all_digest = SimilarityDigest::of(Some(extraction), shingle_width);
+        let public_digest = SimilarityDigest::of_filtered(Some(extraction), shingle_width, true);
+        let public_units = extraction
+            .units
+            .iter()
+            .filter(|unit| unit.visibility == Visibility::Public)
+            .map(|unit| (unit.symbol_name.clone(), unit.start_line))
+            .collect();
+        Self {
+            all_digest,
+            public_digest,
+            public_units,
+        }
+    }
+}
+
+struct DepRefreshCtx<'a> {
+    clock: u64,
+    now: SystemTime,
+    include_tests: bool,
+    fingerprint: &'a str,
+}
+
+enum DepRefreshOutcome<T> {
+    StampOnly {
+        rel: String,
+        stamp: FileStamp,
+        racy: bool,
+    },
+    Extracted {
+        rel: String,
+        stamp: FileStamp,
+        racy: bool,
+        blake3: [u8; 32],
+        value: T,
+    },
+}
+
+impl DepIndexCache {
+    fn package_count(&self) -> usize {
+        self.packages.len()
+    }
+
+    fn file_count(&self) -> usize {
+        self.packages.values().map(|pkg| pkg.files.len()).sum()
+    }
+
+    /// Refresh one dependency package's derived slot without storing raw source text.
+    ///
+    /// Returns `(present_rel_paths, cache_hits, reparsed_misses)`.
+    fn refresh_slot<T: Send>(
+        &mut self,
+        dep: &ResolvedDep,
+        ctx: &DepRefreshCtx<'_>,
+        slot: fn(&mut DepFileDerived) -> &mut Option<(String, T)>,
+        derive: impl Fn(&str) -> T + Sync,
+    ) -> (Vec<String>, usize, usize) {
+        let skip_nested = dep.ecosystem == DepEcosystem::Cargo;
+        let walked = match walk_paths_with_options(
+            &dep.root_dir,
+            ctx.include_tests,
+            skip_nested,
+            is_rs_file,
+        ) {
+            Ok(paths) => paths,
+            Err(e) => {
+                eprintln!(
+                    "vein mcp: skipped dependency `{}` ({}): {e}",
+                    dep.repo_id,
+                    dep.root_dir.display()
+                );
+                return (Vec::new(), 0, 0);
+            }
+        };
+
+        let pkg_key = dep_package_key(dep);
+        let pkg = self.packages.entry(pkg_key).or_default();
+        pkg.last_used = ctx.clock;
+
+        let mut present = Vec::with_capacity(walked.len());
+        let mut to_process = Vec::new();
+        let mut hits = 0usize;
+        for (rel, path) in walked {
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.file_type().is_file() {
+                continue;
+            }
+            let (stamp, racy) = stamp_of(&meta, ctx.now);
+            let existing = pkg.files.get_mut(&rel);
+            let (existing_blake3, slot_current) = match existing {
+                Some(entry) => {
+                    let current = slot(&mut entry.derived)
+                        .as_ref()
+                        .is_some_and(|(fp, _)| fp == ctx.fingerprint);
+                    if entry.stamp == stamp && !entry.racy && current {
+                        hits += 1;
+                        present.push(rel);
+                        continue;
+                    }
+                    (Some(entry.blake3), current)
+                }
+                None => (None, false),
+            };
+            to_process.push((
+                rel.clone(),
+                path,
+                stamp,
+                racy,
+                existing_blake3,
+                slot_current,
+            ));
+            present.push(rel);
+        }
+
+        let processed: Vec<Option<DepRefreshOutcome<T>>> = to_process
+            .into_par_iter()
+            .map(|(rel, path, stamp, racy, existing_blake3, slot_current)| {
+                let text = match fs::read_to_string(&path) {
+                    Ok(text) => text,
+                    Err(e) => {
+                        eprintln!(
+                            "vein mcp: skipped unreadable dep file {}: {e}",
+                            path.display()
+                        );
+                        return None;
+                    }
+                };
+                let blake3 = *blake3::hash(text.as_bytes()).as_bytes();
+                if existing_blake3 == Some(blake3) && slot_current {
+                    return Some(DepRefreshOutcome::StampOnly { rel, stamp, racy });
+                }
+                let value = derive(&text);
+                // `text` is dropped right here: never retained in memory.
+                Some(DepRefreshOutcome::Extracted {
+                    rel,
+                    stamp,
+                    racy,
+                    blake3,
+                    value,
+                })
+            })
+            .collect();
+
+        let mut misses = 0usize;
+        for item in processed.into_iter().flatten() {
+            match item {
+                DepRefreshOutcome::StampOnly { rel, stamp, racy } => {
+                    hits += 1;
+                    if let Some(entry) = pkg.files.get_mut(&rel) {
+                        entry.stamp = stamp;
+                        entry.racy = racy;
+                    }
+                }
+                DepRefreshOutcome::Extracted {
+                    rel,
+                    stamp,
+                    racy,
+                    blake3,
+                    value,
+                } => {
+                    misses += 1;
+                    match pkg.files.get_mut(&rel) {
+                        Some(entry) if entry.blake3 == blake3 => {
+                            entry.stamp = stamp;
+                            entry.racy = racy;
+                            *slot(&mut entry.derived) = Some((ctx.fingerprint.to_owned(), value));
+                        }
+                        _ => {
+                            let mut derived = DepFileDerived::default();
+                            *slot(&mut derived) = Some((ctx.fingerprint.to_owned(), value));
+                            pkg.files.insert(
+                                rel,
+                                CachedDepFile {
+                                    stamp,
+                                    racy,
+                                    blake3,
+                                    derived,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        pkg.files.retain(|rel, _| {
+            present.binary_search(rel).is_ok()
+                || fs::symlink_metadata(dep.root_dir.join(rel))
+                    .is_ok_and(|m| m.file_type().is_file())
+        });
+        (present, hits, misses)
+    }
+
+    fn enforce_bounds(&mut self) {
+        loop {
+            if self.packages.len() <= MAX_DEP_PACKAGES && self.file_count() <= MAX_DEP_FILES {
+                return;
+            }
+            let victim = self
+                .packages
+                .iter()
+                .min_by_key(|(key, pkg)| (pkg.last_used, *key))
+                .map(|(key, _)| key.clone());
+            match victim {
+                Some(victim) => {
+                    self.packages.remove(&victim);
+                }
+                None => return,
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -657,12 +1138,21 @@ struct SimilarityDigest {
 
 impl SimilarityDigest {
     fn of(extraction: Option<&FileExtraction>, shingle_width: usize) -> Self {
+        Self::of_filtered(extraction, shingle_width, false)
+    }
+
+    fn of_filtered(
+        extraction: Option<&FileExtraction>,
+        shingle_width: usize,
+        public_only: bool,
+    ) -> Self {
         let Some(extraction) = extraction else {
             return Self::default();
         };
         let mut shingles: Vec<u64> = extraction
             .units
             .iter()
+            .filter(|unit| !public_only || unit.visibility == Visibility::Public)
             .flat_map(|unit| compute_shingles_tokens(&unit.normalized_tokens, shingle_width))
             .collect();
         shingles.sort_unstable();
@@ -798,7 +1288,8 @@ impl McpServerState {
         computed
     }
 
-    /// Evict least-recently-used repositories until every index bound holds.
+    /// Evict least-recently-used repositories (and separately dependency packages) until
+    /// every index bound holds.
     fn enforce_bounds(&mut self) {
         loop {
             let files: usize = self
@@ -811,7 +1302,7 @@ impl McpServerState {
                 && files <= MAX_INDEXED_FILES
                 && bytes <= MAX_INDEXED_SOURCE_BYTES
             {
-                return;
+                break;
             }
             let victim = self
                 .repos
@@ -822,9 +1313,10 @@ impl McpServerState {
                 Some(victim) => {
                     self.repos.remove(&victim);
                 }
-                None => return,
+                None => break,
             }
         }
+        self.dep_cache.enforce_bounds();
     }
 }
 
@@ -966,6 +1458,17 @@ fn walk_paths(
     include_tests: bool,
     keep: fn(&Path) -> bool,
 ) -> Result<Vec<(String, PathBuf)>, String> {
+    walk_paths_with_options(root, include_tests, false, keep)
+}
+
+/// Like [`walk_paths`], with optional nested Cargo crate skipping for dependency roots
+/// (sharing [`is_nested_cargo_crate_dir`] with `walk.rs`).
+fn walk_paths_with_options(
+    root: &Path,
+    include_tests: bool,
+    skip_nested_cargo_crates: bool,
+    keep: fn(&Path) -> bool,
+) -> Result<Vec<(String, PathBuf)>, String> {
     if !fs::metadata(root).is_ok_and(|meta| meta.is_dir()) {
         return Err(format!(
             "repository path does not exist or is not a directory: {}",
@@ -982,12 +1485,17 @@ fn walk_paths(
         .require_git(false)
         .filter_entry(move |entry| {
             let is_dir = entry.file_type().is_some_and(|t| t.is_dir());
-            entry.depth() == 0
-                || !is_dir
-                || !entry
-                    .file_name()
-                    .to_str()
-                    .is_some_and(|name| should_skip_dir(name, include_tests))
+            if entry.depth() == 0 || !is_dir {
+                return true;
+            }
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| should_skip_dir(name, include_tests))
+            {
+                return false;
+            }
+            !(skip_nested_cargo_crates && is_nested_cargo_crate_dir(entry.path(), entry.depth()))
         })
         .build();
     let mut errors = Vec::new();
@@ -1032,10 +1540,23 @@ fn tool_definitions() -> Value {
         "maxItems": MAX_REPOS,
         "description": "Repository directories to walk (absolute, or relative to the server's working directory)."
     });
+    let include_deps = json!({
+        "type": "string",
+        "enum": ["none", "direct", "transitive", "owned"],
+        "description": "Also scan resolved dependencies: none (default), direct, transitive, or owned."
+    });
+    let include_private_deps = json!({
+        "type": "boolean",
+        "description": "Include non-public items from dependencies (default false; only public dependency API items are matched)."
+    });
+    let offline = json!({
+        "type": "boolean",
+        "description": "Resolve dependencies offline without network access (default true; Cargo.lock is never created or modified regardless)."
+    });
     json!([
         {
             "name": "vein_find_similar",
-            "description": "Search before writing: report functions and methods already in `repos` that are exact, literal-only, or near clones of a Rust snippet (whole items, a single fn or method, or a bare function body), ranked by similarity.",
+            "description": "Search before writing: report functions and methods already in `repos` (and optionally their dependencies) that are exact, literal-only, or near clones of a Rust snippet (whole items, a single fn or method, or a bare function body), ranked by similarity.",
             "annotations": read_only,
             "inputSchema": {
                 "type": "object",
@@ -1049,7 +1570,10 @@ fn tool_definitions() -> Value {
                     "max_results": {
                         "type": "integer", "minimum": 1, "maximum": MAX_RESULTS_CAP,
                         "description": format!("Maximum results (default {DEFAULT_MAX_RESULTS}, capped at {MAX_RESULTS_CAP}).")
-                    }
+                    },
+                    "include_deps": include_deps,
+                    "include_private_deps": include_private_deps,
+                    "offline": offline
                 },
                 "required": ["snippet", "repos"],
                 "additionalProperties": false
@@ -1057,7 +1581,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "vein_scan_summary",
-            "description": "Scan repositories for duplicated code and return the top earned-abstraction seam clusters by ROI plus structurally identical type clusters.",
+            "description": "Scan repositories (and optionally their dependencies) for duplicated code and return the top earned-abstraction seam clusters by ROI plus structurally identical type clusters.",
             "annotations": read_only,
             "inputSchema": {
                 "type": "object",
@@ -1068,7 +1592,10 @@ fn tool_definitions() -> Value {
                     "max_clusters": {
                         "type": "integer", "minimum": 1, "maximum": MAX_CLUSTERS_CAP,
                         "description": format!("Maximum clusters of each kind (default {DEFAULT_MAX_CLUSTERS}, capped at {MAX_CLUSTERS_CAP}).")
-                    }
+                    },
+                    "include_deps": include_deps,
+                    "include_private_deps": include_private_deps,
+                    "offline": offline
                 },
                 "required": ["repos"],
                 "additionalProperties": false
@@ -1091,12 +1618,12 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "vein_index_stats",
-            "description": "Report this session's in-memory repository index: cached repositories, files, manifests, and content bytes, plus cumulative cache hits and re-parsed files over vein_find_similar and vein_scan_summary calls. Pass `clear: true` to drop the index and counters first.",
+            "description": "Report this session's in-memory repository index and separate dependency digest cache: cached repositories, files, manifests, content bytes, cached dependency packages/files, plus cumulative cache hits and re-parsed files over vein_find_similar and vein_scan_summary calls. Pass `clear: true` to drop both caches and counters first.",
             "annotations": read_only,
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "clear": { "type": "boolean", "description": "Drop the in-memory index and reset the counters (default false)." }
+                    "clear": { "type": "boolean", "description": "Drop the in-memory index, dependency cache, and counters (default false)." }
                 },
                 "additionalProperties": false
             }
@@ -1123,11 +1650,27 @@ fn str_arg<'a>(args: &'a Args, key: &str) -> Result<&'a str, String> {
 }
 
 fn bool_arg(args: &Args, key: &str) -> Result<bool, String> {
+    bool_arg_default(args, key, false)
+}
+
+fn bool_arg_default(args: &Args, key: &str, default: bool) -> Result<bool, String> {
     match args.get(key) {
-        None | Some(Value::Null) => Ok(false),
+        None | Some(Value::Null) => Ok(default),
         Some(value) => value
             .as_bool()
             .ok_or_else(|| format!("`{key}` must be a boolean")),
+    }
+}
+
+fn deps_mode_arg(args: &Args) -> Result<DepsMode, String> {
+    match args.get("include_deps") {
+        None | Some(Value::Null) => Ok(DepsMode::None),
+        Some(value) => {
+            let raw = value
+                .as_str()
+                .ok_or_else(|| "`include_deps` must be a string".to_owned())?;
+            parse_deps_mode(raw)
+        }
     }
 }
 
@@ -1338,6 +1881,12 @@ mod tests {
             tools[0]["inputSchema"]["required"],
             json!(["snippet", "repos"])
         );
+        for idx in [0, 1] {
+            let props = tools[idx]["inputSchema"]["properties"].as_object().unwrap();
+            assert!(props.contains_key("include_deps"), "{props:?}");
+            assert!(props.contains_key("include_private_deps"), "{props:?}");
+            assert!(props.contains_key("offline"), "{props:?}");
+        }
     }
 
     #[test]
@@ -2005,15 +2554,403 @@ mod tests {
         assert_eq!(similar["index_reparsed_files"], 1, "{similar}");
         assert_eq!(similar["index_cache_hits"], 0, "{similar}");
 
-        let (err, summary) = call_on(
-            &mut server,
-            "vein_scan_summary",
-            json!({ "repos": repos }),
-        );
+        let (err, summary) = call_on(&mut server, "vein_scan_summary", json!({ "repos": repos }));
         assert!(!err, "{summary}");
         assert_eq!(summary["files_indexed"], 1, "{summary}");
         assert_eq!(summary["match_count"], 0, "{summary}");
         assert_eq!(summary["index_reparsed_files"], 1, "{summary}");
         assert_eq!(summary["index_cache_hits"], 0, "{summary}");
+    }
+
+    const FN_BETA: &str = concat!(
+        "pub fn dep_only_algo(values: &[u64], salt: u64) -> Result<u64, String> {\n",
+        "    if values.is_empty() {\n",
+        "        return Err(\"empty input\".to_owned());\n",
+        "    }\n",
+        "    let mut state = salt ^ 0x9e37_79b9_7f4a_7c15;\n",
+        "    for (idx, v) in values.iter().enumerate() {\n",
+        "        state = state.rotate_left(7).wrapping_add(*v).wrapping_add(idx as u64);\n",
+        "    }\n",
+        "    Ok(state ^ (values.len() as u64))\n",
+        "}\n",
+    );
+
+    const FN_GAMMA_PUB: &str = concat!(
+        "pub fn app_gamma_format(prefix: &str, mode: u8, flag: bool) -> String {\n",
+        "    let mut out = String::with_capacity(prefix.len() + 16);\n",
+        "    out.push_str(prefix);\n",
+        "    match mode {\n",
+        "        0 => out.push_str(\":zero\"),\n",
+        "        1 => out.push_str(\":one\"),\n",
+        "        2 => out.push_str(\":two\"),\n",
+        "        _ => out.push_str(\":other\"),\n",
+        "    }\n",
+        "    if flag {\n",
+        "        out.push_str(\"!strict\");\n",
+        "    } else {\n",
+        "        out.push_str(\"?lax\");\n",
+        "    }\n",
+        "    out\n",
+        "}\n",
+    );
+
+    fn generate_lockfile(repo_dir: &Path) {
+        let cargo = std::env::var_os("CARGO")
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| std::ffi::OsString::from("cargo"));
+        let output = std::process::Command::new(cargo)
+            .args(["generate-lockfile", "--offline", "--manifest-path"])
+            .arg(repo_dir.join("Cargo.toml"))
+            .current_dir(repo_dir)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "cargo generate-lockfile failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn mcp_deps_find_similar_scan_summary_cache_isolation_and_readonly_lockfile() {
+        let root = TempDir::new("deps-e2e");
+
+        // Direct path dependency 1: has a public fn matching SNIPPET, a private fn ALSO
+        // matching SNIPPET (in the same file!), a private fn matching FN_GAMMA_PUB, a
+        // public dep-only fn shared with ext_lib2, and a nested Cargo subcrate that MUST
+        // be skipped when walking this dependency root.
+        let ext_lib = root.0.join("ext_lib");
+        let priv_snippet_dup = FN_ALPHA.replacen("pub fn verify_digest", "fn secret_digest", 1);
+        let priv_gamma_dup = FN_GAMMA_PUB.replacen("pub fn app_gamma_format", "fn secret_gamma", 1);
+        root.write(
+            "ext_lib/Cargo.toml",
+            "[package]\nname = \"ext_lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        root.write(
+            "ext_lib/src/lib.rs",
+            &format!("{FN_ALPHA}\n{priv_snippet_dup}\n{FN_BETA}\n"),
+        );
+        root.write("ext_lib/src/internal.rs", &priv_gamma_dup);
+        // Nested crate inside ext_lib checkout: must be skipped!
+        root.write(
+            "ext_lib/nested_crate/Cargo.toml",
+            "[package]\nname = \"nested_crate\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        root.write(
+            "ext_lib/nested_crate/src/lib.rs",
+            &FN_ALPHA.replacen("verify_digest", "nested_crate_digest", 1),
+        );
+
+        // Direct path dependency 2: duplicates FN_BETA from ext_lib (dep-vs-dep noise).
+        let ext_lib2 = root.0.join("ext_lib2");
+        root.write(
+            "ext_lib2/Cargo.toml",
+            "[package]\nname = \"ext_lib2\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        root.write(
+            "ext_lib2/src/lib.rs",
+            &FN_BETA.replacen("dep_only_algo", "dep_only_algo_v2", 1),
+        );
+
+        // First-party repo depending on both ext_lib and ext_lib2.
+        let app = root.0.join("app");
+        root.write(
+            "app/Cargo.toml",
+            &format!(
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\next_lib = {{ path = \"{}\" }}\next_lib2 = {{ path = \"{}\" }}\n",
+                ext_lib.display(),
+                ext_lib2.display(),
+            ),
+        );
+        root.write("app/src/lib.rs", &format!("{SNIPPET}\n{FN_GAMMA_PUB}\n"));
+        generate_lockfile(&app);
+        let lock_before = fs::read(app.join("Cargo.lock")).unwrap();
+
+        // Backdate dep files so warm-cache hits don't re-read.
+        for rel in [
+            "app/src/lib.rs",
+            "ext_lib/src/lib.rs",
+            "ext_lib/src/internal.rs",
+            "ext_lib2/src/lib.rs",
+        ] {
+            backdate(&root, rel, 3600);
+        }
+
+        let mut server = McpServer::new();
+
+        // 1) vein_find_similar with include_deps: "direct" (default include_private_deps = false):
+        //    finds `verify_digest` in `dep:cargo:ext_lib@0.1.0`, ignores `secret_digest` in the
+        //    same dep file, and skips `nested_crate_digest` from the nested Cargo crate.
+        let (is_error, similar) = call_on(
+            &mut server,
+            "vein_find_similar",
+            json!({
+                "snippet": SNIPPET,
+                "repos": [root.path_str("app")],
+                "include_deps": "direct",
+            }),
+        );
+        assert!(!is_error, "{similar}");
+        assert_eq!(similar["deps_scanned"], 2, "{similar}");
+        let symbols: Vec<(&str, &str)> = similar["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                (
+                    r["counterpart_repo"].as_str().unwrap(),
+                    r["counterpart_symbol"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        assert!(
+            symbols.contains(&("dep:cargo:ext_lib@0.1.0", "verify_digest")),
+            "{symbols:?}"
+        );
+        assert!(
+            !symbols
+                .iter()
+                .any(|(_, sym)| *sym == "secret_digest" || *sym == "nested_crate_digest"),
+            "{symbols:?}"
+        );
+
+        // With `include_private_deps: true`, `secret_digest` IS included (while nested crate stays skipped).
+        let (is_error, similar_priv) = call_on(
+            &mut server,
+            "vein_find_similar",
+            json!({
+                "snippet": SNIPPET,
+                "repos": [root.path_str("app")],
+                "include_deps": "direct",
+                "include_private_deps": true,
+            }),
+        );
+        assert!(!is_error, "{similar_priv}");
+        let priv_symbols: Vec<&str> = similar_priv["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["counterpart_symbol"].as_str().unwrap())
+            .collect();
+        assert!(priv_symbols.contains(&"secret_digest"), "{priv_symbols:?}");
+        assert!(
+            !priv_symbols.contains(&"nested_crate_digest"),
+            "{priv_symbols:?}"
+        );
+
+        // Private-only dep file (`ext_lib/src/internal.rs`) produces zero matches for FN_GAMMA_PUB
+        // when `include_private_deps` is false (not even lazily read!).
+        let (is_error, gamma_pub) = call_on(
+            &mut server,
+            "vein_find_similar",
+            json!({
+                "snippet": FN_GAMMA_PUB,
+                "repos": [root.path_str("app")],
+                "include_deps": "direct",
+            }),
+        );
+        assert!(!is_error, "{gamma_pub}");
+        let gamma_dep_hits: Vec<&Value> = gamma_pub["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["counterpart_repo"].as_str().unwrap().starts_with("dep:"))
+            .collect();
+        assert!(gamma_dep_hits.is_empty(), "{gamma_dep_hits:?}");
+
+        // 2) vein_scan_summary with include_deps: "direct": reports `dependency-reuse` cluster
+        //    for `app` vs `ext_lib::verify_digest`, ignores `secret_gamma` (private), and
+        //    suppresses dep-vs-dep noise (`dep_only_algo` vs `dep_only_algo_v2`).
+        let (is_error, summary) = call_on(
+            &mut server,
+            "vein_scan_summary",
+            json!({
+                "repos": [root.path_str("app")],
+                "include_deps": "direct",
+            }),
+        );
+        assert!(!is_error, "{summary}");
+        assert_eq!(summary["deps_scanned"], 2, "{summary}");
+        let clusters = summary["seam_clusters"].as_array().unwrap();
+        let fn_clusters: Vec<&Value> = clusters
+            .iter()
+            .filter(|c| c["kind"] == "function")
+            .collect();
+        assert_eq!(fn_clusters.len(), 1, "{summary}");
+        let cluster = fn_clusters[0];
+        assert_eq!(cluster["category"], "dependency-reuse", "{cluster}");
+        assert_eq!(cluster["members"][0]["repo"], "app", "{cluster}");
+        assert_eq!(
+            cluster["members"][1]["repo"], "dep:cargo:ext_lib@0.1.0",
+            "{cluster}"
+        );
+        assert_eq!(
+            cluster["members"][1]["symbol"], "verify_digest",
+            "{cluster}"
+        );
+        // Every cluster must involve first-party `app` and NEVER dep-vs-dep (`ext_lib2`) or private dep fns.
+        for c in clusters {
+            assert_eq!(c["category"], "dependency-reuse", "{c}");
+            assert_eq!(c["members"][0]["repo"], "app", "{c}");
+            for member in c["members"].as_array().unwrap() {
+                let repo = member["repo"].as_str().unwrap();
+                let sym = member["symbol"].as_str().unwrap();
+                assert_ne!(repo, "dep:cargo:ext_lib2@0.1.0", "{c}");
+                assert_ne!(sym, "secret_digest", "{c}");
+                assert_ne!(sym, "secret_gamma", "{c}");
+                assert_ne!(sym, "dep_only_algo", "{c}");
+            }
+        }
+
+        // 3) Verify `McpServerState.repos` is NOT polluted by deps, `DepIndexCache` holds the
+        //    deps separately, and `clear: true` drops both caches cleanly.
+        assert_eq!(server.index.repos.len(), 1);
+        assert_eq!(server.index.dep_cache.package_count(), 2);
+        let (is_error, stats) = call_on(&mut server, "vein_index_stats", json!({}));
+        assert!(!is_error, "{stats}");
+        assert_eq!(stats["cached_repos"], 1, "{stats}");
+        assert_eq!(stats["cached_dep_packages"], 2, "{stats}");
+        assert_eq!(stats["cached_dep_files"], 3, "{stats}");
+
+        let (is_error, cleared) = call_on(&mut server, "vein_index_stats", json!({"clear": true}));
+        assert!(!is_error, "{cleared}");
+        assert_eq!(cleared["cached_repos"], 0, "{cleared}");
+        assert_eq!(cleared["cached_dep_packages"], 0, "{cleared}");
+        assert_eq!(cleared["cached_dep_files"], 0, "{cleared}");
+
+        // 4) Existing Cargo.lock was NEVER modified by MCP.
+        assert_eq!(fs::read(app.join("Cargo.lock")).unwrap(), lock_before);
+    }
+
+    #[test]
+    fn mcp_never_creates_cargo_lock_and_falls_back_to_build_plan_json() {
+        let root = TempDir::new("deps-readonly-lock");
+        let ext_lib = root.0.join("ext_lib");
+        root.write(
+            "ext_lib/Cargo.toml",
+            "[package]\nname = \"ext_lib\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        );
+        root.write("ext_lib/src/lib.rs", FN_ALPHA);
+
+        let app = root.0.join("unlocked_app");
+        root.write(
+            "unlocked_app/Cargo.toml",
+            &format!(
+                "[package]\nname = \"unlocked_app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\next_lib = {{ path = \"{}\" }}\n",
+                ext_lib.display()
+            ),
+        );
+        root.write("unlocked_app/src/lib.rs", SNIPPET);
+        assert!(!app.join("Cargo.lock").exists());
+
+        // Without Cargo.lock (and without build-plan.json), neither offline:true nor offline:false
+        // may create Cargo.lock.
+        let mut server = McpServer::new();
+        for offline in [true, false] {
+            let (is_error, payload) = call_on(
+                &mut server,
+                "vein_find_similar",
+                json!({
+                    "snippet": SNIPPET,
+                    "repos": [root.path_str("unlocked_app")],
+                    "include_deps": "direct",
+                    "offline": offline,
+                }),
+            );
+            assert!(!is_error, "{payload}");
+            assert!(
+                !app.join("Cargo.lock").exists(),
+                "MCP must never create Cargo.lock (offline={offline})"
+            );
+        }
+
+        // With a checked-in unit2nix v2 `build-plan.json` (still no Cargo.lock!), MCP
+        // resolves `ext_lib` cleanly without touching or creating Cargo.lock.
+        let plan_json = format!(
+            r#"{{
+              "version": 2,
+              "workspaceMembers": {{ "unlocked_app": "app-id" }},
+              "crates": {{
+                "app-id": {{
+                  "crateName": "unlocked_app",
+                  "version": "0.1.0",
+                  "source": {{ "type": "local", "path": "." }},
+                  "dependencies": [
+                    {{ "packageId": "ext-id", "externCrateName": "ext_lib" }}
+                  ]
+                }},
+                "ext-id": {{
+                  "crateName": "ext_lib",
+                  "version": "0.1.0",
+                  "source": {{ "type": "local", "path": "{}" }},
+                  "dependencies": []
+                }}
+              }}
+            }}"#,
+            ext_lib.display()
+        );
+        root.write("unlocked_app/build-plan.json", &plan_json);
+
+        let (is_error, summary) = call_on(
+            &mut server,
+            "vein_scan_summary",
+            json!({
+                "repos": [root.path_str("unlocked_app")],
+                "include_deps": "direct",
+            }),
+        );
+        assert!(!is_error, "{summary}");
+        assert!(!app.join("Cargo.lock").exists());
+        assert_eq!(summary["deps_scanned"], 1, "{summary}");
+        assert_eq!(summary["seam_cluster_count"], 1, "{summary}");
+        assert_eq!(
+            summary["seam_clusters"][0]["category"], "dependency-reuse",
+            "{summary}"
+        );
+    }
+
+    #[test]
+    fn dep_cache_eviction_is_bounded_independently_of_first_party_repos() {
+        let mut state = McpServerState::default();
+        state.repos.insert(
+            PathBuf::from("/first-party"),
+            IndexedRepo {
+                last_used: 1,
+                ..IndexedRepo::default()
+            },
+        );
+        for i in 0..(MAX_DEP_PACKAGES as u64 + 5) {
+            state.dep_cache.packages.insert(
+                (PathBuf::from(format!("/dep/{i:04}")), format!("k{i}")),
+                CachedDepPackage {
+                    last_used: 1000 - i,
+                    files: BTreeMap::new(),
+                },
+            );
+        }
+        state.enforce_bounds();
+        // First-party repo is untouched; dep cache is capped at MAX_DEP_PACKAGES with LRU evicted.
+        assert_eq!(state.repos.len(), 1);
+        assert!(state.repos.contains_key(&PathBuf::from("/first-party")));
+        assert_eq!(state.dep_cache.package_count(), MAX_DEP_PACKAGES);
+        for i in 0..MAX_DEP_PACKAGES as u64 {
+            assert!(
+                state
+                    .dep_cache
+                    .packages
+                    .contains_key(&(PathBuf::from(format!("/dep/{i:04}")), format!("k{i}")))
+            );
+        }
+
+        // Invalid `include_deps` value is rejected cleanly.
+        let (is_error, msg) = call(
+            "vein_scan_summary",
+            json!({"repos": ["/tmp"], "include_deps": "everything"}),
+        );
+        assert!(is_error);
+        assert!(
+            msg.as_str().unwrap().contains("unknown dependency mode"),
+            "{msg}"
+        );
     }
 }
