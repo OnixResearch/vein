@@ -43,8 +43,9 @@ use vein_core::extract::{
     AutoParameterize, BlockExtractionPolicy, CreateSharedCratePolicy, CrossCrateExtraction,
     DEFAULT_NICKEL_MIN_TOKENS, DepDelegationPolicy, ExtractConfig, ExtractionActionKind,
     ExtractionPlan, FileEdit, ManualPlanReason, MethodExtraction, NickelExtractConfig,
-    PrivateInlinePolicy, SemanticInferencePolicy, SourceKey, plan_extractions_with_unit_graph,
-    plan_nickel_extractions, validate_nickel_target,
+    PrivateInlinePolicy, SemanticInferencePolicy, SourceKey, apply_file_edits,
+    plan_cross_repo_nickel_extraction, plan_extractions_with_unit_graph, plan_nickel_extractions,
+    render_unified_diff, validate_nickel_target,
 };
 use vein_core::extract_dag::{ExtractDagConfig, build_extract_dag};
 use vein_core::fleet_index::{FleetLeafIndex, LeafCrateInput, parse_lib_target};
@@ -1167,6 +1168,113 @@ fn run_check_fleet_index(cli: &CliArgs, index_path: &Path) -> Result<(), String>
     Ok(())
 }
 
+fn run_emit_nickel_contracts(cli: &CliArgs, out_dir: &Path) -> Result<(), String> {
+    if cli.format == OutputFormat::Sarif {
+        return Err("--sarif cannot be combined with --emit-nickel-contracts".to_owned());
+    }
+    let file_cfg = load_file_config(cli)?;
+    let mut excludes = file_cfg.exclude.clone();
+    excludes.extend(cli.excludes.iter().cloned());
+    let walk_opts = WalkOptions {
+        include_tests: cli.include_tests,
+        excludes,
+    };
+    let nickel_only = BTreeSet::from([SourceLanguage::Nickel]);
+    let repos = resolve_repo_names(&cli.repos)?;
+    let mut sources: BTreeMap<SourceKey, String> = BTreeMap::new();
+    for (repo_name, repo_dir) in &repos {
+        let files = walk_source_files(repo_dir, &walk_opts, &nickel_only)?;
+        for (file, _) in files {
+            sources.insert((repo_name.clone(), file.rel_path), file.source);
+        }
+    }
+
+    let shared_module_path = "contracts/shared.ncl";
+    let plan = plan_cross_repo_nickel_extraction(&sources, shared_module_path, |_repo, _path| {
+        shared_module_path.to_owned()
+    });
+
+    if !plan.exported_bindings.is_empty() {
+        write_bytes_atomically(
+            &out_dir.join(shared_module_path),
+            plan.shared_module_source.as_bytes(),
+        )?;
+    }
+    for (repo, edits) in &plan.consumer_edits {
+        if repo.is_empty()
+            || repo == "."
+            || repo == ".."
+            || repo.contains('/')
+            || repo.contains('\\')
+        {
+            return Err(format!(
+                "unsafe repository name `{repo}` in Nickel contract plan"
+            ));
+        }
+        let consumer_dir = out_dir.join("consumers").join(repo);
+        let edits_bytes = serde_json::to_vec_pretty(edits)
+            .map_err(|e| format!("failed to serialize Nickel edits for {repo}: {e}"))?;
+        write_bytes_atomically(&consumer_dir.join("edits.json"), &edits_bytes)?;
+
+        let mut by_file: BTreeMap<&str, Vec<&FileEdit>> = BTreeMap::new();
+        for edit in edits {
+            by_file.entry(edit.path.as_str()).or_default().push(edit);
+        }
+        let mut combined_diff = String::new();
+        for (rel_path, file_edits) in by_file {
+            if let Some(orig) = sources.get(&(repo.clone(), rel_path.to_owned()))
+                && let Ok(updated) = apply_file_edits(Some(orig.as_str()), &file_edits)
+            {
+                combined_diff.push_str(&render_unified_diff(rel_path, orig, &updated));
+            }
+        }
+        write_bytes_atomically(&consumer_dir.join("changes.diff"), combined_diff.as_bytes())?;
+    }
+    let manifest = serde_json::json!({
+        "mode": "emit-nickel-contracts",
+        "output_dir": out_dir.display().to_string(),
+        "shared_module_path": plan.shared_module_path,
+        "exported_bindings": plan.exported_bindings,
+        "consumer_repos": plan.consumer_edits.keys().collect::<Vec<_>>(),
+        "consumer_edit_count": plan.consumer_edits.values().map(Vec::len).sum::<usize>(),
+        "manual_sites": plan.manual_sites,
+    });
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest)
+        .map_err(|e| format!("failed to serialize Nickel contract manifest: {e}"))?;
+    write_bytes_atomically(&out_dir.join("manifest.json"), &manifest_bytes)?;
+
+    let mut out = std::io::stdout().lock();
+    match cli.format {
+        OutputFormat::Sarif => {
+            return Err("--sarif cannot be combined with --emit-nickel-contracts".to_owned());
+        }
+        OutputFormat::Json => {
+            serde_json::to_writer_pretty(&mut out, &manifest)
+                .map_err(|e| format!("failed to write JSON output: {e}"))?;
+            writeln!(out).map_err(|e| format!("failed to write output: {e}"))?;
+        }
+        OutputFormat::Human => {
+            writeln!(
+                out,
+                "nickel-contracts: exported {} binding(s) across {} consumer repo(s) ({} edit(s), {} manual site(s)) -> {}",
+                plan.exported_bindings.len(),
+                plan.consumer_edits.len(),
+                plan.consumer_edits.values().map(Vec::len).sum::<usize>(),
+                plan.manual_sites.len(),
+                out_dir.display()
+            )
+            .map_err(|e| format!("failed to write output: {e}"))?;
+            if !plan.exported_bindings.is_empty() {
+                writeln!(out, "  bindings: {}", plan.exported_bindings.join(", "))
+                    .map_err(|e| format!("failed to write output: {e}"))?;
+            }
+        }
+    }
+    out.flush()
+        .map_err(|e| format!("failed to flush output: {e}"))?;
+    Ok(())
+}
+
 fn run(cli: &CliArgs) -> Result<(), String> {
     if let Some(edits_path) = &cli.apply_edits {
         return run_apply_edits(cli, edits_path);
@@ -1176,6 +1284,9 @@ fn run(cli: &CliArgs) -> Result<(), String> {
     }
     if let Some(index_path) = &cli.fleet_index {
         return run_check_fleet_index(cli, index_path);
+    }
+    if let Some(out_dir) = &cli.emit_nickel_contracts {
+        return run_emit_nickel_contracts(cli, out_dir);
     }
     if cli.format == OutputFormat::Sarif && cli.extract_mode != ExtractMode::Off {
         return Err("--sarif cannot be combined with --extract/--apply".to_owned());

@@ -6480,7 +6480,7 @@ fn render_lattice_dag(
                  fi\n\
                  CLAIM_HELD=1\n\
                  WT_SLUG={wt_slug_q}\n\
-                 WORKTREE_DIR=$(\"$WORKTREE_GC_BIN\" new \"$WT_SLUG\" --root \"$REPO_DIR\" 2>/dev/null | tail -n 1)\n\
+                 WORKTREE_DIR=$(cd \"$REPO_DIR\" && \"$WORKTREE_GC_BIN\" new \"$WT_SLUG\" 2>/dev/null | tail -n 1)\n\
                  if [ -z \"$WORKTREE_DIR\" ] || [ ! -d \"$WORKTREE_DIR\" ]; then\n\
                    WORKTREE_DIR=\"${{ONIX_WORKTREE_ROOT:-$HOME/.local/state/worktrees}}/$REPO_SLUG/$WT_SLUG\"\n\
                    if [ ! -d \"$WORKTREE_DIR\" ]; then\n\
@@ -9342,7 +9342,7 @@ pub fn compute_tag(bytes: &[u8], init: u64) -> u64 {
         assert!(ncl.contains("trap 'cleanup; exit 143' TERM"));
         assert!(ncl.contains("trap cleanup EXIT"));
         assert!(ncl.contains("\"$KILN_FLEET_BIN\" release --session \"$CLAIM_SESSION\""));
-        assert!(ncl.contains("\"$WORKTREE_GC_BIN\" new \"$WT_SLUG\" --root \"$REPO_DIR\""));
+        assert!(ncl.contains("cd \"$REPO_DIR\" && \"$WORKTREE_GC_BIN\" new \"$WT_SLUG\""));
         assert!(ncl.contains(
             "\"$VEIN_BIN\" --apply-edits \"$EDITS_JSON\" --verify-auto \"$WORKTREE_DIR\""
         ));
@@ -9711,7 +9711,7 @@ pub fn compute_digest(bytes: &[u8], init: u64) -> u64 {
         );
 
         // P2 worktree hygiene: `--root "$REPO_DIR"` and no global `scan --apply` inside cleanup.
-        assert!(ncl.contains("\"$WORKTREE_GC_BIN\" new \"$WT_SLUG\" --root \"$REPO_DIR\""));
+        assert!(ncl.contains("cd \"$REPO_DIR\" && \"$WORKTREE_GC_BIN\" new \"$WT_SLUG\""));
         assert!(
             !ncl.contains("scan --apply"),
             "per-node cleanup must never run global worktree `scan --apply`:\n{ncl}"

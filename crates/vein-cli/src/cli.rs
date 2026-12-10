@@ -473,6 +473,9 @@ struct RawArgs {
     /// Exit non-zero when `--fleet-index` reports any duplicate of an indexed leaf-crate helper.
     #[arg(long, requires = "fleet_index")]
     fail_on_fleet_seams: bool,
+    /// Synthesize a cross-repo shared Nickel contract module, per-repo edits, and manifest under DIR.
+    #[arg(long, value_name = "DIR")]
+    emit_nickel_contracts: Option<PathBuf>,
     /// Repository directories to scan (or single target repo for `--apply-edits`, defaulting to `.`).
     #[arg(value_name = "REPO_DIR", required_unless_present = "apply_edits")]
     repos: Vec<PathBuf>,
@@ -537,6 +540,8 @@ pub struct CliArgs {
     pub fleet_index: Option<PathBuf>,
     /// Exit non-zero when `--fleet-index` finds duplicates (`--fail-on-fleet-seams`).
     pub fail_on_fleet_seams: bool,
+    /// Output directory for cross-repo Nickel contract library extraction (`--emit-nickel-contracts`).
+    pub emit_nickel_contracts: Option<PathBuf>,
 }
 
 impl CliArgs {
@@ -710,6 +715,7 @@ impl From<RawArgs> for CliArgs {
             build_fleet_index: raw.build_fleet_index,
             fleet_index: raw.fleet_index,
             fail_on_fleet_seams: raw.fail_on_fleet_seams,
+            emit_nickel_contracts: raw.emit_nickel_contracts,
         }
     }
 }

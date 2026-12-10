@@ -30,10 +30,16 @@ use crate::vein_shared::kind_strength;
 /// Current [`FleetLeafIndex`] JSON schema version.
 pub const FLEET_INDEX_SCHEMA_VERSION: u32 = 1;
 
-/// Minimum normalized token count floor used for leaf-crate helpers so tiny
+/// Minimum normalized token count floor used for leaf-crate free functions so tiny
 /// 3-line public helpers (such as `hex_nibble` or `is_blake3_hex`) are always
 /// indexed and detected even under default `AnalysisConfig` thresholds.
 pub const DEFAULT_MIN_LEAF_FN_TOKENS: usize = 8;
+
+/// Minimum normalized token count floor used for leaf-crate inherent methods so
+/// trivial 1-line `&self` newtype accessors (such as `fn as_str(&self) -> &str`)
+/// do not produce false positives across unrelated newtypes while substantial
+/// methods (such as `SuffixRequirement::is_met`) remain indexed.
+pub const DEFAULT_MIN_LEAF_METHOD_TOKENS: usize = 20;
 
 /// Minimum normalized token count required for near-clone (non-exact) matches
 /// against the fleet index so short signatures alone never trigger noise.
@@ -274,7 +280,8 @@ impl FleetLeafIndex {
                 ))
         });
 
-        let min_tokens = effective_leaf_min_tokens(config);
+        let min_fn_tokens = effective_leaf_min_tokens(config);
+        let min_method_tokens = effective_leaf_min_tokens_for_kind(config, UnitKind::Method);
         let shingle_width = config.shingle_width;
 
         let mut crates = Vec::new();
@@ -282,8 +289,13 @@ impl FleetLeafIndex {
         let mut type_entries = Vec::new();
 
         for (input, lib_root) in sorted_inputs {
-            let (crate_entries, crate_types) =
-                index_single_crate(input, lib_root, min_tokens, shingle_width);
+            let (crate_entries, crate_types) = index_single_crate(
+                input,
+                lib_root,
+                min_fn_tokens,
+                min_method_tokens,
+                shingle_width,
+            );
             crates.push(FleetCrateSummary {
                 name: input.crate_name.clone(),
                 package_name: input.package_name.clone(),
@@ -387,7 +399,7 @@ impl FleetLeafIndex {
         }
         let strict_tokens = strip_leading_visibility_tokens(&unit.strict_tokens);
         let literal_tokens = strip_leading_visibility_tokens(&unit.normalized_tokens);
-        let min_tokens = effective_leaf_min_tokens(config);
+        let min_tokens = effective_leaf_min_tokens_for_kind(config, unit.kind);
         if literal_tokens.len() < min_tokens {
             return Vec::new();
         }
@@ -607,6 +619,13 @@ fn effective_leaf_min_tokens(config: &AnalysisConfig) -> usize {
     config.min_fn_tokens.min(DEFAULT_MIN_LEAF_FN_TOKENS)
 }
 
+fn effective_leaf_min_tokens_for_kind(config: &AnalysisConfig, kind: UnitKind) -> usize {
+    match kind {
+        UnitKind::Method => config.min_fn_tokens.min(DEFAULT_MIN_LEAF_METHOD_TOKENS),
+        _ => effective_leaf_min_tokens(config),
+    }
+}
+
 fn admits_test_policy(policy: TestPolicy, is_test: bool) -> bool {
     match policy {
         TestPolicy::ExcludeTests => !is_test,
@@ -757,7 +776,8 @@ impl RootReexports {
 fn index_single_crate(
     input: &LeafCrateInput,
     lib_root: Option<&str>,
-    min_tokens: usize,
+    min_fn_tokens: usize,
+    min_method_tokens: usize,
     shingle_width: usize,
 ) -> (Vec<FleetLeafEntry>, Vec<FleetTypeEntry>) {
     let normalized_lib_root = lib_root.map(normalize_rel_path);
@@ -838,7 +858,7 @@ fn index_single_crate(
     let mut type_entries = Vec::new();
 
     for (pf, file_chain_pub, meta) in file_states {
-        let extracted = extract_syn_file(&pf.file, pf.total_lines, min_tokens, usize::MAX);
+        let extracted = extract_syn_file(&pf.file, pf.total_lines, min_fn_tokens, usize::MAX);
 
         for unit in &extracted.units {
             if unit.is_test
@@ -874,7 +894,11 @@ fn index_single_crate(
 
             let strict_tokens = strip_leading_visibility_tokens(&unit.strict_tokens);
             let literal_tokens = strip_leading_visibility_tokens(&unit.normalized_tokens);
-            if literal_tokens.len() < min_tokens {
+            let unit_min_tokens = match unit.kind {
+                UnitKind::Method => min_method_tokens,
+                _ => min_fn_tokens,
+            };
+            if literal_tokens.len() < unit_min_tokens {
                 continue;
             }
             let ast_hash = hash_tokens(strict_tokens);
@@ -2172,6 +2196,62 @@ pub fn parse_hex_nibble(b: u8) -> Option<u8> {
         assert_eq!(
             paths,
             vec!["custom_leaf::check_prefix", "custom_leaf::parse_hex_nibble",]
+        );
+    }
+
+    #[test]
+    fn trivial_inherent_method_getters_are_excluded_while_substantial_methods_and_tiny_fns_remain()
+    {
+        let input = LeafCrateInput {
+            crate_name: "domain_leaf".to_owned(),
+            package_name: "domain-leaf".to_owned(),
+            repo: "domain-leaf".to_owned(),
+            files: vec![(
+                "src/lib.rs".to_owned(),
+                r#"
+pub struct Domain(String);
+
+impl Domain {
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+
+    pub fn validate_label(&self, min_len: usize) -> bool {
+        let s = self.0.as_str();
+        s.len() >= min_len
+            && s.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    }
+}
+
+pub fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        _ => None,
+    }
+}
+"#
+                .to_owned(),
+            )],
+        };
+        let index = FleetLeafIndex::build(&[input], &AnalysisConfig::default());
+        let paths: Vec<&str> = index
+            .entries
+            .iter()
+            .map(|e| e.qualified_path.as_str())
+            .collect();
+        assert!(
+            !paths.contains(&"domain_leaf::Domain::as_str"),
+            "trivial &self getter should not be indexed: {paths:?}"
+        );
+        assert!(
+            paths.contains(&"domain_leaf::Domain::validate_label"),
+            "substantial inherent method should be indexed: {paths:?}"
+        );
+        assert!(
+            paths.contains(&"domain_leaf::hex_nibble"),
+            "small free function should still be indexed: {paths:?}"
         );
     }
 }
