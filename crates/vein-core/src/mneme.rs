@@ -15,12 +15,13 @@ use std::collections::BTreeSet;
 
 use serde_json::{Value, json};
 
-use crate::cluster::SeamCluster;
+use crate::cluster::{SeamCategory, SeamCluster, StructuralTypeCluster, TypeMemberRef};
 use crate::index::{AnalysisReport, CloneMatch, CodeUnitRef, ExactMatchKind};
-use crate::normalize::UnitKind;
+use crate::normalize::{TypeDeclKind, UnitKind};
 
 const SIMILAR_STRUCTURE: &str = "similar_structure";
 const MEMBER_OF: &str = "member_of";
+const ISOMORPHIC_TYPE_SHAPE: &str = "isomorphic_type_shape";
 
 fn stable_id(seed: &str) -> String {
     let hash = blake3::hash(seed.as_bytes());
@@ -292,6 +293,121 @@ fn parse_relation_lifecycle_id(id: &str) -> Option<(&str, &str, &str)> {
     well_formed.then_some((relation_type, from, to))
 }
 
+fn seam_category_str(category: SeamCategory) -> &'static str {
+    match category {
+        SeamCategory::Logic => "logic",
+        SeamCategory::TraitBoilerplate => "trait-boilerplate",
+        SeamCategory::SyncedMirror => "synced-mirror",
+        SeamCategory::DependencyReuse => "dependency-reuse",
+    }
+}
+
+fn type_decl_kind_str(kind: TypeDeclKind) -> &'static str {
+    match kind {
+        TypeDeclKind::Struct => "struct",
+        TypeDeclKind::Enum => "enum",
+        TypeDeclKind::Trait => "trait",
+    }
+}
+
+fn language_str(lang: Option<crate::lang::SourceLanguage>) -> &'static str {
+    match lang {
+        Some(crate::lang::SourceLanguage::Rust) => "rust",
+        Some(crate::lang::SourceLanguage::Nix) => "nix",
+        Some(crate::lang::SourceLanguage::Nickel) => "nickel",
+        Some(crate::lang::SourceLanguage::Python) => "python",
+        Some(crate::lang::SourceLanguage::TypeScript) => "typescript",
+        None => "unknown",
+    }
+}
+
+fn type_unit_ext_id(member: &TypeMemberRef, shape_blake3: &str) -> String {
+    let short = shape_blake3.get(..12).unwrap_or(shape_blake3);
+    format!(
+        "type-unit:{}:{}:{}:{short}",
+        member.repo, member.path, member.name
+    )
+}
+
+fn type_unit_entity(
+    ctx: &RecordContext,
+    member: &TypeMemberRef,
+    kind: TypeDeclKind,
+    shape_blake3: &str,
+    language: Option<crate::lang::SourceLanguage>,
+) -> (String, String, Value) {
+    let ext = type_unit_ext_id(member, shape_blake3);
+    let rid = entity_record_id(&ext);
+    let rev = stable_id(&format!("rev:{ext}:v1"));
+    let label = format!(
+        "{}/{}::{} ({} L{})",
+        member.repo,
+        member.path,
+        member.name,
+        type_decl_kind_str(kind),
+        member.line
+    );
+    let record = ctx.record(
+        "entity",
+        &rid,
+        &rev,
+        dict(vec![
+            ("entity-type", sym("type_unit")),
+            ("label", st(&label)),
+            (
+                "properties",
+                dict(vec![
+                    ("external-id", st(&ext)),
+                    ("kind", sym(type_decl_kind_str(kind))),
+                    ("language", sym(language_str(language))),
+                    ("line", int(member.line as u64)),
+                    ("name", st(&member.name)),
+                    ("path", st(&member.path)),
+                    ("repo", st(&member.repo)),
+                    ("shape-blake3", st(shape_blake3)),
+                ]),
+            ),
+        ]),
+    );
+    (ext, rid, record)
+}
+
+fn type_shape_cluster_entity(ctx: &RecordContext, c: &StructuralTypeCluster) -> (String, Value) {
+    let short = c.shape_blake3.get(..16).unwrap_or(&c.shape_blake3);
+    let lang = language_str(c.language);
+    let kind = type_decl_kind_str(c.kind);
+    let ext = format!("type-shape-cluster:{lang}:{kind}:{short}");
+    let rid = entity_record_id(&ext);
+    let rev = stable_id(&format!("rev:{ext}:{}:v1", c.member_count));
+    let sample = c.members.first().map_or("", |m| m.name.as_str());
+    let label = format!(
+        "platonic {kind} `{sample}` ({} members, {} repos)",
+        c.member_count, c.repo_count
+    );
+    let record = ctx.record(
+        "entity",
+        &rid,
+        &rev,
+        dict(vec![
+            ("entity-type", sym("type_shape_cluster")),
+            ("label", st(&label)),
+            (
+                "properties",
+                dict(vec![
+                    ("canonical-signature", st(&c.canonical_signature)),
+                    ("external-id", st(&ext)),
+                    ("kind", sym(kind)),
+                    ("language", sym(lang)),
+                    ("member-count", int(c.member_count as u64)),
+                    ("repo-count", int(c.repo_count as u64)),
+                    ("shape-blake3", st(&c.shape_blake3)),
+                ]),
+            ),
+        ]),
+    );
+    (rid, record)
+}
+
 fn seam_cluster_entity(ctx: &RecordContext, c: &SeamCluster) -> (String, Value) {
     let ext = format!("seam-cluster:{}", c.id);
     let rid = entity_record_id(&ext);
@@ -312,6 +428,7 @@ fn seam_cluster_entity(ctx: &RecordContext, c: &SeamCluster) -> (String, Value) 
                 "properties",
                 dict(vec![
                     ("canonical-hash", st(&c.id)),
+                    ("category", sym(seam_category_str(c.category))),
                     ("crate-count", int(c.crate_count as u64)),
                     ("duplicated-lines", int(c.duplicated_lines as u64)),
                     ("exact-kind", sym(exact_kind_str(c.exact_kind))),
@@ -383,6 +500,37 @@ pub fn build_workspace_command_v2(input: &MnemeLifecycleInput<'_>) -> MnemeLifec
                     &cluster_rid,
                     &rev,
                     vec![("status", sym("proposed"))],
+                ));
+            }
+        }
+    }
+
+    for tc in &report.structural_type_clusters {
+        let (cluster_rid, record) = type_shape_cluster_entity(&ctx, tc);
+        cluster_records.push(record);
+        for member in &tc.members {
+            let (ext, unit_rid, unit_record) =
+                type_unit_entity(&ctx, member, tc.kind, &tc.shape_blake3, tc.language);
+            if current_unit_ext_ids.insert(ext) {
+                unit_records.push(unit_record);
+            }
+            if current_relation_ids.insert(relation_lifecycle_id(
+                ISOMORPHIC_TYPE_SHAPE,
+                &unit_rid,
+                &cluster_rid,
+            )) {
+                let rev = stable_id(&format!(
+                    "rev:rel:{ISOMORPHIC_TYPE_SHAPE}:{unit_rid}:{cluster_rid}:v1"
+                ));
+                relation_records.push(ctx.relation(
+                    ISOMORPHIC_TYPE_SHAPE,
+                    &unit_rid,
+                    &cluster_rid,
+                    &rev,
+                    vec![
+                        ("shape-blake3", st(&tc.shape_blake3)),
+                        ("status", sym("proposed")),
+                    ],
                 ));
             }
         }
@@ -751,5 +899,65 @@ mod tests {
         r.matches[0].left.blake3 = "abc".to_owned();
         let v = build_workspace_command(&r, "rev", "project", "vein", "k", 0, 0);
         assert_eq!(records(&v).len(), 6);
+    }
+
+    #[test]
+    fn v2_emits_type_shape_clusters_and_resolves_them_on_removal() {
+        let mut r = report(Vec::new(), Vec::new());
+        r.structural_type_clusters = vec![StructuralTypeCluster {
+            shape_blake3: "deadbeef00112233445566778899aabb".to_owned(),
+            kind: TypeDeclKind::Struct,
+            canonical_signature: "struct { String, u64 }".to_owned(),
+            member_count: 2,
+            repo_count: 2,
+            language: Some(crate::lang::SourceLanguage::Rust),
+            members: vec![
+                TypeMemberRef {
+                    repo: "kiln".to_owned(),
+                    path: "src/lease.rs".to_owned(),
+                    name: "LeaseWindow".to_owned(),
+                    line: 14,
+                    serde_attrs: vec!["Serialize".to_owned()],
+                    role: Default::default(),
+                },
+                TypeMemberRef {
+                    repo: "rats".to_owned(),
+                    path: "ratcore/src/window.rs".to_owned(),
+                    name: "FrameSpan".to_owned(),
+                    line: 22,
+                    serde_attrs: Vec::new(),
+                    role: Default::default(),
+                },
+            ],
+        }];
+
+        let first = lifecycle(&r, &BTreeSet::new(), &BTreeSet::new());
+        let shapes = of_type(&first.command, "entity", "type_shape_cluster");
+        assert_eq!(shapes.len(), 1);
+        assert_eq!(
+            property(shapes[0], "canonical-signature").unwrap()["v"],
+            "struct { String, u64 }"
+        );
+        assert_eq!(property(shapes[0], "repo-count").unwrap()["v"], "2");
+        assert_eq!(of_type(&first.command, "entity", "type_unit").len(), 2);
+        let iso_rels = of_type(&first.command, "relation", ISOMORPHIC_TYPE_SHAPE);
+        assert_eq!(iso_rels.len(), 2);
+        assert_eq!(property(iso_rels[0], "status").unwrap()["v"], "proposed");
+        assert_eq!(first.new_relations, 2);
+
+        let empty = report(Vec::new(), Vec::new());
+        let second = lifecycle(
+            &empty,
+            &first.current_unit_ext_ids,
+            &first.current_relation_ids,
+        );
+        assert_eq!(second.resolved_relations, 2);
+        let resolved = of_type(&second.command, "relation", ISOMORPHIC_TYPE_SHAPE);
+        assert_eq!(resolved.len(), 2);
+        assert!(
+            resolved
+                .iter()
+                .all(|rel| property(rel, "status").unwrap()["v"] == "resolved")
+        );
     }
 }
