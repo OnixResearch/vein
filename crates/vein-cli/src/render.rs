@@ -13,6 +13,9 @@ use vein_core::diff_explain::{DivergenceKind, explain_divergence};
 use vein_core::extract::{ExtractionActionKind, ExtractionPlan, ManualPlanReason, SourceKey};
 use vein_core::index::AnalysisReport;
 use vein_core::ratchet::{BaselineSnapshot, RatchetDiff};
+use vein_core::unit_graph::{
+    ResolvedExternalDep, SharedLibBundle, UnitId, UnitPlacementRecommendation,
+};
 use vein_core::workspace::SharedCrateRecommendation;
 use vein_core::{CrossRepoPolicy, ExactMatchKind, SourceLanguage};
 
@@ -28,9 +31,25 @@ fn write_json(out: &mut impl Write, text: serde_json::Result<String>) -> Result<
     writeln!(out, "{text}").map_err(io_err)
 }
 
-/// Pretty JSON for a plain scan report.
-pub fn report_json(out: &mut impl Write, report: &AnalysisReport) -> Result<(), String> {
-    write_json(out, serde_json::to_string_pretty(report))
+/// Pretty JSON for a plain scan report, optionally attaching `shared_lib_bundles` when
+/// `--plan-shared-libs` was requested (when `None`, output is byte-for-byte identical to
+/// `AnalysisReport`).
+pub fn report_json(
+    out: &mut impl Write,
+    report: &AnalysisReport,
+    shared_lib_bundles: Option<&[SharedLibBundle]>,
+) -> Result<(), String> {
+    let Some(bundles) = shared_lib_bundles else {
+        return write_json(out, serde_json::to_string_pretty(report));
+    };
+    let mut value = serde_json::to_value(report)
+        .map_err(|e| format!("failed to serialize JSON output: {e}"))?;
+    let bundles_val = serde_json::to_value(bundles)
+        .map_err(|e| format!("failed to serialize JSON output: {e}"))?;
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("shared_lib_bundles".to_owned(), bundles_val);
+    }
+    write_json(out, serde_json::to_string_pretty(&value))
 }
 
 /// SARIF 2.1.0 JSON for a scan report.
@@ -44,6 +63,7 @@ pub fn ratchet_json(
     out: &mut impl Write,
     report: &AnalysisReport,
     diff: &RatchetDiff,
+    shared_lib_bundles: Option<&[SharedLibBundle]>,
 ) -> Result<(), String> {
     let to_value = |v: serde_json::Result<serde_json::Value>| {
         v.map_err(|e| format!("failed to serialize JSON output: {e}"))
@@ -51,6 +71,12 @@ pub fn ratchet_json(
     let mut payload = serde_json::Map::new();
     payload.insert("report".to_owned(), to_value(serde_json::to_value(report))?);
     payload.insert("ratchet".to_owned(), to_value(serde_json::to_value(diff))?);
+    if let Some(bundles) = shared_lib_bundles {
+        payload.insert(
+            "shared_lib_bundles".to_owned(),
+            to_value(serde_json::to_value(bundles))?,
+        );
+    }
     write_json(out, serde_json::to_string_pretty(&payload))
 }
 
@@ -215,6 +241,7 @@ pub fn extraction_json(
     plan: &ExtractionPlan,
     outcomes: &[ActionOutcome],
     ratchet: Option<&RatchetDiff>,
+    shared_lib_bundles: Option<&[SharedLibBundle]>,
 ) -> Result<(), String> {
     let to_value = |v: serde_json::Result<serde_json::Value>| {
         v.map_err(|e| format!("failed to serialize JSON output: {e}"))
@@ -229,6 +256,12 @@ pub fn extraction_json(
     );
     if let Some(diff) = ratchet {
         payload.insert("ratchet".to_owned(), to_value(serde_json::to_value(diff))?);
+    }
+    if let Some(bundles) = shared_lib_bundles {
+        payload.insert(
+            "shared_lib_bundles".to_owned(),
+            to_value(serde_json::to_value(bundles))?,
+        );
     }
     write_json(out, serde_json::to_string_pretty(&payload))
 }
@@ -342,10 +375,7 @@ pub fn human_scan(
                 .iter()
                 .map(|m| format!("{}/{}::{}", m.repo, m.path, m.name))
                 .collect();
-            let lang = tc
-                .language
-                .map(|l| format!("{l} "))
-                .unwrap_or_default();
+            let lang = tc.language.map(|l| format!("{l} ")).unwrap_or_default();
             writeln!(
                 out,
                 "  [{lang}{:?} copies={} repos={}] {}",
@@ -494,6 +524,112 @@ pub fn human_workspace_placement(
     Ok(())
 }
 
+fn join_unit_ids(ids: &[UnitId]) -> String {
+    ids.iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn join_ext_deps(deps: &[ResolvedExternalDep]) -> String {
+    deps.iter()
+        .map(|d| format!("{}@{}", d.name, d.version_req))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Human summary of unit-graph [`SharedLibBundle`] plans (`--plan-shared-libs`).
+pub fn human_shared_lib_bundles(
+    out: &mut impl Write,
+    bundles: &[SharedLibBundle],
+) -> Result<(), String> {
+    writeln!(out, "\n=== SHARED-LIBRARY BUNDLE PLANS ===").map_err(io_err)?;
+    if bundles.is_empty() {
+        writeln!(out, "  (none)").map_err(io_err)?;
+        return Ok(());
+    }
+    for b in bundles {
+        let (tag, detail) = match &b.placement {
+            UnitPlacementRecommendation::ReuseExistingDependency {
+                dep,
+                dep_version,
+                already_direct_in,
+                needs_dep_in,
+            } => {
+                let ver = dep_version
+                    .as_deref()
+                    .map(|v| format!("@{v}"))
+                    .unwrap_or_default();
+                let mut extra = format!("reuse `{}{ver}`", dep.unit);
+                if !already_direct_in.is_empty() {
+                    extra.push_str(&format!(
+                        " (direct in: {})",
+                        join_unit_ids(already_direct_in)
+                    ));
+                }
+                if !needs_dep_in.is_empty() {
+                    extra.push_str(&format!(" (add dep in: {})", join_unit_ids(needs_dep_in)));
+                }
+                ("REUSE-DEP", extra)
+            }
+            UnitPlacementRecommendation::ExtractToExistingUnit {
+                target,
+                units_needing_dep,
+                external_deps_to_add,
+            } => {
+                let mut extra = format!("extract into `{target}`");
+                if !units_needing_dep.is_empty() {
+                    extra.push_str(&format!(
+                        " (add dep in: {})",
+                        join_unit_ids(units_needing_dep)
+                    ));
+                }
+                if !external_deps_to_add.is_empty() {
+                    extra.push_str(&format!(
+                        " (add external deps: {})",
+                        join_ext_deps(external_deps_to_add)
+                    ));
+                }
+                ("EXTRACT-TO-UNIT", extra)
+            }
+            UnitPlacementRecommendation::SynthesizeNewSharedLib {
+                suggested_name,
+                reason,
+                ..
+            } => (
+                "NEW-SHARED-LIB",
+                format!("new crate `{suggested_name}`: {reason}"),
+            ),
+        };
+        writeln!(
+            out,
+            "  [{} {tag} ROI={:.1} dup_loc={} seams={} types={}] {} -> {detail}",
+            b.id,
+            b.total_roi_score,
+            b.total_duplicated_lines,
+            b.seam_cluster_ids.len(),
+            b.type_cluster_hashes.len(),
+            b.suggested_name,
+        )
+        .map_err(io_err)?;
+        writeln!(out, "    consumers: {}", join_unit_ids(&b.consumers)).map_err(io_err)?;
+        if b.minimal_external_deps.is_empty() {
+            writeln!(out, "    external deps: (std only)").map_err(io_err)?;
+        } else {
+            writeln!(
+                out,
+                "    external deps: {}",
+                join_ext_deps(&b.minimal_external_deps)
+            )
+            .map_err(io_err)?;
+        }
+        if !b.symbols.is_empty() {
+            writeln!(out, "    symbols: {}", b.symbols.join(", ")).map_err(io_err)?;
+        }
+    }
+    Ok(())
+}
+
 fn status_tag(status: &ActionStatus) -> &'static str {
     match status {
         ActionStatus::DryRun => "DRY-RUN",
@@ -630,6 +766,32 @@ pub fn human_extraction(
                 p.right.end_line,
             )
             .map_err(io_err)?;
+            if let ManualPlanReason::ReplaceWithDependency {
+                package,
+                version,
+                symbol,
+                already_direct_dep,
+                detail,
+            } = &p.reason
+            {
+                let ver = version
+                    .as_deref()
+                    .map(|v| format!("@{v}"))
+                    .unwrap_or_default();
+                let dep_status = if *already_direct_dep {
+                    "already direct dep"
+                } else {
+                    "add direct dep"
+                };
+                writeln!(
+                    out,
+                    "    dependency: `{package}{ver}` symbol `{symbol}` ({dep_status})"
+                )
+                .map_err(io_err)?;
+                if !detail.is_empty() && detail != &p.guidance {
+                    writeln!(out, "    detail: {detail}").map_err(io_err)?;
+                }
+            }
             if let Some(sig) = &p.suggested_signature {
                 writeln!(out, "    scaffold: {sig}").map_err(io_err)?;
             }

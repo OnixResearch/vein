@@ -4,7 +4,9 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use clap::{ArgGroup, Parser};
-use vein_core::{CrossRepoPolicy, SourceLanguage};
+use vein_core::{CrossRepoPolicy, DepMatchScope, SourceLanguage};
+
+use crate::deps::{DepsMode, parse_deps_mode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputFormat {
@@ -102,6 +104,14 @@ pub enum CrossCrateMode {
     Enabled,
 }
 
+/// Scaffolding a new workspace shared library crate during cross-crate extraction
+/// (`--create-shared-crate`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreateSharedCrateMode {
+    Off,
+    Enabled,
+}
+
 /// Sub-function AST block clone detection (`--blocks`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlockDetection {
@@ -123,6 +133,7 @@ pub struct FeatureRequests {
     pub method_extraction: MethodExtractionMode,
     pub inline_private: PrivateInlineMode,
     pub cross_crate: CrossCrateMode,
+    pub create_shared_crate: CreateSharedCrateMode,
     pub blocks: BlockDetection,
     pub block_extraction: BlockExtractionMode,
     pub semantic: SemanticMode,
@@ -157,6 +168,9 @@ impl FeatureRequests {
         }
         if self.cross_crate == CrossCrateMode::Enabled {
             flags.push("--cross-crate".to_owned());
+        }
+        if self.create_shared_crate == CreateSharedCrateMode::Enabled {
+            flags.push("--create-shared-crate".to_owned());
         }
         if self.blocks == BlockDetection::SubFunctionBlocks {
             flags.push("--blocks".to_owned());
@@ -206,6 +220,16 @@ fn parse_language_choice(s: &str) -> Result<LanguageChoice, String> {
         .ok_or_else(|| {
             format!("unknown language `{s}` (expected rust, nix, nickel, python, ts, or all)")
         })
+}
+
+fn parse_dep_match_scope(s: &str) -> Result<DepMatchScope, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "first-party-vs-deps" => Ok(DepMatchScope::FirstPartyVsDeps),
+        "all" => Ok(DepMatchScope::IncludeDepVsDep),
+        other => Err(format!(
+            "unknown dependency match scope `{other}` (expected first-party-vs-deps or all)"
+        )),
+    }
 }
 
 /// Raw `clap` surface; converted into [`CliArgs`] so the rest of the CLI only sees
@@ -319,6 +343,37 @@ struct RawArgs {
     /// Auto-extract exact clones spanning two workspace crates into a shared crate.
     #[arg(long)]
     cross_crate: bool,
+    /// Allow `--cross-crate` to scaffold a new workspace shared library crate (implies `--cross-crate`).
+    #[arg(long)]
+    create_shared_crate: bool,
+    /// Resolve and scan repository dependencies: none, direct, transitive, or owned.
+    #[arg(
+        long,
+        value_name = "MODE",
+        default_value = "none",
+        value_parser = parse_deps_mode
+    )]
+    deps: DepsMode,
+    /// Control dependency match filtering: first-party-vs-deps or all.
+    #[arg(
+        long,
+        value_name = "SCOPE",
+        default_value = "first-party-vs-deps",
+        value_parser = parse_dep_match_scope
+    )]
+    dep_scope: DepMatchScope,
+    /// Include private items from dependency crates (by default only public dep items are indexed).
+    #[arg(long)]
+    include_private_deps: bool,
+    /// Promote git or local-path dependencies owned by ORG to first-party (repeatable).
+    #[arg(long, value_name = "ORG")]
+    owned_org: Vec<String>,
+    /// Pass `--offline` to Cargo and Nix dependency resolvers.
+    #[arg(long)]
+    offline: bool,
+    /// Group cross-unit seams and co-referenced types into shared-library bundle plans.
+    #[arg(long)]
+    plan_shared_libs: bool,
     /// Detect clones of inner AST blocks (loops, matches, ifs) inside functions.
     #[arg(long)]
     blocks: bool,
@@ -411,6 +466,18 @@ pub struct CliArgs {
     pub max_cairn_proposals: usize,
     /// Source languages scanned (`--lang`; default Rust only).
     pub languages: BTreeSet<SourceLanguage>,
+    /// Which dependencies to resolve and index (`--deps`).
+    pub deps: DepsMode,
+    /// Dependency match scope (`--dep-scope`).
+    pub dep_scope: DepMatchScope,
+    /// Whether non-public items from dependency crates are included (`--include-private-deps`).
+    pub include_private_deps: bool,
+    /// Organization/owner names promoted from dependency to first-party (`--owned-org`).
+    pub owned_orgs: Vec<String>,
+    /// Offline mode for dependency resolvers (`--offline`).
+    pub offline: bool,
+    /// Plan coherent shared-library bundles from the unit graph (`--plan-shared-libs`).
+    pub plan_shared_libs: bool,
 }
 
 impl CliArgs {
@@ -421,6 +488,11 @@ impl CliArgs {
             CrossRepoPolicy::CrossRepoOnly
         };
         self.cross_repo.unwrap_or(default_policy)
+    }
+
+    /// Whether dependency scanning should filter to public items only.
+    pub fn dep_public_only(&self) -> bool {
+        self.deps != DepsMode::None && !self.include_private_deps
     }
 }
 
@@ -510,10 +582,15 @@ impl From<RawArgs> for CliArgs {
                 } else {
                     PrivateInlineMode::KeepWrappers
                 },
-                cross_crate: if raw.cross_crate {
+                cross_crate: if raw.cross_crate || raw.create_shared_crate {
                     CrossCrateMode::Enabled
                 } else {
                     CrossCrateMode::Off
+                },
+                create_shared_crate: if raw.create_shared_crate {
+                    CreateSharedCrateMode::Enabled
+                } else {
+                    CreateSharedCrateMode::Off
                 },
                 blocks: if raw.blocks || raw.extract_blocks {
                     BlockDetection::SubFunctionBlocks
@@ -551,6 +628,12 @@ impl From<RawArgs> for CliArgs {
             emit_cairn: raw.emit_cairn,
             max_cairn_proposals: usize::from(raw.max_cairn_proposals),
             languages,
+            deps: raw.deps,
+            dep_scope: raw.dep_scope,
+            include_private_deps: raw.include_private_deps,
+            owned_orgs: raw.owned_org,
+            offline: raw.offline,
+            plan_shared_libs: raw.plan_shared_libs,
         }
     }
 }
@@ -792,6 +875,7 @@ mod tests {
                 method_extraction: MethodExtractionMode::SameImplDelegate,
                 inline_private: PrivateInlineMode::InlineSingleFilePrivate,
                 cross_crate: CrossCrateMode::Off,
+                create_shared_crate: CreateSharedCrateMode::Off,
                 blocks: BlockDetection::SubFunctionBlocks,
                 block_extraction: BlockExtractionMode::Off,
                 semantic: SemanticMode::Off,
@@ -933,5 +1017,77 @@ mod tests {
         assert!(
             parse_args_from(["--jobs".to_owned(), "0".to_owned(), "/tmp/a".to_owned()]).is_err()
         );
+    }
+
+    #[test]
+    fn wave8_dep_and_shared_lib_flags_parse_with_safe_defaults() {
+        let defaults = parse(&["/tmp/repo-a"]);
+        assert_eq!(defaults.deps, DepsMode::None);
+        assert_eq!(defaults.dep_scope, DepMatchScope::FirstPartyVsDeps);
+        assert!(!defaults.include_private_deps);
+        assert!(!defaults.dep_public_only());
+        assert!(defaults.owned_orgs.is_empty());
+        assert!(!defaults.offline);
+        assert!(!defaults.plan_shared_libs);
+        assert_eq!(defaults.features.cross_crate, CrossCrateMode::Off);
+        assert_eq!(
+            defaults.features.create_shared_crate,
+            CreateSharedCrateMode::Off
+        );
+
+        let direct = parse(&[
+            "--deps",
+            "direct",
+            "--offline",
+            "--owned-org",
+            "OnixResearch",
+            "--owned-org",
+            "onixcomputer",
+            "--plan-shared-libs",
+            "/tmp/repo-a",
+        ]);
+        assert_eq!(direct.deps, DepsMode::Direct);
+        assert_eq!(direct.dep_scope, DepMatchScope::FirstPartyVsDeps);
+        assert!(!direct.include_private_deps);
+        assert!(direct.dep_public_only());
+        assert_eq!(
+            direct.owned_orgs,
+            vec!["OnixResearch".to_owned(), "onixcomputer".to_owned()]
+        );
+        assert!(direct.offline);
+        assert!(direct.plan_shared_libs);
+
+        let all_private = parse(&[
+            "--deps",
+            "transitive",
+            "--dep-scope",
+            "all",
+            "--include-private-deps",
+            "/tmp/repo-a",
+        ]);
+        assert_eq!(all_private.deps, DepsMode::Transitive);
+        assert_eq!(all_private.dep_scope, DepMatchScope::IncludeDepVsDep);
+        assert!(all_private.include_private_deps);
+        assert!(!all_private.dep_public_only());
+
+        let owned = parse(&["--deps", "owned", "/tmp/repo-a"]);
+        assert_eq!(owned.deps, DepsMode::Owned);
+        assert!(owned.dep_public_only());
+
+        // `--create-shared-crate` implies `--cross-crate`.
+        let create = parse(&["--create-shared-crate", "/tmp/repo-a"]);
+        assert_eq!(create.features.cross_crate, CrossCrateMode::Enabled);
+        assert_eq!(
+            create.features.create_shared_crate,
+            CreateSharedCrateMode::Enabled
+        );
+        assert_eq!(
+            create.features.requested_flags(),
+            ["--cross-crate", "--create-shared-crate"]
+        );
+
+        // Invalid values for `--deps` and `--dep-scope` are rejected.
+        assert!(parse_args_from(["--deps", "bogus", "/tmp/a"].map(str::to_owned)).is_err());
+        assert!(parse_args_from(["--dep-scope", "bogus", "/tmp/a"].map(str::to_owned)).is_err());
     }
 }

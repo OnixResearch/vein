@@ -1069,18 +1069,15 @@ pub fn default_cache_path() -> Option<PathBuf> {
 }
 
 /// Subdirectory under `<cache dir>/vein/` storing per-package dependency caches.
-#[cfg(test)]
 const DEP_CACHE_DIR_NAME: &str = "deps";
 
 /// `$XDG_CACHE_HOME/vein/deps`, else `$HOME/.cache/vein/deps`.
-#[cfg(test)]
 fn dep_cache_dir_from(xdg_cache_home: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
     cache_root_from(xdg_cache_home, home).map(|root| root.join(DEP_CACHE_DIR_NAME))
 }
 
 /// Default per-package dependency cache directory, or `None` when neither variable is
-/// usable. Stage 2 removes `#[cfg(test)]` when wiring `DepCache` into `main.rs`/`mcp.rs`.
-#[cfg(test)]
+/// usable.
 pub fn default_dep_cache_dir() -> Option<PathBuf> {
     dep_cache_dir_from(std::env::var_os("XDG_CACHE_HOME"), std::env::var_os("HOME"))
 }
@@ -1212,6 +1209,9 @@ impl ScanCache {
                 "--clear-cache: no cache location (set XDG_CACHE_HOME or HOME to an absolute path)",
             )?;
             ExtractionCache::clear(path)?;
+            if let Some(parent) = path.parent() {
+                DepCache::clear_dir(&parent.join(DEP_CACHE_DIR_NAME))?;
+            }
         }
         let persistent = match (opts.mode, path, build_id) {
             (CacheMode::Enabled, Some(path), Some(build_id)) => Some((path, build_id)),
@@ -1260,7 +1260,6 @@ impl ScanCache {
 
 /// Length-framed BLAKE3 field update (matching `unit2nix/src/fingerprint.rs`) so
 /// separator collisions are impossible regardless of field contents.
-#[cfg(test)]
 fn hash_framed_field(hasher: &mut blake3::Hasher, tag: &[u8], value: &[u8]) {
     for field in [tag, value] {
         hasher.update(&(field.len() as u64).to_le_bytes());
@@ -1270,7 +1269,6 @@ fn hash_framed_field(hasher: &mut blake3::Hasher, tag: &[u8], value: &[u8]) {
 
 /// Deterministic filename stem (64-char BLAKE3 hex) for one `(package_cache_key, cfg_key)`
 /// pair in [`DepCache`].
-#[cfg(test)]
 pub fn dep_cache_file_stem(pkg_cache_key: &str, cfg_key: CacheKey) -> String {
     let mut hasher = blake3::Hasher::new();
     hash_framed_field(
@@ -1290,9 +1288,6 @@ pub fn dep_cache_file_stem(pkg_cache_key: &str, cfg_key: CacheKey) -> String {
 /// and `reject_symlinks` security checks as [`ExtractionCache`], while isolating every
 /// dependency package so cache hits read only that package's file and never rewrite the
 /// monolithic first-party cache or contend with [`MAX_CACHE_ENTRIES`].
-///
-/// Stage 2 removes `#[cfg(test)]` when wiring `DepCache` into `main.rs` and `mcp.rs`.
-#[cfg(test)]
 #[derive(Debug, Clone)]
 pub struct DepCache {
     /// `<cache_dir>/vein/deps`, or `None` when persistence is disabled.
@@ -1300,7 +1295,6 @@ pub struct DepCache {
     build_id: String,
 }
 
-#[cfg(test)]
 impl DepCache {
     /// Honor `--clear-cache`, then open the per-package dependency cache unless disabled.
     pub fn open(opts: &CacheOptions) -> Result<Self, String> {
@@ -1382,6 +1376,7 @@ impl DepCache {
 
     /// Load a single package's cache file if persistence is enabled and the file is
     /// present, non-symlinked, valid, and matches the current schema and `build_id`.
+    #[cfg(test)]
     pub fn load_package(&self, pkg_cache_key: &str, cfg_key: CacheKey) -> Option<ExtractionCache> {
         let path = self.package_path(pkg_cache_key, cfg_key)?;
         let CacheRead::Bytes(bytes) = read_cache_file(&path) else {
@@ -1682,9 +1677,21 @@ mod tests {
             assert!(kinds.contains(&kind), "fixture lacks {kind:?}: {kinds:?}");
         }
         assert!(rich.units.iter().any(|u| u.is_test));
-        assert!(rich.units.iter().any(|u| u.visibility == Visibility::Public));
-        assert!(rich.units.iter().any(|u| u.visibility == Visibility::Restricted));
-        assert!(rich.units.iter().any(|u| u.visibility == Visibility::Private));
+        assert!(
+            rich.units
+                .iter()
+                .any(|u| u.visibility == Visibility::Public)
+        );
+        assert!(
+            rich.units
+                .iter()
+                .any(|u| u.visibility == Visibility::Restricted)
+        );
+        assert!(
+            rich.units
+                .iter()
+                .any(|u| u.visibility == Visibility::Private)
+        );
         assert!(
             rich.units
                 .iter()

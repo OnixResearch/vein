@@ -2,22 +2,24 @@
 //!
 //! Usage:
 //!   vein [--json | --sarif] [--include-same-repo | --cross-repo-only] [--lang LIST]
+//!        [--deps MODE] [--dep-scope SCOPE] [--include-private-deps] [--owned-org ORG]...
+//!        [--offline] [--plan-shared-libs]
 //!        [--extract | --fix] [--apply] [--verify] [--verify-cmd CMD] [--extract-to REL_PATH]
 //!        [--extract-nickel REL_PATH]
 //!        [--parameterize | --parameterize-closures] [--max-params N] [--semantic]
 //!        [--extract-methods | --extract-traits] [--extract-blocks] [--inline-private]
-//!        [--inline-cross-file] [--cross-crate] [--blocks] [--explain-diffs]
-//!        [--min-jaccard F] [--min-containment F] [--max-matches N] [--min-tokens N]
-//!        [--include-tests] [--exclude GLOB]... [--jobs N] [--no-cache] [--cache-stats]
-//!        [--clear-cache] [--config PATH] [--save-baseline PATH] [--baseline PATH]
-//!        [--emit-cairn DIR [--max-cairn-proposals N]]
+//!        [--inline-cross-file] [--cross-crate] [--create-shared-crate] [--blocks]
+//!        [--explain-diffs] [--min-jaccard F] [--min-containment F] [--max-matches N]
+//!        [--min-tokens N] [--include-tests] [--exclude GLOB]... [--jobs N] [--no-cache]
+//!        [--cache-stats] [--clear-cache] [--config PATH] [--save-baseline PATH]
+//!        [--baseline PATH] [--emit-cairn DIR [--max-cairn-proposals N]]
 //!        [--emit-mneme PATH --base-rev HEX --scope CLASS:LOCAL --idempotency-key KEY]
 //!        <REPO_DIR>...
 //!   vein mcp      (read-only MCP stdio server; scan a directory named `mcp` as `./mcp`)
 //!
-//! Modules: [`cli`] (argument parsing), [`walk`] (repository traversal), [`cache`]
-//! (incremental extraction cache), [`runner`] (apply/verify/rollback), [`render`]
-//! (human & JSON output), [`mcp`] (MCP server).
+//! Modules: [`cli`] (argument parsing), [`deps`] (dependency resolution), [`walk`]
+//! (repository traversal), [`cache`] (incremental extraction cache), [`runner`]
+//! (apply/verify/rollback), [`render`] (human & JSON output), [`mcp`] (MCP server).
 
 mod cache;
 mod cli;
@@ -30,32 +32,36 @@ mod walk;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
-use vein_core::cairn::emit_cairn_proposals;
+use vein_core::cairn::{emit_cairn_proposals, emit_unit_graph_cairn_proposals};
 use vein_core::config::VeinFileConfig;
 use vein_core::extract::{
     AutoParameterize, BlockExtractionPolicy, CreateSharedCratePolicy, CrossCrateExtraction,
     DEFAULT_NICKEL_MIN_TOKENS, ExtractConfig, ExtractionActionKind, ExtractionPlan,
     ManualPlanReason, MethodExtraction, NickelExtractConfig, PrivateInlinePolicy,
-    SemanticInferencePolicy, SourceKey, plan_extractions_with_workspace, plan_nickel_extractions,
+    SemanticInferencePolicy, SourceKey, plan_extractions_with_unit_graph, plan_nickel_extractions,
     validate_nickel_target,
 };
 use vein_core::index::{AnalysisConfig, AnalysisReport, BlockDetectionPolicy};
 use vein_core::ratchet::{BaselineSnapshot, diff_against_baseline};
+use vein_core::unit_graph::{UnitGraph, plan_shared_lib_bundles};
 use vein_core::workspace::WorkspaceGraph;
-use vein_core::{Analyzer, CrossRepoPolicy, SourceLanguage, TestPolicy};
+use vein_core::{Analyzer, CrossRepoPolicy, SourceLanguage, SourceRole, TestPolicy};
 
-use crate::cache::{CacheKey, ScanCache};
+use crate::cache::{CacheKey, CacheStats, DepCache, ScanCache};
 use crate::cli::{
-    BlockDetection, BlockExtractionMode, CliArgs, CrossCrateMode, DiffExplanation, ExtractMode,
-    MethodExtractionMode, OutputFormat, ParameterizeMode, PrivateInlineMode, RustExtraction,
-    SemanticMode, VerifyMode,
+    BlockDetection, BlockExtractionMode, CacheOptions, CliArgs, CreateSharedCrateMode,
+    CrossCrateMode, DiffExplanation, ExtractMode, MethodExtractionMode, OutputFormat,
+    ParameterizeMode, PrivateInlineMode, RustExtraction, SemanticMode, VerifyMode,
 };
+use crate::deps::{DepDepth, DepEcosystem, DepResolveOptions, DepsMode};
 use crate::render::{CratePlacements, LanguageCounts};
 use crate::runner::{ActionOutcome, ActionStatus, ApplyCtx, execute_plan};
-use crate::walk::{WalkOptions, resolve_repo_name, walk_cargo_manifests, walk_source_files};
+use crate::walk::{
+    WalkOptions, resolve_repo_name, walk_cargo_manifests, walk_dep_source_files, walk_source_files,
+};
 
 fn main() -> ExitCode {
     let mut args = std::env::args_os().skip(1);
@@ -85,11 +91,24 @@ struct Scan {
     report: AnalysisReport,
     cross_repo: CrossRepoPolicy,
     excludes: Vec<String>,
+    /// Writable first-party repository roots ONLY (never external registry/git/Nix store
+    /// dependency roots).
     repo_roots: BTreeMap<String, PathBuf>,
-    /// Captured sources of every scanned language, keyed by `(repo, rel_path)`.
+    /// Read-only dependency roots keyed by `repo_id`, used strictly for lazy read-only
+    /// source loading when a dependency file appears in a winning match/cluster.
+    dep_roots: BTreeMap<String, PathBuf>,
+    /// Every read-only dependency `repo_id` that must never be mutated by extraction.
+    read_only_repos: BTreeSet<String>,
+    /// Captured first-party sources of every scanned language, keyed by `(repo, rel_path)`.
     sources: BTreeMap<SourceKey, String>,
     /// Files indexed per language.
     language_counts: LanguageCounts,
+    /// Captured `cargo metadata --format-version 1` JSON payloads for `UnitGraph`.
+    cargo_metadata_json: Vec<(String, String)>,
+    /// Captured `unit2nix` v2 `build-plan.json` payloads for `UnitGraph`.
+    unit2nix_plans: Vec<(String, String)>,
+    /// Canonicalized owned repository roots for `UnitGraph::from_cargo_metadata_json`.
+    owned_repo_roots: BTreeMap<String, String>,
 }
 
 fn validate_unit_interval(name: &str, value: f64) -> Result<(), String> {
@@ -105,8 +124,7 @@ fn load_file_config(cli: &CliArgs) -> Result<VeinFileConfig, String> {
     };
     let text = fs::read_to_string(path)
         .map_err(|e| format!("failed to read config {}: {e}", path.display()))?;
-    VeinFileConfig::parse_toml(&text)
-        .map_err(|e| format!("invalid config {}: {e}", path.display()))
+    VeinFileConfig::parse_toml(&text).map_err(|e| format!("invalid config {}: {e}", path.display()))
 }
 
 fn scan(cli: &CliArgs, file_cfg: &VeinFileConfig) -> Result<Scan, String> {
@@ -143,6 +161,8 @@ fn scan(cli: &CliArgs, file_cfg: &VeinFileConfig) -> Result<Scan, String> {
             min_block_tokens: threshold,
         };
     }
+    cfg.dep_match_scope = cli.dep_scope;
+    cfg.dep_public_only = cli.dep_public_only();
     validate_unit_interval("--min-jaccard", cfg.min_jaccard)?;
     validate_unit_interval("--min-containment", cfg.min_containment)?;
 
@@ -157,16 +177,20 @@ fn scan(cli: &CliArgs, file_cfg: &VeinFileConfig) -> Result<Scan, String> {
         excludes: excludes.clone(),
     };
     let capture_sources = cli.extract_mode != ExtractMode::Off
-        || cli.features.explain_diffs == DiffExplanation::Hunks;
+        || cli.features.explain_diffs == DiffExplanation::Hunks
+        || cli.plan_shared_libs
+        || (cli.emit_cairn.is_some() && cli.deps != DepsMode::None);
 
     let repos = resolve_repo_names(&cli.repos)?;
-    let mut cache = ScanCache::open(
-        &cli.cache,
-        CacheKey::with_blocks(cfg.min_fn_tokens, cfg.min_file_tokens, min_block_tokens),
-    )?;
+    let cache_key = CacheKey::with_blocks(cfg.min_fn_tokens, cfg.min_file_tokens, min_block_tokens);
+    let mut cache = ScanCache::open(&cli.cache, cache_key)?;
     let cross_repo = cfg.cross_repo;
+    let dep_match_scope = cfg.dep_match_scope;
     let mut analyzer = Analyzer::new(cfg);
     let mut repo_roots = BTreeMap::new();
+    let mut owned_repo_roots = BTreeMap::new();
+    let mut dep_roots = BTreeMap::new();
+    let mut read_only_repos = BTreeSet::new();
     let mut sources = BTreeMap::new();
     let mut language_counts = LanguageCounts::new();
     for (repo_name, repo_dir) in repos {
@@ -180,8 +204,121 @@ fn scan(cli: &CliArgs, file_cfg: &VeinFileConfig) -> Result<Scan, String> {
                 sources.insert((repo_name.clone(), file.rel_path), file.source);
             }
         }
+        let canonical = fs::canonicalize(repo_dir).unwrap_or_else(|_| repo_dir.clone());
+        owned_repo_roots.insert(repo_name.clone(), canonical.to_string_lossy().into_owned());
         repo_roots.insert(repo_name, repo_dir.clone());
     }
+
+    let mut cargo_metadata_json = Vec::new();
+    let mut unit2nix_plans = Vec::new();
+    let mut dep_stats = CacheStats {
+        entries: 0,
+        hits: 0,
+        misses: 0,
+    };
+    let mut scanned_dep_cache = false;
+
+    if cli.deps != DepsMode::None || cli.plan_shared_libs {
+        let repo_pairs: Vec<(String, PathBuf)> = repo_roots
+            .iter()
+            .map(|(name, dir)| (name.clone(), dir.clone()))
+            .collect();
+        let dep_opts = if cli.deps != DepsMode::None {
+            DepResolveOptions {
+                mode: cli.deps,
+                offline: cli.offline,
+                require_locked: false,
+                owned_orgs: cli.owned_orgs.clone(),
+                languages: cli.languages.clone(),
+            }
+        } else {
+            // `--plan-shared-libs` without `--deps`: collect Cargo metadata and unit2nix
+            // build plans for UnitGraph construction without indexing dependency sources.
+            DepResolveOptions {
+                mode: DepsMode::Direct,
+                offline: cli.offline,
+                require_locked: false,
+                owned_orgs: cli.owned_orgs.clone(),
+                languages: BTreeSet::from([SourceLanguage::Rust]),
+            }
+        };
+        let resolved = deps::resolve_dependencies(&repo_pairs, &dep_opts)?;
+        for warning in &resolved.warnings {
+            eprintln!("vein: warning: {warning}");
+        }
+        cargo_metadata_json = resolved.cargo_metadata_json;
+        unit2nix_plans = resolved.unit2nix_plans;
+
+        if cli.deps != DepsMode::None {
+            // `ScanCache::open` already honored `--clear-cache` (including `vein/deps/`).
+            let dep_cache = DepCache::open(&CacheOptions {
+                clear_first: false,
+                ..cli.cache
+            })?;
+            for dep in resolved.deps {
+                let role = match dep.depth {
+                    DepDepth::OwnedFirstParty => SourceRole::FirstParty,
+                    DepDepth::Direct => SourceRole::DirectDependency,
+                    DepDepth::Transitive => SourceRole::TransitiveDependency,
+                };
+                let skip_nested_cargo = dep.ecosystem == DepEcosystem::Cargo;
+                let files = match walk_dep_source_files(
+                    &dep.root_dir,
+                    &walk_opts,
+                    &cli.languages,
+                    skip_nested_cargo,
+                ) {
+                    Ok(files) => files,
+                    Err(err) => {
+                        eprintln!("vein: warning: skipped dep `{}`: {err}", dep.repo_id);
+                        continue;
+                    }
+                };
+                analyzer.set_repo_role(&dep.repo_id, role, Some(dep.package_name.clone()));
+                for (_, lang) in &files {
+                    *language_counts.entry(*lang).or_default() += 1;
+                }
+
+                if dep.depth == DepDepth::OwnedFirstParty {
+                    cache.ingest_files(&mut analyzer, &dep.repo_id, &files);
+                    let is_local_writable =
+                        dep.ecosystem == DepEcosystem::Cargo && dep.cache_key.contains(":path-");
+                    if dep.ecosystem == DepEcosystem::Cargo {
+                        owned_repo_roots.insert(
+                            dep.repo_id.clone(),
+                            dep.root_dir.to_string_lossy().into_owned(),
+                        );
+                    }
+                    if is_local_writable {
+                        if capture_sources {
+                            for (file, _) in files {
+                                sources.insert((dep.repo_id.clone(), file.rel_path), file.source);
+                            }
+                        }
+                        repo_roots.insert(dep.repo_id, dep.root_dir);
+                    } else {
+                        read_only_repos.insert(dep.repo_id.clone());
+                        dep_roots.insert(dep.repo_id, dep.root_dir);
+                    }
+                } else {
+                    scanned_dep_cache = true;
+                    let stats = dep_cache.load_or_extract_package(
+                        &dep.cache_key,
+                        cache_key,
+                        &files,
+                        &mut analyzer,
+                        &dep.repo_id,
+                    )?;
+                    dep_stats.entries += stats.entries;
+                    dep_stats.hits += stats.hits;
+                    dep_stats.misses += stats.misses;
+                    read_only_repos.insert(dep.repo_id.clone());
+                    dep_roots.insert(dep.repo_id, dep.root_dir);
+                }
+            }
+        }
+    }
+
     let (stats, save_error) = cache.finish();
     if let Some(e) = save_error {
         eprintln!("vein: warning: extraction cache not saved: {e}");
@@ -191,15 +328,27 @@ fn scan(cli: &CliArgs, file_cfg: &VeinFileConfig) -> Result<Scan, String> {
             "vein: extraction cache: {} entries, {} hits, {} misses",
             stats.entries, stats.hits, stats.misses
         );
+        if scanned_dep_cache {
+            eprintln!(
+                "vein: dependency cache: {} entries, {} hits, {} misses",
+                dep_stats.entries, dep_stats.hits, dep_stats.misses
+            );
+        }
     }
-    let report = file_cfg.filter_report_for_policy(analyzer.finish(), cross_repo);
+    let report =
+        file_cfg.filter_report_for_policies(analyzer.finish(), cross_repo, dep_match_scope);
     Ok(Scan {
         report,
         cross_repo,
         excludes,
         repo_roots,
+        dep_roots,
+        read_only_repos,
         sources,
         language_counts,
+        cargo_metadata_json,
+        unit2nix_plans,
+        owned_repo_roots,
     })
 }
 
@@ -339,7 +488,122 @@ fn label_non_rust_manual_plans(plan: &mut ExtractionPlan) {
     }
 }
 
-fn build_extract_config(cli: &CliArgs) -> ExtractConfig {
+/// Resolve a read-only dependency file path safely (relative, no `..`, no symlinks).
+fn safe_dep_read_path(root: &Path, rel: &str) -> Option<PathBuf> {
+    let mut abs = root.to_path_buf();
+    let mut has_normal = false;
+    for comp in Path::new(rel).components() {
+        match comp {
+            Component::Normal(part) => {
+                has_normal = true;
+                abs.push(part);
+                let meta = fs::symlink_metadata(&abs).ok()?;
+                if meta.file_type().is_symlink() {
+                    return None;
+                }
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    if !has_normal {
+        return None;
+    }
+    fs::symlink_metadata(&abs)
+        .ok()
+        .is_some_and(|m| m.file_type().is_file())
+        .then_some(abs)
+}
+
+/// Lazily read source files for read-only dependencies ONLY when they appear in a winning
+/// match or seam cluster of `report`. Never inserts into `repo_roots`.
+fn load_matched_dep_sources(
+    report: &AnalysisReport,
+    dep_roots: &BTreeMap<String, PathBuf>,
+    sources: &mut BTreeMap<SourceKey, String>,
+) {
+    if dep_roots.is_empty() {
+        return;
+    }
+    let mut needed: BTreeSet<SourceKey> = BTreeSet::new();
+    for m in &report.matches {
+        if dep_roots.contains_key(&m.left.repo) {
+            needed.insert((m.left.repo.clone(), m.left.path.clone()));
+        }
+        if dep_roots.contains_key(&m.right.repo) {
+            needed.insert((m.right.repo.clone(), m.right.path.clone()));
+        }
+    }
+    for cluster in &report.clusters {
+        for member in &cluster.members {
+            if dep_roots.contains_key(&member.repo) {
+                needed.insert((member.repo.clone(), member.path.clone()));
+            }
+        }
+    }
+    for key in needed {
+        if sources.contains_key(&key) {
+            continue;
+        }
+        let Some(root) = dep_roots.get(&key.0) else {
+            continue;
+        };
+        if let Some(abs) = safe_dep_read_path(root, &key.1)
+            && let Ok(text) = fs::read_to_string(&abs)
+        {
+            sources.insert(key, text);
+        }
+    }
+}
+
+/// Build the unified [`UnitGraph`] from captured Cargo metadata, unit2nix v2 build plans,
+/// and a `WorkspaceGraph` fallback for any writable repository lacking Cargo metadata.
+fn build_unit_graph(
+    cargo_metadata_json: &[(String, String)],
+    unit2nix_plans: &[(String, String)],
+    owned_repo_roots: &BTreeMap<String, String>,
+    repo_roots: &BTreeMap<String, PathBuf>,
+    excludes: &[String],
+) -> Result<UnitGraph, String> {
+    let mut graph = UnitGraph::default();
+    if !cargo_metadata_json.is_empty() {
+        let meta_refs: Vec<(&str, &str)> = cargo_metadata_json
+            .iter()
+            .map(|(repo, json)| (repo.as_str(), json.as_str()))
+            .collect();
+        match UnitGraph::from_cargo_metadata_json(&meta_refs, owned_repo_roots) {
+            Ok(meta_graph) => graph.merge(meta_graph),
+            Err(err) => eprintln!("vein: warning: cargo metadata unit graph skipped: {err}"),
+        }
+    }
+    if !unit2nix_plans.is_empty() {
+        let plan_refs: Vec<(&str, &str)> = unit2nix_plans
+            .iter()
+            .map(|(repo, json)| (repo.as_str(), json.as_str()))
+            .collect();
+        match UnitGraph::from_unit2nix_build_plan_json(&plan_refs) {
+            Ok(nix_graph) => graph.merge(nix_graph),
+            Err(err) => eprintln!("vein: warning: unit2nix build-plan unit graph skipped: {err}"),
+        }
+    }
+    let covered_repos: BTreeSet<&str> = cargo_metadata_json
+        .iter()
+        .map(|(repo, _)| repo.as_str())
+        .chain(unit2nix_plans.iter().map(|(repo, _)| repo.as_str()))
+        .collect();
+    let missing_repos: BTreeSet<&str> = repo_roots
+        .keys()
+        .map(String::as_str)
+        .filter(|repo| !covered_repos.contains(repo))
+        .collect();
+    if !missing_repos.is_empty() {
+        let ws = build_workspace_graph(&missing_repos, repo_roots, excludes)?;
+        graph.merge(UnitGraph::from_workspace_graph(&ws));
+    }
+    Ok(graph)
+}
+
+fn build_extract_config(cli: &CliArgs, read_only_repos: BTreeSet<String>) -> ExtractConfig {
     let auto_parameterize = match cli.features.parameterize {
         ParameterizeMode::Off => AutoParameterize::Disabled,
         ParameterizeMode::Enabled { max_params } => AutoParameterize::Enabled { max_params },
@@ -361,6 +625,10 @@ fn build_extract_config(cli: &CliArgs) -> ExtractConfig {
         CrossCrateMode::Off => CrossCrateExtraction::Disabled,
         CrossCrateMode::Enabled => CrossCrateExtraction::Enabled,
     };
+    let create_shared_crate = match cli.features.create_shared_crate {
+        CreateSharedCrateMode::Off => CreateSharedCratePolicy::Disabled,
+        CreateSharedCrateMode::Enabled => CreateSharedCratePolicy::Enabled,
+    };
     let block_extraction = match cli.features.block_extraction {
         BlockExtractionMode::Off => BlockExtractionPolicy::Disabled,
         BlockExtractionMode::SameFileHelpers => BlockExtractionPolicy::Enabled,
@@ -377,8 +645,8 @@ fn build_extract_config(cli: &CliArgs) -> ExtractConfig {
         cross_crate,
         block_extraction,
         semantic_inference,
-        read_only_repos: BTreeSet::new(),
-        create_shared_crate: CreateSharedCratePolicy::Disabled,
+        read_only_repos,
+        create_shared_crate,
     }
 }
 
@@ -458,8 +726,13 @@ fn run(cli: &CliArgs) -> Result<(), String> {
         cross_repo,
         excludes,
         repo_roots,
-        sources,
+        dep_roots,
+        read_only_repos,
+        mut sources,
         language_counts,
+        cargo_metadata_json,
+        unit2nix_plans,
+        owned_repo_roots,
     } = scan(cli, &file_cfg)?;
     let print_languages = |out: &mut std::io::StdoutLock<'_>| {
         if cli.languages.len() == 1 && cli.languages.contains(&SourceLanguage::Rust) {
@@ -467,6 +740,33 @@ fn run(cli: &CliArgs) -> Result<(), String> {
         }
         render::human_language_summary(out, &cli.languages, &language_counts)
     };
+
+    let need_unit_graph = cli.deps != DepsMode::None
+        || cli.plan_shared_libs
+        || cli.features.cross_crate == CrossCrateMode::Enabled
+        || cli.emit_cairn.is_some();
+    let unit_graph = if need_unit_graph {
+        Some(build_unit_graph(
+            &cargo_metadata_json,
+            &unit2nix_plans,
+            &owned_repo_roots,
+            &repo_roots,
+            &excludes,
+        )?)
+    } else {
+        None
+    };
+
+    let shared_lib_bundles = if let Some(ug) = unit_graph.as_ref()
+        && (cli.plan_shared_libs || (cli.emit_cairn.is_some() && cli.deps != DepsMode::None))
+    {
+        Some(plan_shared_lib_bundles(&report, &sources, ug))
+    } else {
+        None
+    };
+    let output_bundles = shared_lib_bundles
+        .as_deref()
+        .filter(|_| cli.plan_shared_libs);
 
     if let Some(out_path) = &cli.emit_mneme {
         render::emit_mneme(cli, &report, out_path)?;
@@ -476,19 +776,26 @@ fn run(cli: &CliArgs) -> Result<(), String> {
         render::save_baseline(baseline_out, &snapshot)?;
     }
     if let Some(cairn_dir) = &cli.emit_cairn {
-        let all_repos: BTreeSet<&str> = repo_roots.keys().map(String::as_str).collect();
-        let graph = build_workspace_graph(&all_repos, &repo_roots, &excludes)?;
-        let proposals = emit_cairn_proposals(&report, Some(&graph), cli.max_cairn_proposals);
+        let proposals = if let Some(ug) = unit_graph.as_ref()
+            && (cli.plan_shared_libs || cli.deps != DepsMode::None)
+        {
+            emit_unit_graph_cairn_proposals(
+                &report,
+                ug,
+                shared_lib_bundles.as_deref().unwrap_or(&[]),
+                cli.max_cairn_proposals,
+            )
+        } else {
+            let all_repos: BTreeSet<&str> = repo_roots.keys().map(String::as_str).collect();
+            let graph = build_workspace_graph(&all_repos, &repo_roots, &excludes)?;
+            emit_cairn_proposals(&report, Some(&graph), cli.max_cairn_proposals)
+        };
         render::emit_cairn_dir(cairn_dir, &proposals)?;
     }
 
     let ratchet = if let Some(baseline_path) = &cli.baseline {
-        let text = fs::read_to_string(baseline_path).map_err(|e| {
-            format!(
-                "failed to read baseline {}: {e}",
-                baseline_path.display()
-            )
-        })?;
+        let text = fs::read_to_string(baseline_path)
+            .map_err(|e| format!("failed to read baseline {}: {e}", baseline_path.display()))?;
         let baseline = BaselineSnapshot::from_json(&text)
             .map_err(|e| format!("invalid baseline {}: {e}", baseline_path.display()))?;
         Some(diff_against_baseline(&baseline, &report, &file_cfg.ratchet))
@@ -496,15 +803,20 @@ fn run(cli: &CliArgs) -> Result<(), String> {
         None
     };
 
+    if cli.features.explain_diffs == DiffExplanation::Hunks || cli.extract_mode != ExtractMode::Off
+    {
+        load_matched_dep_sources(&report, &dep_roots, &mut sources);
+    }
+
     let mut out = std::io::stdout().lock();
     if cli.extract_mode == ExtractMode::Off {
         match cli.format {
             OutputFormat::Sarif => render::sarif_json(&mut out, &report)?,
             OutputFormat::Json => {
                 if let Some(diff) = &ratchet {
-                    render::ratchet_json(&mut out, &report, diff)?;
+                    render::ratchet_json(&mut out, &report, diff, output_bundles)?;
                 } else {
-                    render::report_json(&mut out, &report)?;
+                    render::report_json(&mut out, &report, output_bundles)?;
                 }
             }
             OutputFormat::Human => {
@@ -517,6 +829,9 @@ fn run(cli: &CliArgs) -> Result<(), String> {
                     &mut out,
                     &crate_placements(&report, &repo_roots, &excludes)?,
                 )?;
+                if let Some(bundles) = output_bundles {
+                    render::human_shared_lib_bundles(&mut out, bundles)?;
+                }
                 if let Some(diff) = &ratchet {
                     render::human_ratchet(&mut out, diff)?;
                 }
@@ -532,14 +847,16 @@ fn run(cli: &CliArgs) -> Result<(), String> {
         return Ok(());
     }
 
-    let extract_cfg = build_extract_config(cli);
+    let extract_cfg = build_extract_config(cli, read_only_repos);
     let mut manifests = BTreeMap::new();
     // Non-Rust sources stay out of the Rust-only planner and rewriter: their clones remain
     // in the report (and `--explain-diffs`) but are never auto-extracted.
     let (non_rust_sources, mut original_sources): (BTreeMap<SourceKey, String>, _) = sources
         .into_iter()
         .partition(|((_, path), _)| is_non_rust_source(path));
-    if extract_cfg.cross_crate == CrossCrateExtraction::Enabled {
+    if extract_cfg.cross_crate == CrossCrateExtraction::Enabled
+        || extract_cfg.create_shared_crate == CreateSharedCratePolicy::Enabled
+    {
         let walk_opts = WalkOptions {
             include_tests: false,
             excludes: excludes.clone(),
@@ -553,9 +870,13 @@ fn run(cli: &CliArgs) -> Result<(), String> {
         }
     }
     let mut plan = match cli.rust_extraction {
-        RustExtraction::Planned => {
-            plan_extractions_with_workspace(&report, &original_sources, &manifests, &extract_cfg)
-        }
+        RustExtraction::Planned => plan_extractions_with_unit_graph(
+            &report,
+            &original_sources,
+            &manifests,
+            unit_graph.as_ref(),
+            &extract_cfg,
+        ),
         RustExtraction::Skipped => ExtractionPlan {
             actions: Vec::new(),
             manual_plans: Vec::new(),
@@ -583,6 +904,7 @@ fn run(cli: &CliArgs) -> Result<(), String> {
             &plan,
             &outcomes,
             ratchet.as_ref(),
+            output_bundles,
         )?,
         OutputFormat::Human => {
             print_languages(&mut out)?;
@@ -594,6 +916,9 @@ fn run(cli: &CliArgs) -> Result<(), String> {
                 &mut out,
                 &crate_placements(&report, &repo_roots, &excludes)?,
             )?;
+            if let Some(bundles) = output_bundles {
+                render::human_shared_lib_bundles(&mut out, bundles)?;
+            }
             if let Some(diff) = &ratchet {
                 render::human_ratchet(&mut out, diff)?;
             }
