@@ -125,7 +125,7 @@ pub enum SeamCategory {
     /// Every member is a standard trait impl method (`Display::fmt`, `From::from`, ...)
     /// or a tiny Nickel predicate wrapper.
     TraitBoilerplate,
-    /// The same relative path under a synced-policy or vendored root in `>= 2` repos.
+    /// Every member resides under the same synced-policy or vendored root in `>= 2` repos.
     SyncedMirror,
     /// At least one first-party unit matches at least one dependency unit: reuse the dependency.
     DependencyReuse,
@@ -197,7 +197,7 @@ const TRAIT_BOILERPLATE_MARKERS: &[&str] = &[
 const NICKEL_WRAPPER_MAX_TOKENS: usize = 25;
 
 /// Directory names whose contents are synced or vendored copies of another repo.
-const SYNCED_MIRROR_ROOTS: &[&str] = &["cairn-policy", "vendor", ".cairn", "third_party"];
+pub const SYNCED_MIRROR_ROOTS: &[&str] = &["cairn-policy", "vendor", ".cairn", "third_party"];
 
 fn is_boilerplate_member(m: &CodeUnitRef) -> bool {
     TRAIT_BOILERPLATE_MARKERS
@@ -207,16 +207,15 @@ fn is_boilerplate_member(m: &CodeUnitRef) -> bool {
             && m.token_count <= NICKEL_WRAPPER_MAX_TOKENS)
 }
 
-fn canonical_mirror_path(path: &str) -> Option<String> {
-    let normalized = path.replace('\\', "/");
-    let mut segments: Vec<&str> = normalized.split('/').collect();
-    let file_name = segments.pop()?;
-    if !segments.iter().any(|s| SYNCED_MIRROR_ROOTS.contains(s)) {
-        return None;
-    }
-    let stem = file_name.strip_prefix("upstream-").unwrap_or(file_name);
-    segments.push(stem);
-    Some(segments.join("/"))
+/// Returns the synced mirror root directory segment containing `path`, if any.
+///
+/// Only directory segments (not the final file name) are matched, so `src/vendor.rs`
+/// returns `None` while `cairn-policy/default.ncl`, `a/vendor/x/lib.rs`, and
+/// `cairn-policy\shared-policy-fields.ncl` return `Some(...)`.
+pub fn synced_mirror_root(path: &str) -> Option<&'static str> {
+    let mut segments = path.split(['/', '\\']);
+    let _file_name = segments.next_back()?;
+    segments.find_map(|seg| SYNCED_MIRROR_ROOTS.iter().copied().find(|&root| root == seg))
 }
 
 /// Deterministic category of a cluster with canonically sorted `members`.
@@ -229,12 +228,12 @@ pub fn classify_seam(members: &[CodeUnitRef]) -> SeamCategory {
         .map(|m| m.repo.as_str())
         .collect::<BTreeSet<_>>();
     if let Some(first) = members.first()
-        && let Some(first_canon) = canonical_mirror_path(&first.path)
+        && let Some(first_root) = synced_mirror_root(&first.path)
         && members.len() >= 2
         && repos.len() >= 2
         && members
             .iter()
-            .all(|m| canonical_mirror_path(&m.path).as_deref() == Some(first_canon.as_str()))
+            .all(|m| synced_mirror_root(&m.path) == Some(first_root))
     {
         return SeamCategory::SyncedMirror;
     }
@@ -1098,8 +1097,9 @@ mod tests {
             unit("b", "src/x.rs", "convert", 5),
         ];
         assert_eq!(classify_seam(&mixed), SeamCategory::Logic);
-        // Mirrors are classified whenever every copy across >= 2 repos lives under a synced root
-        // (including renamed mirrors such as `cairn-policy/default.ncl` vs `upstream-default.ncl`).
+        // Mirrors are classified whenever every copy across >= 2 repos lives under the same
+        // synced mirror root segment (including split/renamed files such as
+        // `cairn-policy/{default,upstream-default,shared-policy-fields}.ncl`).
         let vend = |repo: &str, path: &str| unit(repo, path, "f", 20);
         assert_eq!(
             classify_seam(&[
@@ -1111,10 +1111,40 @@ mod tests {
         assert_eq!(
             classify_seam(&[
                 vend("a", "cairn-policy/default.ncl"),
-                vend("b", "cairn-policy/upstream-default.ncl")
+                vend("b", "cairn-policy/upstream-default.ncl"),
+                vend("mantle", "cairn-policy/shared-policy-fields.ncl"),
             ]),
             SeamCategory::SyncedMirror
         );
+        assert_eq!(
+            classify_seam(&[
+                vend("a", "vendor/x/src/lib.rs"),
+                vend("b", "vendor/y/src/lib.rs")
+            ]),
+            SeamCategory::SyncedMirror
+        );
+        assert_eq!(
+            classify_seam(&[
+                vend("a", "policies/cairn-policy/default.ncl"),
+                vend("b", "cairn-policy\\shared-policy-fields.ncl"),
+            ]),
+            SeamCategory::SyncedMirror
+        );
+        assert_eq!(
+            classify_seam(&[
+                vend("a", ".cairn/policy/a.ncl"),
+                vend("b", ".cairn/policy/b.ncl"),
+            ]),
+            SeamCategory::SyncedMirror
+        );
+        assert_eq!(
+            classify_seam(&[
+                vend("a", "third_party/foo/lib.rs"),
+                vend("b", "third_party/bar/lib.rs"),
+            ]),
+            SeamCategory::SyncedMirror
+        );
+        // Same repo only stays `Logic`.
         assert_eq!(
             classify_seam(&[
                 vend("a", "vendor/x/src/lib.rs"),
@@ -1122,15 +1152,32 @@ mod tests {
             ]),
             SeamCategory::Logic
         );
+        // Different synced mirror roots stay `Logic`.
         assert_eq!(
             classify_seam(&[
                 vend("a", "vendor/x/src/lib.rs"),
-                vend("b", "vendor/y/src/lib.rs")
+                vend("b", "third_party/x/src/lib.rs"),
             ]),
             SeamCategory::Logic
         );
+        // Mixing a mirrored file with a non-mirrored file stays `Logic`.
+        assert_eq!(
+            classify_seam(&[
+                vend("a", "cairn-policy/default.ncl"),
+                vend("b", "src/default.ncl"),
+            ]),
+            SeamCategory::Logic
+        );
+        // Unrelated files outside mirror roots (even if named like a root) stay `Logic`.
         assert_eq!(
             classify_seam(&[vend("a", "src/vendor.rs"), vend("b", "src/vendor.rs")]),
+            SeamCategory::Logic
+        );
+        assert_eq!(
+            classify_seam(&[
+                vend("a", "policy/default.ncl"),
+                vend("b", "policy/shared-policy-fields.ncl"),
+            ]),
             SeamCategory::Logic
         );
     }

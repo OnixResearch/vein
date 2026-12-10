@@ -534,7 +534,7 @@ mod tests {
     fn single_member_type_cluster_and_empty_report_render() {
         let mut report = fixture();
         report.matches.clear();
-        report.structural_type_clusters[0].members.truncate(0);
+        report.structural_type_clusters[0].members.clear();
         let v = build_sarif_value(&report);
         assert_eq!(v["runs"][0]["results"].as_array().unwrap().len(), 0);
         assert_eq!(
