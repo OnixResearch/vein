@@ -116,9 +116,7 @@ const STD_DERIVES: &[&str] = &[
 ];
 
 /// Outer function attributes whose semantics are preserved when copied to an extracted helper.
-const COPYABLE_FN_ATTRS: &[&str] = &[
-    "doc", "inline", "cold", "must_use", "allow", "expect", "cfg",
-];
+const COPYABLE_FN_ATTRS: &[&str] = &["doc", "inline", "cold", "must_use", "allow", "expect"];
 
 /// Outer function attributes allowed on a candidate function (including `deprecated`).
 const SAFE_FN_ATTRS: &[&str] = &[
@@ -128,7 +126,6 @@ const SAFE_FN_ATTRS: &[&str] = &[
     "must_use",
     "allow",
     "expect",
-    "cfg",
     "deprecated",
 ];
 
@@ -138,7 +135,6 @@ const SAFE_TYPE_ATTRS: &[&str] = &[
     "doc",
     "allow",
     "expect",
-    "cfg",
     "repr",
     "non_exhaustive",
     "default",
@@ -1078,6 +1074,10 @@ fn dedent_item(text: &str) -> String {
 struct ImportedLeaf {
     /// Local binding name, or `None` for `as _` / glob `*`.
     binding: Option<String>,
+    /// Original imported identifier before any `as` rename (or `"*"` for globs).
+    orig_ident: String,
+    /// Full import path without leading `use ` or ` as ...` alias (e.g. `std::fmt::Write`).
+    path: String,
     /// Root segment (`std`, `serde`, `crate`, `super`, ...).
     root_segment: String,
     /// Single-leaf `use ...;` statement.
@@ -1094,8 +1094,13 @@ struct FileUseMap {
     anon_traits: Vec<ImportedLeaf>,
     /// Glob imports (`use foo::*;`).
     globs: Vec<ImportedLeaf>,
-    /// Locally declared item names at file root (structs, enums, traits, fns, consts, mods, types).
+    /// Locally declared item names at file root (all namespaces).
     local_decls: BTreeSet<String>,
+    /// Locally declared type/module-namespace item names at file root
+    /// (structs, enums, unions, traits, trait aliases, type aliases, mods, extern crates).
+    local_type_decls: BTreeSet<String>,
+    /// Method names declared by top-level `trait` items and trait `impl` blocks.
+    local_trait_methods: BTreeSet<String>,
 }
 
 impl FileUseMap {
@@ -1124,19 +1129,61 @@ impl FileUseMap {
                     }
                 }
                 syn::Item::Mod(m) => {
-                    map.local_decls.insert(m.ident.to_string());
+                    let name = m.ident.to_string();
+                    map.local_type_decls.insert(name.clone());
+                    map.local_decls.insert(name);
                 }
                 syn::Item::Struct(s) => {
-                    map.local_decls.insert(s.ident.to_string());
+                    let name = s.ident.to_string();
+                    map.local_type_decls.insert(name.clone());
+                    map.local_decls.insert(name);
                 }
                 syn::Item::Enum(e) => {
-                    map.local_decls.insert(e.ident.to_string());
+                    let name = e.ident.to_string();
+                    map.local_type_decls.insert(name.clone());
+                    map.local_decls.insert(name);
+                }
+                syn::Item::Union(u) => {
+                    let name = u.ident.to_string();
+                    map.local_type_decls.insert(name.clone());
+                    map.local_decls.insert(name);
                 }
                 syn::Item::Trait(t) => {
-                    map.local_decls.insert(t.ident.to_string());
+                    let name = t.ident.to_string();
+                    map.local_type_decls.insert(name.clone());
+                    map.local_decls.insert(name);
+                    for ti in &t.items {
+                        if let syn::TraitItem::Fn(f) = ti {
+                            map.local_trait_methods.insert(f.sig.ident.to_string());
+                        }
+                    }
+                }
+                syn::Item::TraitAlias(t) => {
+                    let name = t.ident.to_string();
+                    map.local_type_decls.insert(name.clone());
+                    map.local_decls.insert(name);
+                }
+                syn::Item::Impl(i) => {
+                    if i.trait_.is_some() {
+                        for ii in &i.items {
+                            if let syn::ImplItem::Fn(f) = ii {
+                                map.local_trait_methods.insert(f.sig.ident.to_string());
+                            }
+                        }
+                    }
                 }
                 syn::Item::Type(t) => {
-                    map.local_decls.insert(t.ident.to_string());
+                    let name = t.ident.to_string();
+                    map.local_type_decls.insert(name.clone());
+                    map.local_decls.insert(name);
+                }
+                syn::Item::ExternCrate(e) => {
+                    let name = e
+                        .rename
+                        .as_ref()
+                        .map_or_else(|| e.ident.to_string(), |(_, r)| r.to_string());
+                    map.local_type_decls.insert(name.clone());
+                    map.local_decls.insert(name);
                 }
                 syn::Item::Const(c) => {
                     map.local_decls.insert(c.ident.to_string());
@@ -1155,6 +1202,54 @@ impl FileUseMap {
 
     fn lookup_binding(&self, ident: &str) -> Option<&ImportedLeaf> {
         self.by_binding.get(ident).and_then(|v| v.first())
+    }
+
+    fn lookup_bindings(&self, ident: &str) -> Option<&[ImportedLeaf]> {
+        self.by_binding
+            .get(ident)
+            .filter(|v| !v.is_empty())
+            .map(Vec::as_slice)
+    }
+}
+
+fn is_cfg_attr_name(name: &str) -> bool {
+    matches!(name, "cfg" | "cfg_attr")
+}
+
+fn find_cfg_attr(attrs: &[syn::Attribute]) -> Option<&syn::Attribute> {
+    attrs
+        .iter()
+        .find(|a| attr_ident_name(a).is_some_and(|n| is_cfg_attr_name(&n)))
+}
+
+fn canonical_import_path(path: &str) -> String {
+    path.strip_prefix("::").unwrap_or(path).to_owned()
+}
+
+fn is_pascal_case_trait_ident(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_uppercase() {
+        return false;
+    }
+    // Exclude multi-character ALL_CAPS constants such as `MAX_LEN` or `FACTOR`.
+    !(name.len() > 1
+        && name
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
+}
+
+fn known_import_methods(path: &str) -> Option<&'static [&'static str]> {
+    let canonical = path.strip_prefix("::").unwrap_or(path);
+    if let Some(methods) = crate::semantic::known_std_import_methods(canonical) {
+        return Some(methods);
+    }
+    match canonical {
+        "serde::Serialize" => Some(&["serialize"]),
+        "serde::Deserialize" => Some(&["deserialize"]),
+        _ => None,
     }
 }
 
@@ -1183,19 +1278,21 @@ fn flatten_use_tree(tree: &syn::UseTree, prefix: &mut Vec<String>, out: &mut Vec
         }
         syn::UseTree::Name(n) => {
             let leaf = n.ident.to_string();
-            let (path_str, binding) = if leaf == "self" {
+            let (path_str, binding, orig_ident) = if leaf == "self" {
                 let Some(last) = prefix.last().cloned() else {
                     return;
                 };
-                (join_use_path(prefix, ""), last)
+                (join_use_path(prefix, ""), last.clone(), last)
             } else {
-                (join_use_path(prefix, &leaf), leaf.clone())
+                (join_use_path(prefix, &leaf), leaf.clone(), leaf.clone())
             };
             let root = first_nonempty_segment(prefix, Some(leaf.as_str()))
                 .unwrap_or("")
                 .to_owned();
             out.push(ImportedLeaf {
                 binding: Some(binding),
+                orig_ident,
+                path: path_str.clone(),
                 root_segment: root,
                 statement: format!("use {path_str};"),
                 is_glob: false,
@@ -1205,10 +1302,11 @@ fn flatten_use_tree(tree: &syn::UseTree, prefix: &mut Vec<String>, out: &mut Vec
         syn::UseTree::Rename(r) => {
             let orig = r.ident.to_string();
             let alias = r.rename.to_string();
-            let path_str = if orig == "self" {
-                join_use_path(prefix, "")
+            let (path_str, orig_ident) = if orig == "self" {
+                let last = prefix.last().cloned().unwrap_or_default();
+                (join_use_path(prefix, ""), last)
             } else {
-                join_use_path(prefix, &orig)
+                (join_use_path(prefix, &orig), orig.clone())
             };
             let root = first_nonempty_segment(prefix, Some(orig.as_str()))
                 .unwrap_or("")
@@ -1216,6 +1314,8 @@ fn flatten_use_tree(tree: &syn::UseTree, prefix: &mut Vec<String>, out: &mut Vec
             let is_anon_trait = alias == "_";
             out.push(ImportedLeaf {
                 binding: (!is_anon_trait).then_some(alias.clone()),
+                orig_ident,
+                path: path_str.clone(),
                 root_segment: root,
                 statement: format!("use {path_str} as {alias};"),
                 is_glob: false,
@@ -1229,6 +1329,8 @@ fn flatten_use_tree(tree: &syn::UseTree, prefix: &mut Vec<String>, out: &mut Vec
                 .to_owned();
             out.push(ImportedLeaf {
                 binding: None,
+                orig_ident: "*".to_owned(),
+                path: path_str.clone(),
                 root_segment: root,
                 statement: format!("use {path_str};"),
                 is_glob: true,
@@ -1352,26 +1454,68 @@ fn validate_and_render_type(
     allow_serde: bool,
 ) -> Result<CandidateType, String> {
     let type_name = found.ident().to_string();
-    let mut generics_params = BTreeSet::new();
+
+    if let Some(bad_glob) = use_map
+        .globs
+        .iter()
+        .find(|g| !is_allowed_root(&g.root_segment, allowed_crates))
+    {
+        return Err(format!(
+            "source file for type `{type_name}` contains disallowed glob import `{}`",
+            bad_glob.statement
+        ));
+    }
+
+    if let Some(cfg) = find_cfg_attr(found.attrs()) {
+        return Err(format!(
+            "type `{type_name}` has conditional attribute `{}`",
+            cfg.to_token_stream()
+        ));
+    }
     match found {
         FoundType::Struct(s) => {
-            for p in s.generics.type_params() {
-                generics_params.insert(p.ident.to_string());
-            }
-            for p in s.generics.const_params() {
-                generics_params.insert(p.ident.to_string());
+            for field in &s.fields {
+                if let Some(cfg) = find_cfg_attr(&field.attrs) {
+                    return Err(format!(
+                        "type `{type_name}` field has conditional attribute `{}`",
+                        cfg.to_token_stream()
+                    ));
+                }
             }
         }
         FoundType::Enum(e) => {
-            for p in e.generics.type_params() {
-                generics_params.insert(p.ident.to_string());
-            }
-            for p in e.generics.const_params() {
-                generics_params.insert(p.ident.to_string());
+            for variant in &e.variants {
+                if let Some(cfg) = find_cfg_attr(&variant.attrs) {
+                    return Err(format!(
+                        "type `{type_name}` variant has conditional attribute `{}`",
+                        cfg.to_token_stream()
+                    ));
+                }
+                for field in &variant.fields {
+                    if let Some(cfg) = find_cfg_attr(&field.attrs) {
+                        return Err(format!(
+                            "type `{type_name}` variant field has conditional attribute `{}`",
+                            cfg.to_token_stream()
+                        ));
+                    }
+                }
             }
         }
     }
-    let is_generic = !generics_params.is_empty();
+
+    let generics = match found {
+        FoundType::Struct(s) => &s.generics,
+        FoundType::Enum(e) => &e.generics,
+    };
+    let mut generics_params = BTreeSet::new();
+    for p in generics.type_params() {
+        generics_params.insert(p.ident.to_string());
+    }
+    for p in generics.const_params() {
+        generics_params.insert(p.ident.to_string());
+    }
+    // Any lifetime, type, or const generic parameter makes `type_name::<super::T>()` invalid.
+    let is_generic = !generics.params.is_empty();
 
     // Check every type path inside fields/variants/generics.
     let mut checker = TypePathChecker {
@@ -1656,7 +1800,7 @@ impl<'ast> Visit<'ast> for TypePathChecker<'_> {
         if self.error.is_some() {
             return;
         }
-        if node.qself.is_none()
+        if (node.qself.is_none() || node.qself.as_ref().is_some_and(|q| q.position > 0))
             && let Some(first_seg) = node.path.segments.first()
         {
             let first = first_seg.ident.to_string();
@@ -1667,26 +1811,56 @@ impl<'ast> Visit<'ast> for TypePathChecker<'_> {
                 ));
                 return;
             }
-            if first == self.own_name
-                || first == "Self"
-                || self.generic_params.contains(&first)
-                || PRELUDE_NAMES.contains(&first.as_str())
-            {
-                // Always valid.
-            } else if self.sibling_types.contains(&first) {
-                self.referenced_siblings.insert(first);
-            } else if is_allowed_root(&first, self.allowed_crates) {
-                // Qualified std/external path.
-            } else if let Some(leaf) = self.use_map.lookup_binding(&first) {
-                if is_allowed_root(&leaf.root_segment, self.allowed_crates) {
-                    self.needed_uses.insert(leaf.statement.clone());
-                } else {
+            if node.path.leading_colon.is_some() {
+                if !is_allowed_root(&first, self.allowed_crates) {
                     self.error = Some(format!(
-                        "type field uses `{first}` imported from disallowed root `{}`",
-                        leaf.root_segment
+                        "type field uses external crate `{first}` not in minimal_external_deps"
                     ));
                     return;
                 }
+            } else if first == self.own_name
+                || first == "Self"
+                || self.generic_params.contains(&first)
+            {
+                // Always valid.
+            } else if let Some(leaves) = self.use_map.lookup_bindings(&first) {
+                // Check explicit imports BEFORE `PRELUDE_NAMES` so shadowed prelude names
+                // (e.g. `use anyhow::Result;`) are never treated as stdlib prelude items.
+                if leaves.len() == 1
+                    && matches!(leaves[0].root_segment.as_str(), "crate" | "self" | "super")
+                    && self.sibling_types.contains(&first)
+                {
+                    self.referenced_siblings.insert(first);
+                } else if leaves
+                    .iter()
+                    .all(|leaf| is_allowed_root(&leaf.root_segment, self.allowed_crates))
+                {
+                    for leaf in leaves {
+                        self.needed_uses.insert(leaf.statement.clone());
+                    }
+                } else {
+                    let bad_root = leaves
+                        .iter()
+                        .find(|leaf| !is_allowed_root(&leaf.root_segment, self.allowed_crates))
+                        .map_or("", |leaf| leaf.root_segment.as_str());
+                    self.error = Some(format!(
+                        "type field uses `{first}` imported from disallowed root `{bad_root}`"
+                    ));
+                    return;
+                }
+            } else if self.sibling_types.contains(&first) {
+                self.referenced_siblings.insert(first);
+            } else if self.use_map.local_type_decls.contains(&first) {
+                // Reject local type declarations (e.g. `type Result<T> = ...;`) BEFORE
+                // `PRELUDE_NAMES` so shadowed prelude names are never silently re-bound.
+                self.error = Some(format!(
+                    "type field references local declaration `{first}` not available in synthesized shared library"
+                ));
+                return;
+            } else if PRELUDE_NAMES.contains(&first.as_str()) {
+                // Guaranteed unshadowed std prelude name.
+            } else if is_allowed_root(&first, self.allowed_crates) {
+                // Qualified std/external path.
             } else {
                 self.error = Some(format!(
                     "type field references unresolvable type `{}`",
@@ -1788,11 +1962,27 @@ fn check_fn_extractable(
     if has_unsafe_code(func) {
         return Err("function contains `unsafe` code and requires manual review".to_owned());
     }
+    if let Some(bad_glob) = use_map
+        .globs
+        .iter()
+        .find(|g| !is_allowed_root(&g.root_segment, allowed_crates))
+    {
+        return Err(format!(
+            "source file contains disallowed glob import `{}`",
+            bad_glob.statement
+        ));
+    }
     let params = extract_simple_params(&func.sig)?;
     if has_impl_trait_in_inputs(&func.sig) {
         return Err("function signature uses `impl Trait` in parameter position".to_owned());
     }
     for attr in &func.attrs {
+        if attr_ident_name(attr).is_some_and(|n| is_cfg_attr_name(&n)) {
+            return Err(format!(
+                "function has conditional compilation attribute `{}`",
+                attr.to_token_stream()
+            ));
+        }
         if matches!(attr.style, syn::AttrStyle::Outer)
             && attr_ident_name(attr).is_none_or(|n| !SAFE_FN_ATTRS.contains(&n.as_str()))
         {
@@ -1810,7 +2000,8 @@ fn check_fn_extractable(
     for p in func.sig.generics.const_params() {
         generic_params.insert(p.ident.to_string());
     }
-    let is_generic = !generic_params.is_empty();
+    // Include lifetime, type, and const generic params so smoke tests stay compile-safe.
+    let is_generic = !func.sig.generics.params.is_empty();
 
     let mut checker = FnSafetyChecker {
         fn_name: func.sig.ident.to_string(),
@@ -1821,6 +2012,9 @@ fn check_fn_extractable(
         env: LexicalEnv::new(ConstScope::default()),
         in_signature: false,
         sig_uses_co_extracted_type: false,
+        uses_methods: false,
+        uses_write_macro: false,
+        called_methods: BTreeSet::new(),
         needed_uses: BTreeSet::new(),
         referenced_types: BTreeSet::new(),
         error: None,
@@ -1841,11 +2035,89 @@ fn check_fn_extractable(
         return Err(err);
     }
 
-    // Carry over any safe anonymous trait imports (`use std::fmt::Write as _;`, etc.) from the file
-    // whose root is in `std`/`core`/`alloc` or `allowed_crates`.
-    for leaf in &use_map.anon_traits {
-        if is_allowed_root(&leaf.root_segment, allowed_crates) {
-            checker.needed_uses.insert(leaf.statement.clone());
+    if checker.uses_methods {
+        let profile = crate::semantic::call_profile(func);
+        let mut method_names = checker.called_methods;
+        method_names.extend(profile.method_names);
+        if checker.uses_write_macro {
+            method_names.insert("write_fmt".to_owned());
+        }
+
+        if let Some(local_method) = method_names
+            .iter()
+            .find(|m| use_map.local_trait_methods.contains(m.as_str()))
+        {
+            return Err(format!(
+                "function calls method `.{local_method}()` which may dispatch to a local trait in the source file"
+            ));
+        }
+
+        let needs_trait_import = profile.needs_trait_import
+            || checker.uses_write_macro
+            || method_names
+                .iter()
+                .any(|m| !crate::semantic::is_safe_inherent_or_prelude_method(m));
+
+        // Carry over allowed anonymous trait imports (`use std::fmt::Write as _;`), and
+        // fail closed if a disallowed anonymous trait import could supply a called method.
+        for leaf in &use_map.anon_traits {
+            if is_allowed_root(&leaf.root_segment, allowed_crates) {
+                if known_import_methods(&leaf.path) != Some(&[]) {
+                    checker.needed_uses.insert(leaf.statement.clone());
+                }
+            } else if known_import_methods(&leaf.path)
+                .is_none_or(|methods| methods.iter().any(|m| method_names.contains(*m)))
+            {
+                return Err(format!(
+                    "function calls methods while source file imports disallowed anonymous trait `{}`",
+                    leaf.statement
+                ));
+            }
+        }
+
+        // Carry over allowed globs (disallowed globs were already rejected above).
+        for g in &use_map.globs {
+            checker.needed_uses.insert(g.statement.clone());
+        }
+
+        // Carry over allowed named PascalCase trait imports (e.g. `use std::io::Read;`,
+        // `use std::fmt::Write;`) when methods are called, and fail closed if a disallowed
+        // PascalCase trait candidate is in scope.
+        for leaves in use_map.by_binding.values() {
+            for leaf in leaves {
+                if !is_pascal_case_trait_ident(&leaf.orig_ident)
+                    || candidate_types.contains_key(&leaf.orig_ident)
+                {
+                    continue;
+                }
+                match known_import_methods(&leaf.path) {
+                    Some(&[]) => {}
+                    Some(methods) => {
+                        if methods.iter().any(|m| method_names.contains(*m)) {
+                            if is_allowed_root(&leaf.root_segment, allowed_crates) {
+                                checker.needed_uses.insert(leaf.statement.clone());
+                            } else {
+                                return Err(format!(
+                                    "function calls method provided by disallowed trait `{}`",
+                                    leaf.statement
+                                ));
+                            }
+                        }
+                    }
+                    None => {
+                        if is_allowed_root(&leaf.root_segment, allowed_crates) {
+                            if needs_trait_import {
+                                checker.needed_uses.insert(leaf.statement.clone());
+                            }
+                        } else {
+                            return Err(format!(
+                                "function calls methods while source file imports disallowed PascalCase trait candidate `{}`",
+                                leaf.statement
+                            ));
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1867,6 +2139,9 @@ struct FnSafetyChecker<'a> {
     env: LexicalEnv<()>,
     in_signature: bool,
     sig_uses_co_extracted_type: bool,
+    uses_methods: bool,
+    uses_write_macro: bool,
+    called_methods: BTreeSet<String>,
     needed_uses: BTreeSet<String>,
     referenced_types: BTreeSet<String>,
     error: Option<String>,
@@ -1947,7 +2222,39 @@ impl FnSafetyChecker<'_> {
             return;
         }
 
-        if self.generic_params.contains(&first) || PRELUDE_NAMES.contains(&first.as_str()) {
+        if self.generic_params.contains(&first) || self.env.consts.contains(&first) {
+            return;
+        }
+
+        // Check explicit file-level `use` bindings BEFORE `PRELUDE_NAMES` so shadowed prelude
+        // names (e.g. `use anyhow::Result;`) are never treated as stdlib prelude items.
+        if let Some(leaves) = self.use_map.lookup_bindings(&first) {
+            if leaves.len() == 1
+                && matches!(leaves[0].root_segment.as_str(), "crate" | "self" | "super")
+                && self.candidate_types.contains_key(&first)
+            {
+                self.referenced_types.insert(first);
+                if self.in_signature {
+                    self.sig_uses_co_extracted_type = true;
+                }
+                return;
+            }
+            if leaves
+                .iter()
+                .all(|leaf| is_allowed_root(&leaf.root_segment, self.allowed_crates))
+            {
+                for leaf in leaves {
+                    self.needed_uses.insert(leaf.statement.clone());
+                }
+                return;
+            }
+            let bad_root = leaves
+                .iter()
+                .find(|leaf| !is_allowed_root(&leaf.root_segment, self.allowed_crates))
+                .map_or("", |leaf| leaf.root_segment.as_str());
+            self.fail(format!(
+                "references `{first}` imported from internal/unlisted root `{bad_root}`"
+            ));
             return;
         }
 
@@ -1959,48 +2266,39 @@ impl FnSafetyChecker<'_> {
             return;
         }
 
-        if is_allowed_root(&first, self.allowed_crates) {
-            return;
-        }
-
-        if let Some(leaf) = self.use_map.lookup_binding(&first) {
-            if is_allowed_root(&leaf.root_segment, self.allowed_crates) {
-                self.needed_uses.insert(leaf.statement.clone());
-                return;
-            }
-            if matches!(leaf.root_segment.as_str(), "crate" | "self" | "super")
-                && self.candidate_types.contains_key(&first)
-            {
-                self.referenced_types.insert(first);
-                if self.in_signature {
-                    self.sig_uses_co_extracted_type = true;
-                }
-                return;
-            }
+        // Check local file declarations BEFORE `PRELUDE_NAMES` so local aliases such as
+        // `type Result<T> = std::result::Result<T, MyErr>;` are rejected instead of falling
+        // through to the stdlib prelude.
+        let shadowed_by_local = if !is_value_pos || path.segments.len() > 1 {
+            self.use_map.local_type_decls.contains(&first)
+        } else {
+            self.use_map.local_decls.contains(&first)
+        };
+        if shadowed_by_local {
             self.fail(format!(
-                "references `{first}` imported from internal/unlisted root `{}`",
-                leaf.root_segment
+                "references local declaration `{first}` not available in synthesized shared library"
             ));
             return;
         }
 
-        // Check locally declared items inside the function body (tracked in `env.consts`).
-        if self.env.consts.contains(&first) {
+        if PRELUDE_NAMES.contains(&first.as_str()) {
             return;
         }
 
-        // If the source file has an allowed glob import (`use std::...::*;` or allowed ext crate),
-        // carry it over; otherwise reject any unresolvable free identifier.
-        let has_allowed_glob = self
-            .use_map
-            .globs
-            .iter()
-            .any(|g| is_allowed_root(&g.root_segment, self.allowed_crates));
-        if has_allowed_glob && !self.use_map.local_decls.contains(&first) {
+        if is_allowed_root(&first, self.allowed_crates) {
+            return;
+        }
+
+        // Only allow glob fallback when EVERY glob in the file comes from an allowed root.
+        let all_globs_allowed = !self.use_map.globs.is_empty()
+            && self
+                .use_map
+                .globs
+                .iter()
+                .all(|g| is_allowed_root(&g.root_segment, self.allowed_crates));
+        if all_globs_allowed && !self.use_map.local_decls.contains(&first) {
             for g in &self.use_map.globs {
-                if is_allowed_root(&g.root_segment, self.allowed_crates) {
-                    self.needed_uses.insert(g.statement.clone());
-                }
+                self.needed_uses.insert(g.statement.clone());
             }
             return;
         }
@@ -2030,6 +2328,10 @@ impl FnSafetyChecker<'_> {
             _ => false,
         };
         if is_pure_std {
+            if matches!(last, "write" | "writeln") {
+                self.uses_methods = true;
+                self.uses_write_macro = true;
+            }
             match parse_known_macro(mac) {
                 Some(Ok(parsed)) => self.visit_parsed_macro(&parsed),
                 Some(Err(err)) => self.fail(format!("unparseable macro body: {err}")),
@@ -2111,6 +2413,17 @@ impl FnSafetyChecker<'_> {
 }
 
 impl<'ast> Visit<'ast> for FnSafetyChecker<'_> {
+    fn visit_attribute(&mut self, node: &'ast syn::Attribute) {
+        if attr_ident_name(node).is_some_and(|n| is_cfg_attr_name(&n)) {
+            self.fail(format!(
+                "function contains conditional compilation attribute `{}`",
+                node.to_token_stream()
+            ));
+            return;
+        }
+        syn::visit::visit_attribute(self, node);
+    }
+
     fn visit_block(&mut self, node: &'ast syn::Block) {
         if self.error.is_some() {
             return;
@@ -2168,36 +2481,42 @@ impl<'ast> Visit<'ast> for FnSafetyChecker<'_> {
         scope::walk_expr_match(self, node);
     }
 
+    fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+        self.uses_methods = true;
+        self.called_methods.insert(node.method.to_string());
+        syn::visit::visit_expr_method_call(self, node);
+    }
+
     fn visit_type_path(&mut self, node: &'ast syn::TypePath) {
-        if node.qself.is_none() {
+        if node.qself.is_none() || node.qself.as_ref().is_some_and(|q| q.position > 0) {
             self.check_path(&node.path, false);
         }
         syn::visit::visit_type_path(self, node);
     }
 
     fn visit_expr_path(&mut self, node: &'ast syn::ExprPath) {
-        if node.qself.is_none() {
-            self.check_path(&node.path, true);
+        if node.qself.is_none() || node.qself.as_ref().is_some_and(|q| q.position > 0) {
+            self.check_path(&node.path, node.qself.is_none());
         }
         syn::visit::visit_expr_path(self, node);
     }
 
     fn visit_expr_struct(&mut self, node: &'ast syn::ExprStruct) {
-        if node.qself.is_none() {
+        if node.qself.is_none() || node.qself.as_ref().is_some_and(|q| q.position > 0) {
             self.check_path(&node.path, false);
         }
         syn::visit::visit_expr_struct(self, node);
     }
 
     fn visit_pat_struct(&mut self, node: &'ast syn::PatStruct) {
-        if node.qself.is_none() {
+        if node.qself.is_none() || node.qself.as_ref().is_some_and(|q| q.position > 0) {
             self.check_path(&node.path, false);
         }
         syn::visit::visit_pat_struct(self, node);
     }
 
     fn visit_pat_tuple_struct(&mut self, node: &'ast syn::PatTupleStruct) {
-        if node.qself.is_none() {
+        if node.qself.is_none() || node.qself.as_ref().is_some_and(|q| q.position > 0) {
             self.check_path(&node.path, false);
         }
         syn::visit::visit_pat_tuple_struct(self, node);
@@ -2416,6 +2735,7 @@ struct ExtractedFnRecord<'a> {
     helper_name: String,
     rendered: String,
     canon_fn: &'a syn::ItemFn,
+    canon_use_map: &'a FileUseMap,
     canon_strict: Vec<String>,
     needed_uses: BTreeSet<String>,
     referenced_types: BTreeSet<String>,
@@ -2561,6 +2881,7 @@ fn synthesize_new_lib_bundle(
                 helper_name,
                 rendered,
                 canon_fn: func,
+                canon_use_map: &parsed.use_map,
                 canon_strict: strip_leading_vis_tokens(&strict_toks).to_vec(),
                 needed_uses: info.needed_uses,
                 referenced_types: info.referenced_types,
@@ -2701,14 +3022,14 @@ fn synthesize_new_lib_bundle(
                     continue;
                 }
 
-                match plan_member_delegation(
-                    member,
-                    extracted,
-                    ctx.crate_ident,
-                    ctx.sources,
-                    ctx.parsed_sources,
-                    &mut claimed_spans,
-                ) {
+                let dctx = DelegationCtx {
+                    crate_ident: ctx.crate_ident,
+                    manifest_path: &manifest_path,
+                    allowed_crates: &allowed_crates,
+                    sources: ctx.sources,
+                    parsed_sources: ctx.parsed_sources,
+                };
+                match plan_member_delegation(member, extracted, &dctx, &mut claimed_spans) {
                     Ok((site, edit)) => {
                         delegated_sites.push(site);
                         repo_edits
@@ -2804,7 +3125,8 @@ fn synthesize_existing_unit_bundle(
         return empty_bundle_plan(ctx);
     };
 
-    let target_ident = target.unit.replace('-', "_");
+    let default_target_ident = target.unit.replace('-', "_");
+    let allowed_crates = allowed_ext_idents(ctx.bundle, ctx.unit_graph);
     let needing_dep: BTreeSet<&UnitId> = units_needing_dep.iter().collect();
     let sorted_consumers = sorted_first_party_consumers(&ctx.bundle.consumers, ctx.unit_graph);
 
@@ -2822,7 +3144,8 @@ fn synthesize_existing_unit_bundle(
             .filter(|p| !p.is_empty())
             .unwrap_or_else(|| "Cargo.toml".to_owned());
 
-        let dep_entry = if needing_dep.contains(consumer) {
+        let needs_new_dep = needing_dep.contains(consumer);
+        let dep_entry = if needs_new_dep {
             existing_unit_dep_entry(consumer, target, ctx.unit_graph)
         } else {
             String::new()
@@ -2860,26 +3183,59 @@ fn synthesize_existing_unit_bundle(
                     continue;
                 }
 
-                if let Some((canon_fn, canon_strict, fn_name)) = &target_pub_fn {
+                if let Some((canon_fn, canon_use_map, canon_strict, fn_name)) = &target_pub_fn {
+                    if has_unsafe_code(canon_fn) {
+                        manual_sites.push(format!(
+                            "{}:{} (`{}`): canonical target function `{fn_name}` in `{target}` contains `unsafe` code and requires manual review",
+                            member.path, member.start_line, member.symbol
+                        ));
+                        continue;
+                    }
+                    if let Some(cfg) = find_cfg_attr(&canon_fn.attrs) {
+                        manual_sites.push(format!(
+                            "{}:{} (`{}`): canonical target function `{fn_name}` in `{target}` has conditional attribute `{}`",
+                            member.path,
+                            member.start_line,
+                            member.symbol,
+                            cfg.to_token_stream()
+                        ));
+                        continue;
+                    }
+                    let consumer_target_ident = match resolve_consumer_target_ident(
+                        consumer,
+                        target,
+                        needs_new_dep,
+                        ctx.unit_graph,
+                    ) {
+                        Ok(ident) => ident,
+                        Err(reason) => {
+                            manual_sites.push(format!(
+                                "{}:{} (`{}`): {reason}",
+                                member.path, member.start_line, member.symbol
+                            ));
+                            continue;
+                        }
+                    };
                     let rec = ExtractedFnRecord {
                         helper_name: fn_name.clone(),
                         rendered: String::new(),
                         canon_fn,
+                        canon_use_map,
                         canon_strict: canon_strict.clone(),
                         needed_uses: BTreeSet::new(),
                         referenced_types: BTreeSet::new(),
                         sig_uses_co_extracted_type: false,
                         has_unsafe: false,
-                        is_generic: false,
+                        is_generic: !canon_fn.sig.generics.params.is_empty(),
                     };
-                    match plan_member_delegation(
-                        member,
-                        &rec,
-                        &target_ident,
-                        ctx.sources,
-                        ctx.parsed_sources,
-                        &mut claimed_spans,
-                    ) {
+                    let dctx = DelegationCtx {
+                        crate_ident: &consumer_target_ident,
+                        manifest_path: &manifest_path,
+                        allowed_crates: &allowed_crates,
+                        sources: ctx.sources,
+                        parsed_sources: ctx.parsed_sources,
+                    };
+                    match plan_member_delegation(member, &rec, &dctx, &mut claimed_spans) {
                         Ok((site, edit)) => {
                             extracted_functions.insert(fn_name.clone());
                             delegated_sites.push(site);
@@ -2900,7 +3256,7 @@ fn synthesize_existing_unit_bundle(
                 }
 
                 manual_sites.push(format!(
-                    "{}:{} (`{}`): extract canonical helper into `{}` before delegating to `::{target_ident}::...`",
+                    "{}:{} (`{}`): extract canonical helper into `{}` before delegating to `::{default_target_ident}::...`",
                     member.path, member.start_line, member.symbol, target
                 ));
             }
@@ -2961,7 +3317,7 @@ fn synthesize_existing_unit_bundle(
     SynthesizedBundlePlan {
         id: ctx.bundle.id.clone(),
         slug: ctx.slug.to_owned(),
-        crate_ident: target_ident,
+        crate_ident: default_target_ident,
         placement: ctx.bundle.placement.clone(),
         lib_dir: None,
         extracted_functions: extracted_functions.into_iter().collect(),
@@ -3165,12 +3521,60 @@ fn consumer_cluster_members<'a>(
     members
 }
 
+fn resolve_consumer_target_ident(
+    consumer: &UnitId,
+    target: &UnitId,
+    needs_new_dep: bool,
+    unit_graph: &UnitGraph,
+) -> Result<String, String> {
+    let matching_edges: Vec<&crate::unit_graph::UnitDepEdge> = unit_graph
+        .get(consumer)
+        .map(|node| {
+            node.direct_deps
+                .iter()
+                .filter(|edge| edge.target == *target)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if matching_edges.is_empty() {
+        if needs_new_dep {
+            return Ok(target.unit.replace('-', "_"));
+        }
+        return Err(format!(
+            "consumer unit `{consumer}` lacks a direct dependency edge to `{target}` in UnitGraph; cannot prove extern crate name"
+        ));
+    }
+
+    let mut idents = BTreeSet::new();
+    for edge in matching_edges {
+        let Some(ext) = edge
+            .extern_crate_name
+            .as_deref()
+            .filter(|s| !s.is_empty() && is_rust_ident(s))
+        else {
+            return Err(format!(
+                "consumer dependency edge `{consumer}` -> `{target}` has missing or invalid `extern_crate_name` in UnitGraph"
+            ));
+        };
+        idents.insert(ext.to_owned());
+    }
+    if idents.len() != 1 {
+        return Err(format!(
+            "consumer unit `{consumer}` has ambiguous `extern_crate_name`s for `{target}`"
+        ));
+    }
+    idents.into_iter().next().ok_or_else(|| {
+        format!("unable to resolve `extern_crate_name` for `{consumer}` -> `{target}`")
+    })
+}
+
 fn find_target_root_pub_fn<'a>(
     cluster: &SeamCluster,
     target: &UnitId,
     parsed_sources: &'a BTreeMap<(String, String), ParsedSource>,
     unit_graph: &UnitGraph,
-) -> Option<(&'a syn::ItemFn, Vec<String>, String)> {
+) -> Option<(&'a syn::ItemFn, &'a FileUseMap, Vec<String>, String)> {
     let target_node = unit_graph.get(target)?;
     let lib_rs_path = format!("{}src/lib.rs", target_node.root_prefix);
     for m in cluster
@@ -3184,6 +3588,7 @@ fn find_target_root_pub_fn<'a>(
             let strict = lookup_strict_tokens(parsed, m, func)?;
             return Some((
                 func,
+                &parsed.use_map,
                 strip_leading_vis_tokens(&strict).to_vec(),
                 func.sig.ident.to_string(),
             ));
@@ -3339,23 +3744,657 @@ fn record_use_bindings(needed: &BTreeSet<String>, existing: &mut BTreeMap<String
     }
 }
 
+struct DelegationCtx<'a> {
+    crate_ident: &'a str,
+    manifest_path: &'a str,
+    allowed_crates: &'a BTreeSet<String>,
+    sources: &'a BTreeMap<(String, String), String>,
+    parsed_sources: &'a BTreeMap<(String, String), ParsedSource>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum IdentOrigin {
+    Prelude,
+    AllowedCrateRoot(String),
+    AllowedImport(BTreeSet<String>),
+    AllowedGlob,
+}
+
+struct FreePathRef {
+    first: String,
+    path_display: String,
+    is_value_pos: bool,
+    has_leading_colon: bool,
+    multi_seg: bool,
+}
+
+struct FnFreeRefs {
+    paths: Vec<FreePathRef>,
+    called_methods: BTreeSet<String>,
+    uses_write_macro: bool,
+    cfg_attr_error: Option<String>,
+}
+
+struct FreePathCollector {
+    fn_name: String,
+    generic_params: BTreeSet<String>,
+    env: LexicalEnv<()>,
+    paths: Vec<FreePathRef>,
+    called_methods: BTreeSet<String>,
+    uses_write_macro: bool,
+    cfg_attr_error: Option<String>,
+}
+
+impl LexicalHost for FreePathCollector {
+    type Binding = ();
+
+    fn env(&mut self) -> &mut LexicalEnv<()> {
+        &mut self.env
+    }
+
+    fn bind_pattern(&mut self, pat: &syn::Pat) {
+        let bound: BTreeMap<String, ()> = self
+            .env
+            .pattern_bindings(pat)
+            .into_iter()
+            .map(|b| (b.ident.to_string(), ()))
+            .collect();
+        self.env.scopes.insert_all(bound);
+    }
+}
+
+impl FreePathCollector {
+    fn record_path(&mut self, path: &syn::Path, is_value_pos: bool) {
+        let Some(first_seg) = path.segments.first() else {
+            return;
+        };
+        let first = first_seg.ident.to_string();
+        let multi_seg = path.segments.len() > 1;
+        let has_leading_colon = path.leading_colon.is_some();
+
+        if !has_leading_colon {
+            if is_value_pos
+                && !multi_seg
+                && (self.env.scopes.lookup(&first).is_some() || first == self.fn_name)
+            {
+                return;
+            }
+            if self.generic_params.contains(&first) || self.env.consts.contains(&first) {
+                return;
+            }
+        }
+
+        self.paths.push(FreePathRef {
+            first,
+            path_display: path.to_token_stream().to_string(),
+            is_value_pos,
+            has_leading_colon,
+            multi_seg,
+        });
+    }
+
+    fn visit_parsed_macro(&mut self, parsed: &ParsedMacroBody) {
+        match parsed {
+            ParsedMacroBody::VecRepeat { elem, len } => {
+                self.visit_expr(elem);
+                self.visit_expr(len);
+            }
+            ParsedMacroBody::ExprList(exprs) => {
+                for e in exprs {
+                    self.visit_expr(e);
+                }
+            }
+            ParsedMacroBody::Matches { expr, pat, guard } => {
+                self.visit_expr(expr);
+                self.env.scopes.push();
+                self.bind_pattern(pat);
+                if let Some(g) = guard {
+                    self.visit_expr(g);
+                }
+                self.env.scopes.pop();
+            }
+            ParsedMacroBody::FormatCall { args, .. } => {
+                for arg in args {
+                    match arg {
+                        FormatMacroArg::Positional(e) => self.visit_expr(e),
+                        FormatMacroArg::Named { value, .. } => self.visit_expr(value),
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for FreePathCollector {
+    fn visit_attribute(&mut self, node: &'ast syn::Attribute) {
+        if self.cfg_attr_error.is_none()
+            && attr_ident_name(node).is_some_and(|n| is_cfg_attr_name(&n))
+        {
+            self.cfg_attr_error = Some(format!(
+                "function contains conditional compilation attribute `{}`",
+                node.to_token_stream()
+            ));
+        }
+        syn::visit::visit_attribute(self, node);
+    }
+
+    fn visit_block(&mut self, node: &'ast syn::Block) {
+        let mut extra = collect_block_const_names(&node.stmts);
+        for stmt in &node.stmts {
+            if let syn::Stmt::Item(item) = stmt {
+                match item {
+                    syn::Item::Fn(f) => {
+                        extra.insert(f.sig.ident.to_string(), f.sig.ident.clone());
+                    }
+                    syn::Item::Struct(s) => {
+                        extra.insert(s.ident.to_string(), s.ident.clone());
+                    }
+                    syn::Item::Enum(e) => {
+                        extra.insert(e.ident.to_string(), e.ident.clone());
+                    }
+                    syn::Item::Type(t) => {
+                        extra.insert(t.ident.to_string(), t.ident.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.env.consts.push(extra);
+        scope::walk_block(self, node);
+        self.env.consts.pop();
+    }
+
+    fn visit_local(&mut self, node: &'ast syn::Local) {
+        scope::walk_local(self, node);
+    }
+
+    fn visit_expr_closure(&mut self, node: &'ast syn::ExprClosure) {
+        scope::walk_expr_closure(self, node);
+    }
+
+    fn visit_expr_for_loop(&mut self, node: &'ast syn::ExprForLoop) {
+        scope::walk_expr_for_loop(self, node);
+    }
+
+    fn visit_expr_if(&mut self, node: &'ast syn::ExprIf) {
+        scope::walk_expr_if(self, node);
+    }
+
+    fn visit_expr_while(&mut self, node: &'ast syn::ExprWhile) {
+        scope::walk_expr_while(self, node);
+    }
+
+    fn visit_expr_let(&mut self, node: &'ast syn::ExprLet) {
+        scope::walk_expr_let(self, node);
+    }
+
+    fn visit_expr_match(&mut self, node: &'ast syn::ExprMatch) {
+        scope::walk_expr_match(self, node);
+    }
+
+    fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+        self.called_methods.insert(node.method.to_string());
+        syn::visit::visit_expr_method_call(self, node);
+    }
+
+    fn visit_type_path(&mut self, node: &'ast syn::TypePath) {
+        if node.qself.is_none() || node.qself.as_ref().is_some_and(|q| q.position > 0) {
+            self.record_path(&node.path, false);
+        }
+        syn::visit::visit_type_path(self, node);
+    }
+
+    fn visit_expr_path(&mut self, node: &'ast syn::ExprPath) {
+        if node.qself.is_none() || node.qself.as_ref().is_some_and(|q| q.position > 0) {
+            self.record_path(&node.path, node.qself.is_none());
+        }
+        syn::visit::visit_expr_path(self, node);
+    }
+
+    fn visit_expr_struct(&mut self, node: &'ast syn::ExprStruct) {
+        if node.qself.is_none() || node.qself.as_ref().is_some_and(|q| q.position > 0) {
+            self.record_path(&node.path, false);
+        }
+        syn::visit::visit_expr_struct(self, node);
+    }
+
+    fn visit_pat_struct(&mut self, node: &'ast syn::PatStruct) {
+        if node.qself.is_none() || node.qself.as_ref().is_some_and(|q| q.position > 0) {
+            self.record_path(&node.path, false);
+        }
+        syn::visit::visit_pat_struct(self, node);
+    }
+
+    fn visit_pat_tuple_struct(&mut self, node: &'ast syn::PatTupleStruct) {
+        if node.qself.is_none() || node.qself.as_ref().is_some_and(|q| q.position > 0) {
+            self.record_path(&node.path, false);
+        }
+        syn::visit::visit_pat_tuple_struct(self, node);
+    }
+
+    fn visit_macro(&mut self, node: &'ast syn::Macro) {
+        let segs: Vec<String> = node
+            .path
+            .segments
+            .iter()
+            .map(|s| s.ident.to_string())
+            .collect();
+        let last = segs.last().map(String::as_str).unwrap_or("");
+        let is_pure_std = match segs.as_slice() {
+            [_] if node.path.leading_colon.is_none() => PURE_STD_MACROS.contains(&last),
+            [root, _] => {
+                STD_CRATE_ROOTS.contains(&root.as_str()) && PURE_STD_MACROS.contains(&last)
+            }
+            _ => false,
+        };
+        if is_pure_std {
+            if matches!(last, "write" | "writeln") {
+                self.uses_write_macro = true;
+            }
+            if let Some(Ok(parsed)) = parse_known_macro(node) {
+                self.visit_parsed_macro(&parsed);
+            }
+        } else {
+            self.record_path(&node.path, false);
+        }
+    }
+}
+
+fn collect_fn_free_refs(func: &syn::ItemFn, params: &[(String, String)]) -> FnFreeRefs {
+    let mut generic_params = BTreeSet::new();
+    for p in func.sig.generics.type_params() {
+        generic_params.insert(p.ident.to_string());
+    }
+    for p in func.sig.generics.const_params() {
+        generic_params.insert(p.ident.to_string());
+    }
+
+    let mut collector = FreePathCollector {
+        fn_name: func.sig.ident.to_string(),
+        generic_params,
+        env: LexicalEnv::new(ConstScope::default()),
+        paths: Vec::new(),
+        called_methods: BTreeSet::new(),
+        uses_write_macro: false,
+        cfg_attr_error: None,
+    };
+    collector.env.scopes.push();
+    collector
+        .env
+        .scopes
+        .insert_all(params.iter().map(|(n, _)| (n.clone(), ())).collect());
+    collector.visit_signature(&func.sig);
+    collector.visit_block(&func.block);
+    collector.env.scopes.pop();
+
+    FnFreeRefs {
+        paths: collector.paths,
+        called_methods: collector.called_methods,
+        uses_write_macro: collector.uses_write_macro,
+        cfg_attr_error: collector.cfg_attr_error,
+    }
+}
+
+fn resolve_ident_origin(
+    use_map: &FileUseMap,
+    path_ref: &FreePathRef,
+    allowed_crates: &BTreeSet<String>,
+    side: &str,
+) -> Result<IdentOrigin, String> {
+    let first = path_ref.first.as_str();
+    if first == "crate" || first == "self" || first == "super" {
+        return Err(format!(
+            "{side} function references internal path `{}` which is not portable across crates",
+            path_ref.path_display
+        ));
+    }
+    if path_ref.has_leading_colon {
+        if is_allowed_root(first, allowed_crates) {
+            return Ok(IdentOrigin::AllowedCrateRoot(first.to_owned()));
+        }
+        return Err(format!(
+            "{side} function references unlisted external crate `{first}`"
+        ));
+    }
+
+    // Check explicit imports BEFORE `PRELUDE_NAMES` so shadowed prelude names are caught.
+    if let Some(leaves) = use_map.lookup_bindings(first) {
+        if let Some(bad) = leaves
+            .iter()
+            .find(|l| !is_allowed_root(&l.root_segment, allowed_crates))
+        {
+            return Err(format!(
+                "{side} identifier `{first}` resolves to non-portable import root `{}`",
+                bad.root_segment
+            ));
+        }
+        let paths: BTreeSet<String> = leaves
+            .iter()
+            .map(|l| canonical_import_path(&l.path))
+            .collect();
+        return Ok(IdentOrigin::AllowedImport(paths));
+    }
+
+    // Check local file declarations BEFORE `PRELUDE_NAMES` so local aliases such as
+    // `type Result<T> = ...;` are rejected.
+    let shadowed_by_local = if !path_ref.is_value_pos || path_ref.multi_seg {
+        use_map.local_type_decls.contains(first)
+    } else {
+        use_map.local_decls.contains(first)
+    };
+    if shadowed_by_local {
+        return Err(format!(
+            "{side} identifier `{first}` is shadowed by a local declaration in source file"
+        ));
+    }
+
+    if PRELUDE_NAMES.contains(&first) {
+        return Ok(IdentOrigin::Prelude);
+    }
+
+    if is_allowed_root(first, allowed_crates) {
+        return Ok(IdentOrigin::AllowedCrateRoot(first.to_owned()));
+    }
+
+    if !use_map.globs.is_empty()
+        && use_map
+            .globs
+            .iter()
+            .all(|g| is_allowed_root(&g.root_segment, allowed_crates))
+    {
+        return Ok(IdentOrigin::AllowedGlob);
+    }
+
+    Err(format!(
+        "{side} identifier `{}` is unresolvable or local",
+        path_ref.path_display
+    ))
+}
+
+fn collect_active_trait_imports(
+    use_map: &FileUseMap,
+    method_names: &BTreeSet<String>,
+    needs_trait_import: bool,
+    allowed_crates: &BTreeSet<String>,
+    side: &str,
+) -> Result<BTreeSet<String>, String> {
+    if let Some(local_method) = method_names
+        .iter()
+        .find(|m| use_map.local_trait_methods.contains(m.as_str()))
+    {
+        return Err(format!(
+            "{side} function calls method `.{local_method}()` which may dispatch to a local trait"
+        ));
+    }
+
+    let mut active = BTreeSet::new();
+    for leaf in &use_map.anon_traits {
+        if is_allowed_root(&leaf.root_segment, allowed_crates) {
+            if known_import_methods(&leaf.path) != Some(&[]) {
+                active.insert(canonical_import_path(&leaf.path));
+            }
+        } else if known_import_methods(&leaf.path)
+            .is_none_or(|methods| methods.iter().any(|m| method_names.contains(*m)))
+        {
+            return Err(format!(
+                "{side} file imports disallowed anonymous trait `{}` while function calls methods",
+                leaf.statement
+            ));
+        }
+    }
+
+    for leaves in use_map.by_binding.values() {
+        for leaf in leaves {
+            if !is_pascal_case_trait_ident(&leaf.orig_ident) {
+                continue;
+            }
+            match known_import_methods(&leaf.path) {
+                Some(&[]) => {}
+                Some(methods) => {
+                    if methods.iter().any(|m| method_names.contains(*m)) {
+                        if is_allowed_root(&leaf.root_segment, allowed_crates) {
+                            active.insert(canonical_import_path(&leaf.path));
+                        } else {
+                            return Err(format!(
+                                "{side} file imports disallowed trait `{}` matching called method(s)",
+                                leaf.statement
+                            ));
+                        }
+                    }
+                }
+                None => {
+                    if is_allowed_root(&leaf.root_segment, allowed_crates) {
+                        if needs_trait_import {
+                            active.insert(canonical_import_path(&leaf.path));
+                        }
+                    } else {
+                        return Err(format!(
+                            "{side} file imports disallowed PascalCase trait candidate `{}` while function calls methods",
+                            leaf.statement
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(active)
+}
+
+fn check_consumer_edition_2018_plus(
+    repo: &str,
+    manifest_path: &str,
+    sources: &BTreeMap<(String, String), String>,
+) -> Result<(), String> {
+    let Some(raw) = sources.get(&(repo.to_owned(), manifest_path.to_owned())) else {
+        return Ok(());
+    };
+    let table: toml::Table = toml::from_str(raw).map_err(|e| {
+        format!("consumer manifest `{manifest_path}` failed to parse while verifying edition: {e}")
+    })?;
+    let Some(pkg) = table.get("package").and_then(toml::Value::as_table) else {
+        return Ok(());
+    };
+    let edition_str: Option<String> = match pkg.get("edition") {
+        Some(toml::Value::String(s)) => Some(s.clone()),
+        Some(toml::Value::Table(ed_tbl))
+            if ed_tbl.get("workspace").and_then(toml::Value::as_bool) == Some(true) =>
+        {
+            if let Some(root_raw) = sources.get(&(repo.to_owned(), "Cargo.toml".to_owned()))
+                && let Ok(root_tbl) = toml::from_str::<toml::Table>(root_raw)
+            {
+                root_tbl
+                    .get("workspace")
+                    .and_then(toml::Value::as_table)
+                    .and_then(|w| w.get("package"))
+                    .and_then(toml::Value::as_table)
+                    .and_then(|wp| wp.get("edition"))
+                    .and_then(toml::Value::as_str)
+                    .map(str::to_owned)
+            } else {
+                // Workspace root manifest not present in `sources`; cannot disprove >= 2018.
+                return Ok(());
+            }
+        }
+        Some(_) => {
+            return Err(format!(
+                "consumer manifest `{manifest_path}` has non-string `package.edition`; cannot verify edition >= 2018"
+            ));
+        }
+        None => None,
+    };
+
+    let Some(ed) = edition_str else {
+        return Err(format!(
+            "consumer manifest `{manifest_path}` omits `package.edition` (defaults to Rust 2015); leading `::crate::` delegation requires edition >= 2018"
+        ));
+    };
+    let year: u32 = ed.parse().map_err(|_| {
+        format!(
+            "consumer manifest `{manifest_path}` has unrecognized Rust edition `{ed}`; requires edition >= 2018"
+        )
+    })?;
+    if year < 2018 {
+        return Err(format!(
+            "consumer manifest `{manifest_path}` uses Rust edition `{ed}` (< 2018); leading `::crate::` delegation requires edition >= 2018"
+        ));
+    }
+    Ok(())
+}
+
+fn verify_consumer_delegation_portability(
+    canon_fn: &syn::ItemFn,
+    canon_use_map: &FileUseMap,
+    consumer_fn: &syn::ItemFn,
+    consumer_use_map: &FileUseMap,
+    allowed_crates: &BTreeSet<String>,
+) -> Result<(), String> {
+    if has_unsafe_code(canon_fn) || has_unsafe_code(consumer_fn) {
+        return Err("function contains `unsafe` code and requires manual review".to_owned());
+    }
+    if let Some(cfg) = find_cfg_attr(&canon_fn.attrs) {
+        return Err(format!(
+            "canonical function has conditional compilation attribute `{}`",
+            cfg.to_token_stream()
+        ));
+    }
+
+    // Reject disallowed globs on either side, and require matching allowed glob sets so a
+    // std glob (e.g. `use std::io::*;`) on one side cannot silently shadow `Result` or bring
+    // different trait methods into scope.
+    for (side, umap) in [("canonical", canon_use_map), ("consumer", consumer_use_map)] {
+        if let Some(bad) = umap
+            .globs
+            .iter()
+            .find(|g| !is_allowed_root(&g.root_segment, allowed_crates))
+        {
+            return Err(format!(
+                "{side} file contains disallowed glob import `{}`",
+                bad.statement
+            ));
+        }
+    }
+    let canon_globs: BTreeSet<String> = canon_use_map
+        .globs
+        .iter()
+        .map(|g| canonical_import_path(&g.path))
+        .collect();
+    let consumer_globs: BTreeSet<String> = consumer_use_map
+        .globs
+        .iter()
+        .map(|g| canonical_import_path(&g.path))
+        .collect();
+    if canon_globs != consumer_globs {
+        return Err(
+            "consumer and canonical files have differing glob imports; cannot prove identical resolution"
+                .to_owned(),
+        );
+    }
+
+    let canon_params = extract_simple_params(&canon_fn.sig)?;
+    let consumer_params = extract_simple_params(&consumer_fn.sig)?;
+    let canon_refs = collect_fn_free_refs(canon_fn, &canon_params);
+    let consumer_refs = collect_fn_free_refs(consumer_fn, &consumer_params);
+
+    if let Some(err) = canon_refs.cfg_attr_error {
+        return Err(format!("canonical {err}"));
+    }
+    if let Some(err) = consumer_refs.cfg_attr_error {
+        return Err(format!("consumer {err}"));
+    }
+
+    for r in &consumer_refs.paths {
+        let consumer_origin =
+            resolve_ident_origin(consumer_use_map, r, allowed_crates, "consumer")?;
+        let canon_origin = resolve_ident_origin(canon_use_map, r, allowed_crates, "canonical")?;
+        if consumer_origin != canon_origin {
+            return Err(format!(
+                "consumer identifier `{}` resolves differently from canonical source",
+                r.first
+            ));
+        }
+    }
+    for r in &canon_refs.paths {
+        let canon_origin = resolve_ident_origin(canon_use_map, r, allowed_crates, "canonical")?;
+        let consumer_origin =
+            resolve_ident_origin(consumer_use_map, r, allowed_crates, "consumer")?;
+        if canon_origin != consumer_origin {
+            return Err(format!(
+                "canonical identifier `{}` resolves differently in consumer source",
+                r.first
+            ));
+        }
+    }
+
+    let canon_profile = crate::semantic::call_profile(canon_fn);
+    let consumer_profile = crate::semantic::call_profile(consumer_fn);
+    let mut canon_methods = canon_refs.called_methods;
+    canon_methods.extend(canon_profile.method_names);
+    if canon_refs.uses_write_macro {
+        canon_methods.insert("write_fmt".to_owned());
+    }
+    let mut consumer_methods = consumer_refs.called_methods;
+    consumer_methods.extend(consumer_profile.method_names);
+    if consumer_refs.uses_write_macro {
+        consumer_methods.insert("write_fmt".to_owned());
+    }
+
+    if !canon_methods.is_empty() || !consumer_methods.is_empty() {
+        let canon_needs_trait = canon_profile.needs_trait_import
+            || canon_refs.uses_write_macro
+            || canon_methods
+                .iter()
+                .any(|m| !crate::semantic::is_safe_inherent_or_prelude_method(m));
+        let consumer_needs_trait = consumer_profile.needs_trait_import
+            || consumer_refs.uses_write_macro
+            || consumer_methods
+                .iter()
+                .any(|m| !crate::semantic::is_safe_inherent_or_prelude_method(m));
+
+        let canon_traits = collect_active_trait_imports(
+            canon_use_map,
+            &canon_methods,
+            canon_needs_trait,
+            allowed_crates,
+            "canonical",
+        )?;
+        let consumer_traits = collect_active_trait_imports(
+            consumer_use_map,
+            &consumer_methods,
+            consumer_needs_trait,
+            allowed_crates,
+            "consumer",
+        )?;
+        if canon_traits != consumer_traits {
+            return Err(
+                "consumer and canonical files resolve method calls under different trait imports"
+                    .to_owned(),
+            );
+        }
+    }
+
+    Ok(())
+}
+
 fn plan_member_delegation(
     member: &CodeUnitRef,
     extracted: &ExtractedFnRecord<'_>,
-    crate_ident: &str,
-    sources: &BTreeMap<(String, String), String>,
-    parsed_sources: &BTreeMap<(String, String), ParsedSource>,
+    dctx: &DelegationCtx<'_>,
     claimed_spans: &mut BTreeMap<(String, String), Vec<(usize, usize)>>,
 ) -> Result<(DelegatedConsumerSite, FileEdit), String> {
     let key = (member.repo.clone(), member.path.clone());
-    let src = sources
+    let src = dctx
+        .sources
         .get(&key)
         .ok_or_else(|| format!("source `{}/{}` missing", member.repo, member.path))?;
-    let parsed = parsed_sources
+    let parsed = dctx
+        .parsed_sources
         .get(&key)
         .ok_or_else(|| format!("source `{}/{}` failed to parse", member.repo, member.path))?;
     let func = find_module_fn(&parsed.file, member)
         .ok_or_else(|| format!("function `{}` not uniquely located in AST", member.symbol))?;
+
+    check_consumer_edition_2018_plus(&member.repo, dctx.manifest_path, dctx.sources)?;
 
     let params = extract_simple_params(&func.sig)?;
     if has_impl_trait_in_inputs(&func.sig) {
@@ -3371,6 +4410,14 @@ fn plan_member_delegation(
                 .to_owned(),
         );
     }
+
+    verify_consumer_delegation_portability(
+        extracted.canon_fn,
+        extracted.canon_use_map,
+        func,
+        &parsed.use_map,
+        dctx.allowed_crates,
+    )?;
 
     let (start_byte, end_byte) = block_byte_span(src, &func.block)?;
     let existing = claimed_spans.entry(key).or_default();
@@ -3388,6 +4435,7 @@ fn plan_member_delegation(
     } else {
         ""
     };
+    let crate_ident = dctx.crate_ident;
     let delegation_call = format!(
         "::{crate_ident}::{}{tf}({}){await_suffix}",
         extracted.helper_name,
@@ -3542,6 +4590,31 @@ fn collect_dep_features(
     out
 }
 
+fn format_cargo_dep_entry(
+    key: &str,
+    dep: &ResolvedExternalDep,
+    dep_features: &BTreeMap<String, BTreeSet<String>>,
+    needs_serde_derive: bool,
+) -> String {
+    let ver = toml::Value::String(dep.version_req.clone());
+    let mut features: BTreeSet<String> = dep_features.get(&dep.name).cloned().unwrap_or_default();
+    if dep.name == "serde" && needs_serde_derive {
+        features.insert("derive".to_owned());
+    }
+    if !features.is_empty() {
+        let feat_list: Vec<String> = features
+            .into_iter()
+            .map(|f| toml::Value::String(f).to_string())
+            .collect();
+        format!(
+            "{key} = {{ version = {ver}, features = [{}] }}",
+            feat_list.join(", ")
+        )
+    } else {
+        format!("{key} = {ver}")
+    }
+}
+
 fn render_shared_cargo_toml(
     slug: &str,
     edition: &str,
@@ -3561,30 +4634,12 @@ fn render_shared_cargo_toml(
     }
     let _ = writeln!(out, "\n[dependencies]");
     for dep in deps {
-        let ver = toml::Value::String(dep.version_req.clone());
-        let mut features: BTreeSet<String> =
-            dep_features.get(&dep.name).cloned().unwrap_or_default();
-        if dep.name == "serde" && needs_serde_derive {
-            features.insert("derive".to_owned());
-        }
-        if !features.is_empty() {
-            let feat_list: Vec<String> = features
-                .into_iter()
-                .map(|f| toml::Value::String(f).to_string())
-                .collect();
-            let _ = writeln!(
-                out,
-                "{} = {{ version = {ver}, features = [{}] }}",
-                dep.name,
-                feat_list.join(", ")
-            );
-        } else {
-            let _ = writeln!(out, "{} = {ver}", dep.name);
-        }
+        let line = format_cargo_dep_entry(&dep.name, dep, dep_features, needs_serde_derive);
+        let _ = writeln!(out, "{line}");
     }
 
-    // Validate generated TOML internally; fallback to minimal valid manifest if a dep name
-    // contains invalid TOML key characters.
+    // Validate generated TOML internally; fallback to quoted dependency keys if a dep name
+    // contains invalid bare TOML key characters, while preserving all dependency features.
     if toml::from_str::<toml::Table>(&out).is_err() {
         let mut fallback = String::new();
         let _ = writeln!(fallback, "[package]");
@@ -3601,9 +4656,9 @@ fn render_shared_cargo_toml(
         }
         let _ = writeln!(fallback, "\n[dependencies]");
         for dep in deps {
-            let key = toml::Value::String(dep.name.clone());
-            let ver = toml::Value::String(dep.version_req.clone());
-            let _ = writeln!(fallback, "{key} = {ver}");
+            let quoted_key = toml::Value::String(dep.name.clone()).to_string();
+            let line = format_cargo_dep_entry(&quoted_key, dep, dep_features, needs_serde_derive);
+            let _ = writeln!(fallback, "{line}");
         }
         return fallback;
     }
@@ -5222,5 +6277,899 @@ pub fn hash_nums(nums: &[u64], seed: u64) -> u64 {
             app_patch.delegated_sites[0].delegation_call,
             "::shared_core::checksum_words(nums, seed)"
         );
+    }
+
+    fn build_two_repo_plan(src_a: &str, src_b: &str) -> ExtractDagPlan {
+        build_two_repo_plan_with_manifests(src_a, src_b, None, None)
+    }
+
+    fn build_two_repo_plan_with_manifests(
+        src_a: &str,
+        src_b: &str,
+        manifest_a: Option<&str>,
+        manifest_b: Option<&str>,
+    ) -> ExtractDagPlan {
+        let mut analyzer = Analyzer::new(AnalysisConfig {
+            min_fn_tokens: 15,
+            min_shared_shingles: 4,
+            min_type_repos: 2,
+            cross_repo: CrossRepoPolicy::CrossRepoOnly,
+            ..Default::default()
+        });
+        analyzer.ingest_source("repo-a", "src/lib.rs", src_a);
+        analyzer.ingest_source("repo-b", "src/lib.rs", src_b);
+        let report = analyzer.finish();
+
+        let mut sources = BTreeMap::new();
+        sources.insert(
+            ("repo-a".to_owned(), "src/lib.rs".to_owned()),
+            src_a.to_owned(),
+        );
+        sources.insert(
+            ("repo-b".to_owned(), "src/lib.rs".to_owned()),
+            src_b.to_owned(),
+        );
+        if let Some(m) = manifest_a {
+            sources.insert(("repo-a".to_owned(), "Cargo.toml".to_owned()), m.to_owned());
+        }
+        if let Some(m) = manifest_b {
+            sources.insert(("repo-b".to_owned(), "Cargo.toml".to_owned()), m.to_owned());
+        }
+
+        let repo_roots = BTreeMap::from([
+            ("repo-a".to_owned(), "/work/repo-a".to_owned()),
+            ("repo-b".to_owned(), "/work/repo-b".to_owned()),
+        ]);
+        let meta_a = cargo_metadata_single_crate("repo-a", "alpha", "/work/repo-a", &[], None);
+        let meta_b = cargo_metadata_single_crate("repo-b", "beta", "/work/repo-b", &[], None);
+        let unit_graph = UnitGraph::from_cargo_metadata_json(
+            &[("repo-a", &meta_a), ("repo-b", &meta_b)],
+            &repo_roots,
+        )
+        .expect("graph");
+        let bundles = plan_shared_lib_bundles(&report, &sources, &unit_graph);
+        assert!(
+            !bundles.is_empty(),
+            "expected at least one shared lib bundle"
+        );
+        build_extract_dag(
+            &report,
+            &sources,
+            &unit_graph,
+            &bundles,
+            &repo_roots,
+            &ExtractDagConfig::default(),
+        )
+    }
+
+    #[test]
+    fn rejects_cfg_and_cfg_attr_functions_and_types_into_manual_sites() {
+        let src = r#"
+#[cfg(feature = "extra")]
+pub struct GatedPayload {
+    pub id: u64,
+    pub tag: String,
+}
+
+#[cfg(feature = "extra")]
+pub fn gated_hash(xs: &[u8], seed: u64) -> u64 {
+    let mut acc = seed;
+    for x in xs {
+        acc = acc.wrapping_mul(31).wrapping_add(*x as u64);
+    }
+    acc
+}
+
+#[cfg_attr(feature = "extra", inline)]
+pub fn gated_attr_hash(xs: &[u8], seed: u64) -> u64 {
+    let mut acc = seed;
+    for x in xs {
+        acc = acc.wrapping_mul(37).wrapping_add(*x as u64);
+    }
+    acc
+}
+
+pub fn use_gated_type(p: &GatedPayload) -> u64 {
+    let mut acc = p.id;
+    for b in p.tag.as_bytes() {
+        acc = acc.wrapping_mul(17).wrapping_add(*b as u64);
+    }
+    acc
+}
+"#;
+        let plan = build_two_repo_plan(src, src);
+        for b in &plan.bundles {
+            assert!(
+                b.extracted_functions.is_empty(),
+                "#[cfg]/#[cfg_attr] fns and fns referencing #[cfg] types must not extract: {:?}",
+                b.extracted_functions
+            );
+            assert!(
+                b.co_extracted_types.is_empty(),
+                "#[cfg] type must not be co-extracted: {:?}",
+                b.co_extracted_types
+            );
+            if let Some(lib_dir) = &b.lib_dir {
+                let lib_rs = plan
+                    .files
+                    .get(&format!("{lib_dir}/src/lib.rs"))
+                    .expect("lib.rs");
+                assert!(
+                    !lib_rs.contains("cfg(feature"),
+                    "synthesized lib.rs must never copy #[cfg(feature = ...)]:\n{lib_rs}"
+                );
+            }
+            for c in &b.consumers {
+                assert!(c.delegated_sites.is_empty());
+                assert!(
+                    c.manual_sites.len() >= 3,
+                    "expected all 3 sites in manual_sites: {:?}",
+                    c.manual_sites
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_shadowed_prelude_result_via_local_type_alias_and_external_import() {
+        let local_alias_src = r#"
+pub struct MyErr(pub String);
+pub type Result<T> = std::result::Result<T, MyErr>;
+
+pub struct WrappedVal {
+    pub outcome: Result<u64>,
+}
+
+pub fn compute_local(xs: &[u8], seed: u64) -> Result<u64> {
+    let mut acc = seed;
+    for x in xs {
+        acc = acc.wrapping_mul(31).wrapping_add(*x as u64);
+    }
+    Ok(acc)
+}
+"#;
+        let plan_alias = build_two_repo_plan(local_alias_src, local_alias_src);
+        for b in &plan_alias.bundles {
+            assert!(
+                b.extracted_functions.is_empty(),
+                "local `type Result<T>` must block extraction: {:?}",
+                b.extracted_functions
+            );
+            assert!(
+                b.co_extracted_types.is_empty(),
+                "struct using shadowed local `Result<T>` must not co-extract: {:?}",
+                b.co_extracted_types
+            );
+            for c in &b.consumers {
+                assert!(c.delegated_sites.is_empty());
+                assert!(
+                    c.manual_sites
+                        .iter()
+                        .any(|m| m.contains("local declaration `Result`")),
+                    "expected shadowed local Result diagnostic: {:?}",
+                    c.manual_sites
+                );
+            }
+        }
+
+        let anyhow_src = r#"
+use anyhow::Result;
+
+pub fn compute_anyhow(xs: &[u8], seed: u64) -> Result<u64> {
+    let mut acc = seed;
+    for x in xs {
+        acc = acc.wrapping_mul(31).wrapping_add(*x as u64);
+    }
+    Ok(acc)
+}
+"#;
+        let plan_anyhow = build_two_repo_plan(anyhow_src, anyhow_src);
+        for b in &plan_anyhow.bundles {
+            assert!(
+                b.extracted_functions.is_empty(),
+                "`use anyhow::Result;` must block extraction when anyhow is not allowed: {:?}",
+                b.extracted_functions
+            );
+            for c in &b.consumers {
+                assert!(c.delegated_sites.is_empty());
+                assert!(
+                    c.manual_sites
+                        .iter()
+                        .any(|m| m
+                            .contains("`Result` imported from internal/unlisted root `anyhow`")),
+                    "expected anyhow::Result rejection diagnostic: {:?}",
+                    c.manual_sites
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_mixed_std_and_internal_glob_imports() {
+        let src = r#"
+use std::io::*;
+use crate::internal::*;
+
+mod internal {
+    pub const SECRET_MUL: u64 = 41;
+}
+
+pub fn mixed_glob_hash(xs: &[u8], seed: u64) -> u64 {
+    let mut acc = seed;
+    for x in xs {
+        acc = acc.wrapping_mul(SECRET_MUL).wrapping_add(*x as u64);
+    }
+    acc
+}
+"#;
+        let plan = build_two_repo_plan(src, src);
+        for b in &plan.bundles {
+            assert!(
+                b.extracted_functions.is_empty(),
+                "mixed std + internal glob must fail closed: {:?}",
+                b.extracted_functions
+            );
+            for c in &b.consumers {
+                assert!(c.delegated_sites.is_empty());
+                assert!(
+                    c.manual_sites
+                        .iter()
+                        .any(|m| m.contains("disallowed glob import")),
+                    "expected disallowed glob diagnostic: {:?}",
+                    c.manual_sites
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn carries_over_named_std_trait_imports_and_rejects_disallowed_trait_candidates() {
+        let std_trait_src = r#"
+use std::fmt::Write;
+
+pub fn format_hex_words(words: &[u32]) -> String {
+    let mut out = String::new();
+    for (idx, w) in words.iter().enumerate() {
+        if idx > 0 {
+            let _ = out.write_str("-");
+        }
+        let _ = write!(&mut out, "{w:08x}");
+    }
+    out
+}
+"#;
+        let plan_ok = build_two_repo_plan(std_trait_src, std_trait_src);
+        let b = &plan_ok.bundles[0];
+        assert!(
+            b.extracted_functions
+                .contains(&"format_hex_words".to_owned()),
+            "expected format_hex_words to extract: {:?}",
+            b.extracted_functions
+        );
+        let lib_dir = b.lib_dir.as_deref().expect("lib_dir");
+        let lib_rs = plan_ok
+            .files
+            .get(&format!("{lib_dir}/src/lib.rs"))
+            .expect("lib.rs");
+        assert!(
+            lib_rs.contains("use std::fmt::Write;"),
+            "expected named trait `use std::fmt::Write;` to be carried over:\n{lib_rs}"
+        );
+        syn::parse_file(lib_rs).expect("valid lib.rs");
+
+        let disallowed_trait_src = r#"
+use crate::ext::MyExt;
+
+mod ext {
+    pub trait MyExt {
+        fn custom_mix(&self) -> u64;
+    }
+    impl MyExt for u64 {
+        fn custom_mix(&self) -> u64 {
+            self.wrapping_mul(19)
+        }
+    }
+}
+
+pub fn mix_with_ext(xs: &[u64], seed: u64) -> u64 {
+    let mut acc = seed;
+    for x in xs {
+        acc = acc.wrapping_add(x.custom_mix());
+    }
+    acc
+}
+"#;
+        let plan_bad = build_two_repo_plan(disallowed_trait_src, disallowed_trait_src);
+        for bp in &plan_bad.bundles {
+            assert!(
+                bp.extracted_functions.is_empty(),
+                "disallowed PascalCase trait import must block extraction when methods are called: {:?}",
+                bp.extracted_functions
+            );
+            for c in &bp.consumers {
+                assert!(c.delegated_sites.is_empty());
+                assert!(
+                    c.manual_sites
+                        .iter()
+                        .any(|m| m.contains("disallowed PascalCase trait candidate")),
+                    "expected disallowed PascalCase trait diagnostic: {:?}",
+                    c.manual_sites
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn lifetime_generic_struct_and_fn_emit_compile_safe_smoke_test() {
+        let src = r#"
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Slice<'a> {
+    pub s: &'a str,
+    pub offset: usize,
+}
+
+pub fn slice_checksum<'a>(slice: &Slice<'a>, seed: u64) -> u64 {
+    let mut acc = seed.wrapping_add(slice.offset as u64);
+    for b in slice.s.as_bytes() {
+        acc = acc.wrapping_mul(31).wrapping_add(*b as u64);
+    }
+    acc
+}
+"#;
+        let plan = build_two_repo_plan(src, src);
+        let b = &plan.bundles[0];
+        assert!(
+            b.co_extracted_types.contains(&"Slice".to_owned()),
+            "expected Slice<'a> to be co-extracted: {:?}",
+            b.co_extracted_types
+        );
+        assert!(
+            b.extracted_functions.contains(&"slice_checksum".to_owned()),
+            "expected slice_checksum<'a> to be extracted: {:?}",
+            b.extracted_functions
+        );
+        let lib_dir = b.lib_dir.as_deref().expect("lib_dir");
+        let lib_rs = plan
+            .files
+            .get(&format!("{lib_dir}/src/lib.rs"))
+            .expect("lib.rs");
+        syn::parse_file(lib_rs).expect("valid lib.rs");
+        assert!(
+            !lib_rs.contains("type_name::<super::Slice>()"),
+            "must NOT emit bare type_name::<super::Slice>() (E0106):\n{lib_rs}"
+        );
+        assert!(
+            lib_rs.contains("stringify!(Slice)"),
+            "expected lifetime-generic Slice<'a> smoke check to use stringify!:\n{lib_rs}"
+        );
+        assert!(
+            !lib_rs.contains("type_name_of_val(&super::slice_checksum)"),
+            "must NOT emit bare &super::slice_checksum for lifetime-generic fn:\n{lib_rs}"
+        );
+        assert!(
+            lib_rs.contains("stringify!(slice_checksum)"),
+            "expected lifetime-generic fn smoke check to use stringify!:\n{lib_rs}"
+        );
+    }
+
+    #[test]
+    fn plan_member_delegation_rejects_shadowed_consumer_result_and_rust_2015_edition() {
+        // repo-a uses unshadowed std prelude Result<u64, String> (extractable).
+        // repo-b shadows Result<T, E> with a local type alias (same token shape, different nominal type).
+        let src_a = r#"
+pub fn parse_sum(bytes: &[u8], seed: u64) -> Result<u64, String> {
+    if bytes.is_empty() {
+        return Err("empty".to_owned());
+    }
+    let mut acc = seed;
+    for b in bytes {
+        acc = acc.wrapping_mul(31).wrapping_add(*b as u64);
+    }
+    Ok(acc)
+}
+"#;
+        let src_b_shadowed = r#"
+pub enum LocalResult<T, E> {
+    Ok(T),
+    Err(E),
+}
+pub type Result<T, E> = LocalResult<T, E>;
+use LocalResult::{Err, Ok};
+
+pub fn parse_sum(bytes: &[u8], seed: u64) -> Result<u64, String> {
+    if bytes.is_empty() {
+        return Err("empty".to_owned());
+    }
+    let mut acc = seed;
+    for b in bytes {
+        acc = acc.wrapping_mul(31).wrapping_add(*b as u64);
+    }
+    Ok(acc)
+}
+"#;
+        let plan = build_two_repo_plan(src_a, src_b_shadowed);
+        let b = &plan.bundles[0];
+        assert!(b.extracted_functions.contains(&"parse_sum".to_owned()));
+
+        let consumer_a = b
+            .consumers
+            .iter()
+            .find(|c| c.repo == "repo-a")
+            .expect("repo-a");
+        assert_eq!(consumer_a.delegated_sites.len(), 1);
+
+        let consumer_b = b
+            .consumers
+            .iter()
+            .find(|c| c.repo == "repo-b")
+            .expect("repo-b");
+        assert!(
+            consumer_b.delegated_sites.is_empty(),
+            "shadowed consumer Result must NOT delegate: {:?}",
+            consumer_b.delegated_sites
+        );
+        assert!(
+            consumer_b
+                .manual_sites
+                .iter()
+                .any(|m| m.contains("shadowed by a local declaration")),
+            "expected shadowed consumer Result diagnostic: {:?}",
+            consumer_b.manual_sites
+        );
+
+        // Also test Rust 2015 manifest rejection in plan_member_delegation.
+        let manifest_2024 =
+            "[package]\nname = \"alpha\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
+        let manifest_2015 = "[package]\nname = \"beta\"\nversion = \"0.1.0\"\nedition = \"2015\"\n";
+        let plan_ed = build_two_repo_plan_with_manifests(
+            src_a,
+            src_a,
+            Some(manifest_2024),
+            Some(manifest_2015),
+        );
+        let bp = &plan_ed.bundles[0];
+        let ca = bp
+            .consumers
+            .iter()
+            .find(|c| c.repo == "repo-a")
+            .expect("repo-a");
+        let cb = bp
+            .consumers
+            .iter()
+            .find(|c| c.repo == "repo-b")
+            .expect("repo-b");
+        assert_eq!(ca.delegated_sites.len(), 1);
+        assert!(cb.delegated_sites.is_empty());
+        assert!(
+            cb.manual_sites
+                .iter()
+                .any(|m| m.contains("Rust edition `2015`")),
+            "expected Rust 2015 edition diagnostic: {:?}",
+            cb.manual_sites
+        );
+    }
+
+    #[test]
+    fn existing_unit_bundle_rejects_unsafe_fn_into_manual_sites() {
+        let unsafe_fn = r#"
+pub unsafe fn sum_raw_words(ptr: *const u64, len: usize) -> u64 {
+    let mut acc = 0u64;
+    for i in 0..len {
+        acc = acc.wrapping_add(unsafe { *ptr.add(i) });
+    }
+    acc
+}
+"#;
+        let mut analyzer = Analyzer::new(AnalysisConfig {
+            min_fn_tokens: 15,
+            min_shared_shingles: 4,
+            ..Default::default()
+        });
+        analyzer.ingest_source("shared-core", "src/lib.rs", unsafe_fn);
+        analyzer.ingest_source("app-service", "src/lib.rs", unsafe_fn);
+        let report = analyzer.finish();
+
+        let sources = BTreeMap::from([
+            (
+                ("shared-core".to_owned(), "src/lib.rs".to_owned()),
+                unsafe_fn.to_owned(),
+            ),
+            (
+                ("app-service".to_owned(), "src/lib.rs".to_owned()),
+                unsafe_fn.to_owned(),
+            ),
+        ]);
+        let repo_roots = BTreeMap::from([
+            ("shared-core".to_owned(), "/work/shared-core".to_owned()),
+            ("app-service".to_owned(), "/work/app-service".to_owned()),
+        ]);
+        let meta_core = cargo_metadata_single_crate(
+            "shared-core",
+            "shared-core",
+            "/work/shared-core",
+            &[],
+            None,
+        );
+        let meta_app = cargo_metadata_single_crate(
+            "app-service",
+            "app-service",
+            "/work/app-service",
+            &[],
+            Some(("shared-core", "shared-core", "/work/shared-core")),
+        );
+        let unit_graph = UnitGraph::from_cargo_metadata_json(
+            &[("shared-core", &meta_core), ("app-service", &meta_app)],
+            &repo_roots,
+        )
+        .expect("graph");
+        let bundles = plan_shared_lib_bundles(&report, &sources, &unit_graph);
+        assert_eq!(bundles.len(), 1);
+        assert!(matches!(
+            bundles[0].placement,
+            UnitPlacementRecommendation::ExtractToExistingUnit { .. }
+        ));
+
+        let plan = build_extract_dag(
+            &report,
+            &sources,
+            &unit_graph,
+            &bundles,
+            &repo_roots,
+            &ExtractDagConfig::default(),
+        );
+        let app_patch = plan.bundles[0]
+            .consumers
+            .iter()
+            .find(|c| c.repo == "app-service")
+            .expect("app-service");
+        assert!(
+            app_patch.delegated_sites.is_empty(),
+            "unsafe fn in existing unit must NOT be mechanically delegated without unsafe block: {:?}",
+            app_patch.delegated_sites
+        );
+        assert!(
+            app_patch.manual_sites.iter().any(|m| m.contains("unsafe")),
+            "expected unsafe diagnostic in manual_sites: {:?}",
+            app_patch.manual_sites
+        );
+    }
+
+    #[test]
+    fn existing_unit_bundle_honors_renamed_extern_crate_name_and_rejects_missing_extern_name() {
+        let shared_fn = r#"
+pub fn checksum_words(words: &[u64], init: u64) -> u64 {
+    let mut acc = init;
+    for w in words {
+        acc = acc.wrapping_mul(6364136223846793005).wrapping_add(*w);
+    }
+    acc
+}
+"#;
+        let consumer_fn = r#"
+pub fn hash_nums(nums: &[u64], seed: u64) -> u64 {
+    let mut total = seed;
+    for n in nums {
+        total = total.wrapping_mul(6364136223846793005).wrapping_add(*n);
+    }
+    total
+}
+"#;
+        let mut analyzer = Analyzer::new(AnalysisConfig {
+            min_fn_tokens: 15,
+            min_shared_shingles: 4,
+            ..Default::default()
+        });
+        analyzer.ingest_source("shared-core", "src/lib.rs", shared_fn);
+        analyzer.ingest_source("app-service", "src/lib.rs", consumer_fn);
+        let report = analyzer.finish();
+
+        let sources = BTreeMap::from([
+            (
+                ("shared-core".to_owned(), "src/lib.rs".to_owned()),
+                shared_fn.to_owned(),
+            ),
+            (
+                ("app-service".to_owned(), "src/lib.rs".to_owned()),
+                consumer_fn.to_owned(),
+            ),
+        ]);
+        let repo_roots = BTreeMap::from([
+            ("shared-core".to_owned(), "/work/shared-core".to_owned()),
+            ("app-service".to_owned(), "/work/app-service".to_owned()),
+        ]);
+
+        // Build cargo metadata where app-service renames `shared-core` to `my_core_alias`.
+        let meta_core = cargo_metadata_single_crate(
+            "shared-core",
+            "shared-core",
+            "/work/shared-core",
+            &[],
+            None,
+        );
+        let meta_app_renamed = serde_json::json!({
+            "packages": [
+                {
+                    "name": "app-service",
+                    "version": "0.1.0",
+                    "id": "app-service 0.1.0 (path+file:///work/app-service)",
+                    "source": null,
+                    "manifest_path": "/work/app-service/Cargo.toml",
+                    "dependencies": [{
+                        "name": "shared-core",
+                        "req": "*",
+                        "kind": null,
+                        "target": null,
+                        "rename": "my-core-alias"
+                    }],
+                    "targets": [{ "kind": ["lib"] }]
+                },
+                {
+                    "name": "shared-core",
+                    "version": "0.1.0",
+                    "id": "shared-core 0.1.0 (path+file:///work/shared-core)",
+                    "source": null,
+                    "manifest_path": "/work/shared-core/Cargo.toml",
+                    "dependencies": [],
+                    "targets": [{ "kind": ["lib"] }]
+                }
+            ],
+            "workspace_members": ["app-service 0.1.0 (path+file:///work/app-service)"],
+            "workspace_root": "/work/app-service",
+            "resolve": {
+                "nodes": [
+                    {
+                        "id": "app-service 0.1.0 (path+file:///work/app-service)",
+                        "dependencies": [],
+                        "deps": [{
+                            "name": "my_core_alias",
+                            "pkg": "shared-core 0.1.0 (path+file:///work/shared-core)",
+                            "dep_kinds": [{ "kind": null, "target": null }]
+                        }],
+                        "features": []
+                    },
+                    {
+                        "id": "shared-core 0.1.0 (path+file:///work/shared-core)",
+                        "dependencies": [],
+                        "deps": [],
+                        "features": []
+                    }
+                ]
+            }
+        })
+        .to_string();
+
+        let unit_graph = UnitGraph::from_cargo_metadata_json(
+            &[
+                ("shared-core", &meta_core),
+                ("app-service", &meta_app_renamed),
+            ],
+            &repo_roots,
+        )
+        .expect("graph");
+        let bundles = plan_shared_lib_bundles(&report, &sources, &unit_graph);
+        assert_eq!(bundles.len(), 1);
+        assert!(matches!(
+            bundles[0].placement,
+            UnitPlacementRecommendation::ExtractToExistingUnit { .. }
+        ));
+
+        let plan = build_extract_dag(
+            &report,
+            &sources,
+            &unit_graph,
+            &bundles,
+            &repo_roots,
+            &ExtractDagConfig::default(),
+        );
+        let app_patch = plan.bundles[0]
+            .consumers
+            .iter()
+            .find(|c| c.repo == "app-service")
+            .expect("app-service");
+        assert_eq!(app_patch.delegated_sites.len(), 1);
+        assert_eq!(
+            app_patch.delegated_sites[0].delegation_call,
+            "::my_core_alias::checksum_words(nums, seed)"
+        );
+
+        // Verify that an existing dep edge with ambiguous `extern_crate_name`s fails closed.
+        let meta_app_ambiguous = serde_json::json!({
+            "packages": [
+                {
+                    "name": "app-service",
+                    "version": "0.1.0",
+                    "id": "app-service 0.1.0 (path+file:///work/app-service)",
+                    "source": null,
+                    "manifest_path": "/work/app-service/Cargo.toml",
+                    "dependencies": [
+                        {
+                            "name": "shared-core",
+                            "req": "*",
+                            "kind": null,
+                            "target": null,
+                            "rename": "alias-one"
+                        },
+                        {
+                            "name": "shared-core",
+                            "req": "*",
+                            "kind": null,
+                            "target": null,
+                            "rename": "alias-two"
+                        }
+                    ],
+                    "targets": [{ "kind": ["lib"] }]
+                },
+                {
+                    "name": "shared-core",
+                    "version": "0.1.0",
+                    "id": "shared-core 0.1.0 (path+file:///work/shared-core)",
+                    "source": null,
+                    "manifest_path": "/work/shared-core/Cargo.toml",
+                    "dependencies": [],
+                    "targets": [{ "kind": ["lib"] }]
+                }
+            ],
+            "workspace_members": ["app-service 0.1.0 (path+file:///work/app-service)"],
+            "workspace_root": "/work/app-service",
+            "resolve": {
+                "nodes": [
+                    {
+                        "id": "app-service 0.1.0 (path+file:///work/app-service)",
+                        "dependencies": [],
+                        "deps": [
+                            {
+                                "name": "alias_one",
+                                "pkg": "shared-core 0.1.0 (path+file:///work/shared-core)",
+                                "dep_kinds": [{ "kind": null, "target": null }]
+                            },
+                            {
+                                "name": "alias_two",
+                                "pkg": "shared-core 0.1.0 (path+file:///work/shared-core)",
+                                "dep_kinds": [{ "kind": null, "target": null }]
+                            }
+                        ],
+                        "features": []
+                    },
+                    {
+                        "id": "shared-core 0.1.0 (path+file:///work/shared-core)",
+                        "dependencies": [],
+                        "deps": [],
+                        "features": []
+                    }
+                ]
+            }
+        })
+        .to_string();
+        let ambiguous_graph = UnitGraph::from_cargo_metadata_json(
+            &[
+                ("shared-core", &meta_core),
+                ("app-service", &meta_app_ambiguous),
+            ],
+            &repo_roots,
+        )
+        .expect("ambiguous graph");
+        let plan_ambiguous = build_extract_dag(
+            &report,
+            &sources,
+            &ambiguous_graph,
+            &bundles,
+            &repo_roots,
+            &ExtractDagConfig::default(),
+        );
+        let app_ambiguous = plan_ambiguous.bundles[0]
+            .consumers
+            .iter()
+            .find(|c| c.repo == "app-service")
+            .expect("app-service");
+        assert!(app_ambiguous.delegated_sites.is_empty());
+        assert!(
+            app_ambiguous
+                .manual_sites
+                .iter()
+                .any(|m| m.contains("ambiguous `extern_crate_name`")),
+            "expected ambiguous extern_crate_name diagnostic: {:?}",
+            app_ambiguous.manual_sites
+        );
+
+        // Verify that an existing dep edge with missing `extern_crate_name` fails closed.
+        let unit2nix_plan = serde_json::json!({
+            "version": 2,
+            "workspaceMembers": {
+                "shared-core": "shared-core-0.1.0",
+                "app-service": "app-service-0.1.0"
+            },
+            "crates": {
+                "shared-core-0.1.0": {
+                    "crateName": "shared-core",
+                    "version": "0.1.0",
+                    "edition": "2024",
+                    "manifestPath": "crates/shared-core/Cargo.toml",
+                    "libName": "shared_core",
+                    "procMacro": false,
+                    "testOnly": false,
+                    "features": [],
+                    "dependencies": []
+                },
+                "app-service-0.1.0": {
+                    "crateName": "app-service",
+                    "version": "0.1.0",
+                    "edition": "2024",
+                    "manifestPath": "crates/app-service/Cargo.toml",
+                    "libName": "app_service",
+                    "procMacro": false,
+                    "testOnly": false,
+                    "features": [],
+                    "dependencies": [
+                        {
+                            "packageId": "shared-core-0.1.0",
+                            "externCrateName": ""
+                        }
+                    ]
+                }
+            }
+        })
+        .to_string();
+        let u2n_graph = UnitGraph::from_unit2nix_build_plan_json(&[("ws", &unit2nix_plan)])
+            .expect("unit2nix graph");
+        let u2n_consumer = UnitId {
+            repo: "ws".to_owned(),
+            unit: "app-service".to_owned(),
+        };
+        let u2n_target = UnitId {
+            repo: "ws".to_owned(),
+            unit: "shared-core".to_owned(),
+        };
+        let err = resolve_consumer_target_ident(&u2n_consumer, &u2n_target, false, &u2n_graph)
+            .expect_err("missing extern_crate_name must fail closed");
+        assert!(
+            err.contains("missing or invalid `extern_crate_name`"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn render_shared_cargo_toml_fallback_preserves_dependency_features() {
+        let deps = vec![
+            ResolvedExternalDep {
+                name: "bad/key".to_owned(),
+                version_req: "0.2".to_owned(),
+            },
+            ResolvedExternalDep {
+                name: "serde".to_owned(),
+                version_req: "1.0".to_owned(),
+            },
+        ];
+        let mut dep_features = BTreeMap::new();
+        dep_features.insert(
+            "bad/key".to_owned(),
+            BTreeSet::from(["alloc".to_owned(), "std".to_owned()]),
+        );
+        dep_features.insert("serde".to_owned(), BTreeSet::from(["rc".to_owned()]));
+
+        let rendered =
+            render_shared_cargo_toml("shared-lib", "2024", &deps, &dep_features, false, true);
+        let parsed: toml::Table =
+            toml::from_str(&rendered).expect("fallback Cargo.toml must be valid TOML");
+        let deps_tbl = parsed["dependencies"].as_table().expect("dependencies");
+
+        let serde_tbl = deps_tbl["serde"].as_table().expect("serde table");
+        assert_eq!(serde_tbl["version"].as_str(), Some("1.0"));
+        let serde_feats: BTreeSet<&str> = serde_tbl["features"]
+            .as_array()
+            .expect("serde features")
+            .iter()
+            .filter_map(toml::Value::as_str)
+            .collect();
+        assert_eq!(serde_feats, BTreeSet::from(["derive", "rc"]));
+
+        let bad_tbl = deps_tbl["bad/key"].as_table().expect("bad/key table");
+        assert_eq!(bad_tbl["version"].as_str(), Some("0.2"));
+        let bad_feats: BTreeSet<&str> = bad_tbl["features"]
+            .as_array()
+            .expect("bad/key features")
+            .iter()
+            .filter_map(toml::Value::as_str)
+            .collect();
+        assert_eq!(bad_feats, BTreeSet::from(["alloc", "std"]));
     }
 }
