@@ -66,6 +66,8 @@ const DECODE_EXPANSION_LIMIT: u64 = 128;
 const MAX_DECODED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// Granularity at which parallel entry decoders draw from the shared budget.
 const DECODE_BUDGET_CHUNK: u64 = 64 * 1024;
+/// Monotonic counter so concurrent `save_atomic` calls in one process never share a temp path.
+static NEXT_TEMP_SUFFIX: AtomicU64 = AtomicU64::new(0);
 
 /// Hash field tags: raw 32 bytes of a lowercase hex digest, a string-table id, or (for
 /// `literal_blake3` only) equal to the unit's `blake3_hex`.
@@ -292,7 +294,8 @@ impl ExtractionCache {
         let bytes = encode_cache(&self.build_id, &self.entries)?;
 
         let mut tmp_name: OsString = file_name.to_owned();
-        tmp_name.push(format!(".tmp.{}", std::process::id()));
+        let seq = NEXT_TEMP_SUFFIX.fetch_add(1, Ordering::Relaxed);
+        tmp_name.push(format!(".tmp.{}.{seq}", std::process::id()));
         let tmp = dir.join(tmp_name);
         match fs::remove_file(&tmp) {
             Ok(()) => {}
@@ -632,7 +635,11 @@ fn type_kind_from_tag(tag: u8) -> Option<TypeDeclKind> {
 fn encode_cache(build_id: &str, entries: &Entries) -> Result<Vec<u8>, String> {
     let flat: Vec<(&str, &str, &FileExtraction)> = entries
         .iter()
-        .flat_map(|(fp, files)| files.iter().map(move |(hash, ex)| (fp.as_str(), hash.as_str(), ex)))
+        .flat_map(|(fp, files)| {
+            files
+                .iter()
+                .map(move |(hash, ex)| (fp.as_str(), hash.as_str(), ex))
+        })
         .collect();
     // Each entry is encoded in parallel against its own first-occurrence string table.
     let encoded: Vec<(Vec<&str>, Vec<u8>)> = flat
@@ -665,8 +672,7 @@ fn encode_cache(build_id: &str, entries: &Entries) -> Result<Vec<u8>, String> {
     let table_bytes: usize = global.strings.iter().map(|s| s.len() + 2).sum();
     let body_bytes: usize = encoded.iter().map(|(_, b)| b.len() + 4).sum();
     let prefix_bytes: usize = prefixes.iter().map(Vec::len).sum();
-    let mut out =
-        Vec::with_capacity(64 + build_id.len() + table_bytes + prefix_bytes + body_bytes);
+    let mut out = Vec::with_capacity(64 + build_id.len() + table_bytes + prefix_bytes + body_bytes);
     out.extend_from_slice(&CACHE_MAGIC);
     out.extend_from_slice(&CACHE_SCHEMA_VERSION.to_le_bytes());
     put_u32(&mut out, build_id.len(), "build id length")?;
@@ -1022,18 +1028,41 @@ fn decode_cache_within(bytes: &[u8], build_id: &str, budget: &Budget) -> Option<
         .collect()
 }
 
-/// `$XDG_CACHE_HOME/vein/<file>`, else `$HOME/.cache/vein/<file>`; relative or empty
-/// values are ignored per the XDG base-directory spec.
-fn cache_path_from(xdg_cache_home: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
+/// `$XDG_CACHE_HOME/vein`, else `$HOME/.cache/vein`; relative or empty values are
+/// ignored per the XDG base-directory spec.
+fn cache_root_from(xdg_cache_home: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
     let absolute = |value: Option<OsString>| value.map(PathBuf::from).filter(|p| p.is_absolute());
     absolute(xdg_cache_home)
         .or_else(|| absolute(home).map(|home| home.join(".cache")))
-        .map(|base| base.join("vein").join(CACHE_FILE_NAME))
+        .map(|base| base.join("vein"))
+}
+
+/// `$XDG_CACHE_HOME/vein/<file>`, else `$HOME/.cache/vein/<file>`; relative or empty
+/// values are ignored per the XDG base-directory spec.
+fn cache_path_from(xdg_cache_home: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
+    cache_root_from(xdg_cache_home, home).map(|root| root.join(CACHE_FILE_NAME))
 }
 
 /// Default cache file location, or `None` when neither variable is usable.
 pub fn default_cache_path() -> Option<PathBuf> {
     cache_path_from(std::env::var_os("XDG_CACHE_HOME"), std::env::var_os("HOME"))
+}
+
+/// Subdirectory under `<cache dir>/vein/` storing per-package dependency caches.
+#[cfg(test)]
+const DEP_CACHE_DIR_NAME: &str = "deps";
+
+/// `$XDG_CACHE_HOME/vein/deps`, else `$HOME/.cache/vein/deps`.
+#[cfg(test)]
+fn dep_cache_dir_from(xdg_cache_home: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
+    cache_root_from(xdg_cache_home, home).map(|root| root.join(DEP_CACHE_DIR_NAME))
+}
+
+/// Default per-package dependency cache directory, or `None` when neither variable is
+/// usable. Stage 2 removes `#[cfg(test)]` when wiring `DepCache` into `main.rs`/`mcp.rs`.
+#[cfg(test)]
+pub fn default_dep_cache_dir() -> Option<PathBuf> {
+    dep_cache_dir_from(std::env::var_os("XDG_CACHE_HOME"), std::env::var_os("HOME"))
 }
 
 /// BLAKE3 of the running executable, identifying the extraction code that produced
@@ -1105,6 +1134,47 @@ fn ingest_for_path(
     }
 }
 
+/// Ingest `files` (in order) into `analyzer`, extracting cache misses in parallel and
+/// inserting fresh extractions into `cache` when `record_misses` is true.
+fn ingest_files_with_cache(
+    cache: &mut ExtractionCache,
+    fingerprints: &LanguageFingerprints,
+    record_misses: bool,
+    analyzer: &mut Analyzer,
+    repo: &str,
+    files: &[(SourceFile, SourceLanguage)],
+) {
+    let prepared: Vec<(String, Option<Option<FileExtraction>>)> = {
+        let (cache_ref, analyzer_ref) = (&*cache, &*analyzer);
+        files
+            .par_iter()
+            .map(|(file, lang)| {
+                let hash = file_blake3(&file.source);
+                let fresh = (!cache_ref.contains(fingerprints.get(*lang), &hash))
+                    .then(|| analyzer_ref.extract_source_for_language(*lang, &file.source));
+                (hash, fresh)
+            })
+            .collect()
+    };
+    for ((file, lang), (hash, fresh)) in files.iter().zip(prepared) {
+        let fingerprint = fingerprints.get(*lang);
+        if let Some(cached) = cache.get(fingerprint, &hash) {
+            ingest_for_path(analyzer, repo, file, *lang, cached);
+            continue;
+        }
+        // `fresh` is `None` only if the entry was evicted after the parallel probe.
+        match fresh.unwrap_or_else(|| analyzer.extract_source_for_language(*lang, &file.source)) {
+            Some(extraction) => {
+                ingest_for_path(analyzer, repo, file, *lang, &extraction);
+                if record_misses {
+                    cache.insert(fingerprint.to_owned(), hash, extraction);
+                }
+            }
+            None => analyzer.record_parse_error(),
+        }
+    }
+}
+
 impl ScanCache {
     /// Honor `--clear-cache`, then load the persistent cache unless disabled.
     pub fn open(opts: &CacheOptions, key: CacheKey) -> Result<Self, String> {
@@ -1146,41 +1216,14 @@ impl ScanCache {
         repo: &str,
         files: &[(SourceFile, SourceLanguage)],
     ) {
-        let Self {
-            cache,
-            fingerprints,
-            path,
-        } = self;
-        let prepared: Vec<(String, Option<Option<FileExtraction>>)> = {
-            let (cache, analyzer, fingerprints) = (&*cache, &*analyzer, &*fingerprints);
-            files
-                .par_iter()
-                .map(|(file, lang)| {
-                    let hash = file_blake3(&file.source);
-                    let fresh = (!cache.contains(fingerprints.get(*lang), &hash))
-                        .then(|| analyzer.extract_source_for_language(*lang, &file.source));
-                    (hash, fresh)
-                })
-                .collect()
-        };
-        for ((file, lang), (hash, fresh)) in files.iter().zip(prepared) {
-            let fingerprint = fingerprints.get(*lang);
-            if let Some(cached) = cache.get(fingerprint, &hash) {
-                ingest_for_path(analyzer, repo, file, *lang, cached);
-                continue;
-            }
-            // `fresh` is `None` only if the entry was evicted after the parallel probe.
-            match fresh.unwrap_or_else(|| analyzer.extract_source_for_language(*lang, &file.source))
-            {
-                Some(extraction) => {
-                    ingest_for_path(analyzer, repo, file, *lang, &extraction);
-                    if path.is_some() {
-                        cache.insert(fingerprint.to_owned(), hash, extraction);
-                    }
-                }
-                None => analyzer.record_parse_error(),
-            }
-        }
+        ingest_files_with_cache(
+            &mut self.cache,
+            &self.fingerprints,
+            self.path.is_some(),
+            analyzer,
+            repo,
+            files,
+        );
     }
 
     /// Persist the cache if enabled and changed. Returns statistics and any save failure,
@@ -1192,6 +1235,192 @@ impl ScanCache {
             .filter(|_| self.cache.is_dirty())
             .and_then(|path| self.cache.save_atomic(path).err());
         (self.cache.stats(), save_error)
+    }
+}
+
+/// Length-framed BLAKE3 field update (matching `unit2nix/src/fingerprint.rs`) so
+/// separator collisions are impossible regardless of field contents.
+#[cfg(test)]
+fn hash_framed_field(hasher: &mut blake3::Hasher, tag: &[u8], value: &[u8]) {
+    for field in [tag, value] {
+        hasher.update(&(field.len() as u64).to_le_bytes());
+        hasher.update(field);
+    }
+}
+
+/// Deterministic filename stem (64-char BLAKE3 hex) for one `(package_cache_key, cfg_key)`
+/// pair in [`DepCache`].
+#[cfg(test)]
+pub fn dep_cache_file_stem(pkg_cache_key: &str, cfg_key: CacheKey) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hash_framed_field(
+        &mut hasher,
+        b"vein-dep-cache-v1",
+        &CACHE_SCHEMA_VERSION.to_le_bytes(),
+    );
+    hash_framed_field(&mut hasher, b"pkg", pkg_cache_key.as_bytes());
+    hash_framed_field(&mut hasher, b"cfg", cfg_key.fingerprint().as_bytes());
+    hasher.finalize().to_hex().to_string()
+}
+
+/// Per-package immutable dependency cache storing one compact binary file per
+/// `(package_cache_key, config_fingerprint)` under `<cache_dir>/vein/deps/<blake3_hex>.bin`.
+///
+/// Uses the same binary codec (`encode_cache` / `decode_cache`), `build_id` validation,
+/// and `reject_symlinks` security checks as [`ExtractionCache`], while isolating every
+/// dependency package so cache hits read only that package's file and never rewrite the
+/// monolithic first-party cache or contend with [`MAX_CACHE_ENTRIES`].
+///
+/// Stage 2 removes `#[cfg(test)]` when wiring `DepCache` into `main.rs` and `mcp.rs`.
+#[cfg(test)]
+#[derive(Debug, Clone)]
+pub struct DepCache {
+    /// `<cache_dir>/vein/deps`, or `None` when persistence is disabled.
+    dir: Option<PathBuf>,
+    build_id: String,
+}
+
+#[cfg(test)]
+impl DepCache {
+    /// Honor `--clear-cache`, then open the per-package dependency cache unless disabled.
+    pub fn open(opts: &CacheOptions) -> Result<Self, String> {
+        Self::open_at(opts, default_dep_cache_dir(), current_build_id())
+    }
+
+    /// Open a dependency cache at an explicit directory and `build_id`.
+    pub fn open_at(
+        opts: &CacheOptions,
+        dir: Option<PathBuf>,
+        build_id: Option<String>,
+    ) -> Result<Self, String> {
+        if opts.clear_first {
+            let dir = dir.as_deref().ok_or(
+                "--clear-cache: no cache location (set XDG_CACHE_HOME or HOME to an absolute path)",
+            )?;
+            Self::clear_dir(dir)?;
+        }
+        let (dir, build_id) = match (opts.mode, dir, build_id) {
+            (CacheMode::Enabled, Some(dir), Some(build_id)) => (Some(dir), build_id),
+            _ => (None, String::new()),
+        };
+        Ok(Self { dir, build_id })
+    }
+
+    /// Remove cached package files from `dir` (absent is fine). Refuses a symlinked
+    /// directory, symlinked ancestor, or symlinked entry inside `dir`.
+    pub fn clear_dir(dir: &Path) -> Result<(), String> {
+        reject_symlinks(dir)?;
+        let meta = match fs::symlink_metadata(dir) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                return Err(format!(
+                    "failed to inspect dep cache {}: {e}",
+                    dir.display()
+                ));
+            }
+        };
+        if !meta.file_type().is_dir() {
+            return Err(format!(
+                "refusing to clear non-directory dep cache path {}",
+                dir.display()
+            ));
+        }
+        let entries = fs::read_dir(dir)
+            .map_err(|e| format!("failed to read dep cache {}: {e}", dir.display()))?;
+        for entry in entries {
+            let entry = entry
+                .map_err(|e| format!("failed to read dep cache entry in {}: {e}", dir.display()))?;
+            let path = entry.path();
+            let file_type = entry
+                .file_type()
+                .map_err(|e| format!("failed to inspect {}: {e}", path.display()))?;
+            if file_type.is_symlink() {
+                return Err(format!(
+                    "refusing to use symlinked cache path {}",
+                    path.display()
+                ));
+            }
+            if file_type.is_file() {
+                fs::remove_file(&path)
+                    .map_err(|e| format!("failed to remove dep cache {}: {e}", path.display()))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Resolved path `<dir>/<blake3_hex>.bin` for one `(pkg_cache_key, cfg_key)` pair,
+    /// or `None` when caching is disabled.
+    pub fn package_path(&self, pkg_cache_key: &str, cfg_key: CacheKey) -> Option<PathBuf> {
+        self.dir.as_ref().map(|dir| {
+            dir.join(format!(
+                "{}.bin",
+                dep_cache_file_stem(pkg_cache_key, cfg_key)
+            ))
+        })
+    }
+
+    /// Load a single package's cache file if persistence is enabled and the file is
+    /// present, non-symlinked, valid, and matches the current schema and `build_id`.
+    pub fn load_package(&self, pkg_cache_key: &str, cfg_key: CacheKey) -> Option<ExtractionCache> {
+        let path = self.package_path(pkg_cache_key, cfg_key)?;
+        let CacheRead::Bytes(bytes) = read_cache_file(&path) else {
+            return None;
+        };
+        let entries = decode_cache(&bytes, &self.build_id)?;
+        let stored = entries.len();
+        let mut cache = ExtractionCache::empty(&self.build_id);
+        for (fingerprint, hash, extraction) in entries {
+            cache.insert(fingerprint, hash, extraction);
+        }
+        cache.dirty = cache.len != stored;
+        Some(cache)
+    }
+
+    /// Atomically persist one package's cache file, enforcing symlink rejection.
+    pub fn save_package(
+        &self,
+        pkg_cache_key: &str,
+        cfg_key: CacheKey,
+        cache: &ExtractionCache,
+    ) -> Result<(), String> {
+        let Some(path) = self.package_path(pkg_cache_key, cfg_key) else {
+            return Ok(());
+        };
+        cache.save_atomic(&path)
+    }
+
+    /// Load cached extractions for one dependency package (or extract misses in parallel),
+    /// ingest every file into `analyzer` in deterministic order, and atomically persist
+    /// the package file only if it was missing, corrupt, or had cache misses.
+    pub fn load_or_extract_package(
+        &self,
+        pkg_cache_key: &str,
+        cfg_key: CacheKey,
+        files: &[(SourceFile, SourceLanguage)],
+        analyzer: &mut Analyzer,
+        repo_name: &str,
+    ) -> Result<CacheStats, String> {
+        let fingerprints = LanguageFingerprints::new(cfg_key);
+        let path = self.package_path(pkg_cache_key, cfg_key);
+        let mut pkg_cache = if let Some(path) = &path {
+            reject_symlinks(path)?;
+            ExtractionCache::load(path, &self.build_id)
+        } else {
+            ExtractionCache::empty(&self.build_id)
+        };
+        ingest_files_with_cache(
+            &mut pkg_cache,
+            &fingerprints,
+            path.is_some(),
+            analyzer,
+            repo_name,
+            files,
+        );
+        if path.is_some() && pkg_cache.is_dirty() {
+            self.save_package(pkg_cache_key, cfg_key, &pkg_cache)?;
+        }
+        Ok(pkg_cache.stats())
     }
 }
 
@@ -1833,6 +2062,303 @@ mod tests {
     }
 
     #[test]
+    fn dep_cache_dir_prefers_absolute_xdg_then_home() {
+        let deps = Path::new("vein").join(DEP_CACHE_DIR_NAME);
+        assert_eq!(
+            dep_cache_dir_from(Some("/x".into()), Some("/h".into())),
+            Some(Path::new("/x").join(&deps))
+        );
+        assert_eq!(
+            dep_cache_dir_from(Some("relative".into()), Some("/h".into())),
+            Some(Path::new("/h/.cache").join(&deps))
+        );
+        assert_eq!(dep_cache_dir_from(Some("".into()), None), None);
+        assert_eq!(dep_cache_dir_from(None, None), None);
+        let _ = default_dep_cache_dir();
+    }
+
+    #[test]
+    fn dep_cache_round_trip_hit_miss_and_immutable_on_hit() {
+        let dir = TempDir::new("dep-roundtrip");
+        let deps_dir = dir.0.join("vein").join(DEP_CACHE_DIR_NAME);
+        let files = sources(&[
+            ("src/a.rs", SRC_A),
+            ("src/b.rs", SRC_B),
+            ("src/broken.rs", "fn ("),
+        ]);
+        let key = CacheKey::new(10, 150);
+        let pkg = "cargo:demo@1.0.0:0123456789abcdef";
+        let reference = uncached_report(10, &files);
+
+        let dep_cache = DepCache::open_at(
+            &enabled(),
+            Some(deps_dir.clone()),
+            Some("build-1".to_owned()),
+        )
+        .unwrap();
+        assert!(dep_cache.load_package(pkg, key).is_none());
+
+        let mut cold_analyzer = analyzer(10);
+        let cold = dep_cache
+            .load_or_extract_package(pkg, key, &files, &mut cold_analyzer, "repo")
+            .unwrap();
+        assert_eq!(
+            cold,
+            CacheStats {
+                entries: 2,
+                hits: 0,
+                misses: 3
+            }
+        );
+        assert_eq!(
+            serde_json::to_string(&cold_analyzer.finish()).unwrap(),
+            reference
+        );
+
+        let pkg_path = dep_cache.package_path(pkg, key).unwrap();
+        assert!(pkg_path.is_file());
+        let saved_bytes = fs::read(&pkg_path).unwrap();
+        assert!(saved_bytes.starts_with(b"VEINCAC2"));
+
+        // Direct load_package succeeds for warm package without mutating disk.
+        let loaded = dep_cache.load_package(pkg, key).unwrap();
+        assert!(!loaded.is_dirty());
+        assert_eq!(loaded.stats().entries, 2);
+
+        // Second run hits all valid files without rewriting the package file.
+        let mut warm_analyzer = analyzer(10);
+        let warm = dep_cache
+            .load_or_extract_package(pkg, key, &files, &mut warm_analyzer, "repo")
+            .unwrap();
+        assert_eq!(
+            warm,
+            CacheStats {
+                entries: 2,
+                hits: 2,
+                misses: 1
+            }
+        );
+        assert_eq!(
+            serde_json::to_string(&warm_analyzer.finish()).unwrap(),
+            reference
+        );
+        assert_eq!(fs::read(&pkg_path).unwrap(), saved_bytes);
+
+        // Disabled mode works cleanly via open() and open_at().
+        let disabled_opts = CacheOptions {
+            mode: CacheMode::Disabled,
+            print_stats: false,
+            clear_first: false,
+        };
+        let opened_disabled = DepCache::open(&disabled_opts).unwrap();
+        assert!(opened_disabled.package_path(pkg, key).is_none());
+        let mut disabled_analyzer = analyzer(10);
+        let disabled_stats = opened_disabled
+            .load_or_extract_package(pkg, key, &files, &mut disabled_analyzer, "repo")
+            .unwrap();
+        assert_eq!(disabled_stats.hits, 0);
+        assert_eq!(disabled_stats.entries, 0);
+        assert!(opened_disabled.save_package(pkg, key, &loaded).is_ok());
+
+        // clear_first empties the deps directory.
+        let clear_opts = CacheOptions {
+            mode: CacheMode::Disabled,
+            print_stats: false,
+            clear_first: true,
+        };
+        DepCache::open_at(&clear_opts, Some(deps_dir), Some("build-1".to_owned())).unwrap();
+        assert!(!pkg_path.exists());
+    }
+
+    #[test]
+    fn dep_cache_isolates_config_fingerprints_and_length_frames_keys() {
+        let dir = TempDir::new("dep-isolation");
+        let deps_dir = dir.0.join("deps");
+        let dep_cache =
+            DepCache::open_at(&enabled(), Some(deps_dir), Some("b".to_owned())).unwrap();
+        let files = sources(&[("src/a.rs", SRC_A)]);
+        let pkg = "cargo:serde@1.0.0:abcdef";
+        let key_10 = CacheKey::new(10, 150);
+        let key_20 = CacheKey::new(20, 150);
+        let key_blocks = CacheKey::with_blocks(10, 150, Some(15));
+
+        assert_ne!(
+            dep_cache_file_stem(pkg, key_10),
+            dep_cache_file_stem(pkg, key_20)
+        );
+        assert_ne!(
+            dep_cache_file_stem(pkg, key_10),
+            dep_cache_file_stem(pkg, key_blocks)
+        );
+        // Length framing prevents delimiter-shifting collisions.
+        assert_ne!(
+            dep_cache_file_stem("a\0v2:fn10", key_10),
+            dep_cache_file_stem("a", key_10)
+        );
+
+        let s1 = dep_cache
+            .load_or_extract_package(pkg, key_10, &files, &mut analyzer(10), "dep")
+            .unwrap();
+        assert_eq!((s1.hits, s1.misses), (0, 1));
+
+        let s2 = dep_cache
+            .load_or_extract_package(pkg, key_20, &files, &mut analyzer(20), "dep")
+            .unwrap();
+        assert_eq!((s2.hits, s2.misses), (0, 1));
+
+        // Original config file is still intact and warm.
+        let s3 = dep_cache
+            .load_or_extract_package(pkg, key_10, &files, &mut analyzer(10), "dep")
+            .unwrap();
+        assert_eq!((s3.hits, s3.misses), (1, 0));
+    }
+
+    #[test]
+    fn dep_cache_reextracts_changed_file_in_mutable_path_dep_with_same_key() {
+        let dir = TempDir::new("dep-mutable-path");
+        let deps_dir = dir.0.join("deps");
+        let dep_cache =
+            DepCache::open_at(&enabled(), Some(deps_dir), Some("b".to_owned())).unwrap();
+        let key = CacheKey::new(10, 150);
+        let pkg = "cargo:local-helper@0.1.0:path-abcdef0123456789";
+
+        let initial = sources(&[("src/a.rs", SRC_A), ("src/b.rs", SRC_B)]);
+        let mut a1 = analyzer(10);
+        let s1 = dep_cache
+            .load_or_extract_package(pkg, key, &initial, &mut a1, "local-helper")
+            .unwrap();
+        assert_eq!((s1.hits, s1.misses), (0, 2));
+
+        // Same version & package key, but src/b.rs changed on disk.
+        let modified_b = "pub fn digest(input: &[u8]) -> usize {\n    let mut acc = 7usize;\n    for b in input { acc = acc.wrapping_sub(*b as usize); }\n    if acc > 3 { return acc + 2; }\n    acc\n}\n";
+        let updated = sources(&[("src/a.rs", SRC_A), ("src/b.rs", modified_b)]);
+        let mut a2 = analyzer(10);
+        let s2 = dep_cache
+            .load_or_extract_package(pkg, key, &updated, &mut a2, "local-helper")
+            .unwrap();
+        // src/a.rs hit via file_blake3, src/b.rs missed and re-extracted cleanly.
+        assert_eq!((s2.hits, s2.misses), (1, 1));
+        assert_eq!(
+            serde_json::to_string(&a2.finish()).unwrap(),
+            uncached_report(10, &updated)
+        );
+    }
+
+    #[test]
+    fn dep_cache_recovers_from_corrupt_and_truncated_files() {
+        let dir = TempDir::new("dep-corrupt");
+        let deps_dir = dir.0.join("deps");
+        fs::create_dir_all(&deps_dir).unwrap();
+        let dep_cache =
+            DepCache::open_at(&enabled(), Some(deps_dir), Some("b".to_owned())).unwrap();
+        let files = sources(&[("src/a.rs", SRC_A)]);
+        let key = CacheKey::new(10, 150);
+        let pkg = "cargo:corrupt@0.1.0:deadbeef";
+        let path = dep_cache.package_path(pkg, key).unwrap();
+
+        for bad in [
+            b"not a cache".to_vec(),
+            b"VEINCAC2\x02\x00\x00\x00".to_vec(),
+        ] {
+            fs::write(&path, &bad).unwrap();
+            assert!(dep_cache.load_package(pkg, key).is_none());
+
+            let stats = dep_cache
+                .load_or_extract_package(pkg, key, &files, &mut analyzer(10), "dep")
+                .unwrap();
+            assert_eq!((stats.hits, stats.misses, stats.entries), (0, 1, 1));
+
+            // Subsequent load hits the healed file.
+            let warm = dep_cache
+                .load_or_extract_package(pkg, key, &files, &mut analyzer(10), "dep")
+                .unwrap();
+            assert_eq!((warm.hits, warm.misses, warm.entries), (1, 0, 1));
+        }
+    }
+
+    #[test]
+    fn dep_cache_invalidates_on_build_id_change() {
+        let dir = TempDir::new("dep-buildid");
+        let deps_dir = dir.0.join("deps");
+        let files = sources(&[("src/a.rs", SRC_A)]);
+        let key = CacheKey::new(10, 150);
+        let pkg = "cargo:buildid@1.0.0:1111";
+
+        let cache_v1 = DepCache::open_at(
+            &enabled(),
+            Some(deps_dir.clone()),
+            Some("build-1".to_owned()),
+        )
+        .unwrap();
+        let s1 = cache_v1
+            .load_or_extract_package(pkg, key, &files, &mut analyzer(10), "dep")
+            .unwrap();
+        assert_eq!((s1.hits, s1.misses), (0, 1));
+
+        let cache_v2 =
+            DepCache::open_at(&enabled(), Some(deps_dir), Some("build-2".to_owned())).unwrap();
+        assert!(cache_v2.load_package(pkg, key).is_none());
+        let s2 = cache_v2
+            .load_or_extract_package(pkg, key, &files, &mut analyzer(10), "dep")
+            .unwrap();
+        assert_eq!((s2.hits, s2.misses), (0, 1));
+
+        let s3 = cache_v2
+            .load_or_extract_package(pkg, key, &files, &mut analyzer(10), "dep")
+            .unwrap();
+        assert_eq!((s3.hits, s3.misses), (1, 0));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dep_cache_refuses_symlinks_on_load_save_and_clear() {
+        let dir = TempDir::new("dep-symlink");
+        let deps_dir = dir.0.join("deps");
+        fs::create_dir_all(&deps_dir).unwrap();
+        let files = sources(&[("src/a.rs", SRC_A)]);
+        let key = CacheKey::new(10, 150);
+        let pkg = "cargo:sym@1.0.0:abcd";
+
+        // 1. Leaf symlink at the package cache file.
+        let victim = dir.0.join("victim.bin");
+        fs::write(&victim, "precious").unwrap();
+        let dep_cache =
+            DepCache::open_at(&enabled(), Some(deps_dir.clone()), Some("b".to_owned())).unwrap();
+        let pkg_path = dep_cache.package_path(pkg, key).unwrap();
+        std::os::unix::fs::symlink(&victim, &pkg_path).unwrap();
+
+        assert!(dep_cache.load_package(pkg, key).is_none());
+        let err = dep_cache
+            .save_package(pkg, key, &ExtractionCache::empty("b"))
+            .unwrap_err();
+        assert!(err.contains("symlinked"), "{err}");
+        let err = dep_cache
+            .load_or_extract_package(pkg, key, &files, &mut analyzer(10), "dep")
+            .unwrap_err();
+        assert!(err.contains("symlinked"), "{err}");
+        let err = DepCache::clear_dir(&deps_dir).unwrap_err();
+        assert!(err.contains("symlinked"), "{err}");
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "precious");
+
+        // 2. Ancestor directory symlink (`link -> real_dir`).
+        let real_dir = dir.0.join("real");
+        fs::create_dir_all(&real_dir).unwrap();
+        let link_dir = dir.0.join("link");
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+        let linked_deps = link_dir.join("deps");
+        let linked_cache =
+            DepCache::open_at(&enabled(), Some(linked_deps.clone()), Some("b".to_owned())).unwrap();
+        assert!(linked_cache.load_package(pkg, key).is_none());
+        let err = linked_cache
+            .load_or_extract_package(pkg, key, &files, &mut analyzer(10), "dep")
+            .unwrap_err();
+        assert!(err.contains("symlinked"), "{err}");
+        let err = DepCache::clear_dir(&linked_deps).unwrap_err();
+        assert!(err.contains("symlinked"), "{err}");
+        assert!(!real_dir.join("deps").exists());
+    }
+
+    #[test]
     #[ignore]
     fn zz_bench_real_cache() {
         let path = PathBuf::from(std::env::var("VEIN_BENCH_CACHE").unwrap());
@@ -1878,8 +2404,14 @@ mod tests {
         }
         eprintln!("json encode {} bytes: {:?}", json.len(), t.elapsed());
         let t = std::time::Instant::now();
-        let lines: Vec<&[u8]> = json.split(|&b| b == b'\n').filter(|l| !l.is_empty()).collect();
-        let parsed: Vec<CacheEntry> = lines.par_iter().map(|l| serde_json::from_slice(l).unwrap()).collect();
+        let lines: Vec<&[u8]> = json
+            .split(|&b| b == b'\n')
+            .filter(|l| !l.is_empty())
+            .collect();
+        let parsed: Vec<CacheEntry> = lines
+            .par_iter()
+            .map(|l| serde_json::from_slice(l).unwrap())
+            .collect();
         eprintln!("json decode {}: {:?}", parsed.len(), t.elapsed());
     }
 }
