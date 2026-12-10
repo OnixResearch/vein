@@ -14,12 +14,15 @@
 //! a failed rollback halts the whole run with [`ActionStatus::RollbackFailed`].
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::env;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
-use vein_core::extract::{ExtractionAction, ExtractionPlan, FileEdit, SourceKey, apply_file_edits};
+use vein_core::extract::{
+    ExtractionAction, ExtractionPlan, FileEdit, FileEditKind, SourceKey, apply_file_edits,
+};
 
 use crate::cli::{ExtractMode, VerifyMode};
 
@@ -82,6 +85,23 @@ impl ActionOutcome {
 /// Runs a verification step in a repository root.
 pub trait Verifier {
     fn verify(&mut self, working_dir: &Path) -> Result<(), String>;
+
+    /// Verify `working_dir` with optional knowledge of repository-relative paths touched in
+    /// the current batch (used by [`AutoEnvVerifier`] for workspace `--package` scoping).
+    fn verify_touched(
+        &mut self,
+        working_dir: &Path,
+        _touched_rel_paths: &[String],
+    ) -> Result<(), String> {
+        self.verify(working_dir)
+    }
+}
+
+/// Format a non-zero command failure with the first 8 lines of stderr.
+fn format_verify_failure(status: std::process::ExitStatus, stderr: &[u8]) -> String {
+    let stderr = String::from_utf8_lossy(stderr);
+    let snippet = stderr.lines().take(8).collect::<Vec<_>>().join("\n");
+    format!("verification exited with {status}:\n{snippet}")
 }
 
 /// Verifier backed by `cargo check --all-targets` or a custom `sh -c` command.
@@ -93,7 +113,7 @@ impl Verifier for CommandVerifier<'_> {
     fn verify(&mut self, working_dir: &Path) -> Result<(), String> {
         let output = match self.mode {
             VerifyMode::Off => return Ok(()),
-            VerifyMode::CargoCheck => Command::new("cargo")
+            VerifyMode::CargoCheck | VerifyMode::Auto => Command::new("cargo")
                 .args(["check", "--all-targets"])
                 .current_dir(working_dir)
                 .output()
@@ -107,12 +127,579 @@ impl Verifier for CommandVerifier<'_> {
         if output.status.success() {
             return Ok(());
         }
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let snippet = stderr.lines().take(8).collect::<Vec<_>>().join("\n");
-        Err(format!(
-            "verification exited with {}:\n{snippet}",
-            output.status
-        ))
+        Err(format_verify_failure(output.status, &output.stderr))
+    }
+}
+
+/// Nix sandbox/session variables that must never override the caller's host environment
+/// when importing `nix print-dev-env --json` variables.
+const NIX_ENV_SKIP_KEYS: &[&str] = &[
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "TMP",
+    "TMPDIR",
+    "TEMP",
+    "TEMPDIR",
+    "NIX_BUILD_TOP",
+    "PWD",
+    "OLDPWD",
+    "SHLVL",
+    "SHELL",
+    "TERM",
+    "TZ",
+    "NIX_LOG_FD",
+    "NIX_ENFORCE_PURITY",
+    "_",
+    "CARGO_INCREMENTAL",
+    "CARGO_TARGET_DIR",
+    "RUSTUP_HOME",
+    "CARGO_HOME",
+];
+
+/// Toolchain override environment variables stripped when a repository declares
+/// `rust-toolchain.toml` or `rust-toolchain` so Cargo honors rustup on `PATH`.
+const RUST_TOOLCHAIN_OVERRIDE_KEYS: &[&str] = &["RUSTC", "CARGO", "RUSTDOC", "RUST_SRC_PATH"];
+
+/// Host environment snapshot used by [`detect_repo_verify_env_with_host`] so environment
+/// detection can be tested deterministically without mutating process-global env vars.
+#[derive(Debug, Clone)]
+struct HostEnvSnapshot {
+    path: String,
+    home: Option<PathBuf>,
+    cargo_home: Option<PathBuf>,
+    verify_target_dir: Option<PathBuf>,
+    os: &'static str,
+    arch: &'static str,
+}
+
+impl HostEnvSnapshot {
+    fn from_process() -> Self {
+        Self {
+            path: env::var("PATH").unwrap_or_default(),
+            home: env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from),
+            cargo_home: env::var_os("CARGO_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from),
+            verify_target_dir: env::var_os("VEIN_VERIFY_TARGET_DIR")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from),
+            os: env::consts::OS,
+            arch: env::consts::ARCH,
+        }
+    }
+}
+
+/// Detected verification environment for a single repository root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoVerifyEnv {
+    /// Whether `flake.nix` exists at the repository root.
+    pub has_flake_nix: bool,
+    /// Whether `nix print-dev-env` succeeded and contributed dev-shell environment variables.
+    pub nix_dev_env_loaded: bool,
+    /// Whether `rust-toolchain.toml` or `rust-toolchain` exists at the repository root.
+    pub has_rust_toolchain: bool,
+    /// Whether `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=cc` was injected because
+    /// `.cargo/config.toml` requests `clang` while only `cc` is available on `PATH`.
+    pub linker_fallback_cc: bool,
+    /// Deterministic environment variable overrides for verification commands.
+    pub env_vars: BTreeMap<String, String>,
+}
+
+/// Detect the zero-touch verification environment for `working_dir` using the host environment.
+pub fn detect_repo_verify_env(working_dir: &Path) -> RepoVerifyEnv {
+    detect_repo_verify_env_with_host(working_dir, &HostEnvSnapshot::from_process())
+}
+
+fn detect_repo_verify_env_with_host(working_dir: &Path, host: &HostEnvSnapshot) -> RepoVerifyEnv {
+    let has_flake_nix = working_dir.join("flake.nix").is_file();
+    let has_rust_toolchain = working_dir.join("rust-toolchain.toml").is_file()
+        || working_dir.join("rust-toolchain").is_file();
+
+    let mut env_vars = BTreeMap::new();
+    let mut nix_path: Option<String> = None;
+    let mut nix_dev_env_loaded = false;
+
+    if has_flake_nix
+        && let Some(nix_bin) = find_executable_in_path("nix", &host.path)
+        && let Some((nix_vars, captured_path)) = capture_nix_dev_env(working_dir, &nix_bin)
+    {
+        env_vars.extend(nix_vars);
+        nix_path = captured_path;
+        nix_dev_env_loaded = true;
+    }
+
+    if has_rust_toolchain {
+        for key in RUST_TOOLCHAIN_OVERRIDE_KEYS {
+            env_vars.remove(*key);
+        }
+    }
+
+    let effective_path = build_effective_path(has_rust_toolchain, nix_path.as_deref(), host);
+    if !effective_path.is_empty() {
+        env_vars.insert("PATH".to_owned(), effective_path.clone());
+    }
+
+    // Always disable incremental compilation to prevent rustc dep-graph flakes.
+    env_vars.insert("CARGO_INCREMENTAL".to_owned(), "0".to_owned());
+
+    // Isolate target artifacts per repository so parallel workers never contend on Cargo locks.
+    let target_dir = resolve_verify_target_dir(working_dir, host);
+    env_vars.insert(
+        "CARGO_TARGET_DIR".to_owned(),
+        target_dir.to_string_lossy().into_owned(),
+    );
+
+    let mut linker_fallback_cc = false;
+    if host.os == "linux"
+        && host.arch == "x86_64"
+        && cargo_config_requests_clang(working_dir)
+        && find_executable_in_path("clang", &effective_path).is_none()
+        && find_executable_in_path("cc", &effective_path).is_some()
+    {
+        env_vars.insert(
+            "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER".to_owned(),
+            "cc".to_owned(),
+        );
+        linker_fallback_cc = true;
+    }
+
+    RepoVerifyEnv {
+        has_flake_nix,
+        nix_dev_env_loaded,
+        has_rust_toolchain,
+        linker_fallback_cc,
+        env_vars,
+    }
+}
+
+fn capture_nix_dev_env(
+    working_dir: &Path,
+    nix_bin: &Path,
+) -> Option<(BTreeMap<String, String>, Option<String>)> {
+    let output = Command::new(nix_bin)
+        .args([
+            "print-dev-env",
+            "--option",
+            "builders",
+            "",
+            "--no-write-lock-file",
+            "--json",
+        ])
+        .current_dir(working_dir)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_nix_dev_env_json(&output.stdout)
+}
+
+fn parse_nix_dev_env_json(bytes: &[u8]) -> Option<(BTreeMap<String, String>, Option<String>)> {
+    let root: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let vars = root.get("variables")?.as_object()?;
+    let mut exported = BTreeMap::new();
+    let mut nix_path = None;
+    for (key, entry) in vars {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        if obj.get("type").and_then(serde_json::Value::as_str) != Some("exported") {
+            continue;
+        }
+        let Some(val) = obj.get("value").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        if key == "PATH" {
+            if !val.is_empty() {
+                nix_path = Some(val.to_owned());
+            }
+            continue;
+        }
+        if NIX_ENV_SKIP_KEYS.contains(&key.as_str()) {
+            continue;
+        }
+        exported.insert(key.clone(), val.to_owned());
+    }
+    Some((exported, nix_path))
+}
+
+fn build_effective_path(
+    has_rust_toolchain: bool,
+    nix_path: Option<&str>,
+    host: &HostEnvSnapshot,
+) -> String {
+    let mut entries: Vec<PathBuf> = Vec::new();
+    let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut push_unique = |dir: PathBuf| {
+        if !dir.as_os_str().is_empty() && seen.insert(dir.clone()) {
+            entries.push(dir);
+        }
+    };
+
+    if has_rust_toolchain {
+        if let Some(cargo_home) = &host.cargo_home {
+            let bin = cargo_home.join("bin");
+            if bin.is_dir() {
+                push_unique(bin);
+            }
+        }
+        if let Some(home) = &host.home {
+            let cargo_bin = home.join(".cargo").join("bin");
+            let rustup_toolchains = home.join(".rustup").join("toolchains");
+            if cargo_bin.is_dir() {
+                push_unique(cargo_bin);
+            } else if rustup_toolchains.is_dir() {
+                // Even if `.cargo/bin` wasn't created yet, promote any `.cargo/bin` on PATH.
+                for dir in env::split_paths(&host.path) {
+                    if dir.ends_with(".cargo/bin") {
+                        push_unique(dir);
+                    }
+                }
+            }
+        }
+        for dir in env::split_paths(&host.path) {
+            if dir.ends_with(".cargo/bin") {
+                push_unique(dir);
+            }
+        }
+    }
+
+    if let Some(np) = nix_path {
+        for dir in env::split_paths(np) {
+            push_unique(dir);
+        }
+    }
+    for dir in env::split_paths(&host.path) {
+        push_unique(dir);
+    }
+
+    env::join_paths(&entries)
+        .map(|os| os.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| {
+            entries
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join(":")
+        })
+}
+
+fn resolve_verify_target_dir(working_dir: &Path, host: &HostEnvSnapshot) -> PathBuf {
+    if let Some(override_dir) = &host.verify_target_dir {
+        return override_dir.clone();
+    }
+    let canonical = fs::canonicalize(working_dir).unwrap_or_else(|_| working_dir.to_path_buf());
+    let hash_hex = blake3::hash(canonical.to_string_lossy().as_bytes()).to_hex();
+    let short_hash = &hash_hex[..16];
+    let dir_name = format!("vein-verify-{short_hash}");
+    if let Some(home) = &host.home {
+        home.join(".cache").join(dir_name)
+    } else {
+        env::temp_dir().join(dir_name)
+    }
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn find_executable_in_path(name: &str, path_var: &str) -> Option<PathBuf> {
+    for dir in env::split_paths(path_var) {
+        let candidate = dir.join(name);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Strip `# ...` comments outside quoted strings on a single TOML line.
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_double => escaped = true,
+            '"' if !in_single => in_double = !in_double,
+            '\'' if !in_double => in_single = !in_single,
+            '#' if !in_double && !in_single => return &line[..idx],
+            _ => {}
+        }
+    }
+    line
+}
+
+fn unquote_toml_string(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        return Some(inner);
+    }
+    if let Some(inner) = trimmed
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+    {
+        return Some(inner);
+    }
+    None
+}
+
+/// Return whether a `.cargo/config.toml` section header applies to `x86_64-unknown-linux-gnu`.
+fn section_applies_to_x86_64_linux(section: &str) -> bool {
+    if section.is_empty() || section == "build" {
+        return true;
+    }
+    let Some(target_spec) = section.strip_prefix("target.") else {
+        return false;
+    };
+    let target_spec = unquote_toml_string(target_spec)
+        .unwrap_or(target_spec)
+        .trim();
+    if target_spec == "x86_64-unknown-linux-gnu" {
+        return true;
+    }
+    if let Some(inner) = target_spec
+        .strip_prefix("cfg(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        return eval_cfg_for_x86_64_linux(inner);
+    }
+    false
+}
+
+/// Evaluate a Cargo target `cfg(...)` expression against `x86_64-unknown-linux-gnu`.
+/// Fails closed (`false`) on unknown predicates so non-Linux target tables never
+/// trigger the Linux `cc` linker fallback.
+fn eval_cfg_for_x86_64_linux(expr: &str) -> bool {
+    let trimmed = expr.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Some(inner) = trimmed
+        .strip_prefix("all(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        let args = split_top_level_cfg_args(inner);
+        return !args.is_empty() && args.into_iter().all(eval_cfg_for_x86_64_linux);
+    }
+    if let Some(inner) = trimmed
+        .strip_prefix("any(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        let args = split_top_level_cfg_args(inner);
+        return args.into_iter().any(eval_cfg_for_x86_64_linux);
+    }
+    if let Some(inner) = trimmed
+        .strip_prefix("not(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        return !eval_cfg_for_x86_64_linux(inner);
+    }
+    if let Some((key, val)) = trimmed.split_once('=') {
+        let key = key.trim();
+        let Some(val) = unquote_toml_string(val) else {
+            return false;
+        };
+        return match key {
+            "target_os" => val == "linux",
+            "target_arch" => val == "x86_64",
+            "target_env" => val == "gnu",
+            "target_family" => val == "unix",
+            "target_vendor" => val == "unknown",
+            _ => false,
+        };
+    }
+    matches!(trimmed, "unix")
+}
+
+fn split_top_level_cfg_args(input: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    let mut start = 0usize;
+    for (idx, ch) in input.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_double => escaped = true,
+            '"' if !in_single => in_double = !in_double,
+            '\'' if !in_double => in_single = !in_single,
+            '(' if !in_double && !in_single => depth += 1,
+            ')' if !in_double && !in_single => depth = depth.saturating_sub(1),
+            ',' if !in_double && !in_single && depth == 0 => {
+                let piece = input[start..idx].trim();
+                if !piece.is_empty() {
+                    parts.push(piece);
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = input[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts
+}
+
+/// Return whether `.cargo/config.toml` (or `.cargo/config`) configures `linker = "clang"`
+/// for the x86_64-unknown-linux-gnu host target.
+fn cargo_config_requests_clang(working_dir: &Path) -> bool {
+    let config_path = working_dir.join(".cargo/config.toml");
+    let text = fs::read_to_string(&config_path)
+        .or_else(|_| fs::read_to_string(working_dir.join(".cargo/config")));
+    let Ok(text) = text else {
+        return false;
+    };
+    let mut section = String::new();
+    for raw_line in text.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(header) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            section = header.trim().to_owned();
+            continue;
+        }
+        if !section_applies_to_x86_64_linux(&section) {
+            continue;
+        }
+        let Some((key, val)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim() == "linker"
+            && let Some(linker) = unquote_toml_string(val)
+            && (linker == "clang" || linker.ends_with("/clang"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn manifest_has_workspace_section(manifest_text: &str) -> bool {
+    manifest_text.lines().any(|raw_line| {
+        let line = strip_toml_comment(raw_line).trim();
+        let Some(header) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+            return false;
+        };
+        let header = header.trim();
+        header == "workspace" || header.starts_with("workspace.")
+    })
+}
+
+/// Build `cargo check` arguments for `working_dir`.
+///
+/// Uses `cargo check --workspace --all-targets` whenever `<working_dir>/Cargo.toml`
+/// defines a `[workspace]` so every downstream workspace member is verified (and
+/// `[workspace] exclude` sub-crates never cause spurious `--package` lookup errors),
+/// and `cargo check --all-targets` for single-crate repositories.
+fn cargo_check_args(working_dir: &Path) -> Vec<String> {
+    let is_workspace = fs::read_to_string(working_dir.join("Cargo.toml"))
+        .ok()
+        .is_some_and(|text| manifest_has_workspace_section(&text));
+    if is_workspace {
+        vec![
+            "check".to_owned(),
+            "--workspace".to_owned(),
+            "--all-targets".to_owned(),
+        ]
+    } else {
+        vec!["check".to_owned(), "--all-targets".to_owned()]
+    }
+}
+
+/// Zero-touch environment-aware Cargo verifier that caches environment detection once per
+/// repository root so bisection rollback runs reuse the detected dev-shell environment.
+#[derive(Debug, Default)]
+pub struct AutoEnvVerifier {
+    cache: BTreeMap<PathBuf, RepoVerifyEnv>,
+    detect_calls: usize,
+}
+
+impl AutoEnvVerifier {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn env_for(&mut self, working_dir: &Path) -> &RepoVerifyEnv {
+        let key = fs::canonicalize(working_dir).unwrap_or_else(|_| working_dir.to_path_buf());
+        let detect_calls = &mut self.detect_calls;
+        self.cache.entry(key).or_insert_with(|| {
+            *detect_calls += 1;
+            detect_repo_verify_env(working_dir)
+        })
+    }
+
+    #[cfg(test)]
+    pub fn detect_calls(&self) -> usize {
+        self.detect_calls
+    }
+}
+
+impl Verifier for AutoEnvVerifier {
+    fn verify(&mut self, working_dir: &Path) -> Result<(), String> {
+        self.verify_touched(working_dir, &[])
+    }
+
+    fn verify_touched(
+        &mut self,
+        working_dir: &Path,
+        _touched_rel_paths: &[String],
+    ) -> Result<(), String> {
+        let env = self.env_for(working_dir).clone();
+        let args = cargo_check_args(working_dir);
+
+        let cargo_bin = env
+            .env_vars
+            .get("PATH")
+            .and_then(|path_var| find_executable_in_path("cargo", path_var))
+            .unwrap_or_else(|| PathBuf::from("cargo"));
+        let mut cmd = Command::new(&cargo_bin);
+        cmd.args(&args).current_dir(working_dir);
+        if env.has_rust_toolchain {
+            for key in RUST_TOOLCHAIN_OVERRIDE_KEYS {
+                cmd.env_remove(key);
+            }
+        }
+        cmd.envs(&env.env_vars);
+        let output = cmd.output().map_err(|e| {
+            format!(
+                "failed to spawn `{} {}`: {e}",
+                cargo_bin.display(),
+                args.join(" ")
+            )
+        })?;
+        if output.status.success() {
+            return Ok(());
+        }
+        Err(format_verify_failure(output.status, &output.stderr))
     }
 }
 
@@ -137,11 +724,312 @@ pub fn execute_plan(
             .collect();
     }
     let mut command_verifier = CommandVerifier { mode: verify_mode };
+    let mut auto_verifier = AutoEnvVerifier::new();
     let verifier: Option<&mut dyn Verifier> = match verify_mode {
         VerifyMode::Off => None,
         VerifyMode::CargoCheck | VerifyMode::CustomCommand(_) => Some(&mut command_verifier),
+        VerifyMode::Auto => Some(&mut auto_verifier),
     };
     apply_actions(&plan.actions, ctx, verifier).0
+}
+
+/// Outcome status of a direct `--apply-edits` invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApplyEditsStatus {
+    AppliedUnverified,
+    AppliedVerified,
+    RolledBack(String),
+    Failed(String),
+    RollbackFailed {
+        error: String,
+        unrestored_paths: Vec<String>,
+    },
+}
+
+/// Structured result of [`apply_edits_to_repo`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApplyEditsResult {
+    pub repo: String,
+    pub files_touched: Vec<String>,
+    pub status: ApplyEditsStatus,
+}
+
+impl ApplyEditsResult {
+    pub fn is_ok(&self) -> bool {
+        matches!(
+            self.status,
+            ApplyEditsStatus::AppliedUnverified | ApplyEditsStatus::AppliedVerified
+        )
+    }
+
+    pub fn error_message(&self) -> Option<&str> {
+        match &self.status {
+            ApplyEditsStatus::AppliedUnverified | ApplyEditsStatus::AppliedVerified => None,
+            ApplyEditsStatus::RolledBack(err)
+            | ApplyEditsStatus::Failed(err)
+            | ApplyEditsStatus::RollbackFailed { error: err, .. } => Some(err.as_str()),
+        }
+    }
+
+    pub fn to_json(&self) -> serde_json::Value {
+        match &self.status {
+            ApplyEditsStatus::AppliedUnverified => serde_json::json!({
+                "mode": "apply-edits",
+                "repo": self.repo,
+                "files_touched": self.files_touched,
+                "status": "applied",
+                "verified": false,
+                "error": serde_json::Value::Null,
+            }),
+            ApplyEditsStatus::AppliedVerified => serde_json::json!({
+                "mode": "apply-edits",
+                "repo": self.repo,
+                "files_touched": self.files_touched,
+                "status": "applied",
+                "verified": true,
+                "error": serde_json::Value::Null,
+            }),
+            ApplyEditsStatus::RolledBack(err) => serde_json::json!({
+                "mode": "apply-edits",
+                "repo": self.repo,
+                "files_touched": self.files_touched,
+                "status": "rolled-back",
+                "verified": false,
+                "error": err,
+            }),
+            ApplyEditsStatus::Failed(err) => serde_json::json!({
+                "mode": "apply-edits",
+                "repo": self.repo,
+                "files_touched": self.files_touched,
+                "status": "failed",
+                "verified": false,
+                "error": err,
+            }),
+            ApplyEditsStatus::RollbackFailed {
+                error,
+                unrestored_paths,
+            } => serde_json::json!({
+                "mode": "apply-edits",
+                "repo": self.repo,
+                "files_touched": self.files_touched,
+                "status": "rollback-failed",
+                "verified": false,
+                "error": error,
+                "unrestored_paths": unrestored_paths,
+            }),
+        }
+    }
+}
+
+/// Apply a serialized list of [`FileEdit`]s directly to a single repository directory with
+/// path-safety checks, atomic pre-write snapshots, optional verification, and byte-for-byte
+/// rollback on failure.
+pub fn apply_edits_to_repo(
+    repo_dir: &Path,
+    repo_name: &str,
+    edits: &[FileEdit],
+    verify_mode: &VerifyMode,
+) -> ApplyEditsResult {
+    let mut command_verifier = CommandVerifier { mode: verify_mode };
+    let mut auto_verifier = AutoEnvVerifier::new();
+    let verifier: Option<&mut dyn Verifier> = match verify_mode {
+        VerifyMode::Off => None,
+        VerifyMode::CargoCheck | VerifyMode::CustomCommand(_) => Some(&mut command_verifier),
+        VerifyMode::Auto => Some(&mut auto_verifier),
+    };
+    apply_edits_with_verifier(repo_dir, repo_name, edits, verifier)
+}
+
+fn apply_edits_with_verifier(
+    repo_dir: &Path,
+    repo_name: &str,
+    edits: &[FileEdit],
+    mut verifier: Option<&mut dyn Verifier>,
+) -> ApplyEditsResult {
+    let fail = |files_touched: Vec<String>, err: String| ApplyEditsResult {
+        repo: repo_name.to_owned(),
+        files_touched,
+        status: ApplyEditsStatus::Failed(err),
+    };
+
+    if !repo_dir.is_dir() {
+        return fail(
+            Vec::new(),
+            format!(
+                "target repository directory does not exist or is not a directory: {}",
+                repo_dir.display()
+            ),
+        );
+    }
+
+    let distinct_repos: BTreeSet<&str> = edits
+        .iter()
+        .map(|e| e.repo.as_str())
+        .filter(|r| !r.is_empty())
+        .collect();
+    if distinct_repos.len() > 1 {
+        let names: Vec<&str> = distinct_repos.into_iter().collect();
+        return fail(
+            Vec::new(),
+            format!(
+                "refusing multi-repo edits file for single-repo `--apply-edits`: {}",
+                names.join(", ")
+            ),
+        );
+    }
+
+    // Resolve each destination path first so aliases like `"src/lib.rs"`, `"./src/lib.rs"`,
+    // and `"src//lib.rs"` are grouped into a single edit batch on the resolved file.
+    let mut grouped: BTreeMap<PathBuf, (String, Vec<&FileEdit>)> = BTreeMap::new();
+    for edit in edits {
+        let abs_path = match safe_destination(repo_dir, &edit.path) {
+            Ok(p) => p,
+            Err(err) => return fail(Vec::new(), err),
+        };
+        let display_rel = abs_path
+            .strip_prefix(repo_dir)
+            .ok()
+            .map(|p| {
+                p.components()
+                    .filter_map(|c| match c {
+                        Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("/")
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| edit.path.clone());
+        grouped
+            .entry(abs_path)
+            .or_insert_with(|| (display_rel, Vec::new()))
+            .1
+            .push(edit);
+    }
+    let mut files_touched: Vec<String> = grouped
+        .values()
+        .map(|(rel_path, _)| rel_path.clone())
+        .collect();
+    files_touched.sort();
+
+    let mut rendered = Vec::with_capacity(grouped.len());
+    let mut snapshots = Vec::with_capacity(grouped.len());
+    let mut touches_manifest = false;
+    for (abs_path, (rel_path, file_edits)) in grouped {
+        if is_cargo_manifest_path(&rel_path) {
+            touches_manifest = true;
+        }
+        let snapshot = match read_snapshot(&abs_path) {
+            Ok(s) => s,
+            Err(err) => return fail(files_touched, err),
+        };
+        let original = match &snapshot {
+            PreWriteSnapshot::Absent => None,
+            PreWriteSnapshot::Present(bytes) => match String::from_utf8(bytes.clone()) {
+                Ok(text) => Some(text),
+                Err(e) => {
+                    return fail(
+                        files_touched,
+                        format!("file {} is not valid UTF-8: {e}", abs_path.display()),
+                    );
+                }
+            },
+        };
+        if original.is_none()
+            && file_edits
+                .iter()
+                .any(|edit| edit.kind == FileEditKind::ReplaceSpan)
+        {
+            return fail(
+                files_touched,
+                format!(
+                    "cannot apply replace-span edit to missing file: {}",
+                    abs_path.display()
+                ),
+            );
+        }
+        let content = match apply_file_edits(original.as_deref(), &file_edits) {
+            Ok(text) => text,
+            Err(err) => return fail(files_touched, err),
+        };
+        rendered.push(RenderedFile {
+            abs_path,
+            expected: original,
+            content,
+        });
+        snapshots.push(snapshot);
+    }
+
+    let lockfile_snapshot = if verifier.is_some() && touches_manifest {
+        let rendered_paths: BTreeSet<&Path> =
+            rendered.iter().map(|r| r.abs_path.as_path()).collect();
+        match safe_destination(repo_dir, "Cargo.lock") {
+            Ok(lock_path) if !rendered_paths.contains(lock_path.as_path()) => {
+                match read_snapshot(&lock_path) {
+                    Ok(snap) => Some((lock_path, snap)),
+                    Err(err) => return fail(files_touched, err),
+                }
+            }
+            Ok(_) => None,
+            Err(err) => return fail(files_touched, err),
+        }
+    } else {
+        None
+    };
+
+    let mut journal = WriteJournal::default();
+    if let Err(err) = write_files(&rendered, snapshots, &mut journal) {
+        return ApplyEditsResult {
+            repo: repo_name.to_owned(),
+            files_touched,
+            status: failure_to_apply_edits_status(rollback(&journal, err)),
+        };
+    }
+    if let Some(lock) = lockfile_snapshot {
+        journal.files.push(lock);
+    }
+
+    let verified = if let Some(verifier) = verifier.as_mut() {
+        if let Err(err) = verifier.verify_touched(repo_dir, &files_touched) {
+            let status = if journal.files.is_empty() && journal.created_dirs.is_empty() {
+                ApplyEditsStatus::Failed(err)
+            } else {
+                failure_to_apply_edits_status(rollback(&journal, err))
+            };
+            return ApplyEditsResult {
+                repo: repo_name.to_owned(),
+                files_touched,
+                status,
+            };
+        }
+        true
+    } else {
+        false
+    };
+
+    ApplyEditsResult {
+        repo: repo_name.to_owned(),
+        files_touched,
+        status: if verified {
+            ApplyEditsStatus::AppliedVerified
+        } else {
+            ApplyEditsStatus::AppliedUnverified
+        },
+    }
+}
+
+fn failure_to_apply_edits_status(failure: GroupFailure) -> ApplyEditsStatus {
+    match failure {
+        GroupFailure::Rejected(err) => ApplyEditsStatus::Failed(err),
+        GroupFailure::RolledBack(err) => ApplyEditsStatus::RolledBack(err),
+        GroupFailure::RollbackFailed {
+            error,
+            unrestored_paths,
+        } => ApplyEditsStatus::RollbackFailed {
+            error,
+            unrestored_paths,
+        },
+    }
 }
 
 fn outcome(action: &ExtractionAction, status: ActionStatus) -> ActionOutcome {
@@ -306,7 +1194,7 @@ impl Applier<'_, '_> {
 
     fn try_group(&mut self, group: &[usize]) -> Result<(), GroupFailure> {
         let rendered = self.render(group).map_err(GroupFailure::Rejected)?;
-        let verify_dirs = collect_verify_dirs(self.actions, group, self.ctx.repo_roots)
+        let verify_targets = collect_verify_targets(self.actions, group, self.ctx.repo_roots)
             .map_err(GroupFailure::Rejected)?;
         // Check every destination before writing any of them.
         let snapshots = rendered
@@ -333,9 +1221,9 @@ impl Applier<'_, '_> {
         journal.files.extend(lockfile_snapshots);
 
         if let Some(verifier) = self.verifier.as_mut() {
-            for dir in &verify_dirs {
+            for (dir, touched_paths) in &verify_targets {
                 self.verify_runs += 1;
-                if let Err(err) = verifier.verify(dir) {
+                if let Err(err) = verifier.verify_touched(dir, touched_paths) {
                     return Err(rollback(&journal, err));
                 }
             }
@@ -387,16 +1275,17 @@ impl Applier<'_, '_> {
     }
 }
 
-/// Collect the unique writable repository roots touched by every edit in `group`.
+/// Collect the unique writable repository roots touched by every edit in `group` along
+/// with the sorted repository-relative paths touched in each root.
 ///
 /// Fails with a clear error if any edit targets a repository missing from `repo_roots`
 /// (acting as a defense-in-depth guard against writing to read-only dependencies).
-fn collect_verify_dirs(
+fn collect_verify_targets(
     actions: &[ExtractionAction],
     group: &[usize],
     repo_roots: &BTreeMap<String, PathBuf>,
-) -> Result<BTreeSet<PathBuf>, String> {
-    let mut dirs = BTreeSet::new();
+) -> Result<BTreeMap<PathBuf, Vec<String>>, String> {
+    let mut dirs: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
     for &idx in group {
         for edit in &actions[idx].edits {
             let root = repo_roots.get(&edit.repo).ok_or_else(|| {
@@ -405,10 +1294,15 @@ fn collect_verify_dirs(
                     edit.repo
                 )
             })?;
-            dirs.insert(root.clone());
+            dirs.entry(root.clone())
+                .or_default()
+                .insert(edit.path.clone());
         }
     }
-    Ok(dirs)
+    Ok(dirs
+        .into_iter()
+        .map(|(root, paths)| (root, paths.into_iter().collect()))
+        .collect())
 }
 
 fn is_cargo_manifest_path(rel_path: &str) -> bool {
@@ -610,7 +1504,7 @@ mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
     use vein_core::UnitKind;
-    use vein_core::extract::{ExtractionActionKind, FileEditKind};
+    use vein_core::extract::ExtractionActionKind;
     use vein_core::index::CodeUnitRef;
 
     struct TempDir(PathBuf);
@@ -1277,6 +2171,526 @@ mod tests {
         assert_eq!(
             fs::read_to_string(fixture.path("src/lib.rs")).unwrap(),
             ORIGINAL
+        );
+    }
+
+    #[cfg(unix)]
+    fn write_executable(path: &Path, script: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, script).unwrap();
+        let mut perms = fs::metadata(path).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(path, perms).unwrap();
+    }
+
+    #[test]
+    fn detect_repo_verify_env_sets_incremental_zero_and_private_target_dir() {
+        let repo = TempDir::new("env-basic");
+        let fake_home = TempDir::new("env-home");
+        let host = HostEnvSnapshot {
+            path: "/usr/bin:/bin".to_owned(),
+            home: Some(fake_home.0.clone()),
+            cargo_home: None,
+            verify_target_dir: None,
+            os: "linux",
+            arch: "x86_64",
+        };
+        let detected = detect_repo_verify_env_with_host(&repo.0, &host);
+        assert!(!detected.has_flake_nix);
+        assert!(!detected.nix_dev_env_loaded);
+        assert!(!detected.has_rust_toolchain);
+        assert!(!detected.linker_fallback_cc);
+        assert_eq!(
+            detected
+                .env_vars
+                .get("CARGO_INCREMENTAL")
+                .map(String::as_str),
+            Some("0")
+        );
+        let target_dir = detected
+            .env_vars
+            .get("CARGO_TARGET_DIR")
+            .expect("CARGO_TARGET_DIR must be set");
+        let expected_prefix = fake_home.0.join(".cache").join("vein-verify-");
+        assert!(
+            target_dir.starts_with(expected_prefix.to_string_lossy().as_ref()),
+            "expected private target dir under {}, got {target_dir}",
+            expected_prefix.display()
+        );
+
+        // Second call on same working_dir yields identical deterministic target dir.
+        let detected_again = detect_repo_verify_env_with_host(&repo.0, &host);
+        assert_eq!(
+            detected_again.env_vars.get("CARGO_TARGET_DIR"),
+            Some(target_dir)
+        );
+
+        // Explicit `VEIN_VERIFY_TARGET_DIR` overrides the default private target dir.
+        let override_dir = repo.0.join("custom-target");
+        let override_host = HostEnvSnapshot {
+            verify_target_dir: Some(override_dir.clone()),
+            ..host
+        };
+        let overridden = detect_repo_verify_env_with_host(&repo.0, &override_host);
+        assert_eq!(
+            overridden
+                .env_vars
+                .get("CARGO_TARGET_DIR")
+                .map(String::as_str),
+            Some(override_dir.to_string_lossy().as_ref())
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detect_repo_verify_env_with_flake_nix_captures_dev_env_and_falls_back_on_error() {
+        let repo = TempDir::new("env-flake");
+        fs::write(repo.0.join("flake.nix"), "{ outputs = _: {}; }\n").unwrap();
+
+        // Case 1: mock `nix` returns valid `print-dev-env --json` payload.
+        let ok_bin = TempDir::new("mock-nix-ok");
+        write_executable(
+            &ok_bin.0.join("nix"),
+            r#"#!/bin/sh
+cat <<'EOF'
+{
+  "variables": {
+    "PATH": { "type": "exported", "value": "/nix/store/fake-cargo/bin:/nix/store/fake-cc/bin" },
+    "PKG_CONFIG_PATH": { "type": "exported", "value": "/nix/store/fake-openssl/lib/pkgconfig" },
+    "HOME": { "type": "exported", "value": "/homeless-shelter" },
+    "TMPDIR": { "type": "exported", "value": "/build" },
+    "CARGO_INCREMENTAL": { "type": "exported", "value": "1" }
+  }
+}
+EOF
+"#,
+        );
+        let fake_home = TempDir::new("flake-home");
+        let host = HostEnvSnapshot {
+            path: ok_bin.0.to_string_lossy().into_owned(),
+            home: Some(fake_home.0.clone()),
+            cargo_home: None,
+            verify_target_dir: None,
+            os: "linux",
+            arch: "x86_64",
+        };
+        let env_ok = detect_repo_verify_env_with_host(&repo.0, &host);
+        assert!(env_ok.has_flake_nix);
+        assert!(env_ok.nix_dev_env_loaded);
+        assert_eq!(
+            env_ok.env_vars.get("PKG_CONFIG_PATH").map(String::as_str),
+            Some("/nix/store/fake-openssl/lib/pkgconfig")
+        );
+        // Sandbox variables must not leak, and CARGO_INCREMENTAL stays 0.
+        assert!(!env_ok.env_vars.contains_key("HOME"));
+        assert!(!env_ok.env_vars.contains_key("TMPDIR"));
+        assert_eq!(
+            env_ok.env_vars.get("CARGO_INCREMENTAL").map(String::as_str),
+            Some("0")
+        );
+        let path_val = env_ok.env_vars.get("PATH").expect("PATH present");
+        assert!(
+            path_val.starts_with("/nix/store/fake-cargo/bin"),
+            "{path_val}"
+        );
+
+        // Case 2: mock `nix` fails (non-zero exit) -> falls back cleanly to host env.
+        let bad_bin = TempDir::new("mock-nix-fail");
+        write_executable(&bad_bin.0.join("nix"), "#!/bin/sh\nexit 1\n");
+        let fail_host = HostEnvSnapshot {
+            path: bad_bin.0.to_string_lossy().into_owned(),
+            ..host.clone()
+        };
+        let env_fail = detect_repo_verify_env_with_host(&repo.0, &fail_host);
+        assert!(env_fail.has_flake_nix);
+        assert!(!env_fail.nix_dev_env_loaded);
+        assert_eq!(
+            env_fail
+                .env_vars
+                .get("CARGO_INCREMENTAL")
+                .map(String::as_str),
+            Some("0")
+        );
+
+        // Case 3: `nix` not on PATH -> falls back cleanly without error.
+        let empty_bin = TempDir::new("no-nix");
+        let no_nix_host = HostEnvSnapshot {
+            path: empty_bin.0.to_string_lossy().into_owned(),
+            ..host
+        };
+        let env_no_nix = detect_repo_verify_env_with_host(&repo.0, &no_nix_host);
+        assert!(env_no_nix.has_flake_nix);
+        assert!(!env_no_nix.nix_dev_env_loaded);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detect_repo_verify_env_rust_toolchain_precedes_nix_store_in_path() {
+        let repo = TempDir::new("env-toolchain");
+        fs::write(
+            repo.0.join("rust-toolchain.toml"),
+            "[toolchain]\nchannel = \"stable\"\n",
+        )
+        .unwrap();
+        let fake_home = TempDir::new("toolchain-home");
+        let cargo_bin = fake_home.0.join(".cargo/bin");
+        fs::create_dir_all(&cargo_bin).unwrap();
+        fs::create_dir_all(fake_home.0.join(".rustup/toolchains")).unwrap();
+
+        let host = HostEnvSnapshot {
+            path: format!("/nix/store/abc-cargo/bin:{}", cargo_bin.display()),
+            home: Some(fake_home.0.clone()),
+            cargo_home: None,
+            verify_target_dir: None,
+            os: "linux",
+            arch: "x86_64",
+        };
+        let detected = detect_repo_verify_env_with_host(&repo.0, &host);
+        assert!(detected.has_rust_toolchain);
+        let path_entries: Vec<PathBuf> =
+            env::split_paths(detected.env_vars.get("PATH").expect("PATH")).collect();
+        let cargo_pos = path_entries
+            .iter()
+            .position(|p| p == &cargo_bin)
+            .expect("cargo_bin must be on PATH");
+        let nix_pos = path_entries
+            .iter()
+            .position(|p| p == Path::new("/nix/store/abc-cargo/bin"))
+            .expect("nix store entry preserved");
+        assert!(
+            cargo_pos < nix_pos,
+            "rustup cargo bin must precede nix store toolchain: {path_entries:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detect_repo_verify_env_linker_fallback_triggers_only_when_clang_missing() {
+        let repo = TempDir::new("env-linker");
+        fs::create_dir_all(repo.0.join(".cargo")).unwrap();
+        fs::write(
+            repo.0.join(".cargo/config.toml"),
+            "[target.x86_64-unknown-linux-gnu]\nlinker = \"clang\"\n",
+        )
+        .unwrap();
+
+        // PATH with `cc` only (no `clang`) -> injects fallback `cc`.
+        let bin_cc_only = TempDir::new("bin-cc-only");
+        write_executable(&bin_cc_only.0.join("cc"), "#!/bin/sh\nexit 0\n");
+        let host_cc_only = HostEnvSnapshot {
+            path: bin_cc_only.0.to_string_lossy().into_owned(),
+            home: None,
+            cargo_home: None,
+            verify_target_dir: None,
+            os: "linux",
+            arch: "x86_64",
+        };
+        let detected_fallback = detect_repo_verify_env_with_host(&repo.0, &host_cc_only);
+        assert!(detected_fallback.linker_fallback_cc);
+        assert_eq!(
+            detected_fallback
+                .env_vars
+                .get("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER")
+                .map(String::as_str),
+            Some("cc")
+        );
+
+        // PATH with both `cc` and `clang` -> does NOT override linker.
+        let bin_with_clang = TempDir::new("bin-with-clang");
+        write_executable(&bin_with_clang.0.join("cc"), "#!/bin/sh\nexit 0\n");
+        write_executable(&bin_with_clang.0.join("clang"), "#!/bin/sh\nexit 0\n");
+        let host_with_clang = HostEnvSnapshot {
+            path: bin_with_clang.0.to_string_lossy().into_owned(),
+            ..host_cc_only
+        };
+        let detected_clang = detect_repo_verify_env_with_host(&repo.0, &host_with_clang);
+        assert!(!detected_clang.linker_fallback_cc);
+        assert!(
+            !detected_clang
+                .env_vars
+                .contains_key("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER")
+        );
+    }
+
+    #[test]
+    fn auto_env_verifier_caches_detection_per_working_dir() {
+        let repo_a = TempDir::new("cache-a");
+        let repo_b = TempDir::new("cache-b");
+        let mut verifier = AutoEnvVerifier::new();
+        assert_eq!(verifier.detect_calls(), 0);
+
+        let first = verifier.env_for(&repo_a.0).clone();
+        assert_eq!(verifier.detect_calls(), 1);
+        let second = verifier.env_for(&repo_a.0).clone();
+        assert_eq!(verifier.detect_calls(), 1);
+        assert_eq!(first, second);
+
+        let _ = verifier.env_for(&repo_b.0);
+        assert_eq!(verifier.detect_calls(), 2);
+        let _ = verifier.env_for(&repo_b.0);
+        assert_eq!(verifier.detect_calls(), 2);
+    }
+
+    #[test]
+    fn cargo_check_args_uses_workspace_for_workspaces_and_all_targets_for_single_crate() {
+        let ws = TempDir::new("ws-scope");
+        fs::write(
+            ws.0.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/alpha\", \"crates/beta\"]\nexclude = [\"tools/excluded\"]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cargo_check_args(&ws.0),
+            vec!["check", "--workspace", "--all-targets"]
+        );
+
+        let single = TempDir::new("single-scope");
+        fs::write(
+            single.0.join("Cargo.toml"),
+            "[package]\nname = \"solo\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        assert_eq!(cargo_check_args(&single.0), vec!["check", "--all-targets"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detect_repo_verify_env_strips_nix_rust_overrides_under_rust_toolchain() {
+        let repo = TempDir::new("env-flake-toolchain");
+        fs::write(repo.0.join("flake.nix"), "{ outputs = _: {}; }\n").unwrap();
+        fs::write(
+            repo.0.join("rust-toolchain.toml"),
+            "[toolchain]\nchannel = \"stable\"\n",
+        )
+        .unwrap();
+
+        let ok_bin = TempDir::new("mock-nix-rustc");
+        write_executable(
+            &ok_bin.0.join("nix"),
+            r#"#!/bin/sh
+cat <<'EOF'
+{
+  "variables": {
+    "PATH": { "type": "exported", "value": "/nix/store/fake-cargo/bin" },
+    "RUSTC": { "type": "exported", "value": "/nix/store/fake-rustc/bin/rustc" },
+    "CARGO": { "type": "exported", "value": "/nix/store/fake-cargo/bin/cargo" },
+    "RUSTDOC": { "type": "exported", "value": "/nix/store/fake-rustc/bin/rustdoc" },
+    "RUST_SRC_PATH": { "type": "exported", "value": "/nix/store/fake-rust-src" },
+    "PKG_CONFIG_PATH": { "type": "exported", "value": "/nix/store/fake-openssl/lib/pkgconfig" }
+  }
+}
+EOF
+"#,
+        );
+        let fake_home = TempDir::new("flake-toolchain-home");
+        let cargo_bin = fake_home.0.join(".cargo/bin");
+        fs::create_dir_all(&cargo_bin).unwrap();
+        let host = HostEnvSnapshot {
+            path: ok_bin.0.to_string_lossy().into_owned(),
+            home: Some(fake_home.0.clone()),
+            cargo_home: None,
+            verify_target_dir: None,
+            os: "linux",
+            arch: "x86_64",
+        };
+        let detected = detect_repo_verify_env_with_host(&repo.0, &host);
+        assert!(detected.has_flake_nix);
+        assert!(detected.nix_dev_env_loaded);
+        assert!(detected.has_rust_toolchain);
+        for stripped in RUST_TOOLCHAIN_OVERRIDE_KEYS {
+            assert!(
+                !detected.env_vars.contains_key(*stripped),
+                "{stripped} must be stripped when rust-toolchain.toml is present: {:?}",
+                detected.env_vars
+            );
+        }
+        assert_eq!(
+            detected.env_vars.get("PKG_CONFIG_PATH").map(String::as_str),
+            Some("/nix/store/fake-openssl/lib/pkgconfig")
+        );
+    }
+
+    #[test]
+    fn cargo_config_requests_clang_ignores_macos_and_non_x86_64_linux_targets() {
+        let macos_only = TempDir::new("linker-macos");
+        fs::create_dir_all(macos_only.0.join(".cargo")).unwrap();
+        fs::write(
+            macos_only.0.join(".cargo/config.toml"),
+            "[target.'cfg(target_os = \"macos\")']\nlinker = \"clang\"\n",
+        )
+        .unwrap();
+        assert!(!cargo_config_requests_clang(&macos_only.0));
+
+        let arm_linux = TempDir::new("linker-arm-linux");
+        fs::create_dir_all(arm_linux.0.join(".cargo")).unwrap();
+        fs::write(
+            arm_linux.0.join(".cargo/config.toml"),
+            "[target.'cfg(all(target_os = \"linux\", target_arch = \"aarch64\"))']\nlinker = \"clang\"\n",
+        )
+        .unwrap();
+        assert!(!cargo_config_requests_clang(&arm_linux.0));
+
+        let windows_cfg = TempDir::new("linker-windows");
+        fs::create_dir_all(windows_cfg.0.join(".cargo")).unwrap();
+        fs::write(
+            windows_cfg.0.join(".cargo/config.toml"),
+            "[target.\"cfg(windows)\"]\nlinker = \"clang\"\n",
+        )
+        .unwrap();
+        assert!(!cargo_config_requests_clang(&windows_cfg.0));
+
+        let linux_cfg = TempDir::new("linker-linux-cfg");
+        fs::create_dir_all(linux_cfg.0.join(".cargo")).unwrap();
+        fs::write(
+            linux_cfg.0.join(".cargo/config.toml"),
+            "[target.'cfg(all(target_os = \"linux\", target_arch = \"x86_64\"))']\nlinker = \"clang\"\n",
+        )
+        .unwrap();
+        assert!(cargo_config_requests_clang(&linux_cfg.0));
+
+        let linux_os_cfg = TempDir::new("linker-linux-os-cfg");
+        fs::create_dir_all(linux_os_cfg.0.join(".cargo")).unwrap();
+        fs::write(
+            linux_os_cfg.0.join(".cargo/config.toml"),
+            "[target.'cfg(target_os = \"linux\")']\nlinker = \"clang\"\n",
+        )
+        .unwrap();
+        assert!(cargo_config_requests_clang(&linux_os_cfg.0));
+    }
+
+    #[test]
+    fn apply_edits_with_verifier_merges_equivalent_relative_paths_without_clobbering() {
+        let repo = TempDir::new("apply-edits-alias-paths");
+        fs::write(repo.0.join("src/lib.rs"), ORIGINAL).unwrap();
+
+        let edits = vec![
+            FileEdit {
+                repo: "demo".to_owned(),
+                path: "src/lib.rs".to_owned(),
+                kind: FileEditKind::ReplaceSpan,
+                start_byte: 0,
+                end_byte: 5,
+                replacement: "ok000".to_owned(),
+                description: "first slot".to_owned(),
+            },
+            FileEdit {
+                repo: "demo".to_owned(),
+                path: "./src/lib.rs".to_owned(),
+                kind: FileEditKind::ReplaceSpan,
+                start_byte: 7,
+                end_byte: 12,
+                replacement: "ok111".to_owned(),
+                description: "second slot via ./ prefix".to_owned(),
+            },
+            FileEdit {
+                repo: "demo".to_owned(),
+                path: "src//lib.rs".to_owned(),
+                kind: FileEditKind::ReplaceSpan,
+                start_byte: 14,
+                end_byte: 19,
+                replacement: "ok222".to_owned(),
+                description: "third slot via double slash".to_owned(),
+            },
+        ];
+
+        let mut verifier = MarkerVerifier::default();
+        let res = apply_edits_with_verifier(&repo.0, "demo", &edits, Some(&mut verifier));
+        assert!(res.is_ok(), "{res:?}");
+        assert_eq!(res.status, ApplyEditsStatus::AppliedVerified);
+        assert_eq!(res.files_touched, vec!["src/lib.rs"]);
+        assert_eq!(
+            fs::read_to_string(repo.0.join("src/lib.rs")).unwrap(),
+            "ok000;\nok111;\nok222;\nslot3;\n"
+        );
+    }
+
+    #[test]
+    fn apply_edits_with_verifier_handles_success_rollback_and_path_traversal() {
+        let repo = TempDir::new("apply-edits");
+        fs::write(repo.0.join("src/lib.rs"), ORIGINAL).unwrap();
+
+        // 1. Failing verification rolls back byte-for-byte.
+        let bad_edit = vec![FileEdit {
+            repo: "demo".to_owned(),
+            path: "src/lib.rs".to_owned(),
+            kind: FileEditKind::ReplaceSpan,
+            start_byte: 0,
+            end_byte: 5,
+            replacement: "BAD00".to_owned(),
+            description: "inject bad marker".to_owned(),
+        }];
+        let mut verifier = MarkerVerifier::default();
+        let rolled = apply_edits_with_verifier(&repo.0, "demo", &bad_edit, Some(&mut verifier));
+        assert!(!rolled.is_ok());
+        assert!(matches!(rolled.status, ApplyEditsStatus::RolledBack(_)));
+        assert_eq!(rolled.to_json()["status"], "rolled-back");
+        assert_eq!(rolled.to_json()["verified"], false);
+        assert_eq!(
+            fs::read_to_string(repo.0.join("src/lib.rs")).unwrap(),
+            ORIGINAL
+        );
+
+        // 2. Path traversal fails untouched before any write.
+        let traversal = vec![
+            FileEdit {
+                repo: "demo".to_owned(),
+                path: "src/lib.rs".to_owned(),
+                kind: FileEditKind::ReplaceSpan,
+                start_byte: 0,
+                end_byte: 5,
+                replacement: "ok000".to_owned(),
+                description: "valid edit".to_owned(),
+            },
+            FileEdit {
+                repo: "demo".to_owned(),
+                path: "../outside.rs".to_owned(),
+                kind: FileEditKind::CreateOrAppendFile,
+                start_byte: 0,
+                end_byte: 0,
+                replacement: "escaped\n".to_owned(),
+                description: "escape".to_owned(),
+            },
+        ];
+        let rejected = apply_edits_with_verifier(&repo.0, "demo", &traversal, None);
+        assert!(!rejected.is_ok());
+        assert!(matches!(rejected.status, ApplyEditsStatus::Failed(_)));
+        assert_eq!(rejected.to_json()["status"], "failed");
+        assert!(!repo.0.parent().unwrap().join("outside.rs").exists());
+        assert_eq!(
+            fs::read_to_string(repo.0.join("src/lib.rs")).unwrap(),
+            ORIGINAL
+        );
+
+        // 3. Valid edit passes verification and updates disk.
+        let good_edit = vec![FileEdit {
+            repo: "demo".to_owned(),
+            path: "src/lib.rs".to_owned(),
+            kind: FileEditKind::ReplaceSpan,
+            start_byte: 0,
+            end_byte: 5,
+            replacement: "ok000".to_owned(),
+            description: "valid edit".to_owned(),
+        }];
+        let ok = apply_edits_with_verifier(&repo.0, "demo", &good_edit, Some(&mut verifier));
+        assert!(ok.is_ok());
+        assert_eq!(ok.status, ApplyEditsStatus::AppliedVerified);
+        assert_eq!(
+            ok.to_json(),
+            serde_json::json!({
+                "mode": "apply-edits",
+                "repo": "demo",
+                "files_touched": ["src/lib.rs"],
+                "status": "applied",
+                "verified": true,
+                "error": null,
+            })
+        );
+        assert_eq!(
+            fs::read_to_string(repo.0.join("src/lib.rs")).unwrap(),
+            "ok000;\nslot1;\nslot2;\nslot3;\n"
         );
     }
 }

@@ -166,6 +166,117 @@ const PURE_STD_MACROS: &[&str] = &[
     "panic",
 ];
 
+/// Pure macros available directly in `core` without `std` or `alloc`.
+const CORE_SAFE_MACROS: &[&str] = &[
+    "write",
+    "writeln",
+    "assert",
+    "assert_eq",
+    "assert_ne",
+    "debug_assert",
+    "debug_assert_eq",
+    "debug_assert_ne",
+    "matches",
+    "todo",
+    "unimplemented",
+    "unreachable",
+    "panic",
+    "stringify",
+    "module_path",
+    "concat",
+    "file",
+    "line",
+    "column",
+    "compile_error",
+];
+
+/// Prelude / `alloc` / `std` type and trait names unavailable in pure `core`-only `#![no_std]`.
+const NON_CORE_PRELUDE_OR_ALLOC_NAMES: &[&str] = &[
+    "String",
+    "Vec",
+    "Box",
+    "ToString",
+    "ToOwned",
+    "BTreeMap",
+    "BTreeSet",
+    "HashMap",
+    "HashSet",
+    "Cow",
+    "Arc",
+    "Rc",
+    "CString",
+    "OsString",
+    "OsStr",
+    "Path",
+    "PathBuf",
+    "VecDeque",
+    "LinkedList",
+    "BinaryHeap",
+];
+
+/// Slice / `str` inherent methods that require `alloc` and are unavailable in pure `#![no_std]`.
+const ALLOC_ONLY_SLICE_STR_METHODS: &[&str] = &[
+    "to_owned",
+    "to_string",
+    "sort",
+    "sort_by",
+    "sort_by_key",
+    "sort_by_cached_key",
+    "replace",
+    "replacen",
+    "repeat",
+    "to_vec",
+    "to_lowercase",
+    "to_uppercase",
+    "to_ascii_lowercase",
+    "to_ascii_uppercase",
+    "join",
+    "concat",
+    "into_boxed_slice",
+    "into_boxed_str",
+    "into_vec",
+];
+
+/// `f32` / `f64` math methods available only in `std` (unavailable in `#![no_std]`).
+const STD_ONLY_FLOAT_METHODS: &[&str] = &[
+    "sqrt",
+    "cbrt",
+    "floor",
+    "ceil",
+    "round",
+    "round_ties_even",
+    "trunc",
+    "fract",
+    "powi",
+    "powf",
+    "exp",
+    "exp2",
+    "exp_m1",
+    "ln",
+    "ln_1p",
+    "log",
+    "log2",
+    "log10",
+    "sin",
+    "cos",
+    "tan",
+    "sin_cos",
+    "asin",
+    "acos",
+    "atan",
+    "atan2",
+    "sinh",
+    "cosh",
+    "tanh",
+    "asinh",
+    "acosh",
+    "atanh",
+    "hypot",
+    "mul_add",
+    "rem_euclid",
+    "div_euclid",
+];
+
 /// Crate identifiers reserved by Rust or Cargo that cannot be used verbatim as a new crate slug.
 const RESERVED_CRATE_SLUGS: &[&str] = &[
     "std",
@@ -257,6 +368,58 @@ pub struct SynthesizedConsumerPatch {
     pub manual_sites: Vec<String>,
 }
 
+/// Leaf-crate hygiene diagnostic emitted while synthesizing a shared library bundle.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub struct LeafHygieneWarning {
+    pub code: String,
+    pub target: String,
+    pub message: String,
+}
+
+/// Widen exact semver patch pins (`=X.Y.Z` / `=0.Y.Z` where `Y > 0`) into caret-compatible
+/// minor requirements (`"X.Y"` / `"0.Y"`), returning `(requirement, was_widened)`.
+///
+/// Non-exact requirements, `=0.0.Z` pins (where every patch version is SemVer-breaking in
+/// Cargo), and pre-release exact pins are preserved unchanged.
+pub fn widen_exact_version_req(req: &str) -> (String, bool) {
+    let trimmed = req.trim();
+    let Some(rest) = trimmed.strip_prefix('=') else {
+        return (req.to_owned(), false);
+    };
+    let body = rest.trim();
+    let core = body.split('+').next().unwrap_or(body);
+    if core.contains('-') {
+        return (req.to_owned(), false);
+    }
+    let mut parts = core.split('.');
+    let (Some(major_s), Some(minor_s)) = (parts.next(), parts.next()) else {
+        return (req.to_owned(), false);
+    };
+    let patch_ok = match parts.next() {
+        Some(p) => !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()),
+        None => true,
+    };
+    if parts.next().is_some()
+        || major_s.is_empty()
+        || minor_s.is_empty()
+        || !major_s.bytes().all(|b| b.is_ascii_digit())
+        || !minor_s.bytes().all(|b| b.is_ascii_digit())
+        || !patch_ok
+    {
+        return (req.to_owned(), false);
+    }
+    let Ok(major) = major_s.parse::<u64>() else {
+        return (req.to_owned(), false);
+    };
+    let Ok(minor) = minor_s.parse::<u64>() else {
+        return (req.to_owned(), false);
+    };
+    if major == 0 && minor == 0 {
+        return (req.to_owned(), false);
+    }
+    (format!("{major}.{minor}"), true)
+}
+
 /// Complete synthesized extraction plan for one [`SharedLibBundle`].
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SynthesizedBundlePlan {
@@ -270,6 +433,10 @@ pub struct SynthesizedBundlePlan {
     pub minimal_external_deps: Vec<ResolvedExternalDep>,
     pub consumers: Vec<SynthesizedConsumerPatch>,
     pub topological_consumer_repos: Vec<String>,
+    #[serde(default)]
+    pub no_std: bool,
+    #[serde(default)]
+    pub hygiene_warnings: Vec<LeafHygieneWarning>,
 }
 
 /// Output of [`build_extract_dag`]: structured plans plus all relative output files
@@ -286,6 +453,7 @@ struct DagManifest<'a> {
     edition: &'a str,
     verify_cmd: &'a str,
     bundles: &'a [SynthesizedBundlePlan],
+    hygiene_warnings: Vec<LeafHygieneWarning>,
 }
 
 /// Synthesize shared library crates, per-consumer delegation patches, `manifest.json`,
@@ -357,11 +525,19 @@ pub fn build_extract_dag(
     let dag_ncl = render_lattice_dag(&plan_bundles, &bundle_repo_edges, repo_roots, config);
     files.insert("extract-plan.ncl".to_owned(), dag_ncl);
 
+    let mut all_hygiene_warnings: Vec<LeafHygieneWarning> = plan_bundles
+        .iter()
+        .flat_map(|b| b.hygiene_warnings.iter().cloned())
+        .collect();
+    all_hygiene_warnings.sort();
+    all_hygiene_warnings.dedup();
+
     let manifest = DagManifest {
         workflow_name: &config.workflow_name,
         edition: &config.edition,
         verify_cmd: &config.verify_cmd,
         bundles: &plan_bundles,
+        hygiene_warnings: all_hygiene_warnings,
     };
     let manifest_json = serde_json::to_string_pretty(&manifest)
         .map(|mut s| {
@@ -1402,6 +1578,8 @@ struct CandidateType {
     referenced_types: BTreeSet<String>,
     uses_serde_derive: bool,
     is_generic: bool,
+    is_enum: bool,
+    has_non_exhaustive: bool,
     variants: BTreeSet<String>,
     derived_traits: BTreeSet<String>,
     inherent_impls: Vec<CandidateImpl>,
@@ -2318,6 +2496,10 @@ fn validate_and_render_type(
         &mut needed_uses,
         &mut attr_effects,
     );
+    let is_enum = matches!(found, FoundType::Enum(_));
+    let has_non_exhaustive = filtered_attrs
+        .iter()
+        .any(|a| attr_ident_name(a).as_deref() == Some("non_exhaustive"));
     let variants: BTreeSet<String> = match found {
         FoundType::Struct(_) => BTreeSet::new(),
         FoundType::Enum(e) => e.variants.iter().map(|v| v.ident.to_string()).collect(),
@@ -2360,6 +2542,8 @@ fn validate_and_render_type(
         referenced_types: referenced_siblings,
         uses_serde_derive: attr_effects.uses_serde_derive,
         is_generic,
+        is_enum,
+        has_non_exhaustive,
         variants,
         derived_traits: attr_effects.derived_traits,
         inherent_impls: Vec::new(),
@@ -3835,20 +4019,61 @@ fn synthesize_new_lib_bundle(
     }
     let co_const_list: Vec<&CandidateConst> = co_consts.into_values().collect();
 
-    let lib_rs = render_shared_lib_rs(
-        ctx.slug,
-        &ctx.bundle.id,
-        &all_uses,
-        &co_const_list,
-        &co_types,
-        &fn_records,
-    );
+    let lib_dir = format!("libs/{}", ctx.slug);
     let any_unsafe = fn_records.iter().any(|f| f.has_unsafe);
     let needs_serde_derive = co_types.iter().any(|t| t.uses_serde_derive);
 
     let mut minimal_deps = ctx.bundle.minimal_external_deps.clone();
     minimal_deps.sort();
     minimal_deps.dedup();
+
+    let mut hygiene_warnings: Vec<LeafHygieneWarning> = Vec::new();
+    for dep in &mut minimal_deps {
+        let (widened, was_exact) = widen_exact_version_req(&dep.version_req);
+        if was_exact {
+            let original = std::mem::replace(&mut dep.version_req, widened.clone());
+            hygiene_warnings.push(LeafHygieneWarning {
+                code: "exact-version-pin-widened".to_owned(),
+                target: format!("{lib_dir}/Cargo.toml:{}", dep.name),
+                message: format!(
+                    "widened exact patch pin `{} = \"{original}\"` to `\"{widened}\"` to avoid downstream Cargo version unification conflicts",
+                    dep.name
+                ),
+            });
+        }
+    }
+    for ct in &co_types {
+        if ct.is_enum && ct.name.ends_with("Error") && !ct.has_non_exhaustive {
+            hygiene_warnings.push(LeafHygieneWarning {
+                code: "missing-non-exhaustive-error".to_owned(),
+                target: format!("{lib_dir}/src/lib.rs:{}", ct.name),
+                message: format!(
+                    "co-extracted public error enum `{}` does not carry `#[non_exhaustive]`; adding error variants in a shared leaf crate would otherwise break downstream exhaustive matches",
+                    ct.name
+                ),
+            });
+        }
+    }
+    hygiene_warnings.sort();
+
+    let is_pure_core = is_bundle_pure_core(
+        &minimal_deps,
+        &all_uses,
+        &co_const_list,
+        &co_types,
+        &fn_records,
+    );
+
+    let (lib_rs, used_fallback) = render_shared_lib_rs(
+        ctx.slug,
+        &ctx.bundle.id,
+        is_pure_core,
+        &all_uses,
+        &co_const_list,
+        &co_types,
+        &fn_records,
+    );
+    let no_std = is_pure_core && !used_fallback;
 
     let dep_features = collect_dep_features(ctx.unit_graph, &ctx.bundle.consumers, &minimal_deps);
 
@@ -3861,9 +4086,14 @@ fn synthesize_new_lib_bundle(
         needs_serde_derive,
     );
 
-    let lib_dir = format!("libs/{}", ctx.slug);
     files.insert(format!("{lib_dir}/Cargo.toml"), cargo_toml);
     files.insert(format!("{lib_dir}/src/lib.rs"), lib_rs);
+    if no_std
+        && let Ok(boundary_rs) =
+            render_boundary_test_rs(ctx.slug, ctx.crate_ident, &co_types, &fn_records)
+    {
+        files.insert(format!("{lib_dir}/tests/boundary.rs"), boundary_rs);
+    }
 
     // Synthesize per-consumer delegation patches and repo-level edits.json / changes.diff.
     let mut consumers_out: Vec<SynthesizedConsumerPatch> = Vec::new();
@@ -4010,6 +4240,8 @@ fn synthesize_new_lib_bundle(
         minimal_external_deps: minimal_deps,
         consumers: consumers_out,
         topological_consumer_repos: ctx.topo_repos.clone(),
+        no_std,
+        hygiene_warnings,
     }
 }
 
@@ -4226,6 +4458,8 @@ fn synthesize_existing_unit_bundle(
         minimal_external_deps: minimal_deps,
         consumers: consumers_out,
         topological_consumer_repos: ctx.topo_repos.clone(),
+        no_std: false,
+        hygiene_warnings: Vec::new(),
     }
 }
 
@@ -4356,6 +4590,8 @@ fn synthesize_reuse_dep_bundle(
         minimal_external_deps: Vec::new(),
         consumers: consumers_out,
         topological_consumer_repos: ctx.topo_repos.clone(),
+        no_std: false,
+        hygiene_warnings: Vec::new(),
     }
 }
 
@@ -4371,6 +4607,8 @@ fn empty_bundle_plan(ctx: &BundleSynthCtx<'_>) -> SynthesizedBundlePlan {
         minimal_external_deps: Vec::new(),
         consumers: Vec::new(),
         topological_consumer_repos: ctx.topo_repos.clone(),
+        no_std: false,
+        hygiene_warnings: Vec::new(),
     }
 }
 
@@ -5504,7 +5742,8 @@ fn format_cargo_dep_entry(
     dep_features: &BTreeMap<String, BTreeSet<String>>,
     needs_serde_derive: bool,
 ) -> String {
-    let ver = toml::Value::String(dep.version_req.clone());
+    let (widened_req, _) = widen_exact_version_req(&dep.version_req);
+    let ver = toml::Value::String(widened_req);
     let mut features: BTreeSet<String> = dep_features.get(&dep.name).cloned().unwrap_or_default();
     if dep.name == "serde" && needs_serde_derive {
         features.insert("derive".to_owned());
@@ -5521,6 +5760,291 @@ fn format_cargo_dep_entry(
     } else {
         format!("{key} = {ver}")
     }
+}
+
+struct CoreOnlyAstChecker {
+    is_core_only: bool,
+}
+
+impl CoreOnlyAstChecker {
+    fn reject(&mut self) {
+        self.is_core_only = false;
+    }
+
+    fn check_path_root(&mut self, path: &syn::Path) {
+        if !self.is_core_only {
+            return;
+        }
+        let Some(first_seg) = path.segments.first() else {
+            return;
+        };
+        let first = first_seg.ident.to_string();
+        if first == "std" || first == "alloc" {
+            self.reject();
+            return;
+        }
+        if path.leading_colon.is_none() && NON_CORE_PRELUDE_OR_ALLOC_NAMES.contains(&first.as_str())
+        {
+            self.reject();
+        }
+    }
+
+    fn visit_parsed_macro(&mut self, parsed: &ParsedMacroBody) {
+        match parsed {
+            ParsedMacroBody::VecRepeat { elem, len } => {
+                self.visit_expr(elem);
+                self.visit_expr(len);
+            }
+            ParsedMacroBody::ExprList(exprs) => {
+                for e in exprs {
+                    self.visit_expr(e);
+                }
+            }
+            ParsedMacroBody::Matches { expr, pat, guard } => {
+                self.visit_expr(expr);
+                self.visit_pat(pat);
+                if let Some(g) = guard {
+                    self.visit_expr(g);
+                }
+            }
+            ParsedMacroBody::FormatCall { args, .. } => {
+                for arg in args {
+                    match arg {
+                        FormatMacroArg::Positional(e) => self.visit_expr(e),
+                        FormatMacroArg::Named { value, .. } => self.visit_expr(value),
+                    }
+                }
+            }
+        }
+    }
+
+    fn scan_raw_macro_tokens(&mut self, tokens: TokenStream) {
+        let trees: Vec<TokenTree> = tokens.into_iter().collect();
+        for (idx, tt) in trees.iter().enumerate() {
+            if !self.is_core_only {
+                return;
+            }
+            match tt {
+                TokenTree::Group(group) => {
+                    self.scan_raw_macro_tokens(group.stream());
+                }
+                TokenTree::Ident(ident) => {
+                    let raw = ident.to_string();
+                    let name = raw.strip_prefix("r#").unwrap_or(&raw);
+                    let prev_is_dot =
+                        idx.checked_sub(1).and_then(|p| trees.get(p)).is_some_and(
+                            |t| matches!(t, TokenTree::Punct(p) if p.as_char() == '.'),
+                        ) && !idx.checked_sub(2).and_then(|p| trees.get(p)).is_some_and(
+                            |t| matches!(t, TokenTree::Punct(p) if p.as_char() == '.'),
+                        );
+                    if prev_is_dot {
+                        if ALLOC_ONLY_SLICE_STR_METHODS.contains(&name)
+                            || STD_ONLY_FLOAT_METHODS.contains(&name)
+                        {
+                            self.reject();
+                            return;
+                        }
+                    } else {
+                        if name == "std"
+                            || name == "alloc"
+                            || NON_CORE_PRELUDE_OR_ALLOC_NAMES.contains(&name)
+                        {
+                            self.reject();
+                            return;
+                        }
+                        let is_nested_macro = trees.get(idx + 1).is_some_and(
+                            |t| matches!(t, TokenTree::Punct(p) if p.as_char() == '!'),
+                        ) && trees
+                            .get(idx + 2)
+                            .is_some_and(|t| matches!(t, TokenTree::Group(_)));
+                        if is_nested_macro && !CORE_SAFE_MACROS.contains(&name) {
+                            self.reject();
+                            return;
+                        }
+                    }
+                }
+                TokenTree::Punct(_) | TokenTree::Literal(_) => {}
+            }
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for CoreOnlyAstChecker {
+    fn visit_item_use(&mut self, node: &'ast syn::ItemUse) {
+        if !self.is_core_only {
+            return;
+        }
+        let mut prefix = Vec::new();
+        if node.leading_colon.is_some() {
+            prefix.push(String::new());
+        }
+        let mut leaves = Vec::new();
+        flatten_use_tree(&node.tree, &mut prefix, &mut leaves);
+        if leaves.is_empty() || leaves.iter().any(|l| l.root_segment != "core") {
+            self.reject();
+        }
+    }
+
+    fn visit_item_extern_crate(&mut self, node: &'ast syn::ItemExternCrate) {
+        if node.ident != "core" {
+            self.reject();
+        }
+    }
+
+    fn visit_attribute(&mut self, node: &'ast syn::Attribute) {
+        if !self.is_core_only {
+            return;
+        }
+        if attr_ident_name(node).as_deref() == Some("derive") {
+            let Ok(paths) =
+                node.parse_args_with(Punctuated::<syn::Path, syn::Token![,]>::parse_terminated)
+            else {
+                self.reject();
+                return;
+            };
+            for p in paths {
+                let segs: Vec<String> = p.segments.iter().map(|s| s.ident.to_string()).collect();
+                let allowed = match segs.as_slice() {
+                    [single] if p.leading_colon.is_none() => STD_DERIVES.contains(&single.as_str()),
+                    [root, ..] => root == "core",
+                    _ => false,
+                };
+                if !allowed {
+                    self.reject();
+                    return;
+                }
+            }
+        }
+    }
+
+    fn visit_trait_bound(&mut self, node: &'ast syn::TraitBound) {
+        self.check_path_root(&node.path);
+        syn::visit::visit_trait_bound(self, node);
+    }
+
+    fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
+        if let Some((_, trait_path, _)) = &node.trait_ {
+            self.check_path_root(trait_path);
+        }
+        syn::visit::visit_item_impl(self, node);
+    }
+
+    fn visit_type_path(&mut self, node: &'ast syn::TypePath) {
+        if node.qself.is_none() || node.qself.as_ref().is_some_and(|q| q.position > 0) {
+            self.check_path_root(&node.path);
+        }
+        syn::visit::visit_type_path(self, node);
+    }
+
+    fn visit_expr_path(&mut self, node: &'ast syn::ExprPath) {
+        if node.qself.is_none() || node.qself.as_ref().is_some_and(|q| q.position > 0) {
+            self.check_path_root(&node.path);
+        }
+        syn::visit::visit_expr_path(self, node);
+    }
+
+    fn visit_expr_struct(&mut self, node: &'ast syn::ExprStruct) {
+        if node.qself.is_none() || node.qself.as_ref().is_some_and(|q| q.position > 0) {
+            self.check_path_root(&node.path);
+        }
+        syn::visit::visit_expr_struct(self, node);
+    }
+
+    fn visit_pat_struct(&mut self, node: &'ast syn::PatStruct) {
+        if node.qself.is_none() || node.qself.as_ref().is_some_and(|q| q.position > 0) {
+            self.check_path_root(&node.path);
+        }
+        syn::visit::visit_pat_struct(self, node);
+    }
+
+    fn visit_pat_tuple_struct(&mut self, node: &'ast syn::PatTupleStruct) {
+        if node.qself.is_none() || node.qself.as_ref().is_some_and(|q| q.position > 0) {
+            self.check_path_root(&node.path);
+        }
+        syn::visit::visit_pat_tuple_struct(self, node);
+    }
+
+    fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+        if !self.is_core_only {
+            return;
+        }
+        let method = node.method.to_string();
+        if ALLOC_ONLY_SLICE_STR_METHODS.contains(&method.as_str())
+            || STD_ONLY_FLOAT_METHODS.contains(&method.as_str())
+        {
+            self.reject();
+            return;
+        }
+        syn::visit::visit_expr_method_call(self, node);
+    }
+
+    fn visit_macro(&mut self, node: &'ast syn::Macro) {
+        if !self.is_core_only {
+            return;
+        }
+        let segs: Vec<String> = node
+            .path
+            .segments
+            .iter()
+            .map(|s| s.ident.to_string())
+            .collect();
+        let seg_refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+        let allowed = match seg_refs.as_slice() {
+            [name] if node.path.leading_colon.is_none() => CORE_SAFE_MACROS.contains(name),
+            ["core", name] => CORE_SAFE_MACROS.contains(name),
+            _ => false,
+        };
+        if !allowed {
+            self.reject();
+            return;
+        }
+        match parse_known_macro(node) {
+            Some(Ok(parsed)) => self.visit_parsed_macro(&parsed),
+            Some(Err(_)) => self.reject(),
+            None => self.scan_raw_macro_tokens(node.tokens.clone()),
+        }
+    }
+}
+
+fn is_bundle_pure_core(
+    minimal_deps: &[ResolvedExternalDep],
+    uses: &BTreeSet<String>,
+    co_consts: &[&CandidateConst],
+    co_types: &[&CandidateType],
+    fns: &[&ExtractedFnRecord<'_>],
+) -> bool {
+    if !minimal_deps.is_empty() {
+        return false;
+    }
+    if co_consts.is_empty() && co_types.is_empty() && fns.is_empty() {
+        return false;
+    }
+    let mut body = String::new();
+    for u in uses {
+        let _ = writeln!(body, "{u}");
+    }
+    for c in co_consts {
+        body.push_str(c.rendered.trim_end());
+        body.push('\n');
+    }
+    for ct in co_types {
+        body.push_str(ct.rendered.trim_end());
+        body.push('\n');
+        for imp in &ct.inherent_impls {
+            body.push_str(imp.rendered.trim_end());
+            body.push('\n');
+        }
+    }
+    for f in fns {
+        body.push_str(f.rendered.trim_end());
+        body.push('\n');
+    }
+    let Ok(parsed) = syn::parse_file(&body) else {
+        return false;
+    };
+    let mut checker = CoreOnlyAstChecker { is_core_only: true };
+    checker.visit_file(&parsed);
+    checker.is_core_only
 }
 
 fn render_shared_cargo_toml(
@@ -5577,11 +6101,12 @@ fn render_shared_cargo_toml(
 fn render_shared_lib_rs(
     slug: &str,
     bundle_id: &str,
+    no_std: bool,
     uses: &BTreeSet<String>,
     co_consts: &[&CandidateConst],
     co_types: &[&CandidateType],
     fns: &[&ExtractedFnRecord<'_>],
-) -> String {
+) -> (String, bool) {
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -5589,6 +6114,10 @@ fn render_shared_lib_rs(
     );
     let _ = writeln!(out, "//!");
     let _ = writeln!(out, "//! Bundle ID: `{bundle_id}`");
+    if no_std {
+        let _ = writeln!(out, "#![no_std]");
+    }
+    let _ = writeln!(out, "#![forbid(unsafe_code)]");
 
     if !uses.is_empty() {
         out.push('\n');
@@ -5659,23 +6188,89 @@ fn render_shared_lib_rs(
 
     // Final parse guard: guarantee `src/lib.rs` always parses cleanly with `syn::parse_file`.
     if syn::parse_file(&out).is_err() {
-        return format!(
-            "//! Auto-synthesized shared library crate `{slug}` generated by `vein --emit-extract-dag`.\n\
-             //!\n\
-             //! Bundle ID: `{bundle_id}`\n\
-             //! All candidate items required manual review.\n\
-             \n\
-             #[cfg(test)]\n\
-             mod tests {{\n\
-                 #[test]\n\
-                 fn crate_compiles() {{\n\
-                     assert!(!module_path!().is_empty());\n\
-                 }}\n\
-             }}\n"
+        return (
+            format!(
+                "//! Auto-synthesized shared library crate `{slug}` generated by `vein --emit-extract-dag`.\n\
+                 //!\n\
+                 //! Bundle ID: `{bundle_id}`\n\
+                 //! All candidate items required manual review.\n\
+                 #![forbid(unsafe_code)]\n\
+                 \n\
+                 #[cfg(test)]\n\
+                 mod tests {{\n\
+                     #[test]\n\
+                     fn crate_compiles() {{\n\
+                         assert!(!module_path!().is_empty());\n\
+                     }}\n\
+                 }}\n"
+            ),
+            true,
         );
     }
 
-    out
+    (out, false)
+}
+
+fn render_boundary_test_rs(
+    slug: &str,
+    crate_ident: &str,
+    co_types: &[&CandidateType],
+    fns: &[&ExtractedFnRecord<'_>],
+) -> Result<String, String> {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "//! Public boundary verification test for `#![no_std]` shared library crate `{slug}`."
+    );
+    let _ = writeln!(out, "#![forbid(unsafe_code)]");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "use {crate_ident} as _;");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "#[test]");
+    let _ = writeln!(
+        out,
+        "fn public_boundary_compiles_under_forbid_unsafe_code() {{"
+    );
+    if co_types.is_empty() && fns.is_empty() {
+        let _ = writeln!(out, "    assert!(!module_path!().is_empty());");
+    } else {
+        for ct in co_types {
+            if ct.is_generic {
+                let _ = writeln!(
+                    out,
+                    "    assert!(!stringify!({crate_ident}::{}).is_empty());",
+                    ct.name
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "    assert!(!core::any::type_name::<{crate_ident}::{}>().is_empty());",
+                    ct.name
+                );
+            }
+        }
+        for f in fns {
+            if f.is_generic {
+                let _ = writeln!(
+                    out,
+                    "    assert!(!stringify!({crate_ident}::{}).is_empty());",
+                    f.helper_name
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "    assert!(!core::any::type_name_of_val(&{crate_ident}::{}).is_empty());",
+                    f.helper_name
+                );
+            }
+        }
+    }
+    let _ = writeln!(out, "}}");
+
+    syn::parse_file(&out).map_err(|e| {
+        format!("rendered `tests/boundary.rs` for `{slug}` failed syn::parse_file: {e}")
+    })?;
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -5687,6 +6282,42 @@ struct LatticeNodeSpec {
     label: String,
     timeout_secs: usize,
     script: String,
+}
+
+fn collect_consumer_kiln_units(bundle: &SynthesizedBundlePlan, repo: &str) -> Vec<String> {
+    let mut units = BTreeSet::new();
+    for c in &bundle.consumers {
+        if c.repo != repo {
+            continue;
+        }
+        if let Some((dir, _)) = c.manifest_path.rsplit_once('/') {
+            let trimmed = dir.trim_matches('/');
+            if !trimmed.is_empty() && trimmed != "." {
+                units.insert(trimmed.to_owned());
+                continue;
+            }
+        }
+        if !c.manifest_path.is_empty() && c.manifest_path != "." {
+            units.insert(c.manifest_path.clone());
+        }
+        let mut added_site = false;
+        for site in &c.delegated_sites {
+            if let Some((dir, _)) = site.path.rsplit_once('/') {
+                let trimmed = dir.trim_matches('/');
+                if !trimmed.is_empty() && trimmed != "." {
+                    units.insert(trimmed.to_owned());
+                    added_site = true;
+                }
+            }
+        }
+        if !added_site {
+            units.insert("src".to_owned());
+        }
+    }
+    if units.is_empty() {
+        units.insert("src".to_owned());
+    }
+    units.into_iter().collect()
 }
 
 fn render_lattice_dag(
@@ -5707,14 +6338,18 @@ fn render_lattice_dag(
             let id = nodes.len() + 1;
             let label = sanitize_node_label(&format!("build-test-{}", bundle.slug));
             let lib_dir_q = shell_single_quote(lib_dir);
+            let slug_q = shell_single_quote(&bundle.slug);
             let script = format!(
                 "set -eu\n\
-                 # Kiln hygiene: claim {lib_dir} before publishing or modifying this crate.\n\
+                 VEIN_DAG_DIR=\"${{VEIN_DAG_DIR:-.}}\"\n\
                  LIB_DIR=\"$VEIN_DAG_DIR/\"{lib_dir_q}\n\
                  cd \"$LIB_DIR\"\n\
+                 export CARGO_INCREMENTAL=0\n\
+                 export CARGO_TARGET_DIR=\"${{CARGO_TARGET_DIR:-$HOME/.cache/vein-extract-target-{slug}}}\"\n\
                  cargo test --all-targets\n\
                  cargo clippy --all-targets -- -D warnings\n\
-                 printf 'built=%s\\n' \"$LIB_DIR\""
+                 printf 'built=%s slug=%s\\n' \"$LIB_DIR\" {slug_q}",
+                slug = bundle.slug,
             );
             nodes.push(LatticeNodeSpec {
                 id,
@@ -5755,6 +6390,7 @@ fn render_lattice_dag(
                 .clone();
 
             let repo_q = shell_single_quote(repo);
+            let slug_q = shell_single_quote(&bundle.slug);
             let edits_rel_q =
                 shell_single_quote(&format!("consumers/{}/{repo_seg}/edits.json", bundle.slug));
             let diff_rel_q = shell_single_quote(&format!(
@@ -5767,28 +6403,102 @@ fn render_lattice_dag(
                     .map(String::as_str)
                     .unwrap_or(repo.as_str()),
             );
+            let claim_scopes = collect_consumer_kiln_units(bundle, repo)
+                .into_iter()
+                .map(|unit| {
+                    let scope_q = shell_single_quote(&format!("{repo} {unit}"));
+                    format!("--scope {scope_q}")
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            let purpose_q = shell_single_quote(&format!(
+                "vein extract-plan {} consumer {repo}",
+                bundle.slug
+            ));
+            let wt_slug_q = shell_single_quote(&format!("vein-extract-{}-{repo_seg}", bundle.slug));
 
             let script = format!(
                 "set -eu\n\
-                 # Kiln claim hint: kiln-fleet claim --scope {repo_q}\n\
-                 # Release on exit: kiln-fleet release --session \"${{SWARM_SESSION:-vein-extract}}\"\n\
-                 REPO_DIR=\"${{{env_key}:-{default_root_q}}}\"\n\
-                 EDITS_FILE=\"$VEIN_DAG_DIR/\"{edits_rel_q}\n\
+                 VEIN_BIN=\"${{VEIN_BIN:-vein}}\"\n\
+                 KILN_FLEET_BIN=\"${{KILN_FLEET_BIN:-kiln-fleet}}\"\n\
+                 WORKTREE_GC_BIN=\"${{WORKTREE_GC_BIN:-onix-worktree-gc}}\"\n\
+                 FLEET_ROOT=\"${{FLEET_ROOT:-$HOME/git}}\"\n\
+                 VEIN_DAG_DIR=\"${{VEIN_DAG_DIR:-.}}\"\n\
+                 VEIN_APPLY_MODE=\"${{VEIN_APPLY_MODE:-dry-run}}\"\n\
+                 REPO_SLUG={repo_q}\n\
+                 if [ -z \"${{{env_key}:-}}\" ]; then\n\
+                   REPO_DIR={default_root_q}\n\
+                 else\n\
+                   REPO_DIR=\"${env_key}\"\n\
+                 fi\n\
+                 if [ ! -d \"$REPO_DIR\" ] && [ -d \"$FLEET_ROOT/$REPO_SLUG\" ]; then\n\
+                   REPO_DIR=\"$FLEET_ROOT/$REPO_SLUG\"\n\
+                 fi\n\
+                 EDITS_JSON=\"$VEIN_DAG_DIR/\"{edits_rel_q}\n\
                  DIFF_FILE=\"$VEIN_DAG_DIR/\"{diff_rel_q}\n\
                  if [ ! -d \"$REPO_DIR\" ]; then\n\
                    printf 'missing consumer repo dir: %s\\n' \"$REPO_DIR\" >&2\n\
                    exit 1\n\
                  fi\n\
-                 if [ -n \"${{VEIN_APPLY_CMD:-}}\" ]; then\n\
-                   # Rollback guard: restore consumer working tree if apply or verification fails.\n\
-                   trap 'git -C \"$REPO_DIR\" checkout -- . 2>/dev/null || true' EXIT\n\
-                   \"$VEIN_APPLY_CMD\" \"$REPO_DIR\" \"$EDITS_FILE\"\n\
-                   (cd \"$REPO_DIR\" && sh -c \"$VEIN_VERIFY_CMD\")\n\
-                   trap - EXIT\n\
-                 else\n\
-                   (cd \"$REPO_DIR\" && sh -c \"$VEIN_VERIFY_CMD\")\n\
+                 if [ \"$VEIN_APPLY_MODE\" != \"apply\" ]; then\n\
+                   printf 'dry_run=1 repo=%s edits=%s diff=%s\\n' \"$REPO_DIR\" \"$EDITS_JSON\" \"$DIFF_FILE\"\n\
+                   if [ -n \"${{VEIN_VERIFY_CMD:-}}\" ]; then\n\
+                     (cd \"$REPO_DIR\" && sh -c \"$VEIN_VERIFY_CMD\")\n\
+                   fi\n\
+                   printf 'verified=%s diff=%s\\n' \"$REPO_DIR\" \"$DIFF_FILE\"\n\
+                   exit 0\n\
                  fi\n\
-                 printf 'verified=%s diff=%s\\n' \"$REPO_DIR\" \"$DIFF_FILE\""
+                 CLAIM_SESSION=\"vein-extract-{slug}-{repo_seg}-$$\"\n\
+                 CLAIM_HELD=0\n\
+                 WORKTREE_DIR=\"\"\n\
+                 APPLIED_KEEP_WT=0\n\
+                 cleanup() {{\n\
+                   if [ \"$APPLIED_KEEP_WT\" -eq 0 ] && [ -n \"$WORKTREE_DIR\" ] && [ -d \"$WORKTREE_DIR\" ]; then\n\
+                     git -C \"$REPO_DIR\" worktree remove --force \"$WORKTREE_DIR\" 2>/dev/null || rm -rf \"$WORKTREE_DIR\" 2>/dev/null || true\n\
+                     WORKTREE_DIR=\"\"\n\
+                   fi\n\
+                   if [ \"$CLAIM_HELD\" -eq 1 ]; then\n\
+                     CLAIM_HELD=0\n\
+                     \"$KILN_FLEET_BIN\" release --session \"$CLAIM_SESSION\" --tool vein --note 'extract-plan cleanup' >/dev/null 2>&1 || true\n\
+                   fi\n\
+                 }}\n\
+                 trap 'cleanup; exit 130' INT\n\
+                 trap 'cleanup; exit 143' TERM\n\
+                 trap cleanup EXIT\n\
+                 CLAIM_OUT=\"\"\n\
+                 if ! CLAIM_OUT=$(\"$KILN_FLEET_BIN\" claim {claim_scopes} --tool vein --session \"$CLAIM_SESSION\" --purpose {purpose_q} --lease-minutes 30 2>&1); then\n\
+                   case \"$CLAIM_OUT\" in\n\
+                     *409*|*[Cc]onflict*|*'already claimed'*|*overlap*)\n\
+                       printf 'DEFERRED_CLAIM_CONFLICT repo=%s slug=%s detail=%s\\n' \"$REPO_SLUG\" {slug_q} \"$CLAIM_OUT\"\n\
+                       exit 0\n\
+                       ;;\n\
+                     *)\n\
+                       printf 'kiln claim failed for %s: %s\\n' \"$REPO_SLUG\" \"$CLAIM_OUT\" >&2\n\
+                       exit 1\n\
+                       ;;\n\
+                   esac\n\
+                 fi\n\
+                 CLAIM_HELD=1\n\
+                 WT_SLUG={wt_slug_q}\n\
+                 WORKTREE_DIR=$(\"$WORKTREE_GC_BIN\" new \"$WT_SLUG\" --root \"$REPO_DIR\" 2>/dev/null | tail -n 1)\n\
+                 if [ -z \"$WORKTREE_DIR\" ] || [ ! -d \"$WORKTREE_DIR\" ]; then\n\
+                   WORKTREE_DIR=\"${{ONIX_WORKTREE_ROOT:-$HOME/.local/state/worktrees}}/$REPO_SLUG/$WT_SLUG\"\n\
+                   if [ ! -d \"$WORKTREE_DIR\" ]; then\n\
+                     printf 'failed to create ephemeral worktree for %s\\n' \"$REPO_SLUG\" >&2\n\
+                     exit 1\n\
+                   fi\n\
+                 fi\n\
+                 \"$VEIN_BIN\" --apply-edits \"$EDITS_JSON\" --verify-auto \"$WORKTREE_DIR\"\n\
+                 if [ -n \"${{VEIN_VERIFY_CMD:-}}\" ]; then\n\
+                   (cd \"$WORKTREE_DIR\" && sh -c \"$VEIN_VERIFY_CMD\")\n\
+                 fi\n\
+                 if [ -n \"${{VEIN_COMMIT_HOOK:-}}\" ]; then\n\
+                   (cd \"$WORKTREE_DIR\" && sh -c \"$VEIN_COMMIT_HOOK\")\n\
+                 else\n\
+                   APPLIED_KEEP_WT=1\n\
+                 fi\n\
+                 printf 'applied=%s worktree=%s diff=%s\\n' \"$REPO_SLUG\" \"$WORKTREE_DIR\" \"$DIFF_FILE\"",
+                slug = bundle.slug,
             );
 
             nodes.push(LatticeNodeSpec {
@@ -5910,13 +6620,27 @@ fn render_lattice_dag(
          let dag_env = [\n",
     );
 
+    let _ = writeln!(out, "  {{ key = \"VEIN_BIN\", value = \"vein\" }},");
+    let _ = writeln!(
+        out,
+        "  {{ key = \"KILN_FLEET_BIN\", value = \"kiln-fleet\" }},"
+    );
+    let _ = writeln!(
+        out,
+        "  {{ key = \"WORKTREE_GC_BIN\", value = \"onix-worktree-gc\" }},"
+    );
+    let _ = writeln!(out, "  {{ key = \"FLEET_ROOT\", value = \"\" }},");
     let _ = writeln!(out, "  {{ key = \"VEIN_DAG_DIR\", value = \".\" }},");
-    let _ = writeln!(out, "  {{ key = \"VEIN_APPLY_CMD\", value = \"\" }},");
+    let _ = writeln!(
+        out,
+        "  {{ key = \"VEIN_APPLY_MODE\", value = \"dry-run\" }},"
+    );
     let _ = writeln!(
         out,
         "  {{ key = \"VEIN_VERIFY_CMD\", value = {} }},",
         nickel_string(&sanitize_lattice_env_value(&config.verify_cmd))
     );
+    let _ = writeln!(out, "  {{ key = \"VEIN_COMMIT_HOOK\", value = \"\" }},");
     for (k, v) in &repo_env_vars {
         let _ = writeln!(
             out,
@@ -8287,5 +9011,710 @@ pub fn append_framed(mut out: String, label: &str, count: usize) -> String {
                 "consumer delegation diff must strip unused `mut` on `out`:\n{diff}"
             );
         }
+    }
+
+    #[test]
+    fn pure_core_bundle_emits_no_std_forbid_unsafe_and_boundary_test_while_std_bundle_does_not() {
+        // Pure core-only crate (zero alloc, zero std, zero external deps).
+        let core_src = r#"
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChecksumState {
+    pub acc: u64,
+    pub count: usize,
+}
+
+pub fn fold_core_bytes(bytes: &[u8], seed: u64) -> ChecksumState {
+    let mut acc = seed;
+    let mut count = 0usize;
+    for &b in bytes {
+        acc = acc.wrapping_mul(31).wrapping_add(b as u64);
+        count = count.saturating_add(1);
+    }
+    ChecksumState { acc, count }
+}
+"#;
+        let core_plan = build_two_repo_plan(core_src, core_src);
+        assert_eq!(core_plan.bundles.len(), 1);
+        let cb = &core_plan.bundles[0];
+        assert!(cb.no_std, "pure core bundle should set no_std=true: {cb:?}");
+        let core_dir = cb.lib_dir.as_deref().expect("lib_dir");
+        let core_lib = core_plan
+            .files
+            .get(&format!("{core_dir}/src/lib.rs"))
+            .expect("lib.rs");
+        syn::parse_file(core_lib).expect("core lib.rs parses");
+        assert!(core_lib.contains("#![no_std]"), "{core_lib}");
+        assert!(core_lib.contains("#![forbid(unsafe_code)]"), "{core_lib}");
+
+        let boundary_rs = core_plan
+            .files
+            .get(&format!("{core_dir}/tests/boundary.rs"))
+            .expect("pure core bundle must emit tests/boundary.rs");
+        syn::parse_file(boundary_rs).expect("boundary.rs must parse via syn::parse_file");
+        assert!(
+            boundary_rs.contains("#![forbid(unsafe_code)]"),
+            "{boundary_rs}"
+        );
+        assert!(
+            boundary_rs.contains(&format!("use {} as _;", cb.crate_ident)),
+            "{boundary_rs}"
+        );
+        assert!(
+            boundary_rs.contains("fold_core_bytes") && boundary_rs.contains("ChecksumState"),
+            "{boundary_rs}"
+        );
+
+        let manifest: serde_json::Value =
+            serde_json::from_str(core_plan.files.get("manifest.json").expect("manifest.json"))
+                .expect("valid manifest.json");
+        assert_eq!(manifest["bundles"][0]["no_std"], serde_json::json!(true));
+
+        // Std/alloc bundle (uses String + format!) must NOT set no_std or emit tests/boundary.rs,
+        // but MUST still emit `#![forbid(unsafe_code)]`.
+        let std_src = r#"
+pub fn format_label(prefix: &str, count: usize) -> String {
+    let mut out = String::new();
+    for idx in 0..count {
+        out.push_str(&format!("{prefix}-{idx};"));
+    }
+    out
+}
+"#;
+        let std_plan = build_two_repo_plan(std_src, std_src);
+        assert_eq!(std_plan.bundles.len(), 1);
+        let sb = &std_plan.bundles[0];
+        assert!(!sb.no_std, "alloc/std bundle must set no_std=false");
+        let std_dir = sb.lib_dir.as_deref().expect("lib_dir");
+        let std_lib = std_plan
+            .files
+            .get(&format!("{std_dir}/src/lib.rs"))
+            .expect("lib.rs");
+        syn::parse_file(std_lib).expect("std lib.rs parses");
+        assert!(!std_lib.contains("#![no_std]"), "{std_lib}");
+        assert!(std_lib.contains("#![forbid(unsafe_code)]"), "{std_lib}");
+        assert!(
+            !std_plan
+                .files
+                .contains_key(&format!("{std_dir}/tests/boundary.rs")),
+            "std bundle should not emit no_std boundary.rs"
+        );
+
+        // Float std-only method (.sqrt()) must also disqualify no_std.
+        let float_src = r#"
+pub fn rms_slice(values: &[f64]) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    let mut sum = 0.0f64;
+    for &v in values {
+        sum += v * v;
+    }
+    (sum / values.len() as f64).sqrt()
+}
+"#;
+        let float_plan = build_two_repo_plan(float_src, float_src);
+        assert_eq!(float_plan.bundles.len(), 1);
+        assert!(
+            !float_plan.bundles[0].no_std,
+            "std-only float `.sqrt()` must disqualify no_std"
+        );
+    }
+
+    #[test]
+    fn widen_exact_version_req_and_leaf_hygiene_warnings_for_exact_pins_and_error_enums() {
+        assert_eq!(widen_exact_version_req("=1.8.6"), ("1.8".to_owned(), true));
+        assert_eq!(
+            widen_exact_version_req("=0.12.3"),
+            ("0.12".to_owned(), true)
+        );
+        assert_eq!(
+            widen_exact_version_req("=0.0.5"),
+            ("=0.0.5".to_owned(), false)
+        );
+        assert_eq!(
+            widen_exact_version_req("= 2.14.0"),
+            ("2.14".to_owned(), true)
+        );
+        assert_eq!(widen_exact_version_req("1.8"), ("1.8".to_owned(), false));
+        assert_eq!(
+            widen_exact_version_req("^0.12.3"),
+            ("^0.12.3".to_owned(), false)
+        );
+        assert_eq!(
+            widen_exact_version_req(">=1.0, <2.0"),
+            (">=1.0, <2.0".to_owned(), false)
+        );
+        assert_eq!(
+            widen_exact_version_req("=1.0.0-alpha.1"),
+            ("=1.0.0-alpha.1".to_owned(), false)
+        );
+
+        let src = r#"
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ParseError {
+    Empty,
+    InvalidByte(u8),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum CheckedError {
+    Empty,
+    InvalidByte(u8),
+}
+
+pub fn validate_frame(bytes: &[u8]) -> Result<CheckedError, ParseError> {
+    if bytes.is_empty() {
+        return Err(ParseError::Empty);
+    }
+    for &b in bytes {
+        if b == 0 {
+            return Err(ParseError::InvalidByte(b));
+        }
+    }
+    Ok(CheckedError::Empty)
+}
+"#;
+        let mut analyzer = Analyzer::new(AnalysisConfig {
+            min_fn_tokens: 15,
+            min_shared_shingles: 4,
+            min_type_repos: 2,
+            cross_repo: CrossRepoPolicy::CrossRepoOnly,
+            ..Default::default()
+        });
+        analyzer.ingest_source("repo-a", "src/lib.rs", src);
+        analyzer.ingest_source("repo-b", "src/lib.rs", src);
+        let report = analyzer.finish();
+
+        let sources = BTreeMap::from([
+            (
+                ("repo-a".to_owned(), "src/lib.rs".to_owned()),
+                src.to_owned(),
+            ),
+            (
+                ("repo-b".to_owned(), "src/lib.rs".to_owned()),
+                src.to_owned(),
+            ),
+        ]);
+        let repo_roots = BTreeMap::from([
+            ("repo-a".to_owned(), "/work/repo-a".to_owned()),
+            ("repo-b".to_owned(), "/work/repo-b".to_owned()),
+        ]);
+        // Supply exact patch pin `=1.0.219` in Cargo metadata.
+        let meta_a = cargo_metadata_single_crate(
+            "repo-a",
+            "alpha",
+            "/work/repo-a",
+            &[("serde", "=1.0.219")],
+            None,
+        );
+        let meta_b = cargo_metadata_single_crate(
+            "repo-b",
+            "beta",
+            "/work/repo-b",
+            &[("serde", "=1.0.219")],
+            None,
+        );
+        let unit_graph = UnitGraph::from_cargo_metadata_json(
+            &[("repo-a", &meta_a), ("repo-b", &meta_b)],
+            &repo_roots,
+        )
+        .expect("unit graph");
+        let mut bundles = plan_shared_lib_bundles(&report, &sources, &unit_graph);
+        assert_eq!(bundles.len(), 1);
+        // Supply exact patch pins on `minimal_external_deps` (both `=1.X.Y` and `=0.Y.Z`)
+        // to verify widening and `exact-version-pin-widened` diagnostics end-to-end.
+        bundles[0].minimal_external_deps = vec![
+            ResolvedExternalDep {
+                name: "serde".to_owned(),
+                version_req: "=1.0.219".to_owned(),
+            },
+            ResolvedExternalDep {
+                name: "blake3".to_owned(),
+                version_req: "=0.12.3".to_owned(),
+            },
+        ];
+
+        let plan = build_extract_dag(
+            &report,
+            &sources,
+            &unit_graph,
+            &bundles,
+            &repo_roots,
+            &ExtractDagConfig::default(),
+        );
+        let b = &plan.bundles[0];
+        let lib_dir = b.lib_dir.as_deref().expect("lib_dir");
+        let cargo_toml = plan
+            .files
+            .get(&format!("{lib_dir}/Cargo.toml"))
+            .expect("Cargo.toml");
+        assert!(
+            !cargo_toml.contains("=1.0.219") && !cargo_toml.contains("=0.12.3"),
+            "exact patch pins must never be emitted in Cargo.toml:\n{cargo_toml}"
+        );
+        assert!(
+            cargo_toml.contains("version = \"1.0\"") || cargo_toml.contains("serde = \"1.0\""),
+            "expected widened serde version 1.0:\n{cargo_toml}"
+        );
+        assert!(
+            cargo_toml.contains("blake3 = \"0.12\""),
+            "expected widened blake3 version 0.12:\n{cargo_toml}"
+        );
+
+        assert!(
+            b.hygiene_warnings
+                .iter()
+                .any(|w| w.code == "exact-version-pin-widened" && w.target.contains("serde")),
+            "expected exact-version-pin-widened warning for serde: {:?}",
+            b.hygiene_warnings
+        );
+        assert!(
+            b.hygiene_warnings
+                .iter()
+                .any(|w| w.code == "exact-version-pin-widened" && w.target.contains("blake3")),
+            "expected exact-version-pin-widened warning for blake3: {:?}",
+            b.hygiene_warnings
+        );
+        assert!(
+            b.hygiene_warnings.iter().any(
+                |w| w.code == "missing-non-exhaustive-error" && w.target.contains("ParseError")
+            ),
+            "expected missing-non-exhaustive-error warning for ParseError: {:?}",
+            b.hygiene_warnings
+        );
+        assert!(
+            !b.hygiene_warnings
+                .iter()
+                .any(|w| w.code == "missing-non-exhaustive-error"
+                    && w.target.contains("CheckedError")),
+            "#[non_exhaustive] CheckedError must not warn: {:?}",
+            b.hygiene_warnings
+        );
+
+        let manifest: serde_json::Value =
+            serde_json::from_str(plan.files.get("manifest.json").expect("manifest.json"))
+                .expect("valid manifest.json");
+        let root_warnings = manifest["hygiene_warnings"]
+            .as_array()
+            .expect("manifest.json root hygiene_warnings");
+        assert!(root_warnings.len() >= 2, "{root_warnings:?}");
+    }
+
+    #[test]
+    fn executable_extract_plan_ncl_has_kiln_claim_409_deferral_trap_worktree_and_apply_edits() {
+        let src = r#"
+pub fn compute_tag(bytes: &[u8], init: u64) -> u64 {
+    let mut acc = init;
+    for &b in bytes {
+        acc = acc.wrapping_mul(131).wrapping_add(b as u64);
+    }
+    acc
+}
+"#;
+        let plan = build_two_repo_plan(src, src);
+        let ncl = plan
+            .files
+            .get("extract-plan.ncl")
+            .expect("extract-plan.ncl");
+
+        for env_key in [
+            "VEIN_BIN",
+            "KILN_FLEET_BIN",
+            "WORKTREE_GC_BIN",
+            "FLEET_ROOT",
+            "VEIN_DAG_DIR",
+            "VEIN_APPLY_MODE",
+            "VEIN_VERIFY_CMD",
+            "VEIN_COMMIT_HOOK",
+        ] {
+            assert!(
+                ncl.contains(&format!("key = \"{env_key}\"")),
+                "missing env var `{env_key}` in extract-plan.ncl:\n{ncl}"
+            );
+        }
+        assert!(ncl.contains("key = \"VEIN_APPLY_MODE\", value = \"dry-run\""));
+        assert!(ncl.contains("\"$KILN_FLEET_BIN\" claim --scope "));
+        assert!(ncl.contains("DEFERRED_CLAIM_CONFLICT"));
+        assert!(ncl.contains("trap 'cleanup; exit 130' INT"));
+        assert!(ncl.contains("trap 'cleanup; exit 143' TERM"));
+        assert!(ncl.contains("trap cleanup EXIT"));
+        assert!(ncl.contains("\"$KILN_FLEET_BIN\" release --session \"$CLAIM_SESSION\""));
+        assert!(ncl.contains("\"$WORKTREE_GC_BIN\" new \"$WT_SLUG\" --root \"$REPO_DIR\""));
+        assert!(ncl.contains(
+            "\"$VEIN_BIN\" --apply-edits \"$EDITS_JSON\" --verify-auto \"$WORKTREE_DIR\""
+        ));
+        assert!(!ncl.contains("{{"));
+        assert!(!ncl.contains("}}"));
+        assert!(ncl.ends_with(") | Workflow\n"));
+    }
+
+    #[test]
+    fn widen_exact_version_req_preserves_zero_zero_z_semver() {
+        assert_eq!(
+            widen_exact_version_req("=0.0.5"),
+            ("=0.0.5".to_owned(), false)
+        );
+        assert_eq!(
+            widen_exact_version_req("=0.0.0"),
+            ("=0.0.0".to_owned(), false)
+        );
+        assert_eq!(
+            widen_exact_version_req("= 0.0.12"),
+            ("= 0.0.12".to_owned(), false)
+        );
+        assert_eq!(widen_exact_version_req("=0.1.0"), ("0.1".to_owned(), true));
+
+        let src = r#"
+pub fn compute_crc(bytes: &[u8], seed: u32) -> u32 {
+    let mut acc = seed;
+    for &b in bytes {
+        acc = acc.wrapping_mul(33).wrapping_add(b as u32);
+    }
+    acc
+}
+"#;
+        let mut analyzer = Analyzer::new(AnalysisConfig {
+            min_fn_tokens: 15,
+            min_shared_shingles: 4,
+            cross_repo: CrossRepoPolicy::CrossRepoOnly,
+            ..Default::default()
+        });
+        analyzer.ingest_source("repo-a", "src/lib.rs", src);
+        analyzer.ingest_source("repo-b", "src/lib.rs", src);
+        let report = analyzer.finish();
+        let sources = BTreeMap::from([
+            (
+                ("repo-a".to_owned(), "src/lib.rs".to_owned()),
+                src.to_owned(),
+            ),
+            (
+                ("repo-b".to_owned(), "src/lib.rs".to_owned()),
+                src.to_owned(),
+            ),
+        ]);
+        let repo_roots = BTreeMap::from([
+            ("repo-a".to_owned(), "/work/repo-a".to_owned()),
+            ("repo-b".to_owned(), "/work/repo-b".to_owned()),
+        ]);
+        let meta_a = cargo_metadata_single_crate("repo-a", "alpha", "/work/repo-a", &[], None);
+        let meta_b = cargo_metadata_single_crate("repo-b", "beta", "/work/repo-b", &[], None);
+        let unit_graph = UnitGraph::from_cargo_metadata_json(
+            &[("repo-a", &meta_a), ("repo-b", &meta_b)],
+            &repo_roots,
+        )
+        .expect("unit graph");
+        let mut bundles = plan_shared_lib_bundles(&report, &sources, &unit_graph);
+        assert_eq!(bundles.len(), 1);
+        bundles[0].minimal_external_deps = vec![ResolvedExternalDep {
+            name: "tiny-proto".to_owned(),
+            version_req: "=0.0.5".to_owned(),
+        }];
+
+        let plan = build_extract_dag(
+            &report,
+            &sources,
+            &unit_graph,
+            &bundles,
+            &repo_roots,
+            &ExtractDagConfig::default(),
+        );
+        let b = &plan.bundles[0];
+        let lib_dir = b.lib_dir.as_deref().expect("lib_dir");
+        let cargo_toml = plan
+            .files
+            .get(&format!("{lib_dir}/Cargo.toml"))
+            .expect("Cargo.toml");
+        assert!(
+            cargo_toml.contains("tiny-proto = \"=0.0.5\""),
+            "=0.0.5 must be preserved verbatim in Cargo.toml:\n{cargo_toml}"
+        );
+        assert!(
+            !b.hygiene_warnings
+                .iter()
+                .any(|w| w.code == "exact-version-pin-widened" && w.target.contains("tiny-proto")),
+            "=0.0.5 must not emit exact-version-pin-widened: {:?}",
+            b.hygiene_warnings
+        );
+    }
+
+    #[test]
+    fn core_only_ast_checker_rejects_trait_bounds_raw_macros_and_std_alloc_methods() {
+        let check_src = |src: &str| -> bool {
+            let parsed = syn::parse_file(src).expect("valid Rust snippet");
+            let mut checker = CoreOnlyAstChecker { is_core_only: true };
+            checker.visit_file(&parsed);
+            checker.is_core_only
+        };
+
+        // Trait bounds and trait impls referencing non-core / std / alloc traits.
+        assert!(
+            !check_src("pub fn f<T: ToString>(x: &T) -> usize { core::mem::size_of_val(x) }"),
+            "<T: ToString> must fail core-only check"
+        );
+        assert!(
+            !check_src("pub fn f<T: ToOwned>(x: &T) -> usize { core::mem::size_of_val(x) }"),
+            "<T: ToOwned> must fail core-only check"
+        );
+        assert!(
+            !check_src(
+                "pub fn f<T: std::fmt::Display>(x: &T) -> usize { core::mem::size_of_val(x) }"
+            ),
+            "<T: std::fmt::Display> must fail core-only check"
+        );
+        assert!(
+            !check_src("pub fn f(_r: &mut dyn std::io::Read) {}"),
+            "dyn std::io::Read must fail core-only check"
+        );
+        assert!(
+            !check_src(
+                "pub struct S; impl std::fmt::Display for S { fn fmt(&self, _f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { Ok(()) } }"
+            ),
+            "impl std::fmt::Display must fail core-only check"
+        );
+        assert!(
+            check_src(
+                "pub fn f<T: core::fmt::Display>(x: &T) -> usize { core::mem::size_of_val(x) }"
+            ),
+            "<T: core::fmt::Display> must remain core-only"
+        );
+
+        // Macros: parsed (assert_eq!/assert!) AND raw TokenStream fallback (stringify!/concat!).
+        assert!(
+            !check_src("pub fn f(x: u32) { assert_eq!(x.to_string(), \"1\"); }"),
+            "assert_eq!(x.to_string(), \"1\") must fail core-only check"
+        );
+        assert!(
+            !check_src("pub fn f() { assert!(std::env::consts::OS == \"linux\"); }"),
+            "assert!(std::env::...) must fail core-only check"
+        );
+        assert!(
+            !check_src("pub fn f() -> &'static str { concat!(std::env::consts::OS) }"),
+            "raw macro referencing std must fail core-only check"
+        );
+        assert!(
+            !check_src("pub fn f() -> &'static str { stringify!(x.to_string()) }"),
+            "raw macro referencing .to_string must fail core-only check"
+        );
+        assert!(
+            !check_src("pub fn f() -> &'static str { stringify!(x.rem_euclid(2.0)) }"),
+            "raw macro referencing .rem_euclid must fail core-only check"
+        );
+        assert!(
+            !check_src("pub fn f() -> &'static str { concat!(env!(\"HOME\")) }"),
+            "raw macro invoking non-core nested macro env! must fail core-only check"
+        );
+        assert!(
+            check_src("pub fn f(a: u32, b: u32) { assert_eq!(a, b); }"),
+            "pure core assert_eq!(a, b) must remain core-only"
+        );
+
+        // Newly added std-only float & alloc-only slice/str methods.
+        assert!(
+            !check_src("pub fn f(x: f64) -> f64 { x.rem_euclid(2.0) }"),
+            "f64::rem_euclid must fail core-only check"
+        );
+        assert!(
+            !check_src("pub fn f(x: f64) -> f64 { x.div_euclid(2.0) }"),
+            "f64::div_euclid must fail core-only check"
+        );
+        assert!(
+            !check_src("pub fn f(s: &str) { let _ = s.into_boxed_str(); }"),
+            "into_boxed_str must fail core-only check"
+        );
+        assert!(
+            !check_src("pub fn f(xs: &[u8]) { let _ = xs.into_boxed_slice(); }"),
+            "into_boxed_slice must fail core-only check"
+        );
+        assert!(
+            !check_src("pub fn f(xs: &[u8]) { let _ = xs.into_vec(); }"),
+            "into_vec must fail core-only check"
+        );
+
+        // End-to-end build_two_repo_plan regression checks for all 3 required patterns.
+        let trait_bound_src = r#"
+pub fn measure_displayable<T: ToString>(items: &[T]) -> usize {
+    let mut total = 0usize;
+    for item in items {
+        total = total.saturating_add(core::mem::size_of_val(item));
+    }
+    total
+}
+"#;
+        let trait_plan = build_two_repo_plan(trait_bound_src, trait_bound_src);
+        assert_eq!(trait_plan.bundles.len(), 1);
+        assert!(
+            !trait_plan.bundles[0].no_std,
+            "<T: ToString> bundle must not emit #![no_std]"
+        );
+
+        let assert_to_string_src = r#"
+pub fn check_code(x: u32, limit: u32) -> u32 {
+    if x == 1 {
+        assert_eq!(x.to_string(), "1");
+    }
+    if x > limit {
+        limit
+    } else {
+        x.wrapping_add(1)
+    }
+}
+"#;
+        let assert_plan = build_two_repo_plan(assert_to_string_src, assert_to_string_src);
+        assert_eq!(assert_plan.bundles.len(), 1);
+        assert!(
+            !assert_plan.bundles[0].no_std,
+            "assert_eq!(x.to_string(), \"1\") bundle must not emit #![no_std]"
+        );
+
+        let rem_euclid_src = r#"
+pub fn wrap_angle(values: &[f64], period: f64) -> f64 {
+    let mut acc = 0.0f64;
+    for &v in values {
+        acc += v.rem_euclid(period);
+    }
+    acc.rem_euclid(2.0)
+}
+"#;
+        let rem_plan = build_two_repo_plan(rem_euclid_src, rem_euclid_src);
+        assert_eq!(rem_plan.bundles.len(), 1);
+        assert!(
+            !rem_plan.bundles[0].no_std,
+            "f64::rem_euclid bundle must not emit #![no_std]"
+        );
+    }
+
+    #[test]
+    fn extract_plan_ncl_shell_quoting_unique_session_posix_traps_and_worktree_hygiene() {
+        let src = r#"
+pub fn compute_digest(bytes: &[u8], init: u64) -> u64 {
+    let mut acc = init;
+    for &b in bytes {
+        acc = acc.wrapping_mul(131).wrapping_add(b as u64);
+    }
+    acc
+}
+"#;
+        let plan = build_two_repo_plan(src, src);
+        let slug = &plan.bundles[0].slug;
+        let ncl = plan
+            .files
+            .get("extract-plan.ncl")
+            .expect("extract-plan.ncl");
+
+        // Extract every multiline Nickel shell command block `m%+" ... "%+`.
+        let mut scripts = Vec::new();
+        let mut rest = ncl.as_str();
+        while let Some(pos) = rest.find("m%") {
+            let after_m = &rest[pos + 1..];
+            let percents = after_m.bytes().take_while(|b| *b == b'%').count();
+            if percents > 0 && after_m[percents..].starts_with("\"\n") {
+                let body_start = percents + 2;
+                let close = format!("\"{}", "%".repeat(percents));
+                let end = after_m[body_start..]
+                    .find(&close)
+                    .expect("unterminated Nickel multiline string");
+                scripts.push(&after_m[body_start..body_start + end]);
+                rest = &after_m[body_start + end + close.len()..];
+            } else {
+                rest = &rest[pos + 2..];
+            }
+        }
+        assert!(
+            scripts.len() >= 3,
+            "expected build-test + 2 consumer scripts, got {}",
+            scripts.len()
+        );
+
+        // No generated shell line may embed single quotes inside double quotes.
+        for script in &scripts {
+            for line in script.lines() {
+                let mut in_double = false;
+                let mut in_single = false;
+                let mut escaped = false;
+                for ch in line.chars() {
+                    if escaped {
+                        escaped = false;
+                        continue;
+                    }
+                    if ch == '\\' && in_double {
+                        escaped = true;
+                        continue;
+                    }
+                    if ch == '\'' && in_double {
+                        panic!("single quote embedded inside double quotes in shell line: {line}");
+                    }
+                    if ch == '"' && !in_single {
+                        in_double = !in_double;
+                    } else if ch == '\'' && !in_double {
+                        in_single = !in_single;
+                    }
+                }
+            }
+        }
+
+        // Build-test node sets CARGO_TARGET_DIR without embedded single quotes.
+        let expected_target_dir = format!(
+            "export CARGO_TARGET_DIR=\"${{CARGO_TARGET_DIR:-$HOME/.cache/vein-extract-target-{slug}}}\""
+        );
+        assert!(
+            ncl.contains(&expected_target_dir),
+            "expected `{expected_target_dir}` in extract-plan.ncl:\n{ncl}"
+        );
+
+        // Consumer nodes use POSIX `if [ -z "${ENV_KEY:-}" ]` fallback instead of `REPO_DIR="${ENV:-'...'}"`.
+        assert!(
+            ncl.contains("if [ -z \"${VEIN_REPO_REPO_A:-}\" ]; then")
+                && ncl.contains("REPO_DIR='/work/repo-a'")
+                && ncl.contains("REPO_DIR=\"$VEIN_REPO_REPO_A\""),
+            "expected POSIX REPO_DIR fallback for repo-a:\n{ncl}"
+        );
+        assert!(
+            !ncl.contains("REPO_DIR=\"${"),
+            "must never interpolate single-quoted default inside double quotes:\n{ncl}"
+        );
+
+        // Every consumer node derives a unique per-node CLAIM_SESSION and never shares SWARM_SESSION.
+        let sessions: Vec<&str> = scripts
+            .iter()
+            .flat_map(|s| s.lines())
+            .map(str::trim)
+            .filter(|l| l.starts_with("CLAIM_SESSION="))
+            .collect();
+        assert_eq!(
+            sessions.len(),
+            2,
+            "expected 2 consumer CLAIM_SESSION lines: {sessions:?}"
+        );
+        assert_ne!(
+            sessions[0], sessions[1],
+            "concurrent consumer nodes must have distinct CLAIM_SESSION templates: {sessions:?}"
+        );
+        assert!(
+            !ncl.contains("SWARM_SESSION"),
+            "consumer nodes must never share SWARM_SESSION across concurrent DAG nodes:\n{ncl}"
+        );
+
+        // POSIX signal traps + idempotent CLAIM_HELD reset + APPLIED_KEEP_WT guard.
+        assert!(ncl.contains("trap 'cleanup; exit 130' INT"));
+        assert!(ncl.contains("trap 'cleanup; exit 143' TERM"));
+        assert!(ncl.contains("trap cleanup EXIT"));
+        assert!(!ncl.contains("trap cleanup EXIT INT TERM"));
+        assert!(ncl.contains("APPLIED_KEEP_WT=0"));
+        assert!(ncl.contains("APPLIED_KEEP_WT=1"));
+        assert!(ncl.contains("if [ \"$APPLIED_KEEP_WT\" -eq 0 ] && [ -n \"$WORKTREE_DIR\" ]"));
+        assert!(
+            ncl.matches("CLAIM_HELD=0").count() >= 4,
+            "expected CLAIM_HELD=0 initialization and idempotent reset in each consumer cleanup"
+        );
+
+        // P2 worktree hygiene: `--root "$REPO_DIR"` and no global `scan --apply` inside cleanup.
+        assert!(ncl.contains("\"$WORKTREE_GC_BIN\" new \"$WT_SLUG\" --root \"$REPO_DIR\""));
+        assert!(
+            !ncl.contains("scan --apply"),
+            "per-node cleanup must never run global worktree `scan --apply`:\n{ncl}"
+        );
     }
 }

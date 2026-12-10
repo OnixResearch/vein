@@ -18,22 +18,24 @@
 //!
 //! Doc attributes are dropped everywhere so comments never perturb hashes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use proc_macro2::{Delimiter, Ident, TokenStream, TokenTree};
+use proc_macro2::{Delimiter, Ident, Span, TokenStream, TokenTree};
 use quote::ToTokens;
 use syn::punctuated::Punctuated;
 use syn::visit::Visit;
 
 use crate::macro_ast::{FormatMacroArg, ParsedMacroBody, parse_known_macro};
 use crate::scope::{
-    self, ConstScope, FnSite, ItemPathContext, ItemPathHost, LexicalEnv, LexicalHost,
+    self, ConstScope, ItemPathContext, ItemPathHost, LexicalEnv, LexicalHost,
     collect_block_const_names, collect_const_names, collect_mod_const_names,
 };
 use crate::types::{TypeShape, extract_type_shapes};
 
 /// Granularity of an extracted code unit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 #[serde(rename_all = "kebab-case")]
 pub enum UnitKind {
     Function,
@@ -44,7 +46,16 @@ pub enum UnitKind {
 
 /// API visibility of an extracted code unit.
 #[derive(
-    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize,
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
     serde::Deserialize,
 )]
 #[serde(rename_all = "kebab-case")]
@@ -118,10 +129,10 @@ pub struct FileExtraction {
 // ---------------------------------------------------------------------------
 
 const RUST_KEYWORDS: &[&str] = &[
-    "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum",
-    "extern", "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move",
-    "mut", "pub", "ref", "return", "self", "Self", "static", "struct", "super", "trait", "true",
-    "type", "unsafe", "use", "where", "while",
+    "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum", "extern",
+    "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub",
+    "ref", "return", "self", "Self", "static", "struct", "super", "trait", "true", "type",
+    "unsafe", "use", "where", "while",
     // Common std types/constructors kept as structural anchors
     "Option", "Some", "None", "Result", "Ok", "Err", "Vec", "String", "str", "Box", "Arc",
     "BTreeMap", "BTreeSet", "HashMap", "HashSet", "Path", "PathBuf", "u8", "u16", "u32", "u64",
@@ -174,7 +185,11 @@ fn walk_legacy(stream: TokenStream, locals: &mut BTreeMap<String, String>, out: 
             TokenTree::Punct(p) => out.push(p.as_char().to_string()),
             TokenTree::Literal(lit) => {
                 let s = lit.to_string();
-                if s.starts_with('"') || s.starts_with("r\"") || s.starts_with("r#") || s.starts_with("b\"") {
+                if s.starts_with('"')
+                    || s.starts_with("r\"")
+                    || s.starts_with("r#")
+                    || s.starts_with("b\"")
+                {
                     out.push("$STR".to_owned());
                 } else {
                     out.push("$LIT".to_owned());
@@ -205,9 +220,7 @@ fn is_punct(tt: Option<&TokenTree>, ch: char) -> bool {
 
 /// Token `i` is preceded by a single `.` (not part of `..`).
 fn follows_dot(tokens: &[TokenTree], i: usize) -> bool {
-    i >= 1
-        && is_punct(tokens.get(i - 1), '.')
-        && !(i >= 2 && is_punct(tokens.get(i - 2), '.'))
+    i >= 1 && is_punct(tokens.get(i - 1), '.') && !(i >= 2 && is_punct(tokens.get(i - 2), '.'))
 }
 
 fn follows_path_sep(tokens: &[TokenTree], i: usize) -> bool {
@@ -433,7 +446,9 @@ impl<'ast> Visit<'ast> for Resolver {
     }
 
     fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
-        self.with_consts(collect_mod_const_names(node), |r| syn::visit::visit_item_mod(r, node));
+        self.with_consts(collect_mod_const_names(node), |r| {
+            syn::visit::visit_item_mod(r, node)
+        });
     }
 
     fn visit_block(&mut self, node: &'ast syn::Block) {
@@ -480,7 +495,8 @@ impl<'ast> Visit<'ast> for Resolver {
             && last.arguments.is_none()
             && let Some(canon) = self.lookup(&last.ident.to_string()).cloned()
         {
-            self.rewrites.insert(span_key(&last.ident), Rewrite::Replace(canon));
+            self.rewrites
+                .insert(span_key(&last.ident), Rewrite::Replace(canon));
             return;
         }
         let self_qualified = segments.len() == 2 && segments[0].ident == "Self";
@@ -492,7 +508,8 @@ impl<'ast> Visit<'ast> for Resolver {
 
     fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
         self.visit_expr(&node.receiver);
-        let receiver_is_self = matches!(&*node.receiver, syn::Expr::Path(p) if p.path.is_ident("self"));
+        let receiver_is_self =
+            matches!(&*node.receiver, syn::Expr::Path(p) if p.path.is_ident("self"));
         if receiver_is_self && self.is_self_fn(&node.method) {
             self.rewrites
                 .insert(span_key(&node.method), Rewrite::Replace(SELF_FN.to_owned()));
@@ -630,6 +647,1094 @@ fn literal_hole(lit: &proc_macro2::Literal) -> &'static str {
 }
 
 // ---------------------------------------------------------------------------
+// Semantic canonicalization (ASCII lowercase hex predicates + primitive consts)
+// ---------------------------------------------------------------------------
+
+/// A primitive literal value declared by an unambiguous, non-`cfg` `const` item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ConstLiteral {
+    /// Canonical Rust expression text (e.g. `"64"`, `"-1"`, `"\"blake3:\""`, `"'a'"`, `"true"`, `"b'a'"`).
+    pub(crate) rust_expr: String,
+    /// Declared Rust type (e.g. `"&str"`, `"usize"`, `"u8"`, `"char"`, `"bool"`).
+    pub(crate) ty: &'static str,
+    /// Whether this constant has a numeric integer type (used to skip method-receiver / `&K` inlining).
+    pub(crate) is_int: bool,
+}
+
+/// Map from identifier name to its unambiguous primitive literal value (`None` = ambiguous,
+/// `cfg`-gated, non-primitive, or shadowed by another item in the same scope).
+pub(crate) type PrimitiveConstMap = BTreeMap<String, Option<ConstLiteral>>;
+
+/// Lexical stack of [`PrimitiveConstMap`] frames (module + enclosing blocks).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PrimitiveConstScope {
+    frames: Vec<PrimitiveConstMap>,
+}
+
+impl PrimitiveConstScope {
+    pub(crate) fn new(root: PrimitiveConstMap) -> Self {
+        Self { frames: vec![root] }
+    }
+
+    pub(crate) fn push(&mut self, frame: PrimitiveConstMap) {
+        self.frames.push(frame);
+    }
+
+    pub(crate) fn pop(&mut self) {
+        self.frames.pop();
+    }
+
+    /// Look up `name` in the innermost frame declaring it; `None` if absent or ambiguous/blocked.
+    pub(crate) fn lookup(&self, name: &str) -> Option<&ConstLiteral> {
+        for frame in self.frames.iter().rev() {
+            if let Some(entry) = frame.get(name) {
+                return entry.as_ref();
+            }
+        }
+        None
+    }
+}
+
+/// Metadata recorded during semantic canonicalization of a function body.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CanonicalizeRecord {
+    /// Span `(line, col)` of an inlined const expression -> its declared primitive type.
+    pub(crate) inlined_const_types: BTreeMap<(usize, usize), &'static str>,
+    /// Names of `const` items whose values were inlined into the body.
+    pub(crate) inlined_const_names: BTreeSet<String>,
+}
+
+fn is_cfg_or_cfg_attr(attr: &syn::Attribute) -> bool {
+    attr.path().is_ident("cfg") || attr.path().is_ident("cfg_attr")
+}
+
+/// Extract the primitive type name of a `const` item (`&str`, `bool`, `char`, or integer).
+fn parse_primitive_const_type(ty: &syn::Type) -> Option<&'static str> {
+    match ty {
+        syn::Type::Reference(r) => {
+            if r.mutability.is_some() {
+                return None;
+            }
+            if let Some(lt) = &r.lifetime
+                && lt.ident != "static"
+            {
+                return None;
+            }
+            match r.elem.as_ref() {
+                syn::Type::Path(tp) if tp.qself.is_none() && tp.path.is_ident("str") => {
+                    Some("&str")
+                }
+                _ => None,
+            }
+        }
+        syn::Type::Path(tp) if tp.qself.is_none() => {
+            let ident = tp.path.get_ident()?.to_string();
+            match ident.as_str() {
+                "bool" => Some("bool"),
+                "char" => Some("char"),
+                "u8" => Some("u8"),
+                "u16" => Some("u16"),
+                "u32" => Some("u32"),
+                "u64" => Some("u64"),
+                "u128" => Some("u128"),
+                "usize" => Some("usize"),
+                "i8" => Some("i8"),
+                "i16" => Some("i16"),
+                "i32" => Some("i32"),
+                "i64" => Some("i64"),
+                "i128" => Some("i128"),
+                "isize" => Some("isize"),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn is_signed_int_type(ty: &str) -> bool {
+    matches!(ty, "i8" | "i16" | "i32" | "i64" | "i128" | "isize")
+}
+
+fn is_int_type(ty: &str) -> bool {
+    matches!(
+        ty,
+        "u8" | "u16"
+            | "u32"
+            | "u64"
+            | "u128"
+            | "usize"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "i128"
+            | "isize"
+    )
+}
+
+fn strip_parens_expr(mut expr: &syn::Expr) -> &syn::Expr {
+    loop {
+        match expr {
+            syn::Expr::Paren(p) if p.attrs.is_empty() => expr = &p.expr,
+            syn::Expr::Group(g) if g.attrs.is_empty() => expr = &g.expr,
+            _ => return expr,
+        }
+    }
+}
+
+fn parse_const_literal(ty: &syn::Type, expr: &syn::Expr) -> Option<ConstLiteral> {
+    let prim_ty = parse_primitive_const_type(ty)?;
+    let expr = strip_parens_expr(expr);
+    if let syn::Expr::Unary(u) = expr
+        && u.attrs.is_empty()
+        && matches!(u.op, syn::UnOp::Neg(_))
+        && is_signed_int_type(prim_ty)
+        && let syn::Expr::Lit(el) = strip_parens_expr(&u.expr)
+        && el.attrs.is_empty()
+        && let syn::Lit::Int(li) = &el.lit
+    {
+        let suffix = li.suffix();
+        if !suffix.is_empty() && suffix != prim_ty {
+            return None;
+        }
+        let val = li.base10_parse::<u128>().ok()?;
+        let neg_expr = format!("-{val}");
+        return Some(ConstLiteral {
+            rust_expr: neg_expr,
+            ty: prim_ty,
+            is_int: true,
+        });
+    }
+    let syn::Expr::Lit(el) = expr else {
+        return None;
+    };
+    if !el.attrs.is_empty() {
+        return None;
+    }
+    match (&el.lit, prim_ty) {
+        (syn::Lit::Str(ls), "&str") => {
+            let rendered = proc_macro2::Literal::string(&ls.value()).to_string();
+            Some(ConstLiteral {
+                rust_expr: rendered,
+                ty: "&str",
+                is_int: false,
+            })
+        }
+        (syn::Lit::Char(lc), "char") => {
+            let rendered = proc_macro2::Literal::character(lc.value()).to_string();
+            Some(ConstLiteral {
+                rust_expr: rendered,
+                ty: "char",
+                is_int: false,
+            })
+        }
+        (syn::Lit::Bool(lb), "bool") => Some(ConstLiteral {
+            rust_expr: if lb.value { "true" } else { "false" }.to_owned(),
+            ty: "bool",
+            is_int: false,
+        }),
+        (syn::Lit::Byte(lb), "u8") => {
+            let rendered = proc_macro2::Literal::byte_character(lb.value()).to_string();
+            Some(ConstLiteral {
+                rust_expr: rendered,
+                ty: "u8",
+                is_int: false,
+            })
+        }
+        (syn::Lit::Int(li), ty_name) if is_int_type(ty_name) => {
+            let suffix = li.suffix();
+            if !suffix.is_empty() && suffix != ty_name {
+                return None;
+            }
+            let val = li.base10_parse::<u128>().ok()?;
+            Some(ConstLiteral {
+                rust_expr: val.to_string(),
+                ty: ty_name,
+                is_int: true,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn collect_use_bound_names(tree: &syn::UseTree, out: &mut Vec<String>) {
+    match tree {
+        syn::UseTree::Path(p) => collect_use_bound_names(&p.tree, out),
+        syn::UseTree::Name(n) => {
+            let s = n.ident.to_string();
+            if s != "self" {
+                out.push(s);
+            }
+        }
+        syn::UseTree::Rename(r) => {
+            let s = r.rename.to_string();
+            if s != "_" {
+                out.push(s);
+            }
+        }
+        syn::UseTree::Group(g) => {
+            for item in &g.items {
+                collect_use_bound_names(item, out);
+            }
+        }
+        syn::UseTree::Glob(_) => {}
+    }
+}
+
+/// Collect unambiguous, non-`cfg`-gated primitive `const` definitions from `items`.
+/// Duplicate names, `cfg`-gated items, and non-const items occupying the same name are
+/// recorded as `None` so they block any outer scope's constant of the same name.
+pub(crate) fn collect_primitive_consts<'a>(
+    items: impl IntoIterator<Item = &'a syn::Item>,
+) -> PrimitiveConstMap {
+    let mut map: PrimitiveConstMap = BTreeMap::new();
+    for item in items {
+        match item {
+            syn::Item::Const(c) => {
+                let name = c.ident.to_string();
+                if name == "_" {
+                    continue;
+                }
+                if map.contains_key(&name) || c.attrs.iter().any(is_cfg_or_cfg_attr) {
+                    map.insert(name, None);
+                } else {
+                    map.insert(name, parse_const_literal(&c.ty, &c.expr));
+                }
+            }
+            syn::Item::Static(s) => {
+                map.insert(s.ident.to_string(), None);
+            }
+            syn::Item::Fn(f) => {
+                map.insert(f.sig.ident.to_string(), None);
+            }
+            syn::Item::Struct(s) if !matches!(s.fields, syn::Fields::Named(_)) => {
+                map.insert(s.ident.to_string(), None);
+            }
+            syn::Item::Use(u) => {
+                let mut names = Vec::new();
+                collect_use_bound_names(&u.tree, &mut names);
+                for n in names {
+                    map.insert(n, None);
+                }
+            }
+            _ => {}
+        }
+    }
+    map
+}
+
+fn collect_block_primitive_consts(stmts: &[syn::Stmt]) -> PrimitiveConstMap {
+    collect_primitive_consts(stmts.iter().filter_map(|s| match s {
+        syn::Stmt::Item(item) => Some(item),
+        _ => None,
+    }))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HexDomain {
+    Byte,
+    Char,
+    Either,
+}
+
+fn hex_domains_compatible(a: HexDomain, b: HexDomain) -> bool {
+    a == b || a == HexDomain::Either || b == HexDomain::Either
+}
+
+enum HexAtom {
+    Digit(HexDomain, Ident),
+    LowerAlphaHex(HexDomain, Ident),
+    FullLowerHex(Ident),
+    AsciiHexDigit(Ident),
+    NotAsciiUppercase(Ident),
+}
+
+fn bare_ident_of(expr: &syn::Expr) -> Option<Ident> {
+    let syn::Expr::Path(ep) = strip_parens_expr(expr) else {
+        return None;
+    };
+    if !ep.attrs.is_empty()
+        || ep.qself.is_some()
+        || ep.path.leading_colon.is_some()
+        || ep.path.segments.len() != 1
+    {
+        return None;
+    }
+    let seg = &ep.path.segments[0];
+    if !matches!(seg.arguments, syn::PathArguments::None) {
+        return None;
+    }
+    let name = seg.ident.to_string();
+    if matches!(name.as_str(), "true" | "false" | "self" | "Self") {
+        return None;
+    }
+    Some(seg.ident.clone())
+}
+
+/// Extract the pure, side-effect-free subject identifier (`b` or `*b`).
+fn pure_subject_ident(expr: &syn::Expr) -> Option<Ident> {
+    let expr = strip_parens_expr(expr);
+    if let Some(id) = bare_ident_of(expr) {
+        return Some(id);
+    }
+    if let syn::Expr::Unary(u) = expr
+        && u.attrs.is_empty()
+        && matches!(u.op, syn::UnOp::Deref(_))
+    {
+        return bare_ident_of(&u.expr);
+    }
+    None
+}
+
+/// Extract the subject identifier from `.contains(&b)`, `.contains(&*b)`, or `.contains(b)`.
+fn contains_arg_subject(expr: &syn::Expr) -> Option<Ident> {
+    let expr = strip_parens_expr(expr);
+    if let syn::Expr::Reference(r) = expr
+        && r.attrs.is_empty()
+        && r.mutability.is_none()
+    {
+        return pure_subject_ident(&r.expr);
+    }
+    pure_subject_ident(expr)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CharOrByteLit {
+    Byte(u8),
+    Char(char),
+}
+
+fn char_or_byte_lit(expr: &syn::Expr) -> Option<CharOrByteLit> {
+    let syn::Expr::Lit(el) = strip_parens_expr(expr) else {
+        return None;
+    };
+    if !el.attrs.is_empty() {
+        return None;
+    }
+    match &el.lit {
+        syn::Lit::Byte(lb) => Some(CharOrByteLit::Byte(lb.value())),
+        syn::Lit::Char(lc) => Some(CharOrByteLit::Char(lc.value())),
+        _ => None,
+    }
+}
+
+/// Classify a closed/half-open literal range expression `(lo..=hi)` or `(lo..hi)` into
+/// digit (`0..=9`) or lowercase hex alpha (`a..=f`).
+fn classify_literal_range_expr(expr: &syn::Expr) -> Option<(HexDomain, bool)> {
+    let syn::Expr::Range(r) = strip_parens_expr(expr) else {
+        return None;
+    };
+    if !r.attrs.is_empty() {
+        return None;
+    }
+    let start = char_or_byte_lit(r.start.as_deref()?)?;
+    let end = char_or_byte_lit(r.end.as_deref()?)?;
+    let closed = matches!(r.limits, syn::RangeLimits::Closed(_));
+    match (start, end, closed) {
+        (CharOrByteLit::Byte(b'0'), CharOrByteLit::Byte(b'9'), true)
+        | (CharOrByteLit::Byte(b'0'), CharOrByteLit::Byte(b':'), false) => {
+            Some((HexDomain::Byte, true))
+        }
+        (CharOrByteLit::Byte(b'a'), CharOrByteLit::Byte(b'f'), true)
+        | (CharOrByteLit::Byte(b'a'), CharOrByteLit::Byte(b'g'), false) => {
+            Some((HexDomain::Byte, false))
+        }
+        (CharOrByteLit::Char('0'), CharOrByteLit::Char('9'), true)
+        | (CharOrByteLit::Char('0'), CharOrByteLit::Char(':'), false) => {
+            Some((HexDomain::Char, true))
+        }
+        (CharOrByteLit::Char('a'), CharOrByteLit::Char('f'), true)
+        | (CharOrByteLit::Char('a'), CharOrByteLit::Char('g'), false) => {
+            Some((HexDomain::Char, false))
+        }
+        _ => None,
+    }
+}
+
+/// Collect exact byte or char codepoints covered by a literal/range/or pattern.
+enum PatCharSet {
+    Bytes(BTreeSet<u8>),
+    Chars(BTreeSet<char>),
+}
+
+fn collect_pat_charset(pat: &syn::Pat) -> Option<PatCharSet> {
+    fn visit(pat: &syn::Pat, acc: &mut Option<PatCharSet>) -> bool {
+        match pat {
+            syn::Pat::Paren(p) if p.attrs.is_empty() => visit(&p.pat, acc),
+            syn::Pat::Or(o) if o.attrs.is_empty() => o.cases.iter().all(|c| visit(c, acc)),
+            syn::Pat::Lit(pl) if pl.attrs.is_empty() => {
+                let lit = match &pl.lit {
+                    syn::Lit::Byte(b) => CharOrByteLit::Byte(b.value()),
+                    syn::Lit::Char(c) => CharOrByteLit::Char(c.value()),
+                    _ => return false,
+                };
+                insert_lit(acc, lit)
+            }
+            syn::Pat::Range(pr) if pr.attrs.is_empty() => {
+                let (Some(start), Some(end)) = (
+                    pr.start.as_deref().and_then(char_or_byte_lit),
+                    pr.end.as_deref().and_then(char_or_byte_lit),
+                ) else {
+                    return false;
+                };
+                let closed = matches!(pr.limits, syn::RangeLimits::Closed(_));
+                match (start, end) {
+                    (CharOrByteLit::Byte(lo), CharOrByteLit::Byte(hi)) => {
+                        let Some(end_incl) = (if closed { Some(hi) } else { hi.checked_sub(1) })
+                        else {
+                            return false;
+                        };
+                        if lo > end_incl {
+                            return false;
+                        }
+                        for b in lo..=end_incl {
+                            if !insert_lit(acc, CharOrByteLit::Byte(b)) {
+                                return false;
+                            }
+                        }
+                        true
+                    }
+                    (CharOrByteLit::Char(lo), CharOrByteLit::Char(hi)) => {
+                        let lo_u = u32::from(lo);
+                        let Some(hi_u) = (if closed {
+                            Some(u32::from(hi))
+                        } else {
+                            u32::from(hi).checked_sub(1)
+                        }) else {
+                            return false;
+                        };
+                        if lo_u > hi_u || hi_u - lo_u > 128 {
+                            return false;
+                        }
+                        for code in lo_u..=hi_u {
+                            let Some(ch) = char::from_u32(code) else {
+                                return false;
+                            };
+                            if !insert_lit(acc, CharOrByteLit::Char(ch)) {
+                                return false;
+                            }
+                        }
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+    fn insert_lit(acc: &mut Option<PatCharSet>, lit: CharOrByteLit) -> bool {
+        match (acc.as_mut(), lit) {
+            (None, CharOrByteLit::Byte(b)) => {
+                *acc = Some(PatCharSet::Bytes(BTreeSet::from([b])));
+                true
+            }
+            (None, CharOrByteLit::Char(c)) => {
+                *acc = Some(PatCharSet::Chars(BTreeSet::from([c])));
+                true
+            }
+            (Some(PatCharSet::Bytes(set)), CharOrByteLit::Byte(b)) => {
+                set.insert(b);
+                true
+            }
+            (Some(PatCharSet::Chars(set)), CharOrByteLit::Char(c)) => {
+                set.insert(c);
+                true
+            }
+            _ => false,
+        }
+    }
+    let mut acc = None;
+    if visit(pat, &mut acc) { acc } else { None }
+}
+
+fn classify_pat_hex(pat: &syn::Pat, subj: Ident) -> Option<HexAtom> {
+    let set = collect_pat_charset(pat)?;
+    match set {
+        PatCharSet::Bytes(bs) => {
+            let digits: BTreeSet<u8> = (b'0'..=b'9').collect();
+            let alpha: BTreeSet<u8> = (b'a'..=b'f').collect();
+            let full: BTreeSet<u8> = digits.union(&alpha).copied().collect();
+            if bs == full {
+                Some(HexAtom::FullLowerHex(subj))
+            } else if bs == digits {
+                Some(HexAtom::Digit(HexDomain::Byte, subj))
+            } else if bs == alpha {
+                Some(HexAtom::LowerAlphaHex(HexDomain::Byte, subj))
+            } else {
+                None
+            }
+        }
+        PatCharSet::Chars(cs) => {
+            let digits: BTreeSet<char> = ('0'..='9').collect();
+            let alpha: BTreeSet<char> = ('a'..='f').collect();
+            let full: BTreeSet<char> = digits.union(&alpha).copied().collect();
+            if cs == full {
+                Some(HexAtom::FullLowerHex(subj))
+            } else if cs == digits {
+                Some(HexAtom::Digit(HexDomain::Char, subj))
+            } else if cs == alpha {
+                Some(HexAtom::LowerAlphaHex(HexDomain::Char, subj))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Extract a `(subj, is_lower_bound, lit)` comparison from `x >= lo` / `lo <= x` / `x <= hi` / `hi >= x`.
+fn parse_inclusive_bound(expr: &syn::Expr) -> Option<(Ident, bool, CharOrByteLit)> {
+    let syn::Expr::Binary(b) = strip_parens_expr(expr) else {
+        return None;
+    };
+    if !b.attrs.is_empty() {
+        return None;
+    }
+    match b.op {
+        syn::BinOp::Ge(_) => {
+            if let (Some(id), Some(lit)) = (pure_subject_ident(&b.left), char_or_byte_lit(&b.right))
+            {
+                Some((id, true, lit))
+            } else if let (Some(lit), Some(id)) =
+                (char_or_byte_lit(&b.left), pure_subject_ident(&b.right))
+            {
+                Some((id, false, lit))
+            } else {
+                None
+            }
+        }
+        syn::BinOp::Le(_) => {
+            if let (Some(id), Some(lit)) = (pure_subject_ident(&b.left), char_or_byte_lit(&b.right))
+            {
+                Some((id, false, lit))
+            } else if let (Some(lit), Some(id)) =
+                (char_or_byte_lit(&b.left), pure_subject_ident(&b.right))
+            {
+                Some((id, true, lit))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn classify_hex_atom(expr: &syn::Expr) -> Option<HexAtom> {
+    let expr = strip_parens_expr(expr);
+    match expr {
+        syn::Expr::MethodCall(mc) if mc.attrs.is_empty() && mc.turbofish.is_none() => {
+            let method = mc.method.to_string();
+            if mc.args.is_empty() {
+                let subj = pure_subject_ident(&mc.receiver)?;
+                match method.as_str() {
+                    "is_ascii_digit" => Some(HexAtom::Digit(HexDomain::Either, subj)),
+                    "is_ascii_hexdigit" => Some(HexAtom::AsciiHexDigit(subj)),
+                    _ => None,
+                }
+            } else if method == "contains" && mc.args.len() == 1 {
+                let (dom, is_digit) = classify_literal_range_expr(&mc.receiver)?;
+                let subj = contains_arg_subject(&mc.args[0])?;
+                if is_digit {
+                    Some(HexAtom::Digit(dom, subj))
+                } else {
+                    Some(HexAtom::LowerAlphaHex(dom, subj))
+                }
+            } else {
+                None
+            }
+        }
+        syn::Expr::Unary(u) if u.attrs.is_empty() && matches!(u.op, syn::UnOp::Not(_)) => {
+            let syn::Expr::MethodCall(mc) = strip_parens_expr(&u.expr) else {
+                return None;
+            };
+            if mc.attrs.is_empty()
+                && mc.turbofish.is_none()
+                && mc.args.is_empty()
+                && mc.method == "is_ascii_uppercase"
+            {
+                let subj = pure_subject_ident(&mc.receiver)?;
+                Some(HexAtom::NotAsciiUppercase(subj))
+            } else {
+                None
+            }
+        }
+        syn::Expr::Macro(em) if em.attrs.is_empty() => {
+            let Some(Ok(ParsedMacroBody::Matches {
+                expr: scrutinee,
+                pat,
+                guard: None,
+            })) = parse_known_macro(&em.mac)
+            else {
+                return None;
+            };
+            let subj = pure_subject_ident(&scrutinee)?;
+            classify_pat_hex(&pat, subj)
+        }
+        syn::Expr::Binary(b) if b.attrs.is_empty() && matches!(b.op, syn::BinOp::And(_)) => {
+            let (id1, lo1, lit1) = parse_inclusive_bound(&b.left)?;
+            let (id2, lo2, lit2) = parse_inclusive_bound(&b.right)?;
+            if id1 != id2 || lo1 == lo2 {
+                return None;
+            }
+            let (lo_lit, hi_lit) = if lo1 { (lit1, lit2) } else { (lit2, lit1) };
+            match (lo_lit, hi_lit) {
+                (CharOrByteLit::Byte(b'0'), CharOrByteLit::Byte(b'9')) => {
+                    Some(HexAtom::Digit(HexDomain::Byte, id1))
+                }
+                (CharOrByteLit::Byte(b'a'), CharOrByteLit::Byte(b'f')) => {
+                    Some(HexAtom::LowerAlphaHex(HexDomain::Byte, id1))
+                }
+                (CharOrByteLit::Char('0'), CharOrByteLit::Char('9')) => {
+                    Some(HexAtom::Digit(HexDomain::Char, id1))
+                }
+                (CharOrByteLit::Char('a'), CharOrByteLit::Char('f')) => {
+                    Some(HexAtom::LowerAlphaHex(HexDomain::Char, id1))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn expr_is_bool_lit(expr: &syn::Expr, expected: bool) -> bool {
+    matches!(
+        strip_parens_expr(expr),
+        syn::Expr::Lit(el) if el.attrs.is_empty() && matches!(&el.lit, syn::Lit::Bool(lb) if lb.value == expected)
+    )
+}
+
+/// If `expr` is a pure Rust ASCII lowercase hex predicate on a pure subject `b` (or `*b`),
+/// return the subject's `Ident` (preserving its original source span).
+fn match_ascii_lower_hex_pred(expr: &syn::Expr) -> Option<Ident> {
+    let expr = strip_parens_expr(expr);
+    if let Some(HexAtom::FullLowerHex(id)) = classify_hex_atom(expr) {
+        return Some(id);
+    }
+    match expr {
+        syn::Expr::Binary(b) if b.attrs.is_empty() => match b.op {
+            syn::BinOp::Or(_) => {
+                let left = classify_hex_atom(&b.left)?;
+                let right = classify_hex_atom(&b.right)?;
+                match (left, right) {
+                    (HexAtom::Digit(d1, id1), HexAtom::LowerAlphaHex(d2, id2))
+                    | (HexAtom::LowerAlphaHex(d1, id1), HexAtom::Digit(d2, id2))
+                        if id1 == id2 && hex_domains_compatible(d1, d2) =>
+                    {
+                        Some(id1)
+                    }
+                    _ => None,
+                }
+            }
+            syn::BinOp::And(_) => {
+                let left = classify_hex_atom(&b.left)?;
+                let right = classify_hex_atom(&b.right)?;
+                match (left, right) {
+                    (HexAtom::AsciiHexDigit(id1), HexAtom::NotAsciiUppercase(id2))
+                    | (HexAtom::NotAsciiUppercase(id1), HexAtom::AsciiHexDigit(id2))
+                        if id1 == id2 =>
+                    {
+                        Some(id1)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        },
+        syn::Expr::Match(m) if m.attrs.is_empty() && m.arms.len() == 2 => {
+            let subj = pure_subject_ident(&m.expr)?;
+            let arm0 = &m.arms[0];
+            let arm1 = &m.arms[1];
+            if arm0.attrs.is_empty()
+                && arm1.attrs.is_empty()
+                && arm0.guard.is_none()
+                && arm1.guard.is_none()
+                && matches!(arm1.pat, syn::Pat::Wild(_))
+                && expr_is_bool_lit(&arm0.body, true)
+                && expr_is_bool_lit(&arm1.body, false)
+                && matches!(
+                    classify_pat_hex(&arm0.pat, subj.clone()),
+                    Some(HexAtom::FullLowerHex(_))
+                )
+            {
+                Some(subj)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Build the canonical synthetic call `::__vein_sem::is_ascii_lower_hex(<subject>)`.
+/// The synthetic path uses `Span::call_site()` (never colliding with parsed spans), while
+/// `<subject>` retains its exact original span so scope resolvers rename it normally.
+fn build_canon_hex_call(subject: Ident) -> syn::Expr {
+    let call_span = Span::call_site();
+    let mut path_segments = Punctuated::new();
+    path_segments.push(syn::PathSegment::from(Ident::new("__vein_sem", call_span)));
+    path_segments.push(syn::PathSegment::from(Ident::new(
+        "is_ascii_lower_hex",
+        call_span,
+    )));
+    let func_expr = syn::Expr::Path(syn::ExprPath {
+        attrs: Vec::new(),
+        qself: None,
+        path: syn::Path {
+            leading_colon: Some(syn::Token![::](call_span)),
+            segments: path_segments,
+        },
+    });
+    let mut arg_segments = Punctuated::new();
+    arg_segments.push(syn::PathSegment::from(subject));
+    let arg_expr = syn::Expr::Path(syn::ExprPath {
+        attrs: Vec::new(),
+        qself: None,
+        path: syn::Path {
+            leading_colon: None,
+            segments: arg_segments,
+        },
+    });
+    let mut args = Punctuated::new();
+    args.push(arg_expr);
+    syn::Expr::Call(syn::ExprCall {
+        attrs: Vec::new(),
+        func: Box::new(func_expr),
+        paren_token: syn::token::Paren(call_span),
+        args,
+    })
+}
+
+/// Build a literal expression representing `lit` whose literal token carries `orig_span`.
+fn build_const_literal_expr(lit: &ConstLiteral, orig_span: Span) -> Option<syn::Expr> {
+    let mut expr: syn::Expr = syn::parse_str(&lit.rust_expr).ok()?;
+    fn set_lit_span(expr: &mut syn::Expr, span: Span) {
+        match expr {
+            syn::Expr::Lit(el) => el.lit.set_span(span),
+            syn::Expr::Unary(u) => set_lit_span(&mut u.expr, span),
+            _ => {}
+        }
+    }
+    set_lit_span(&mut expr, orig_span);
+    Some(expr)
+}
+
+struct SemanticCanonicalizer<'c> {
+    const_scope: PrimitiveConstScope,
+    pattern_consts: ConstScope,
+    bindings: Vec<BTreeSet<String>>,
+    record: CanonicalizeRecord,
+    _marker: std::marker::PhantomData<&'c ()>,
+}
+
+impl SemanticCanonicalizer<'_> {
+    fn new(const_scope: PrimitiveConstScope, pattern_consts: ConstScope) -> Self {
+        Self {
+            const_scope,
+            pattern_consts,
+            bindings: Vec::new(),
+            record: CanonicalizeRecord::default(),
+            _marker: std::marker::PhantomData,
+        }
+    }
+
+    fn push_scope(&mut self) {
+        self.bindings.push(BTreeSet::new());
+    }
+
+    fn pop_scope(&mut self) {
+        self.bindings.pop();
+    }
+
+    fn is_bound(&self, name: &str) -> bool {
+        self.bindings.iter().rev().any(|frame| frame.contains(name))
+    }
+
+    fn bind_pat(&mut self, pat: &syn::Pat, irrefutable: bool) {
+        let mut bound = Vec::new();
+        let names_const = |name: &str| !self.is_bound(name) && self.pattern_consts.contains(name);
+        scope::collect_pattern_bindings(pat, &names_const, &mut bound);
+        let mut extra_shadows = BTreeSet::new();
+        collect_shadowing_pat_idents(pat, irrefutable, &mut extra_shadows);
+        if let Some(frame) = self.bindings.last_mut() {
+            for b in bound {
+                frame.insert(b.ident.to_string());
+            }
+            frame.extend(extra_shadows);
+        }
+    }
+
+    fn is_unshadowed_int_const_path(&self, expr: &syn::Expr) -> bool {
+        let Some(id) = bare_ident_of(expr) else {
+            return false;
+        };
+        let name = id.to_string();
+        !self.is_bound(&name) && self.const_scope.lookup(&name).is_some_and(|lit| lit.is_int)
+    }
+
+    fn canonicalize_block(&mut self, block: &mut syn::Block) {
+        let block_consts = collect_block_primitive_consts(&block.stmts);
+        let block_pat_consts = collect_block_const_names(&block.stmts);
+        self.const_scope.push(block_consts);
+        self.pattern_consts.push(block_pat_consts);
+        self.push_scope();
+        for stmt in &mut block.stmts {
+            self.canonicalize_stmt(stmt);
+        }
+        self.pop_scope();
+        self.pattern_consts.pop();
+        self.const_scope.pop();
+    }
+
+    fn canonicalize_stmt(&mut self, stmt: &mut syn::Stmt) {
+        match stmt {
+            syn::Stmt::Local(local) => {
+                if let Some(init) = &mut local.init {
+                    self.canonicalize_expr(&mut init.expr);
+                    if let Some((_, diverge)) = &mut init.diverge {
+                        self.canonicalize_expr(diverge);
+                    }
+                }
+                self.bind_pat(
+                    &local.pat,
+                    local.init.as_ref().is_none_or(|i| i.diverge.is_none()),
+                );
+            }
+            syn::Stmt::Expr(expr, _) => self.canonicalize_expr(expr),
+            syn::Stmt::Item(_) | syn::Stmt::Macro(_) => {}
+        }
+    }
+
+    fn canonicalize_expr(&mut self, expr: &mut syn::Expr) {
+        match expr {
+            syn::Expr::Block(b) => self.canonicalize_block(&mut b.block),
+            syn::Expr::Unsafe(u) => self.canonicalize_block(&mut u.block),
+            syn::Expr::Async(a) => self.canonicalize_block(&mut a.block),
+            syn::Expr::Const(c) => self.canonicalize_block(&mut c.block),
+            syn::Expr::Loop(l) => self.canonicalize_block(&mut l.body),
+            syn::Expr::TryBlock(t) => self.canonicalize_block(&mut t.block),
+            syn::Expr::If(i) => {
+                self.push_scope();
+                self.canonicalize_expr(&mut i.cond);
+                self.canonicalize_block(&mut i.then_branch);
+                self.pop_scope();
+                if let Some((_, eb)) = &mut i.else_branch {
+                    self.canonicalize_expr(eb);
+                }
+            }
+            syn::Expr::While(w) => {
+                self.push_scope();
+                self.canonicalize_expr(&mut w.cond);
+                self.canonicalize_block(&mut w.body);
+                self.pop_scope();
+            }
+            syn::Expr::ForLoop(f) => {
+                self.canonicalize_expr(&mut f.expr);
+                self.push_scope();
+                self.bind_pat(&f.pat, true);
+                self.canonicalize_block(&mut f.body);
+                self.pop_scope();
+            }
+            syn::Expr::Closure(c) => {
+                self.push_scope();
+                for input in &c.inputs {
+                    self.bind_pat(input, true);
+                }
+                self.canonicalize_expr(&mut c.body);
+                self.pop_scope();
+            }
+            syn::Expr::Let(l) => {
+                self.canonicalize_expr(&mut l.expr);
+                self.bind_pat(&l.pat, false);
+            }
+            syn::Expr::Match(m) => {
+                self.canonicalize_expr(&mut m.expr);
+                for arm in &mut m.arms {
+                    self.push_scope();
+                    self.bind_pat(&arm.pat, false);
+                    if let Some((_, guard)) = &mut arm.guard {
+                        self.canonicalize_expr(guard);
+                    }
+                    self.canonicalize_expr(&mut arm.body);
+                    self.pop_scope();
+                }
+            }
+            syn::Expr::Binary(b) => {
+                self.canonicalize_expr(&mut b.left);
+                self.canonicalize_expr(&mut b.right);
+            }
+            syn::Expr::Unary(u) => self.canonicalize_expr(&mut u.expr),
+            syn::Expr::Call(c) => {
+                self.canonicalize_expr(&mut c.func);
+                for arg in &mut c.args {
+                    self.canonicalize_expr(arg);
+                }
+            }
+            syn::Expr::MethodCall(mc) => {
+                if !self.is_unshadowed_int_const_path(&mc.receiver) {
+                    self.canonicalize_expr(&mut mc.receiver);
+                }
+                for arg in &mut mc.args {
+                    self.canonicalize_expr(arg);
+                }
+            }
+            syn::Expr::Reference(r) => {
+                if !self.is_unshadowed_int_const_path(&r.expr) {
+                    self.canonicalize_expr(&mut r.expr);
+                }
+            }
+            syn::Expr::Paren(p) => self.canonicalize_expr(&mut p.expr),
+            syn::Expr::Group(g) => self.canonicalize_expr(&mut g.expr),
+            syn::Expr::Cast(c) => self.canonicalize_expr(&mut c.expr),
+            syn::Expr::Try(t) => self.canonicalize_expr(&mut t.expr),
+            syn::Expr::Await(a) => self.canonicalize_expr(&mut a.base),
+            syn::Expr::Field(f) => self.canonicalize_expr(&mut f.base),
+            syn::Expr::Index(i) => {
+                self.canonicalize_expr(&mut i.expr);
+                self.canonicalize_expr(&mut i.index);
+            }
+            syn::Expr::Range(r) => {
+                if let Some(start) = &mut r.start {
+                    self.canonicalize_expr(start);
+                }
+                if let Some(end) = &mut r.end {
+                    self.canonicalize_expr(end);
+                }
+            }
+            syn::Expr::Tuple(t) => {
+                for elem in &mut t.elems {
+                    self.canonicalize_expr(elem);
+                }
+            }
+            syn::Expr::Array(a) => {
+                for elem in &mut a.elems {
+                    self.canonicalize_expr(elem);
+                }
+            }
+            syn::Expr::Repeat(r) => {
+                self.canonicalize_expr(&mut r.expr);
+                self.canonicalize_expr(&mut r.len);
+            }
+            syn::Expr::Return(r) => {
+                if let Some(e) = &mut r.expr {
+                    self.canonicalize_expr(e);
+                }
+            }
+            syn::Expr::Break(b) => {
+                if let Some(e) = &mut b.expr {
+                    self.canonicalize_expr(e);
+                }
+            }
+            syn::Expr::Assign(a) => {
+                self.canonicalize_expr(&mut a.right);
+            }
+            syn::Expr::Struct(s) => {
+                for f in &mut s.fields {
+                    if f.colon_token.is_some() {
+                        self.canonicalize_expr(&mut f.expr);
+                    }
+                }
+                if let Some(rest) = &mut s.rest {
+                    self.canonicalize_expr(rest);
+                }
+            }
+            syn::Expr::Path(ep) => {
+                if ep.attrs.is_empty()
+                    && ep.qself.is_none()
+                    && ep.path.leading_colon.is_none()
+                    && ep.path.segments.len() == 1
+                    && matches!(ep.path.segments[0].arguments, syn::PathArguments::None)
+                {
+                    let ident = &ep.path.segments[0].ident;
+                    let name = ident.to_string();
+                    if !self.is_bound(&name)
+                        && let Some(lit) = self.const_scope.lookup(&name).cloned()
+                    {
+                        let orig_span = ident.span();
+                        if let Some(replacement) = build_const_literal_expr(&lit, orig_span) {
+                            let lc = orig_span.start();
+                            self.record
+                                .inlined_const_types
+                                .insert((lc.line, lc.column), lit.ty);
+                            self.record.inlined_const_names.insert(name);
+                            *expr = replacement;
+                        }
+                    }
+                }
+                return;
+            }
+            _ => {}
+        }
+
+        if let Some(subj) = match_ascii_lower_hex_pred(expr) {
+            *expr = build_canon_hex_call(subj);
+        }
+    }
+}
+
+fn collect_shadowing_pat_idents(pat: &syn::Pat, irrefutable: bool, out: &mut BTreeSet<String>) {
+    match pat {
+        syn::Pat::Ident(pi) => {
+            if irrefutable || pi.mutability.is_some() || pi.by_ref.is_some() || pi.subpat.is_some()
+            {
+                out.insert(pi.ident.to_string());
+            }
+            if let Some((_, sub)) = &pi.subpat {
+                collect_shadowing_pat_idents(sub, irrefutable, out);
+            }
+        }
+        syn::Pat::Struct(ps) => {
+            for field in &ps.fields {
+                collect_shadowing_pat_idents(&field.pat, irrefutable, out);
+            }
+        }
+        syn::Pat::TupleStruct(p) => {
+            for elem in &p.elems {
+                collect_shadowing_pat_idents(elem, irrefutable, out);
+            }
+        }
+        syn::Pat::Tuple(p) => {
+            for elem in &p.elems {
+                collect_shadowing_pat_idents(elem, irrefutable, out);
+            }
+        }
+        syn::Pat::Slice(p) => {
+            for elem in &p.elems {
+                collect_shadowing_pat_idents(elem, irrefutable, out);
+            }
+        }
+        syn::Pat::Or(p) => {
+            for case in &p.cases {
+                collect_shadowing_pat_idents(case, irrefutable, out);
+            }
+        }
+        syn::Pat::Paren(p) => collect_shadowing_pat_idents(&p.pat, irrefutable, out),
+        syn::Pat::Reference(p) => collect_shadowing_pat_idents(&p.pat, irrefutable, out),
+        syn::Pat::Type(p) => collect_shadowing_pat_idents(&p.pat, irrefutable, out),
+        _ => {}
+    }
+}
+
+/// Canonicalize a function body in-place (ASCII lowercase hex predicates and unshadowed
+/// local primitive `const` values), returning metadata about any inlined constants.
+pub(crate) fn canonicalize_fn_block(
+    sig: &syn::Signature,
+    block: &mut syn::Block,
+    const_scope: &PrimitiveConstScope,
+    pattern_consts: &ConstScope,
+) -> CanonicalizeRecord {
+    let mut canon = SemanticCanonicalizer::new(const_scope.clone(), pattern_consts.clone());
+    canon.push_scope();
+    for input in &sig.inputs {
+        if let syn::FnArg::Typed(pt) = input {
+            canon.bind_pat(&pt.pat, true);
+        }
+    }
+    canon.canonicalize_block(block);
+    canon.pop_scope();
+    canon.record
+}
+
+// ---------------------------------------------------------------------------
 // File visitor
 // ---------------------------------------------------------------------------
 
@@ -638,6 +1743,8 @@ struct FileVisitor {
     ctx: ItemPathContext,
     /// Pattern-resolvable items of the file, enclosing modules, and blocks.
     consts: ConstScope,
+    /// Unambiguous primitive `const` values in the current module/block scope.
+    const_values: PrimitiveConstScope,
     /// Stack tracking whether each enclosing `impl` block is a trait impl (`impl Trait for Ty`).
     impl_is_trait: Vec<bool>,
     /// Stack tracking the declared visibility of each enclosing `trait` block.
@@ -665,13 +1772,11 @@ impl ItemPathHost for FileVisitor {
 }
 
 impl FileVisitor {
-    /// Record the function-like unit at `site`, whose attribute-free tokens are
+    /// Record the function-like unit at `unit_site`, whose attribute-free tokens are
     /// `tokens`, if it is large enough.
     fn record_fn(
         &mut self,
-        kind: UnitKind,
-        site: &FnSite,
-        visibility: Visibility,
+        unit_site: UnitSite,
         sig: &syn::Signature,
         body: &syn::Block,
         tokens: TokenStream,
@@ -685,15 +1790,6 @@ impl FileVisitor {
         if normalized.literal_tokens.len() < self.min_fn_tokens {
             return;
         }
-        let (start_line, end_line) = fn_lines(sig, body);
-        let unit_site = UnitSite {
-            kind,
-            name: site.symbol.clone(),
-            is_test: site.is_test,
-            visibility,
-            start_line,
-            end_line,
-        };
         self.units.push(build_unit(unit_site, normalized));
     }
 }
@@ -728,13 +1824,22 @@ fn fn_lines(sig: &syn::Signature, body: &syn::Block) -> (usize, usize) {
 impl<'ast> Visit<'ast> for FileVisitor {
     fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
         self.consts.push(collect_mod_const_names(node));
+        // Inline modules have their own isolated item scope for primitive `const` resolution.
+        let mod_const_values = PrimitiveConstScope::new(collect_primitive_consts(
+            node.content.iter().flat_map(|(_, items)| items.iter()),
+        ));
+        let prev_const_values = std::mem::replace(&mut self.const_values, mod_const_values);
         self.with_mod(node, |v| syn::visit::visit_item_mod(v, node));
+        self.const_values = prev_const_values;
         self.consts.pop();
     }
 
     fn visit_block(&mut self, node: &'ast syn::Block) {
         self.consts.push(collect_block_const_names(&node.stmts));
+        self.const_values
+            .push(collect_block_primitive_consts(&node.stmts));
         syn::visit::visit_block(self, node);
+        self.const_values.pop();
         self.consts.pop();
     }
 
@@ -747,8 +1852,23 @@ impl<'ast> Visit<'ast> for FileVisitor {
         };
         let mut stripped = node.clone();
         stripped.attrs.clear();
+        canonicalize_fn_block(
+            &stripped.sig,
+            &mut stripped.block,
+            &self.const_values,
+            &self.consts,
+        );
         let tokens = stripped.to_token_stream();
-        self.record_fn(UnitKind::Function, &site, vis, &node.sig, &node.block, tokens);
+        let (start_line, end_line) = fn_lines(&node.sig, &node.block);
+        let unit_site = UnitSite {
+            kind: UnitKind::Function,
+            name: site.symbol.clone(),
+            is_test: site.is_test,
+            visibility: vis,
+            start_line,
+            end_line,
+        };
+        self.record_fn(unit_site, &stripped.sig, &stripped.block, tokens);
         // Nested items inside the body (helper fns, local impls, types).
         self.fn_depth += 1;
         self.with_fn(site, |v| syn::visit::visit_item_fn(v, node));
@@ -772,8 +1892,23 @@ impl<'ast> Visit<'ast> for FileVisitor {
         };
         let mut stripped = node.clone();
         stripped.attrs.clear();
+        canonicalize_fn_block(
+            &stripped.sig,
+            &mut stripped.block,
+            &self.const_values,
+            &self.consts,
+        );
         let tokens = stripped.to_token_stream();
-        self.record_fn(UnitKind::Method, &site, vis, &node.sig, &node.block, tokens);
+        let (start_line, end_line) = fn_lines(&node.sig, &node.block);
+        let unit_site = UnitSite {
+            kind: UnitKind::Method,
+            name: site.symbol.clone(),
+            is_test: site.is_test,
+            visibility: vis,
+            start_line,
+            end_line,
+        };
+        self.record_fn(unit_site, &stripped.sig, &stripped.block, tokens);
         self.fn_depth += 1;
         self.with_fn(site, |v| syn::visit::visit_impl_item_fn(v, node));
         self.fn_depth -= 1;
@@ -796,19 +1931,36 @@ impl<'ast> Visit<'ast> for FileVisitor {
     }
 
     fn visit_trait_item_fn(&mut self, node: &'ast syn::TraitItemFn) {
-        let Some(body) = &node.default else {
+        let Some(orig_body) = &node.default else {
             return;
         };
         let site = self.ctx.method_site(&node.attrs, &node.sig.ident);
         let vis = if self.fn_depth > 0 {
             Visibility::Private
         } else {
-            self.trait_vis.last().copied().unwrap_or(Visibility::Private)
+            self.trait_vis
+                .last()
+                .copied()
+                .unwrap_or(Visibility::Private)
         };
         let mut stripped = node.clone();
         stripped.attrs.clear();
+        if let Some(body) = &mut stripped.default {
+            canonicalize_fn_block(&stripped.sig, body, &self.const_values, &self.consts);
+        }
         let tokens = stripped.to_token_stream();
-        self.record_fn(UnitKind::Method, &site, vis, &node.sig, body, tokens);
+        if let Some(body) = &stripped.default {
+            let (start_line, end_line) = fn_lines(&node.sig, orig_body);
+            let unit_site = UnitSite {
+                kind: UnitKind::Method,
+                name: site.symbol.clone(),
+                is_test: site.is_test,
+                visibility: vis,
+                start_line,
+                end_line,
+            };
+            self.record_fn(unit_site, &stripped.sig, body, tokens);
+        }
         self.fn_depth += 1;
         self.with_fn(site, |v| syn::visit::visit_trait_item_fn(v, node));
         self.fn_depth -= 1;
@@ -840,10 +1992,12 @@ pub fn extract_syn_file(
     min_file_tokens: usize,
 ) -> FileExtraction {
     let file_consts = ConstScope::new(collect_const_names(&file.items));
+    let file_const_values = PrimitiveConstScope::new(collect_primitive_consts(&file.items));
     let mut visitor = FileVisitor {
         min_fn_tokens,
         ctx: ItemPathContext::default(),
         consts: file_consts.clone(),
+        const_values: file_const_values,
         impl_is_trait: Vec::new(),
         trait_vis: Vec::new(),
         fn_depth: 0,
@@ -930,21 +2084,31 @@ mod tests {
         assert_eq!(a.blake3_hex, a.literal_blake3);
         assert_eq!(a.normalized_tokens, b.normalized_tokens);
         let toks = a.strict_tokens.join(" ");
-        assert!(toks.starts_with("pub fn $SELF_FN ( $p0 : & [ u32 ] , $p1 : u32 )"), "{toks}");
+        assert!(
+            toks.starts_with("pub fn $SELF_FN ( $p0 : & [ u32 ] , $p1 : u32 )"),
+            "{toks}"
+        );
         assert!(toks.contains("let mut $l0 = $p1 ;"), "{toks}");
         assert!(toks.contains("for $l1 in $p0"), "{toks}");
     }
 
     #[test]
     fn differing_literals_split_strict_but_not_literal_hash() {
-        let a = only_unit(r#"fn f(x: u32) -> String { if x > 10 { "big".to_owned() } else { format!("{} small", 1.5) } }"#);
-        let b = only_unit(r#"fn g(y: u32) -> String { if y > 99 { "huge".to_owned() } else { format!("{} tiny", 2.5) } }"#);
+        let a = only_unit(
+            r#"fn f(x: u32) -> String { if x > 10 { "big".to_owned() } else { format!("{} small", 1.5) } }"#,
+        );
+        let b = only_unit(
+            r#"fn g(y: u32) -> String { if y > 99 { "huge".to_owned() } else { format!("{} tiny", 2.5) } }"#,
+        );
         assert_ne!(a.strict_blake3, b.strict_blake3);
         assert_eq!(a.literal_blake3, b.literal_blake3);
         assert!(a.strict_tokens.contains(&"LIT:10".to_owned()));
         assert!(a.strict_tokens.contains(&"LIT:\"big\"".to_owned()));
         for hole in ["$INT", "$STR", "$FLOAT"] {
-            assert!(a.normalized_tokens.contains(&hole.to_owned()), "missing {hole}");
+            assert!(
+                a.normalized_tokens.contains(&hole.to_owned()),
+                "missing {hole}"
+            );
         }
 
         let c = only_unit("fn f(c: char) -> bool { c == 'a' || true }");
@@ -958,12 +2122,27 @@ mod tests {
     #[test]
     fn different_methods_fields_paths_and_macros_never_collide() {
         let pairs = [
-            ("fn f(a: u8, b: u8) -> u8 { a.wrapping_add(b) }", "fn f(a: u8, b: u8) -> u8 { a.wrapping_sub(b) }"),
+            (
+                "fn f(a: u8, b: u8) -> u8 { a.wrapping_add(b) }",
+                "fn f(a: u8, b: u8) -> u8 { a.wrapping_sub(b) }",
+            ),
             ("fn f(a: &P) -> u8 { a.foo }", "fn f(a: &P) -> u8 { a.bar }"),
-            ("fn f(a: &(u8, u8)) -> u8 { a.0 }", "fn f(a: &(u8, u8)) -> u8 { a.1 }"),
-            ("fn f(p: &str) { let _ = std::fs::read(p); }", "fn f(p: &str) { let _ = std::fs::write(p); }"),
-            ("fn f(x: u8) { println!(\"{}\", x); }", "fn f(x: u8) { eprintln!(\"{}\", x); }"),
-            ("fn f(x: u8) -> u8 { helper(x) }", "fn f(x: u8) -> u8 { other_helper(x) }"),
+            (
+                "fn f(a: &(u8, u8)) -> u8 { a.0 }",
+                "fn f(a: &(u8, u8)) -> u8 { a.1 }",
+            ),
+            (
+                "fn f(p: &str) { let _ = std::fs::read(p); }",
+                "fn f(p: &str) { let _ = std::fs::write(p); }",
+            ),
+            (
+                "fn f(x: u8) { println!(\"{}\", x); }",
+                "fn f(x: u8) { eprintln!(\"{}\", x); }",
+            ),
+            (
+                "fn f(x: u8) -> u8 { helper(x) }",
+                "fn f(x: u8) -> u8 { other_helper(x) }",
+            ),
         ];
         for (left, right) in pairs {
             let a = only_unit(left);
@@ -972,17 +2151,17 @@ mod tests {
             assert_ne!(a.literal_blake3, b.literal_blake3, "{left} vs {right}");
         }
         let u = only_unit("fn f(p: &str) { let _ = std::fs::read(p); }");
-        assert!(u.strict_tokens.join(" ").contains("std : : fs : : read ( $p0 )"));
+        assert!(
+            u.strict_tokens
+                .join(" ")
+                .contains("std : : fs : : read ( $p0 )")
+        );
     }
 
     #[test]
     fn lexical_shadowing_resolves_to_innermost_binding() {
-        let shadowed = only_unit(
-            "fn f(x: u32) -> u32 { let x = x + 1; { let x = x * 2; x } }",
-        );
-        let renamed = only_unit(
-            "fn g(a: u32) -> u32 { let b = a + 1; { let c = b * 2; c } }",
-        );
+        let shadowed = only_unit("fn f(x: u32) -> u32 { let x = x + 1; { let x = x * 2; x } }");
+        let renamed = only_unit("fn g(a: u32) -> u32 { let b = a + 1; { let c = b * 2; c } }");
         assert_eq!(shadowed.strict_tokens, renamed.strict_tokens);
         assert_eq!(
             shadowed.strict_tokens.join(" "),
@@ -992,7 +2171,10 @@ mod tests {
         // After an inner block ends, the outer binding is visible again.
         let outer = only_unit("fn f(x: u32) -> u32 { { let x = 5; let _ = x; } x }");
         let toks = outer.strict_tokens.join(" ");
-        assert!(toks.ends_with("{ { let $l0 = LIT:5 ; let _ = $l0 ; } $p0 }"), "{toks}");
+        assert!(
+            toks.ends_with("{ { let $l0 = LIT:5 ; let _ = $l0 ; } $p0 }"),
+            "{toks}"
+        );
 
         // Returning the outer vs inner binding is a real difference.
         let a = only_unit("fn f(x: u32) -> u32 { let y = x * 2; let _ = y; x }");
@@ -1028,20 +2210,30 @@ mod tests {
         // Or-pattern alternatives share one binding.
         assert!(toks.contains("Some ( $l3 ) | $l3 @ None"), "{toks}");
 
-        let c = only_unit(
-            "fn f(o: Option<u8>) -> u8 { if let Some(v) = o { v } else { 0 } }",
-        );
+        let c = only_unit("fn f(o: Option<u8>) -> u8 { if let Some(v) = o { v } else { 0 } }");
         let d = only_unit(
             "fn f(o: Option<u8>) -> u8 { let mut it = o; while let Some(v) = it { it = None; let _ = v; } 0 }",
         );
-        assert!(c.strict_tokens.join(" ").contains("if let Some ( $l0 ) = $p0 { $l0 }"));
-        assert!(d.strict_tokens.join(" ").contains("while let Some ( $l1 ) = $l0"));
+        assert!(
+            c.strict_tokens
+                .join(" ")
+                .contains("if let Some ( $l0 ) = $p0 { $l0 }")
+        );
+        assert!(
+            d.strict_tokens
+                .join(" ")
+                .contains("while let Some ( $l1 ) = $l0")
+        );
     }
 
     #[test]
     fn macro_arguments_resolve_bindings() {
-        let a = only_unit("fn f(name: &str, n: usize) { println!(\"{} {}\", name, n); let v = vec![n; 3]; drop(v); }");
-        let b = only_unit("fn f(label: &str, k: usize) { println!(\"{} {}\", label, k); let w = vec![k; 3]; drop(w); }");
+        let a = only_unit(
+            "fn f(name: &str, n: usize) { println!(\"{} {}\", name, n); let v = vec![n; 3]; drop(v); }",
+        );
+        let b = only_unit(
+            "fn f(label: &str, k: usize) { println!(\"{} {}\", label, k); let w = vec![k; 3]; drop(w); }",
+        );
         assert_eq!(a.strict_tokens, b.strict_tokens);
         assert!(a.strict_tokens.join(" ").contains("vec ! [ $p1 ; LIT:3 ]"));
     }
@@ -1068,9 +2260,15 @@ mod tests {
     #[test]
     fn recursion_normalizes_to_self_fn() {
         let a = only_unit("fn fact(n: u64) -> u64 { if n == 0 { 1 } else { n * fact(n - 1) } }");
-        let b = only_unit("fn factorial(m: u64) -> u64 { if m == 0 { 1 } else { m * factorial(m - 1) } }");
+        let b = only_unit(
+            "fn factorial(m: u64) -> u64 { if m == 0 { 1 } else { m * factorial(m - 1) } }",
+        );
         assert_eq!(a.strict_blake3, b.strict_blake3);
-        assert!(a.strict_tokens.join(" ").contains("$SELF_FN ( $p0 - LIT:1 )"));
+        assert!(
+            a.strict_tokens
+                .join(" ")
+                .contains("$SELF_FN ( $p0 - LIT:1 )")
+        );
 
         let units = units_of(
             "impl T { fn walk(&self, d: u8) -> u8 { if d == 0 { 0 } else { self.walk(d - 1) + Self::walk(self, d - 1) } } }",
@@ -1083,7 +2281,9 @@ mod tests {
 
     #[test]
     fn doc_comments_do_not_perturb_hashes() {
-        let a = only_unit("/// Adds one.\n#[inline]\nfn f(x: u8) -> u8 {\n    /// inner\n    let y = x + 1;\n    y\n}");
+        let a = only_unit(
+            "/// Adds one.\n#[inline]\nfn f(x: u8) -> u8 {\n    /// inner\n    let y = x + 1;\n    y\n}",
+        );
         let b = only_unit("fn f(x: u8) -> u8 { let y = x + 1; y }");
         assert_eq!(a.strict_blake3, b.strict_blake3);
     }
@@ -1118,10 +2318,16 @@ mod tests {
         assert_eq!(unit_named(&units, "Greet::hello").kind, UnitKind::Method);
         assert!(units.iter().all(|u| u.symbol_name != "Greet::name"));
         assert_eq!(unit_named(&units, "Foo::run").kind, UnitKind::Method);
-        assert_eq!(unit_named(&units, "<Foo as Greet>::name").kind, UnitKind::Method);
+        assert_eq!(
+            unit_named(&units, "<Foo as Greet>::name").kind,
+            UnitKind::Method
+        );
         assert!(units.iter().all(|u| u.symbol_name != "Foo::name"));
         assert_eq!(unit_named(&units, "inner::helper").kind, UnitKind::Function);
-        assert_eq!(unit_named(&units, "inner::helper::nested").kind, UnitKind::Function);
+        assert_eq!(
+            unit_named(&units, "inner::helper::nested").kind,
+            UnitKind::Function
+        );
 
         assert!(!is_test("Greet::hello"));
         assert!(!is_test("inner::helper"));
@@ -1133,8 +2339,9 @@ mod tests {
 
     #[test]
     fn extraction_includes_type_shapes() {
-        let file = syn::parse_file("struct A { x: u8, y: u8 } enum E { P, Q } trait T { fn t(&self); }")
-            .expect("parses");
+        let file =
+            syn::parse_file("struct A { x: u8, y: u8 } enum E { P, Q } trait T { fn t(&self); }")
+                .expect("parses");
         let ex = extract_syn_file(&file, 1, 0, usize::MAX);
         assert_eq!(ex.type_shapes.len(), 3);
         assert_eq!(ex.type_decls.len(), 3);
@@ -1142,9 +2349,10 @@ mod tests {
 
     #[test]
     fn legacy_normalizer_preserves_name_positions() {
-        let file: syn::ItemFn =
-            syn::parse_str("fn f(a: u8) -> u8 { a.wrapping_add(std::cmp::max(a, 1)); println!(\"x\"); a }")
-                .expect("parses");
+        let file: syn::ItemFn = syn::parse_str(
+            "fn f(a: u8) -> u8 { a.wrapping_add(std::cmp::max(a, 1)); println!(\"x\"); a }",
+        )
+        .expect("parses");
         let toks = normalize_token_stream(file.to_token_stream()).join(" ");
         assert!(toks.contains(". wrapping_add"), "{toks}");
         assert!(toks.contains("std : : cmp : : max"), "{toks}");
@@ -1154,14 +2362,21 @@ mod tests {
 
     #[test]
     fn lowercase_const_patterns_are_not_fresh_bindings() {
-        let one = only_unit("const one: u8 = 1;\nfn f(x: u8) -> u8 { match x { one => 10, _ => 20 } }");
-        let two = only_unit("const two: u8 = 2;\nfn f(y: u8) -> u8 { match y { two => 10, _ => 20 } }");
+        let one =
+            only_unit("const one: u8 = 1;\nfn f(x: u8) -> u8 { match x { one => 10, _ => 20 } }");
+        let two =
+            only_unit("const two: u8 = 2;\nfn f(y: u8) -> u8 { match y { two => 10, _ => 20 } }");
         assert_ne!(one.strict_blake3, two.strict_blake3);
         assert_ne!(one.literal_blake3, two.literal_blake3);
-        assert!(one.strict_tokens.join(" ").contains("match $p0 { one = >"), "{:?}", one.strict_tokens);
+        assert!(
+            one.strict_tokens.join(" ").contains("match $p0 { one = >"),
+            "{:?}",
+            one.strict_tokens
+        );
 
         // Block-local and enclosing-module consts are visible; statics too.
-        let block = only_unit("fn f(x: u8) -> u8 { const one: u8 = 1; match x { one => 10, _ => 20 } }");
+        let block =
+            only_unit("fn f(x: u8) -> u8 { const one: u8 = 1; match x { one => 10, _ => 20 } }");
         let toks = block.strict_tokens.join(" ");
         assert!(toks.contains("{ one = >"), "{toks}");
         let units = units_of(
@@ -1174,17 +2389,28 @@ mod tests {
         let free = only_unit("fn f(x: u8) -> u8 { match x { one => one, } }");
         assert!(free.strict_tokens.join(" ").contains("{ $l0 = > $l0 , }"));
         // ...including when the const lives in a sibling block that has ended.
-        let sibling = only_unit("fn f(x: u8) -> u8 { { const one: u8 = 1; } match x { one => one, } }");
-        assert!(sibling.strict_tokens.join(" ").contains("{ $l0 = > $l0 , }"));
+        let sibling =
+            only_unit("fn f(x: u8) -> u8 { { const one: u8 = 1; } match x { one => one, } }");
+        assert!(
+            sibling
+                .strict_tokens
+                .join(" ")
+                .contains("{ $l0 = > $l0 , }")
+        );
         // `ref`/`mut`/`@` forms are always bindings (they cannot name a const).
-        let by_ref = only_unit("const one: u8 = 1;\nfn f(x: u8) -> u8 { match x { ref one => *one } }");
+        let by_ref =
+            only_unit("const one: u8 = 1;\nfn f(x: u8) -> u8 { match x { ref one => *one } }");
         assert!(by_ref.strict_tokens.join(" ").contains("ref $l0 = > * $l0"));
     }
 
     #[test]
     fn ast_parsed_macros_pin_shorthands_matches_guards_and_named_format_args() {
-        let left = only_unit("fn a(x: u8, y: u8) -> Vec<Pair> { let a = x; let b = y; vec![Pair { a, b }; 3] }");
-        let right = only_unit("fn b(x: u8, y: u8) -> Vec<Pair> { let b = x; let a = y; vec![Pair { b, a }; 3] }");
+        let left = only_unit(
+            "fn a(x: u8, y: u8) -> Vec<Pair> { let a = x; let b = y; vec![Pair { a, b }; 3] }",
+        );
+        let right = only_unit(
+            "fn b(x: u8, y: u8) -> Vec<Pair> { let b = x; let a = y; vec![Pair { b, a }; 3] }",
+        );
         assert_ne!(left.strict_blake3, right.strict_blake3);
         assert_ne!(left.literal_blake3, right.literal_blake3);
 
@@ -1192,10 +2418,18 @@ mod tests {
         let m2 = only_unit("fn b(y: Option<u8>) -> bool { matches!(y, Some(w) if w > 0) }");
         assert_eq!(m1.strict_blake3, m2.strict_blake3);
 
-        let f1 = only_unit(r#"fn a(p: u8) -> String { let val = 1u8; let x = p; format!("{val}", val = x) }"#);
-        let f2 = only_unit(r#"fn b(q: u8) -> String { let tmp = 1u8; let y = q; format!("{val}", val = y) }"#);
+        let f1 = only_unit(
+            r#"fn a(p: u8) -> String { let val = 1u8; let x = p; format!("{val}", val = x) }"#,
+        );
+        let f2 = only_unit(
+            r#"fn b(q: u8) -> String { let tmp = 1u8; let y = q; format!("{val}", val = y) }"#,
+        );
         assert_eq!(f1.strict_blake3, f2.strict_blake3);
-        assert!(f1.strict_tokens.join(" ").contains("val = $l1"), "{:?}", f1.strict_tokens);
+        assert!(
+            f1.strict_tokens.join(" ").contains("val = $l1"),
+            "{:?}",
+            f1.strict_tokens
+        );
     }
 
     #[test]
@@ -1254,5 +2488,91 @@ mod tests {
         }
         let legacy: ExtractedUnit = serde_json::from_value(val).expect("legacy unit");
         assert_eq!(legacy.visibility, Visibility::Private);
+    }
+
+    #[test]
+    fn ascii_lower_hex_predicates_canonicalize_across_idioms_for_u8_and_char() {
+        let byte_idioms = [
+            "fn f(s: &str) -> bool { s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) }",
+            "fn f(s: &str) -> bool { s.bytes().all(|b| (b'a'..=b'f').contains(&b) || b.is_ascii_digit()) }",
+            "fn f(s: &str) -> bool { s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) }",
+            "fn f(s: &str) -> bool { s.bytes().all(|b| matches!(b, b'a'..=b'f' | b'0'..=b'9')) }",
+            "fn f(s: &str) -> bool { s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) }",
+            "fn f(s: &str) -> bool { s.bytes().all(|b| !b.is_ascii_uppercase() && b.is_ascii_hexdigit()) }",
+            "fn f(s: &str) -> bool { s.bytes().all(|b| (b'0'..=b'9').contains(&b) || (b'a'..=b'f').contains(&b)) }",
+            "fn f(s: &str) -> bool { s.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')) }",
+            "fn f(s: &str) -> bool { s.bytes().all(|b| matches!(b, b'a'..=b'f') || b.is_ascii_digit()) }",
+        ];
+        let baseline = only_unit(byte_idioms[0]);
+        for src in &byte_idioms[1..] {
+            let u = only_unit(src);
+            assert_eq!(
+                baseline.strict_blake3, u.strict_blake3,
+                "byte idiom mismatch for {src}: {:?} vs {:?}",
+                baseline.strict_tokens, u.strict_tokens
+            );
+            assert_eq!(baseline.literal_blake3, u.literal_blake3, "{src}");
+        }
+
+        let char_idioms = [
+            "fn f(s: &str) -> bool { s.chars().all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)) }",
+            "fn f(s: &str) -> bool { s.chars().all(|c| ('a'..='f').contains(&c) || c.is_ascii_digit()) }",
+            "fn f(s: &str) -> bool { s.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')) }",
+            "fn f(s: &str) -> bool { s.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()) }",
+            "fn f(s: &str) -> bool { s.chars().all(|c| ('0'..='9').contains(&c) || ('a'..='f').contains(&c)) }",
+            "fn f(s: &str) -> bool { s.chars().all(|c| c.is_ascii_digit() || matches!(c, 'a'..='f')) }",
+        ];
+        let char_base = only_unit(char_idioms[0]);
+        for src in &char_idioms[1..] {
+            let u = only_unit(src);
+            assert_eq!(char_base.strict_blake3, u.strict_blake3, "{src}");
+        }
+
+        // Non-equivalent predicates must NOT collide with lowercase hex.
+        let non_equiv = [
+            "fn f(s: &str) -> bool { s.bytes().all(|b| b.is_ascii_hexdigit()) }",
+            "fn f(s: &str) -> bool { s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'g').contains(&b)) }",
+            "fn f(s: &str) -> bool { s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'A'..=b'F')) }",
+        ];
+        for src in non_equiv {
+            let u = only_unit(src);
+            assert_ne!(baseline.strict_blake3, u.strict_blake3, "{src}");
+        }
+    }
+
+    #[test]
+    fn local_primitive_const_inlining_respects_shadowing_and_ambiguity() {
+        let with_const = only_unit(
+            "const BLAKE3_HEX_LEN: usize = 64;\nconst PREFIX: &str = \"blake3:\";\nfn f(s: &str) -> bool { s.strip_prefix(PREFIX).is_some_and(|h| h.len() == BLAKE3_HEX_LEN) }",
+        );
+        let with_lit = only_unit(
+            "fn g(s: &str) -> bool { s.strip_prefix(\"blake3:\").is_some_and(|h| h.len() == 64) }",
+        );
+        assert_eq!(with_const.strict_blake3, with_lit.strict_blake3);
+        assert_eq!(with_const.literal_blake3, with_lit.literal_blake3);
+
+        // Shadowed by local or parameter: never inlined.
+        let shadowed_param = only_unit(
+            "const LEN: usize = 64;\nfn f(s: &str, LEN: usize) -> bool { s.len() == LEN }",
+        );
+        let literal_two_arg = only_unit("fn g(s: &str, n: usize) -> bool { s.len() == 64 }");
+        assert_ne!(shadowed_param.strict_blake3, literal_two_arg.strict_blake3);
+
+        let shadowed_local = only_unit(
+            "const LEN: usize = 64;\nfn f(s: &str) -> bool { let LEN = 32; s.len() == LEN }",
+        );
+        assert!(!shadowed_local.strict_tokens.join(" ").ends_with("LIT:64 }"));
+
+        // `#[cfg]`-gated or duplicate consts are never inlined.
+        let cfg_const = only_unit(
+            "#[cfg(unix)]\nconst LEN: usize = 64;\nfn f(s: &str) -> bool { s.len() == LEN }",
+        );
+        let plain_lit = only_unit("fn f(s: &str) -> bool { s.len() == 64 }");
+        assert_ne!(cfg_const.strict_blake3, plain_lit.strict_blake3);
+
+        let dup_const = only_unit(
+            "const LEN: usize = 64;\nconst LEN: usize = 32;\nfn f(s: &str) -> bool { s.len() == LEN }",
+        );
+        assert_ne!(dup_const.strict_blake3, plain_lit.strict_blake3);
     }
 }

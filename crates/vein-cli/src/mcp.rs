@@ -29,12 +29,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ignore::WalkBuilder;
 use rayon::prelude::*;
 use serde_json::{Map, Value, json};
+use vein_core::fleet_index::FleetLeafIndex;
 use vein_core::index::{AnalysisConfig, BlockDetectionPolicy};
 use vein_core::intern::compute_shingles_tokens;
 use vein_core::normalize::FileExtraction;
 use vein_core::octet_api::{
     OctetSeamCheckConfig, RULE_TYPE_SHAPE_CLONE, check_candidate_against_corpus,
-    snippet_has_top_level_receiver_fn,
+    check_candidate_against_fleet_index, snippet_has_top_level_receiver_fn,
 };
 use vein_core::workspace::WorkspaceGraph;
 use vein_core::{
@@ -363,12 +364,24 @@ impl McpServer {
     }
 
     fn find_similar(&mut self, args: &Args) -> Result<Value, String> {
+        let ambient = std::env::var_os("VEIN_FLEET_INDEX")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        self.find_similar_with_ambient_index(args, ambient)
+    }
+
+    fn find_similar_with_ambient_index(
+        &mut self,
+        args: &Args,
+        ambient_fleet_index: Option<PathBuf>,
+    ) -> Result<Value, String> {
         let started = Instant::now();
         check_keys(
             args,
             &[
                 "snippet",
                 "repos",
+                "fleet_index",
                 "min_tokens",
                 "max_results",
                 "include_deps",
@@ -377,7 +390,17 @@ impl McpServer {
             ],
         )?;
         let snippet = str_arg(args, "snippet")?;
-        let repos = repos_arg(args)?;
+        let fleet_index_source = optional_fleet_index_arg(args, ambient_fleet_index)?;
+        let repos = if args.contains_key("repos") {
+            repos_arg(args)?
+        } else if fleet_index_source.is_some() {
+            Vec::new()
+        } else {
+            return Err(
+                "`repos` must be an array of directory paths (or pass `fleet_index` / set `VEIN_FLEET_INDEX`)"
+                    .to_owned(),
+            );
+        };
         let min_tokens = usize_arg(
             args,
             "min_tokens",
@@ -411,133 +434,179 @@ impl McpServer {
         let extractor = Analyzer::new(config.analysis.clone());
         let (candidate, wrap) = virtual_candidate(snippet, &extractor)?;
         let width = config.analysis.shingle_width;
-        let candidate_digest =
-            SimilarityDigest::of(extractor.extract_source(&candidate).as_ref(), width);
 
-        let views = self.index.refresh_sources(&repos, false)?;
-        let fingerprint = format!("{}:w{width}", extraction_fingerprint(&config.analysis));
-        let mut reparsed = self.index.ensure_derived(
-            &views,
-            |derived| &mut derived.similar,
-            &fingerprint,
-            |source| SimilarityDigest::of(extractor.extract_source(source).as_ref(), width),
-        );
-        // Only files sharing a shingle or type-shape hash with the snippet can produce a
-        // diagnostic, so the rest are left out of the (re-parsing) candidate check.
-        let mut files_scanned = 0;
-        let mut corpus: Vec<(String, String, String)> = Vec::new();
-        for view in &views {
-            let repo = self.index.repo(&view.key)?;
-            for rel in &view.paths {
-                files_scanned += 1;
-                let Some(file) = repo.files.get(rel) else {
-                    continue;
-                };
-                let relevant = match &file.derived.similar {
-                    Some((fp, digest)) if *fp == fingerprint => digest.overlaps(&candidate_digest),
-                    _ => true,
-                };
-                if relevant {
-                    corpus.push((view.name.clone(), rel.clone(), file.text.clone()));
+        let mut fleet_diagnostics = Vec::new();
+        match &fleet_index_source {
+            Some(FleetIndexSource::Explicit(index_path)) => {
+                let fleet_index = self
+                    .index
+                    .load_fleet_index(index_path)
+                    .map_err(FleetIndexLoadError::into_message)?;
+                fleet_diagnostics = check_candidate_against_fleet_index(
+                    SNIPPET_REPO,
+                    SNIPPET_PATH,
+                    &candidate,
+                    fleet_index,
+                    &config,
+                );
+            }
+            Some(FleetIndexSource::AmbientEnv(index_path)) => {
+                match self.index.load_fleet_index(index_path) {
+                    Ok(fleet_index) => {
+                        fleet_diagnostics = check_candidate_against_fleet_index(
+                            SNIPPET_REPO,
+                            SNIPPET_PATH,
+                            &candidate,
+                            fleet_index,
+                            &config,
+                        );
+                    }
+                    Err(FleetIndexLoadError::NotFound(msg)) if !repos.is_empty() => {
+                        eprintln!("vein mcp: warning: {msg}; continuing with `repos` only");
+                    }
+                    Err(err) => return Err(err.into_message()),
                 }
             }
+            None => {}
         }
-        let mut hits = files_scanned - reparsed.min(files_scanned);
 
+        let mut files_scanned = 0;
+        let mut corpus: Vec<(String, String, String)> = Vec::new();
+        let mut hits = 0usize;
+        let mut reparsed = 0usize;
         let mut deps_scanned = 0usize;
         let mut dep_public_only_repos: BTreeSet<String> = BTreeSet::new();
         let mut dep_public_units: BTreeMap<(String, String), BTreeSet<(String, usize)>> =
             BTreeMap::new();
-        if deps_mode != DepsMode::None {
-            let resolved_deps = resolve_mcp_deps(&views, deps_mode, offline)?;
-            deps_scanned = resolved_deps.len();
-            let now = SystemTime::now();
-            let clock = self.index.tick();
-            let refresh_ctx = DepRefreshCtx {
-                clock,
-                now,
-                include_tests: false,
-                fingerprint: &fingerprint,
-            };
-            for dep in &resolved_deps {
-                let role = source_role_for_dep(dep.depth);
-                let enforce_public = dep_public_only && role.is_dependency();
-                let (paths, dep_hits, dep_misses) = self.index.dep_cache.refresh_slot(
-                    dep,
-                    &refresh_ctx,
-                    |derived| &mut derived.similar,
-                    |source| {
-                        DepSimilarityEntry::of(extractor.extract_source(source).as_ref(), width)
-                    },
-                );
-                hits += dep_hits;
-                reparsed += dep_misses;
-                let pkg_key = dep_package_key(dep);
-                let Some(pkg) = self.index.dep_cache.packages.get(&pkg_key) else {
-                    continue;
-                };
-                for rel in &paths {
+
+        if !repos.is_empty() {
+            let candidate_digest =
+                SimilarityDigest::of(extractor.extract_source(&candidate).as_ref(), width);
+
+            let views = self.index.refresh_sources(&repos, false)?;
+            let fingerprint = format!("{}:w{width}", extraction_fingerprint(&config.analysis));
+            reparsed = self.index.ensure_derived(
+                &views,
+                |derived| &mut derived.similar,
+                &fingerprint,
+                |source| SimilarityDigest::of(extractor.extract_source(source).as_ref(), width),
+            );
+            // Only files sharing a shingle or type-shape hash with the snippet can produce a
+            // diagnostic, so the rest are left out of the (re-parsing) candidate check.
+            for view in &views {
+                let repo = self.index.repo(&view.key)?;
+                for rel in &view.paths {
                     files_scanned += 1;
-                    let Some(file) = pkg.files.get(rel) else {
+                    let Some(file) = repo.files.get(rel) else {
                         continue;
                     };
-                    let Some((fp, entry)) = &file.derived.similar else {
-                        continue;
-                    };
-                    if fp != &fingerprint {
-                        continue;
-                    }
-                    let relevant = if enforce_public {
-                        entry.public_digest.overlaps(&candidate_digest)
-                    } else {
-                        entry.all_digest.overlaps(&candidate_digest)
-                    };
-                    if !relevant {
-                        continue;
-                    }
-                    // Lazily read ONLY matching dependency files from disk; never retain
-                    // raw dependency source strings in memory. Reject symlinks/escapes.
-                    let Some(abs_path) = crate::safe_dep_read_path(&dep.root_dir, rel) else {
-                        continue;
-                    };
-                    let text = match fs::read_to_string(&abs_path) {
-                        Ok(text) => text,
-                        Err(e) => {
-                            eprintln!(
-                                "vein mcp: failed to read matching dep file {}: {e}",
-                                abs_path.display()
-                            );
-                            continue;
+                    let relevant = match &file.derived.similar {
+                        Some((fp, digest)) if *fp == fingerprint => {
+                            digest.overlaps(&candidate_digest)
                         }
+                        _ => true,
                     };
-                    if enforce_public {
-                        let lazy_hash = *blake3::hash(text.as_bytes()).as_bytes();
-                        let public_units = if lazy_hash == file.blake3 {
-                            entry.public_units.clone()
-                        } else {
-                            DepSimilarityEntry::of(extractor.extract_source(&text).as_ref(), width)
-                                .public_units
-                        };
-                        dep_public_only_repos.insert(dep.repo_id.clone());
-                        dep_public_units.insert((dep.repo_id.clone(), rel.clone()), public_units);
+                    if relevant {
+                        corpus.push((view.name.clone(), rel.clone(), file.text.clone()));
                     }
-                    corpus.push((dep.repo_id.clone(), rel.clone(), text));
                 }
             }
+            hits = files_scanned - reparsed.min(files_scanned);
+
+            if deps_mode != DepsMode::None {
+                let resolved_deps = resolve_mcp_deps(&views, deps_mode, offline)?;
+                deps_scanned = resolved_deps.len();
+                let now = SystemTime::now();
+                let clock = self.index.tick();
+                let refresh_ctx = DepRefreshCtx {
+                    clock,
+                    now,
+                    include_tests: false,
+                    fingerprint: &fingerprint,
+                };
+                for dep in &resolved_deps {
+                    let role = source_role_for_dep(dep.depth);
+                    let enforce_public = dep_public_only && role.is_dependency();
+                    let (paths, dep_hits, dep_misses) = self.index.dep_cache.refresh_slot(
+                        dep,
+                        &refresh_ctx,
+                        |derived| &mut derived.similar,
+                        |source| {
+                            DepSimilarityEntry::of(extractor.extract_source(source).as_ref(), width)
+                        },
+                    );
+                    hits += dep_hits;
+                    reparsed += dep_misses;
+                    let pkg_key = dep_package_key(dep);
+                    let Some(pkg) = self.index.dep_cache.packages.get(&pkg_key) else {
+                        continue;
+                    };
+                    for rel in &paths {
+                        files_scanned += 1;
+                        let Some(file) = pkg.files.get(rel) else {
+                            continue;
+                        };
+                        let Some((fp, entry)) = &file.derived.similar else {
+                            continue;
+                        };
+                        if fp != &fingerprint {
+                            continue;
+                        }
+                        let relevant = if enforce_public {
+                            entry.public_digest.overlaps(&candidate_digest)
+                        } else {
+                            entry.all_digest.overlaps(&candidate_digest)
+                        };
+                        if !relevant {
+                            continue;
+                        }
+                        // Lazily read ONLY matching dependency files from disk; never retain
+                        // raw dependency source strings in memory. Reject symlinks/escapes.
+                        let Some(abs_path) = crate::safe_dep_read_path(&dep.root_dir, rel) else {
+                            continue;
+                        };
+                        let text = match fs::read_to_string(&abs_path) {
+                            Ok(text) => text,
+                            Err(e) => {
+                                eprintln!(
+                                    "vein mcp: failed to read matching dep file {}: {e}",
+                                    abs_path.display()
+                                );
+                                continue;
+                            }
+                        };
+                        if enforce_public {
+                            let lazy_hash = *blake3::hash(text.as_bytes()).as_bytes();
+                            let public_units = if lazy_hash == file.blake3 {
+                                entry.public_units.clone()
+                            } else {
+                                DepSimilarityEntry::of(
+                                    extractor.extract_source(&text).as_ref(),
+                                    width,
+                                )
+                                .public_units
+                            };
+                            dep_public_only_repos.insert(dep.repo_id.clone());
+                            dep_public_units
+                                .insert((dep.repo_id.clone(), rel.clone()), public_units);
+                        }
+                        corpus.push((dep.repo_id.clone(), rel.clone(), text));
+                    }
+                }
+            }
+
+            self.index.record(hits, reparsed);
         }
 
-        self.index.record(hits, reparsed);
         if !dep_public_only_repos.is_empty() {
             // Avoid truncating before filtering out private/restricted dep matches.
             config.analysis.max_matches = usize::MAX;
         }
-        let mut diagnostics = check_candidate_against_corpus(
-            SNIPPET_REPO,
-            SNIPPET_PATH,
-            &candidate,
-            &corpus,
-            &config,
-        );
+        let mut diagnostics = if corpus.is_empty() {
+            Vec::new()
+        } else {
+            check_candidate_against_corpus(SNIPPET_REPO, SNIPPET_PATH, &candidate, &corpus, &config)
+        };
         if !dep_public_only_repos.is_empty() {
             diagnostics.retain(|diag| {
                 if !dep_public_only_repos.contains(&diag.counterpart_repo)
@@ -555,11 +624,18 @@ impl McpServer {
                     })
             });
         }
+        let fleet_count_before_trunc = fleet_diagnostics.len();
+        if !fleet_diagnostics.is_empty() {
+            fleet_diagnostics.extend(diagnostics);
+            diagnostics = fleet_diagnostics;
+        }
         diagnostics.truncate(max_results);
+        let fleet_index_matches = fleet_count_before_trunc.min(diagnostics.len());
         Ok(json!({
             "snippet_wrapped_as": wrap.as_str(),
             "files_scanned": files_scanned,
             "deps_scanned": deps_scanned,
+            "fleet_index_matches": fleet_index_matches,
             "result_count": diagnostics.len(),
             "results": diagnostics,
             "corpus_files_checked": corpus.len(),
@@ -819,6 +895,8 @@ struct McpServerState {
     /// digests/extractions (never raw source strings) so dependencies never evict or
     /// thrash first-party repositories in `repos`.
     dep_cache: DepIndexCache,
+    /// Warm in-memory cache for the pre-built [`FleetLeafIndex`] JSON file.
+    fleet_index: Option<CachedFleetIndex>,
     /// Incremented per refresh; orders repositories for least-recently-used eviction.
     clock: u64,
     /// Files reused without extraction, summed over `vein_find_similar` and
@@ -826,6 +904,96 @@ struct McpServerState {
     total_hits: u64,
     /// Files (re-)extracted, summed over the same calls.
     total_misses: u64,
+}
+
+struct CachedFleetIndex {
+    path: PathBuf,
+    stamp: FileStamp,
+    racy: bool,
+    index: FleetLeafIndex,
+}
+
+enum FleetIndexLoadError {
+    NotFound(String),
+    Other(String),
+}
+
+impl FleetIndexLoadError {
+    fn into_message(self) -> String {
+        match self {
+            Self::NotFound(msg) | Self::Other(msg) => msg,
+        }
+    }
+}
+
+impl McpServerState {
+    fn load_fleet_index(&mut self, path: &Path) -> Result<&FleetLeafIndex, FleetIndexLoadError> {
+        self.load_fleet_index_at(path, SystemTime::now())
+    }
+
+    fn load_fleet_index_at(
+        &mut self,
+        path: &Path,
+        now: SystemTime,
+    ) -> Result<&FleetLeafIndex, FleetIndexLoadError> {
+        let canonical = fs::canonicalize(path).map_err(|e| {
+            let msg = format!("failed to locate fleet index {}: {e}", path.display());
+            if e.kind() == ErrorKind::NotFound {
+                FleetIndexLoadError::NotFound(msg)
+            } else {
+                FleetIndexLoadError::Other(msg)
+            }
+        })?;
+        let meta = fs::metadata(&canonical).map_err(|e| {
+            let msg = format!("failed to stat fleet index {}: {e}", canonical.display());
+            if e.kind() == ErrorKind::NotFound {
+                FleetIndexLoadError::NotFound(msg)
+            } else {
+                FleetIndexLoadError::Other(msg)
+            }
+        })?;
+        if !meta.is_file() {
+            return Err(FleetIndexLoadError::Other(format!(
+                "fleet index path {} is not a regular file",
+                canonical.display()
+            )));
+        }
+        let (stamp, racy) = stamp_of(&meta, now);
+        let needs_reload = match &self.fleet_index {
+            Some(cached) => {
+                cached.path != canonical || cached.stamp != stamp || cached.racy || racy
+            }
+            None => true,
+        };
+        if needs_reload {
+            let bytes = fs::read(&canonical).map_err(|e| {
+                let msg = format!("failed to read fleet index {}: {e}", canonical.display());
+                if e.kind() == ErrorKind::NotFound {
+                    FleetIndexLoadError::NotFound(msg)
+                } else {
+                    FleetIndexLoadError::Other(msg)
+                }
+            })?;
+            let index = FleetLeafIndex::from_json_bytes(&bytes).map_err(|e| {
+                FleetIndexLoadError::Other(format!(
+                    "invalid fleet index {}: {e}",
+                    canonical.display()
+                ))
+            })?;
+            self.fleet_index = Some(CachedFleetIndex {
+                path: canonical,
+                stamp,
+                racy,
+                index,
+            });
+        }
+        self.fleet_index
+            .as_ref()
+            .map(|cached| &cached.index)
+            .ok_or_else(|| {
+                FleetIndexLoadError::Other("fleet index cache unexpectedly empty".to_owned())
+            })
+    }
 }
 
 type DepPackageKey = (PathBuf, String);
@@ -1565,6 +1733,10 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "snippet": { "type": "string", "description": "Rust code to check." },
                     "repos": repos,
+                    "fleet_index": {
+                        "type": "string",
+                        "description": "Optional path to a pre-built fleet leaf-crate index JSON (`vein --build-fleet-index`) for sub-50ms duplicate checks without walking leaf repos (defaults to $VEIN_FLEET_INDEX if set)."
+                    },
                     "min_tokens": {
                         "type": "integer", "minimum": 1, "maximum": MAX_SNIPPET_MIN_TOKENS,
                         "description": format!("Minimum normalized tokens per function (default {DEFAULT_SNIPPET_MIN_TOKENS}).")
@@ -1577,7 +1749,7 @@ fn tool_definitions() -> Value {
                     "include_private_deps": include_private_deps,
                     "offline": offline
                 },
-                "required": ["snippet", "repos"],
+                "required": ["snippet"],
                 "additionalProperties": false
             }
         },
@@ -1685,6 +1857,28 @@ fn usize_arg(args: &Args, key: &str, default: usize, max: usize) -> Result<usize
             .map(|n| usize::try_from(n).unwrap_or(usize::MAX).clamp(1, max))
             .ok_or_else(|| format!("`{key}` must be a non-negative integer")),
     }
+}
+
+enum FleetIndexSource {
+    Explicit(PathBuf),
+    AmbientEnv(PathBuf),
+}
+
+fn optional_fleet_index_arg(
+    args: &Args,
+    ambient_fleet_index: Option<PathBuf>,
+) -> Result<Option<FleetIndexSource>, String> {
+    if let Some(value) = args.get("fleet_index") {
+        if value.is_null() {
+            return Ok(None);
+        }
+        let s = value
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "`fleet_index` must be a non-empty file path string".to_owned())?;
+        return Ok(Some(FleetIndexSource::Explicit(PathBuf::from(s))));
+    }
+    Ok(ambient_fleet_index.map(FleetIndexSource::AmbientEnv))
 }
 
 fn repos_arg(args: &Args) -> Result<Vec<PathBuf>, String> {
@@ -1879,10 +2073,9 @@ mod tests {
             assert_eq!(tool["inputSchema"]["type"], "object");
             assert_eq!(tool["annotations"]["readOnlyHint"], true);
         }
-        assert_eq!(
-            tools[0]["inputSchema"]["required"],
-            json!(["snippet", "repos"])
-        );
+        assert_eq!(tools[0]["inputSchema"]["required"], json!(["snippet"]));
+        let find_props = tools[0]["inputSchema"]["properties"].as_object().unwrap();
+        assert!(find_props.contains_key("fleet_index"), "{find_props:?}");
         for idx in [0, 1] {
             let props = tools[idx]["inputSchema"]["properties"].as_object().unwrap();
             assert!(props.contains_key("include_deps"), "{props:?}");
@@ -2953,6 +3146,131 @@ mod tests {
         assert!(
             msg.as_str().unwrap().contains("unknown dependency mode"),
             "{msg}"
+        );
+    }
+
+    #[test]
+    fn fleet_index_matches_reflects_truncation_ambient_missing_and_clock_step_back() {
+        use vein_core::fleet_index::LeafCrateInput;
+
+        let root = TempDir::new("fleet-index-p2");
+        let repo_dir = root.0.join("app");
+        root.write("app/src/lib.rs", FN_ALPHA);
+
+        let leaf_a = LeafCrateInput {
+            crate_name: "leaf_a".to_owned(),
+            package_name: "leaf-a".to_owned(),
+            repo: "leaf-a".to_owned(),
+            files: vec![("src/lib.rs".to_owned(), FN_ALPHA.to_owned())],
+        };
+        let leaf_b = LeafCrateInput {
+            crate_name: "leaf_b".to_owned(),
+            package_name: "leaf-b".to_owned(),
+            repo: "leaf-b".to_owned(),
+            files: vec![(
+                "src/lib.rs".to_owned(),
+                FN_ALPHA.replacen("verify_digest", "verify_digest_b", 1),
+            )],
+        };
+        let index = FleetLeafIndex::build(&[leaf_a, leaf_b], &AnalysisConfig::default());
+        let index_path = root.0.join("fleet-index.json");
+        fs::write(&index_path, index.to_json_bytes().unwrap()).unwrap();
+
+        // 1. `fleet_index_matches` must report the post-truncation count (capped by `max_results`).
+        //    Pass a snippet with two functions that both match the fleet index so `fleet_diagnostics`
+        //    has 2 entries before truncation, then truncate to `max_results: 1`.
+        let two_fn_snippet = format!(
+            "{}\n{}",
+            SNIPPET,
+            SNIPPET.replacen("check_hash", "check_hash_second", 1)
+        );
+        let mut server = McpServer::new();
+        let (is_error, truncated) = call_on(
+            &mut server,
+            "vein_find_similar",
+            json!({
+                "snippet": two_fn_snippet,
+                "fleet_index": index_path.to_string_lossy().into_owned(),
+                "max_results": 1,
+                "min_tokens": 10,
+            }),
+        );
+        assert!(!is_error, "{truncated}");
+        assert_eq!(truncated["result_count"], 1, "{truncated}");
+        assert_eq!(truncated["fleet_index_matches"], 1, "{truncated}");
+
+        // 2. Missing ambient `VEIN_FLEET_INDEX` with `repos` warns and continues with `repos`.
+        let missing_path = root.0.join("does-not-exist.json");
+        let repos_only_args: Args = serde_json::from_value(json!({
+            "snippet": SNIPPET,
+            "repos": [repo_dir.to_string_lossy().into_owned()],
+            "min_tokens": 15,
+        }))
+        .unwrap();
+        let res = server
+            .find_similar_with_ambient_index(&repos_only_args, Some(missing_path.clone()))
+            .expect("missing ambient VEIN_FLEET_INDEX must fall back to repos");
+        assert_eq!(res["fleet_index_matches"], 0, "{res}");
+        assert_eq!(res["result_count"], 1, "{res}");
+
+        // Missing ambient `VEIN_FLEET_INDEX` WITHOUT `repos` still errors.
+        let no_repos_args: Args = serde_json::from_value(json!({
+            "snippet": SNIPPET,
+            "min_tokens": 15,
+        }))
+        .unwrap();
+        let err = server
+            .find_similar_with_ambient_index(&no_repos_args, Some(missing_path.clone()))
+            .expect_err("missing ambient VEIN_FLEET_INDEX without repos must fail");
+        assert!(err.contains("failed to locate fleet index"), "{err}");
+
+        // Explicit missing `fleet_index` WITH `repos` still errors.
+        let explicit_missing_args: Args = serde_json::from_value(json!({
+            "snippet": SNIPPET,
+            "repos": [repo_dir.to_string_lossy().into_owned()],
+            "fleet_index": missing_path.to_string_lossy().into_owned(),
+            "min_tokens": 15,
+        }))
+        .unwrap();
+        let err = server
+            .find_similar_with_ambient_index(&explicit_missing_args, None)
+            .expect_err("explicit missing fleet_index must fail even when repos are given");
+        assert!(err.contains("failed to locate fleet index"), "{err}");
+
+        // 3. `load_fleet_index_at` reloads on clock step-back (`racy == true` when `cached.racy == false`).
+        let mut state = McpServerState::default();
+        let far_future = SystemTime::now() + Duration::from_secs(3600);
+        let first = state
+            .load_fleet_index_at(&index_path, far_future)
+            .map_err(FleetIndexLoadError::into_message)
+            .unwrap();
+        assert_eq!(first.crates.len(), 2);
+        assert!(!state.fleet_index.as_ref().unwrap().racy);
+
+        // Overwrite with a different index of the SAME byte length or backdated, then simulate
+        // clock step-back so `now < mtime` makes `racy == true` even if stamp matched.
+        let empty_index = FleetLeafIndex::build(&[], &AnalysisConfig::default());
+        fs::write(&index_path, empty_index.to_json_bytes().unwrap()).unwrap();
+        // Force cached stamp to equal the new file's stamp while `cached.racy == false`
+        // so ONLY `|| racy` triggers a reload when `now` steps backward before mtime.
+        let new_meta = fs::metadata(&index_path).unwrap();
+        let (new_stamp, _) = stamp_of(&new_meta, far_future);
+        if let Some(cached) = state.fleet_index.as_mut() {
+            cached.stamp = new_stamp;
+            cached.racy = false;
+        }
+        let stepped_back_now = new_meta
+            .modified()
+            .unwrap()
+            .checked_sub(Duration::from_secs(5))
+            .unwrap_or(UNIX_EPOCH);
+        let reloaded = state
+            .load_fleet_index_at(&index_path, stepped_back_now)
+            .map_err(FleetIndexLoadError::into_message)
+            .unwrap();
+        assert!(
+            reloaded.crates.is_empty(),
+            "clock step-back must trigger reload via `cached.racy || racy`"
         );
     }
 }

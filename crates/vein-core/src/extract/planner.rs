@@ -17,10 +17,13 @@ use super::cross_struct::{
     plan_cross_struct_trait_extract,
 };
 use super::diff::render_unified_diff;
-use super::edits::{apply_file_edits, block_byte_span, fn_item_start_byte, line_indent_at_offset};
+use super::edits::{
+    apply_file_edits, block_byte_span, fn_item_start_byte, line_indent_at_offset,
+    prune_unused_after_delegation,
+};
 use super::equivalence::{
-    EquivalenceCheck, check_strict_alpha_equivalence, extract_simple_params,
-    has_impl_trait_in_inputs,
+    EquivalenceCheck, check_semantic_equivalence, check_strict_alpha_equivalence,
+    extract_simple_params, has_impl_trait_in_inputs,
 };
 use super::methods::{
     ImplMethod, MethodRejection, check_same_impl_pair, find_impl_method, find_module_fn,
@@ -33,7 +36,7 @@ use super::{
     ManualExtractionPlan, ManualPlanReason, MethodExtraction, SemanticInferencePolicy, SourceKey,
 };
 use crate::index::{AnalysisReport, CloneMatch, CodeUnitRef, ExactMatchKind, SourceRole};
-use crate::normalize::UnitKind;
+use crate::normalize::{PrimitiveConstMap, UnitKind, collect_primitive_consts};
 use crate::semantic;
 use crate::unit_graph::UnitGraph;
 use crate::workspace::WorkspaceGraph;
@@ -428,7 +431,6 @@ impl<'a> Planner<'a> {
                 let mut skip_note: Option<String> = None;
                 if self.config.delegate_to_deps == DepDelegationPolicy::Enabled
                     && m.kind == UnitKind::Function
-                    && m.exact_ast_match == ExactMatchKind::ExactNormalizedAst
                 {
                     match self.try_delegate_to_dependency(fp, ro) {
                         Ok(()) => return,
@@ -1172,11 +1174,15 @@ impl<'a> Planner<'a> {
         };
         let scaffold = format_signature_scaffold(canon.func);
 
-        match check_strict_alpha_equivalence(
+        let canon_consts = site_primitive_consts(&canon);
+        let dup_consts = site_primitive_consts(&dup);
+        match check_semantic_equivalence(
             canon.func,
             &canon.env.pattern_env(),
+            &canon_consts,
             dup.func,
             &dup.env.pattern_env(),
+            &dup_consts,
         ) {
             EquivalenceCheck::StrictMatch => {}
             EquivalenceCheck::LiteralOnlyDivergence(diffs) => {
@@ -1555,22 +1561,25 @@ fn format_signature_scaffold(func: &syn::ItemFn) -> String {
     func.sig.to_token_stream().to_string()
 }
 
-/// Call `target_path` with `leading_args`, forwarding every parameter of `sig`, followed
-/// by `extra_args`.
-pub(super) fn build_delegation_call(
+/// Unambiguous, non-`cfg` primitive `const` definitions in `site`'s enclosing module.
+pub(super) fn site_primitive_consts(site: &FnSite<'_>) -> PrimitiveConstMap {
+    if site.module.is_empty() {
+        collect_primitive_consts(&site.file.items)
+    } else if let Some(items) = module_items(site.file, &site.module) {
+        collect_primitive_consts(items)
+    } else {
+        PrimitiveConstMap::new()
+    }
+}
+
+/// Call `target_path` with an explicit ordered argument list (used for constant-argument
+/// delegation where bound constants may appear in any parameter slot).
+pub(super) fn build_delegation_call_with_args(
     target_path: &str,
     sig: &syn::Signature,
-    leading_args: &[&str],
-    extra_args: &[String],
+    ordered_args: &[String],
 ) -> Result<String, String> {
-    let params = extract_simple_params(sig)?;
-    let args = leading_args
-        .iter()
-        .copied()
-        .chain(params.iter().map(|(name, _)| name.as_str()))
-        .chain(extra_args.iter().map(String::as_str))
-        .collect::<Vec<_>>()
-        .join(", ");
+    let args = ordered_args.join(", ");
 
     let type_or_const_generics: Vec<String> = sig
         .generics
@@ -1601,6 +1610,24 @@ pub(super) fn build_delegation_call(
         expr = format!("{expr}.await");
     }
     Ok(expr)
+}
+
+/// Call `target_path` with `leading_args`, forwarding every parameter of `sig`, followed
+/// by `extra_args`.
+pub(super) fn build_delegation_call(
+    target_path: &str,
+    sig: &syn::Signature,
+    leading_args: &[&str],
+    extra_args: &[String],
+) -> Result<String, String> {
+    let params = extract_simple_params(sig)?;
+    let ordered: Vec<String> = leading_args
+        .iter()
+        .map(|s| (*s).to_owned())
+        .chain(params.into_iter().map(|(name, _)| name))
+        .chain(extra_args.iter().cloned())
+        .collect();
+    build_delegation_call_with_args(target_path, sig, &ordered)
 }
 
 /// Build edits delegating a function (`sig` + `block`) to `call_expr`, stripping any
@@ -1673,7 +1700,7 @@ fn build_same_file_delegate_action(
         &[],
         &[],
     )?;
-    let edits = delegate_fn_edits(
+    let mut edits = delegate_fn_edits(
         duplicate.unit,
         duplicate.src,
         &duplicate.func.sig,
@@ -1684,6 +1711,14 @@ fn build_same_file_delegate_action(
             duplicate.unit.symbol, canonical.unit.symbol
         ),
     )?;
+    let body_span = block_byte_span(duplicate.src, &duplicate.func.block)?;
+    edits.extend(prune_unused_after_delegation(
+        &duplicate.unit.repo,
+        &duplicate.unit.path,
+        duplicate.src,
+        &edits,
+        &[body_span],
+    ));
     let preview_diff = checked_preview(&duplicate.unit.path, duplicate.src, &edits)?;
 
     Ok(ExtractionAction {

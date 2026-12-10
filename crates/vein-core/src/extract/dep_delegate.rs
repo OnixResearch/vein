@@ -22,13 +22,15 @@ use syn::visit::Visit;
 
 use super::anti_unify::PRIMITIVE_TYPES;
 use super::cross_crate::{RESERVED_CRATE_IDENTS, check_edition_2018_for_manifest, is_cfg_attr};
+use super::edits::{block_byte_span, prune_unused_after_delegation};
 use super::equivalence::{
-    EquivalenceCheck, attr_name, check_strict_alpha_equivalence, free_identifiers,
-    has_impl_trait_in_inputs,
+    EquivalenceCheck, FixedIntLit, SemanticBodyTokens, attr_name, check_semantic_equivalence,
+    check_signatures, extract_simple_params, free_identifiers, has_impl_trait_in_inputs,
+    normalize_body_semantic, semantic_token_eq,
 };
 use super::planner::{
-    FnSite, Planner, UnitIdentity, build_delegation_call, checked_preview, delegate_fn_edits,
-    parse_dep_repo_id, split_crate_src_prefix,
+    FnSite, Planner, UnitIdentity, build_delegation_call_with_args, checked_preview,
+    delegate_fn_edits, parse_dep_repo_id, site_primitive_consts, split_crate_src_prefix,
 };
 use super::resolve::{BodyNeeds, FileImportEnv, check_cross_file_resolution};
 use super::{ExtractionAction, ExtractionActionKind, SourceKey};
@@ -209,12 +211,14 @@ impl Planner<'_> {
         let dep_pub_path =
             resolve_pub_dep_fn_path(self.parsed_files, &dep_site, dep_node, &extern_crate_name)?;
 
-        // 3. Signature, nominal-type, and strict alpha-equivalence + body resolution proof.
-        check_dep_delegation_equivalence(&fp_site, &dep_site)?;
+        // 3. Signature, nominal-type, and semantic/const-arg equivalence + body resolution proof.
+        let ordered_args = check_dep_delegation_equivalence(&fp_site, &dep_site)?;
 
-        // 4. Build first-party-only edits (stripping unused `mut` on forwarding params) and verify parse.
-        let call_expr = build_delegation_call(&dep_pub_path, &fp_site.func.sig, &[], &[])?;
-        let edits = delegate_fn_edits(
+        // 4. Build first-party-only edits (stripping unused `mut` on forwarding params +
+        //    conservatively pruning now-unused private `const`/`use` items) and verify parse.
+        let call_expr =
+            build_delegation_call_with_args(&dep_pub_path, &fp_site.func.sig, &ordered_args)?;
+        let mut edits = delegate_fn_edits(
             fp_site.unit,
             fp_site.src,
             &fp_site.func.sig,
@@ -222,6 +226,14 @@ impl Planner<'_> {
             &call_expr,
             format!("Delegate `{}` body to `{dep_pub_path}`", fp.symbol),
         )?;
+        let body_span = block_byte_span(fp_site.src, &fp_site.func.block)?;
+        edits.extend(prune_unused_after_delegation(
+            &fp.repo,
+            &fp.path,
+            fp_site.src,
+            &edits,
+            &[body_span],
+        ));
         if edits
             .iter()
             .any(|e| e.repo != fp.repo || e.repo == dep.repo)
@@ -845,17 +857,308 @@ fn collect_explicit_use_leaves(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExtraParamKind {
+    Str,
+    Char,
+    Bool,
+    Int(&'static str),
+}
+
+/// Classify a dependency parameter eligible for constant-argument binding
+/// (`&str`, `&'static str`, `char`, `bool`, or integer primitives), rejecting `mut`
+/// bindings because mutating a parameter inside the dependency diverges from repeated
+/// constant/literal temporaries in the caller.
+fn classify_extra_param_type(pat_ty: &syn::PatType) -> Option<ExtraParamKind> {
+    let syn::Pat::Ident(pat_ident) = pat_ty.pat.as_ref() else {
+        return None;
+    };
+    if pat_ident.mutability.is_some() || pat_ident.by_ref.is_some() || pat_ident.subpat.is_some() {
+        return None;
+    }
+    match pat_ty.ty.as_ref() {
+        syn::Type::Reference(r) => {
+            if r.mutability.is_some() {
+                return None;
+            }
+            if let Some(lt) = &r.lifetime
+                && lt.ident != "static"
+            {
+                return None;
+            }
+            match r.elem.as_ref() {
+                syn::Type::Path(tp) if tp.qself.is_none() && tp.path.is_ident("str") => {
+                    Some(ExtraParamKind::Str)
+                }
+                _ => None,
+            }
+        }
+        syn::Type::Path(tp) if tp.qself.is_none() => {
+            let ident = tp.path.get_ident()?.to_string();
+            match ident.as_str() {
+                "bool" => Some(ExtraParamKind::Bool),
+                "char" => Some(ExtraParamKind::Char),
+                "u8" => Some(ExtraParamKind::Int("u8")),
+                "u16" => Some(ExtraParamKind::Int("u16")),
+                "u32" => Some(ExtraParamKind::Int("u32")),
+                "u64" => Some(ExtraParamKind::Int("u64")),
+                "u128" => Some(ExtraParamKind::Int("u128")),
+                "usize" => Some(ExtraParamKind::Int("usize")),
+                "i8" => Some(ExtraParamKind::Int("i8")),
+                "i16" => Some(ExtraParamKind::Int("i16")),
+                "i32" => Some(ExtraParamKind::Int("i32")),
+                "i64" => Some(ExtraParamKind::Int("i64")),
+                "i128" => Some(ExtraParamKind::Int("i128")),
+                "isize" => Some(ExtraParamKind::Int("isize")),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn int_fits_in_type(neg: bool, val: u128, ty: &str) -> bool {
+    match ty {
+        "u8" => !neg && val <= u128::from(u8::MAX),
+        "u16" => !neg && val <= u128::from(u16::MAX),
+        "u32" => !neg && val <= u128::from(u32::MAX),
+        "u64" => !neg && val <= u128::from(u64::MAX),
+        "u128" => !neg,
+        "usize" => !neg && usize::try_from(val).is_ok(),
+        "i8" => {
+            if neg {
+                val <= 128
+            } else {
+                val <= i8::MAX as u128
+            }
+        }
+        "i16" => {
+            if neg {
+                val <= 32_768
+            } else {
+                val <= i16::MAX as u128
+            }
+        }
+        "i32" => {
+            if neg {
+                val <= (i32::MAX as u128) + 1
+            } else {
+                val <= i32::MAX as u128
+            }
+        }
+        "i64" => {
+            if neg {
+                val <= (i64::MAX as u128) + 1
+            } else {
+                val <= i64::MAX as u128
+            }
+        }
+        "i128" => {
+            if neg {
+                val <= (i128::MAX as u128) + 1
+            } else {
+                val <= i128::MAX as u128
+            }
+        }
+        "isize" => {
+            if neg {
+                val <= (isize::MAX as u128) + 1
+            } else {
+                val <= isize::MAX as u128
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Validate that a candidate literal token (and optional declared type from an inlined
+/// local `const` or proven type-fixing AST context) matches `expected` and return its
+/// canonical Rust argument expression.
+fn validate_const_arg_literal(
+    raw_lit: &str,
+    neg: bool,
+    inlined_const_ty: Option<&'static str>,
+    fixed_int_lit: Option<FixedIntLit>,
+    expected: ExtraParamKind,
+) -> Option<String> {
+    match expected {
+        ExtraParamKind::Str => {
+            if neg || inlined_const_ty.is_some_and(|t| t != "&str") {
+                return None;
+            }
+            let ls = syn::parse_str::<syn::LitStr>(raw_lit).ok()?;
+            Some(proc_macro2::Literal::string(&ls.value()).to_string())
+        }
+        ExtraParamKind::Char => {
+            if neg || inlined_const_ty.is_some_and(|t| t != "char") {
+                return None;
+            }
+            let lc = syn::parse_str::<syn::LitChar>(raw_lit).ok()?;
+            Some(proc_macro2::Literal::character(lc.value()).to_string())
+        }
+        ExtraParamKind::Bool => {
+            if neg || inlined_const_ty.is_some_and(|t| t != "bool") {
+                return None;
+            }
+            match raw_lit {
+                "true" | "false" => Some(raw_lit.to_owned()),
+                _ => None,
+            }
+        }
+        ExtraParamKind::Int(target_ty) => {
+            if inlined_const_ty.is_some_and(|t| t != target_ty) {
+                return None;
+            }
+            if target_ty == "u8"
+                && !neg
+                && let Ok(lb) = syn::parse_str::<syn::LitByte>(raw_lit)
+            {
+                return Some(proc_macro2::Literal::byte_character(lb.value()).to_string());
+            }
+            let li = syn::parse_str::<syn::LitInt>(raw_lit).ok()?;
+            let suffix = li.suffix();
+            if !suffix.is_empty() {
+                if suffix != target_ty {
+                    return None;
+                }
+            } else if inlined_const_ty.is_none() {
+                // Untyped integer literals may only bind to an integer extra parameter
+                // when proven to sit in a type-fixing syntactic context matching
+                // `target_ty` (never in casts, shifts, unary `!`/`-`, `let`, or `&lit`).
+                let fixed = fixed_int_lit?;
+                if fixed.ty != target_ty || fixed.negated != neg {
+                    return None;
+                }
+            }
+            let val = li.base10_parse::<u128>().ok()?;
+            if !int_fits_in_type(neg, val, target_ty) {
+                return None;
+            }
+            if neg {
+                Some(format!("-{val}"))
+            } else {
+                Some(val.to_string())
+            }
+        }
+    }
+}
+
+/// Align `dep_norm` (containing `$EXTRA0`..`$EXTRA{K-1}` placeholders) against `fp_norm`
+/// in lockstep, proving every extra parameter binds consistently to a type-compatible
+/// constant primitive literal and all other tokens (including inlined integer `const`
+/// types) match identically.
+fn align_const_args(
+    dep_norm: &SemanticBodyTokens,
+    fp_norm: &SemanticBodyTokens,
+    extra_kinds: &[ExtraParamKind],
+) -> Option<Vec<String>> {
+    let dep_tokens = &dep_norm.tokens;
+    let fp_tokens = &fp_norm.tokens;
+    let mut bound: Vec<Option<String>> = vec![None; extra_kinds.len()];
+    let mut di = 0usize;
+    let mut fi = 0usize;
+    while di < dep_tokens.len() {
+        let dt = &dep_tokens[di];
+        if let Some(extra_idx) = dt
+            .strip_prefix("$EXTRA")
+            .and_then(|rest| rest.parse::<usize>().ok())
+            .filter(|&k| k < extra_kinds.len())
+        {
+            if fi >= fp_tokens.len() {
+                return None;
+            }
+            let (raw_lit, neg, lit_idx, consumed) = if fp_tokens[fi] == "-"
+                && let Some(next_raw) = fp_tokens.get(fi + 1).and_then(|t| t.strip_prefix("LIT:"))
+            {
+                (next_raw, true, fi + 1, 2)
+            } else if let Some(raw) = fp_tokens[fi].strip_prefix("LIT:") {
+                (raw, false, fi, 1)
+            } else if fp_tokens[fi] == "ID:true" {
+                ("true", false, fi, 1)
+            } else if fp_tokens[fi] == "ID:false" {
+                ("false", false, fi, 1)
+            } else {
+                return None;
+            };
+            let const_ty = fp_norm.const_types_by_idx.get(&lit_idx).copied();
+            let fixed_int = fp_norm.fixed_int_types_by_idx.get(&lit_idx).copied();
+            let canon_arg = validate_const_arg_literal(
+                raw_lit,
+                neg,
+                const_ty,
+                fixed_int,
+                extra_kinds[extra_idx],
+            )?;
+            match &bound[extra_idx] {
+                Some(prev) if prev != &canon_arg => return None,
+                Some(_) => {}
+                None => bound[extra_idx] = Some(canon_arg),
+            }
+            di += 1;
+            fi += consumed;
+            continue;
+        }
+        if fi >= fp_tokens.len()
+            || !semantic_token_eq(
+                dt,
+                dep_norm.const_types_by_idx.get(&di).copied(),
+                dep_norm.fixed_int_types_by_idx.get(&di).copied(),
+                &fp_tokens[fi],
+                fp_norm.const_types_by_idx.get(&fi).copied(),
+                fp_norm.fixed_int_types_by_idx.get(&fi).copied(),
+            )
+        {
+            return None;
+        }
+        di += 1;
+        fi += 1;
+    }
+    if fi != fp_tokens.len() {
+        return None;
+    }
+    bound.into_iter().collect()
+}
+
+/// Enumerate candidate index subsets of length `k` (`1` or `2`) from `0..total`, checking
+/// trailing extra parameters first (most idiomatic) and remaining subsets deterministically.
+fn candidate_extra_index_sets(total: usize, k: usize) -> Vec<Vec<usize>> {
+    let mut out = Vec::new();
+    match k {
+        1 if total >= 1 => {
+            out.push(vec![total - 1]);
+            for i in 0..(total - 1) {
+                out.push(vec![i]);
+            }
+        }
+        2 if total >= 2 => {
+            out.push(vec![total - 2, total - 1]);
+            for i in 0..total {
+                for j in (i + 1)..total {
+                    if !(i == total - 2 && j == total - 1) {
+                        out.push(vec![i, j]);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
 /// Prove that `fp_site` can safely delegate its body to `dep_site`:
 /// - allowed attributes (no `#[cfg]`/`#[cfg_attr]` on `dep`, no blocked attrs on either),
 /// - no `impl Trait` in inputs or outputs,
 /// - compatible signatures with nominal-type soundness (only primitives, unshadowed stdlib
 ///   prelude with exact arity, or identically-resolved `std`/`core`/`alloc` imports),
-/// - strict alpha-equivalence of bodies (ignoring `pub`/vis and harmless hint attrs),
+/// - semantic alpha-equivalence (same arity OR `dep` taking 1..=2 extra constant primitive
+///   parameters whose literal bindings make the bodies semantically equivalent),
 /// - crate-independent body resolution (no own-crate paths, local items, or differing imports).
+///
+/// On success, returns the ordered argument list to pass to `dep_site`.
 fn check_dep_delegation_equivalence(
     fp_site: &FnSite<'_>,
     dep_site: &FnSite<'_>,
-) -> Result<(), String> {
+) -> Result<Vec<String>, String> {
     if let Some(attr) = fp_site
         .func
         .attrs
@@ -887,34 +1190,131 @@ fn check_dep_delegation_equivalence(
         return Err("`impl Trait` return types are excluded from dependency delegation".to_owned());
     }
 
-    // Compare bodies and signatures via strict alpha-equivalence (with harmless hint/doc
+    // Compare bodies and signatures via semantic equivalence (with harmless hint/doc
     // attributes stripped after validating them above).
     let mut fp_stripped = fp_site.func.clone();
     let mut dep_stripped = dep_site.func.clone();
     fp_stripped.attrs.clear();
     dep_stripped.attrs.clear();
 
-    match check_strict_alpha_equivalence(
-        &fp_stripped,
-        &fp_site.env.pattern_env(),
-        &dep_stripped,
-        &dep_site.env.pattern_env(),
-    ) {
-        EquivalenceCheck::StrictMatch => {}
-        EquivalenceCheck::LiteralOnlyDivergence(_) => {
-            return Err("bodies diverge in literal values".to_owned());
+    check_signatures(&fp_stripped, &dep_stripped)?;
+    let fp_params = extract_simple_params(&fp_stripped.sig)?;
+    let dep_params = extract_simple_params(&dep_stripped.sig)?;
+
+    let fp_pat_env = fp_site.env.pattern_env();
+    let dep_pat_env = dep_site.env.pattern_env();
+    let fp_consts = site_primitive_consts(fp_site);
+    let dep_consts = site_primitive_consts(dep_site);
+
+    let (ordered_args, inlined_fp_consts, inlined_dep_consts) = if dep_params.len()
+        == fp_params.len()
+    {
+        match check_semantic_equivalence(
+            &fp_stripped,
+            &fp_pat_env,
+            &fp_consts,
+            &dep_stripped,
+            &dep_pat_env,
+            &dep_consts,
+        ) {
+            EquivalenceCheck::StrictMatch => {}
+            EquivalenceCheck::LiteralOnlyDivergence(_) => {
+                return Err("bodies diverge in literal values".to_owned());
+            }
+            EquivalenceCheck::NotEquivalent(reason) => return Err(reason),
         }
-        EquivalenceCheck::NotEquivalent(reason) => return Err(reason),
-    }
+        let fp_norm = normalize_body_semantic(&fp_stripped, &fp_pat_env, &fp_consts, &[])?;
+        let dep_norm = normalize_body_semantic(&dep_stripped, &dep_pat_env, &dep_consts, &[])?;
+        let args: Vec<String> = fp_params.into_iter().map(|(name, _)| name).collect();
+        (
+            args,
+            fp_norm.inlined_const_names,
+            dep_norm.inlined_const_names,
+        )
+    } else if dep_params.len() > fp_params.len()
+        && dep_params.len() - fp_params.len() <= 2
+        && dep_params.len() <= 10
+    {
+        let extra_count = dep_params.len() - fp_params.len();
+        let dep_inputs: Vec<&syn::PatType> = dep_stripped
+            .sig
+            .inputs
+            .iter()
+            .filter_map(|arg| match arg {
+                syn::FnArg::Typed(pt) => Some(pt),
+                syn::FnArg::Receiver(_) => None,
+            })
+            .collect();
+        if dep_inputs.len() != dep_params.len() {
+            return Err("dependency function takes a `self` receiver".to_owned());
+        }
+        let fp_norm = normalize_body_semantic(&fp_stripped, &fp_pat_env, &fp_consts, &[])?;
+
+        let mut matched: Option<(Vec<String>, BTreeSet<String>)> = None;
+        for extra_indices in candidate_extra_index_sets(dep_params.len(), extra_count) {
+            let Some(extra_kinds): Option<Vec<ExtraParamKind>> = extra_indices
+                .iter()
+                .map(|&idx| classify_extra_param_type(dep_inputs[idx]))
+                .collect()
+            else {
+                continue;
+            };
+            // Verify remaining N parameters match `fp_params` types in order.
+            let forwarded_dep_tys: Vec<&str> = dep_params
+                .iter()
+                .enumerate()
+                .filter(|(idx, _)| !extra_indices.contains(idx))
+                .map(|(_, (_, ty))| ty.as_str())
+                .collect();
+            if forwarded_dep_tys.len() != fp_params.len()
+                || forwarded_dep_tys
+                    .iter()
+                    .zip(&fp_params)
+                    .any(|(d_ty, (_, f_ty))| *d_ty != f_ty.as_str())
+            {
+                continue;
+            }
+            let Ok(dep_norm) =
+                normalize_body_semantic(&dep_stripped, &dep_pat_env, &dep_consts, &extra_indices)
+            else {
+                continue;
+            };
+            if let Some(bound_consts) = align_const_args(&dep_norm, &fp_norm, &extra_kinds) {
+                let mut args = Vec::with_capacity(dep_params.len());
+                let mut next_fp = 0usize;
+                for dep_idx in 0..dep_params.len() {
+                    if let Some(pos) = extra_indices.iter().position(|&e| e == dep_idx) {
+                        args.push(bound_consts[pos].clone());
+                    } else {
+                        args.push(fp_params[next_fp].0.clone());
+                        next_fp += 1;
+                    }
+                }
+                matched = Some((args, dep_norm.inlined_const_names));
+                break;
+            }
+        }
+        let Some((args, dep_inlined)) = matched else {
+            return Err(format!(
+                "parameter counts differ ({} vs {}) and no valid constant-argument binding proved equivalence",
+                fp_params.len(),
+                dep_params.len()
+            ));
+        };
+        (args, fp_norm.inlined_const_names, dep_inlined)
+    } else {
+        return Err("parameter counts differ".to_owned());
+    };
 
     // Nominal-type soundness on both signatures.
     check_signature_types_portable(&fp_site.func.sig, &fp_site.env, &dep_site.env)?;
     check_signature_types_portable(&dep_site.func.sig, &dep_site.env, &fp_site.env)?;
 
     // Crate-independent body resolution: neither side may refer to own-crate paths, local
-    // items, or non-stdlib imports that could differ nominally/semantically across crates.
-    check_body_portable(fp_site, dep_site)?;
-    check_body_portable(dep_site, fp_site)?;
+    // items (other than proven-inlined local primitive `const`s), or non-stdlib imports
+    // that could differ nominally/semantically across crates.
+    check_body_portable(fp_site, dep_site, &inlined_fp_consts)?;
+    check_body_portable(dep_site, fp_site, &inlined_dep_consts)?;
 
     for (label, env) in [("first-party", &fp_site.env), ("dependency", &dep_site.env)] {
         if let Some(glob) = env
@@ -928,10 +1328,16 @@ fn check_dep_delegation_equivalence(
         }
     }
 
-    let mut free_idents = free_identifiers(fp_site.func, &fp_site.env.pattern_env());
-    free_idents.extend(free_identifiers(dep_site.func, &dep_site.env.pattern_env()));
-    let needs = BodyNeeds::for_fn(&free_idents, fp_site.func);
-    if needs.uses_methods {
+    let mut fp_free = free_identifiers(fp_site.func, &fp_pat_env);
+    fp_free.retain(|ident| !inlined_fp_consts.contains(ident));
+    let mut dep_free = free_identifiers(dep_site.func, &dep_pat_env);
+    dep_free.retain(|ident| !inlined_dep_consts.contains(ident));
+    let mut free_idents = fp_free;
+    free_idents.extend(dep_free);
+
+    let fp_needs = BodyNeeds::for_fn(&free_idents, fp_site.func);
+    let dep_needs = BodyNeeds::for_fn(&free_idents, dep_site.func);
+    if fp_needs.uses_methods || dep_needs.uses_methods {
         for (label, env) in [("first-party", &fp_site.env), ("dependency", &dep_site.env)] {
             if let Some(trait_cand) = env
                 .trait_candidates
@@ -959,10 +1365,17 @@ fn check_dep_delegation_equivalence(
     check_cross_file_resolution(
         (&fp_site.unit.path, &fp_norm_env),
         (&dep_site.unit.path, &dep_norm_env),
-        &needs,
+        &fp_needs,
     )?;
+    if dep_needs.uses_methods {
+        check_cross_file_resolution(
+            (&fp_site.unit.path, &fp_norm_env),
+            (&dep_site.unit.path, &dep_norm_env),
+            &dep_needs,
+        )?;
+    }
 
-    Ok(())
+    Ok(ordered_args)
 }
 
 fn has_impl_trait_in_output(sig: &syn::Signature) -> bool {
@@ -1231,9 +1644,14 @@ fn check_signature_types_portable(
     }
 }
 
-/// Verify `site`'s body does not depend on own-crate paths, local items, or non-stdlib
-/// imports (which could mean different things in the first-party crate vs dependency).
-fn check_body_portable(site: &FnSite<'_>, other: &FnSite<'_>) -> Result<(), String> {
+/// Verify `site`'s body does not depend on own-crate paths, local items (other than
+/// proven-inlined local primitive `const`s), or non-stdlib imports (which could mean
+/// different things in the first-party crate vs dependency).
+fn check_body_portable(
+    site: &FnSite<'_>,
+    other: &FnSite<'_>,
+    inlined_consts: &BTreeSet<String>,
+) -> Result<(), String> {
     fn own_crate_token(stream: proc_macro2::TokenStream) -> Option<String> {
         stream.into_iter().find_map(|tree| match tree {
             proc_macro2::TokenTree::Group(g) => own_crate_token(g.stream()),
@@ -1300,6 +1718,9 @@ fn check_body_portable(site: &FnSite<'_>, other: &FnSite<'_>) -> Result<(), Stri
     }
     let free = free_identifiers(site.func, &site.env.pattern_env());
     for ident in &free {
+        if inlined_consts.contains(ident) && site.env.local_consts.contains(ident) {
+            continue;
+        }
         if site.env.local_items.contains(ident) || other.env.local_items.contains(ident) {
             return Err(format!(
                 "`{}` references local item `{ident}` which may differ between first-party and dependency crates",
@@ -2020,6 +2441,470 @@ mod tests {
                 }
                 other => panic!("case `{label}` unexpected reason: {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn const_arg_dep_delegation_handles_k1_k2_hex_idioms_local_consts_and_pruning() {
+        let dep_repo = "dep:cargo:content-identity-core@0.1.0";
+        let manifest = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ncontent-identity-core = \"0.1.0\"\n";
+        let ug = build_unit_graph_json("app", "content-identity-core", "0.1.0", None, true);
+
+        // K = 2: first-party uses local `const PREFIX` & `const BLAKE3_HEX_LEN` + different hex idiom,
+        // dep exports `is_prefixed_lower_hex(s: &str, prefix: &str, len: usize) -> bool`.
+        let fp_src = concat!(
+            "const BLAKE3_PREFIX: &str = \"blake3:\";\n",
+            "const BLAKE3_HEX_LEN: usize = 64;\n",
+            "\n",
+            "pub fn is_blake3_ref(mut s: &str) -> bool {\n",
+            "    s.strip_prefix(BLAKE3_PREFIX).is_some_and(|hex| {\n",
+            "        hex.len() == BLAKE3_HEX_LEN\n",
+            "            && hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))\n",
+            "    })\n",
+            "}\n",
+        );
+        let dep_src = concat!(
+            "pub fn is_prefixed_lower_hex(input: &str, prefix: &str, len: usize) -> bool {\n",
+            "    input.strip_prefix(prefix).is_some_and(|h| {\n",
+            "        h.len() == len\n",
+            "            && h.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))\n",
+            "    })\n",
+            "}\n",
+        );
+
+        let (plan, sources) = run_dep_plan(&DepPlanInput {
+            fp_files: &[("src/lib.rs", fp_src)],
+            fp_manifest: Some(manifest),
+            dep_repo,
+            dep_role: SourceRole::DirectDependency,
+            dep_pkg: "content-identity-core",
+            dep_files: &[("src/lib.rs", dep_src)],
+            ug: &ug,
+            policy: DepDelegationPolicy::Enabled,
+        });
+        assert!(plan.manual_plans.is_empty(), "{:#?}", plan.manual_plans);
+        assert_eq!(plan.actions.len(), 1);
+        let action = &plan.actions[0];
+        assert_eq!(action.kind, ExtractionActionKind::DelegateToDependency);
+        assert!(action.edits.iter().all(|e| e.repo == "app"));
+
+        let refs: Vec<&_> = action.edits.iter().collect();
+        let rewritten = apply_file_edits(
+            sources
+                .get(&("app".to_owned(), "src/lib.rs".to_owned()))
+                .map(String::as_str),
+            &refs,
+        )
+        .unwrap();
+        syn::parse_file(&rewritten).expect("rewritten file parses cleanly");
+        assert!(
+            rewritten
+                .contains("::content_identity_core::is_prefixed_lower_hex(s, \"blake3:\", 64)"),
+            "expected constant-arg delegation call, got:\n{rewritten}"
+        );
+        // Unused `mut` stripped from forwarding parameter `s`.
+        assert!(
+            rewritten.contains("pub fn is_blake3_ref(s: &str) -> bool"),
+            "expected unused `mut` stripped, got:\n{rewritten}"
+        );
+        // Both dead private `const` items pruned cleanly!
+        assert!(
+            !rewritten.contains("BLAKE3_PREFIX") && !rewritten.contains("BLAKE3_HEX_LEN"),
+            "expected dead private consts pruned, got:\n{rewritten}"
+        );
+
+        // K = 1 with leading extra param: `dep(prefix: &str, s: &str)` vs `fp(s: &str)`.
+        let fp_k1 = concat!(
+            "pub fn is_blake3_hex(s: &str) -> bool {\n",
+            "    s.strip_prefix(\"blake3:\").is_some_and(|h| {\n",
+            "        h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())\n",
+            "    })\n",
+            "}\n",
+        );
+        let dep_k1 = concat!(
+            "pub fn check_prefixed(prefix: &str, s: &str) -> bool {\n",
+            "    s.strip_prefix(prefix).is_some_and(|h| {\n",
+            "        h.len() == 64 && h.bytes().all(|b| (b'0'..=b'9').contains(&b) || (b'a'..=b'f').contains(&b))\n",
+            "    })\n",
+            "}\n",
+        );
+        let (plan_k1, sources_k1) = run_dep_plan(&DepPlanInput {
+            fp_files: &[("src/lib.rs", fp_k1)],
+            fp_manifest: Some(manifest),
+            dep_repo,
+            dep_role: SourceRole::DirectDependency,
+            dep_pkg: "content-identity-core",
+            dep_files: &[("src/lib.rs", dep_k1)],
+            ug: &ug,
+            policy: DepDelegationPolicy::Enabled,
+        });
+        assert!(
+            plan_k1.manual_plans.is_empty(),
+            "{:#?}",
+            plan_k1.manual_plans
+        );
+        assert_eq!(plan_k1.actions.len(), 1);
+        let refs_k1: Vec<&_> = plan_k1.actions[0].edits.iter().collect();
+        let rewritten_k1 = apply_file_edits(
+            sources_k1
+                .get(&("app".to_owned(), "src/lib.rs".to_owned()))
+                .map(String::as_str),
+            &refs_k1,
+        )
+        .unwrap();
+        syn::parse_file(&rewritten_k1).unwrap();
+        assert!(
+            rewritten_k1.contains("::content_identity_core::check_prefixed(\"blake3:\", s)"),
+            "unexpected K=1 leading-param rewrite:\n{rewritten_k1}"
+        );
+    }
+
+    #[test]
+    fn const_arg_dep_delegation_rejects_mismatched_types_and_inconsistent_bindings() {
+        let dep_repo = "dep:cargo:content-identity-core@0.1.0";
+        let manifest = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ncontent-identity-core = \"0.1.0\"\n";
+        let ug = build_unit_graph_json("app", "content-identity-core", "0.1.0", None, true);
+
+        // 1. Type mismatch: `const LEN: u32 = 64` vs dep taking `len: usize`.
+        let fp_bad_ty = concat!(
+            "const LEN: u32 = 64;\n",
+            "pub fn check_len(n: u32) -> bool {\n",
+            "    let mut acc = n;\n",
+            "    acc = acc.wrapping_add(1);\n",
+            "    acc == LEN\n",
+            "}\n",
+        );
+        let dep_usize = concat!(
+            "pub fn check_len_dep(n: u32, len: usize) -> bool {\n",
+            "    let mut acc = n;\n",
+            "    acc = acc.wrapping_add(1);\n",
+            "    acc == len\n",
+            "}\n",
+        );
+        let (plan_ty, _) = run_dep_plan(&DepPlanInput {
+            fp_files: &[("src/lib.rs", fp_bad_ty)],
+            fp_manifest: Some(manifest),
+            dep_repo,
+            dep_role: SourceRole::DirectDependency,
+            dep_pkg: "content-identity-core",
+            dep_files: &[("src/lib.rs", dep_usize)],
+            ug: &ug,
+            policy: DepDelegationPolicy::Enabled,
+        });
+        assert!(plan_ty.actions.is_empty(), "{:#?}", plan_ty.actions);
+
+        // 2. Inconsistent literal uses: dep uses `prefix` twice, fp uses `"a:"` and `"b:"`.
+        let fp_inconsistent = concat!(
+            "pub fn check_both(s: &str) -> bool {\n",
+            "    let a = s.strip_prefix(\"a:\").is_some();\n",
+            "    let b = s.strip_suffix(\"b:\").is_some();\n",
+            "    a && b && s.len() > 2\n",
+            "}\n",
+        );
+        let dep_consistent = concat!(
+            "pub fn check_same(s: &str, tag: &str) -> bool {\n",
+            "    let a = s.strip_prefix(tag).is_some();\n",
+            "    let b = s.strip_suffix(tag).is_some();\n",
+            "    a && b && s.len() > 2\n",
+            "}\n",
+        );
+        let (plan_inc, _) = run_dep_plan(&DepPlanInput {
+            fp_files: &[("src/lib.rs", fp_inconsistent)],
+            fp_manifest: Some(manifest),
+            dep_repo,
+            dep_role: SourceRole::DirectDependency,
+            dep_pkg: "content-identity-core",
+            dep_files: &[("src/lib.rs", dep_consistent)],
+            ug: &ug,
+            policy: DepDelegationPolicy::Enabled,
+        });
+        assert!(plan_inc.actions.is_empty(), "{:#?}", plan_inc.actions);
+    }
+
+    #[test]
+    fn const_arg_dep_delegation_rejects_untyped_ints_const_type_mismatch_and_mut_extra_param() {
+        let dep_repo = "dep:cargo:content-identity-core@0.1.0";
+        let manifest = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ncontent-identity-core = \"0.1.0\"\n";
+        let ug = build_unit_graph_json("app", "content-identity-core", "0.1.0", None, true);
+
+        let cases = [
+            (
+                "non-extra inlined int const type mismatch u8 vs u16",
+                concat!(
+                    "const A: u8 = 1;\n",
+                    "pub fn f(s: &str) -> u32 {\n",
+                    "    if s.strip_prefix(\"x:\").is_some() {\n",
+                    "        (!A) as u32\n",
+                    "    } else {\n",
+                    "        0\n",
+                    "    }\n",
+                    "}\n",
+                ),
+                concat!(
+                    "const B: u16 = 1;\n",
+                    "pub fn g(s: &str, prefix: &str) -> u32 {\n",
+                    "    if s.strip_prefix(prefix).is_some() {\n",
+                    "        (!B) as u32\n",
+                    "    } else {\n",
+                    "        0\n",
+                    "    }\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "non-extra inlined int const u8 vs untyped literal 1",
+                concat!(
+                    "const A: u8 = 1;\n",
+                    "pub fn f(s: &str) -> u32 {\n",
+                    "    if s.strip_prefix(\"x:\").is_some() {\n",
+                    "        (!A) as u32\n",
+                    "    } else {\n",
+                    "        0\n",
+                    "    }\n",
+                    "}\n",
+                ),
+                concat!(
+                    "pub fn g(s: &str, prefix: &str) -> u32 {\n",
+                    "    if s.strip_prefix(prefix).is_some() {\n",
+                    "        (!1) as u32\n",
+                    "    } else {\n",
+                    "        0\n",
+                    "    }\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "untyped int literal in shift + cast bound to u8 extra param",
+                concat!(
+                    "pub fn f(shift: u32) -> u32 {\n",
+                    "    let s = shift.min(7);\n",
+                    "    let shifted = (1 << s) as u32;\n",
+                    "    shifted.wrapping_add(s)\n",
+                    "}\n",
+                ),
+                concat!(
+                    "pub fn dep(shift: u32, base: u8) -> u32 {\n",
+                    "    let s = shift.min(7);\n",
+                    "    let shifted = (base << s) as u32;\n",
+                    "    shifted.wrapping_add(s)\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "untyped int literal behind &1 (size_of_val) bound to u8 extra param",
+                concat!(
+                    "pub fn f(a: usize) -> usize {\n",
+                    "    let sz = std::mem::size_of_val(&1);\n",
+                    "    a.wrapping_add(sz).wrapping_add(1)\n",
+                    "}\n",
+                ),
+                concat!(
+                    "pub fn dep(a: usize, v: u8) -> usize {\n",
+                    "    let sz = std::mem::size_of_val(&v);\n",
+                    "    a.wrapping_add(sz).wrapping_add(1)\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "untyped int literal in unary ! + cast bound to u8 extra param",
+                concat!(
+                    "pub fn f(a: u32) -> u32 {\n",
+                    "    let inv = (!1) as u32;\n",
+                    "    a.wrapping_add(inv).wrapping_add(1)\n",
+                    "}\n",
+                ),
+                concat!(
+                    "pub fn dep(a: u32, v: u8) -> u32 {\n",
+                    "    let inv = (!v) as u32;\n",
+                    "    a.wrapping_add(inv).wrapping_add(1)\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "untyped int literal in untyped let bound to u8 extra param",
+                concat!(
+                    "pub fn f(a: u32) -> u32 {\n",
+                    "    let x = 1;\n",
+                    "    let y = x.wrapping_add(100) as u32;\n",
+                    "    a.wrapping_add(y)\n",
+                    "}\n",
+                ),
+                concat!(
+                    "pub fn dep(a: u32, v: u8) -> u32 {\n",
+                    "    let x = v;\n",
+                    "    let y = x.wrapping_add(100) as u32;\n",
+                    "    a.wrapping_add(y)\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "mut extra parameter in dep diverges from repeated literal temporaries",
+                concat!(
+                    "pub fn f(a: usize) -> usize {\n",
+                    "    let prev = std::mem::replace(&mut 5usize, 0);\n",
+                    "    a.wrapping_add(prev).wrapping_add(5usize)\n",
+                    "}\n",
+                ),
+                concat!(
+                    "pub fn dep(a: usize, mut n: usize) -> usize {\n",
+                    "    let prev = std::mem::replace(&mut n, 0);\n",
+                    "    a.wrapping_add(prev).wrapping_add(n)\n",
+                    "}\n",
+                ),
+            ),
+        ];
+
+        for (label, fp_src, dep_src) in cases {
+            let (plan, _) = run_dep_plan(&DepPlanInput {
+                fp_files: &[("src/lib.rs", fp_src)],
+                fp_manifest: Some(manifest),
+                dep_repo,
+                dep_role: SourceRole::DirectDependency,
+                dep_pkg: "content-identity-core",
+                dep_files: &[("src/lib.rs", dep_src)],
+                ug: &ug,
+                policy: DepDelegationPolicy::Enabled,
+            });
+            assert!(
+                plan.actions.is_empty(),
+                "case `{label}` unexpectedly delegated: {:#?}",
+                plan.actions
+            );
+        }
+
+        // Positive control: untyped `64` in `.len() == 64` STILL binds to `len: usize`.
+        let fp_len_lit = concat!(
+            "pub fn is_blake3_ref(s: &str) -> bool {\n",
+            "    s.strip_prefix(\"blake3:\").is_some_and(|hex| {\n",
+            "        hex.len() == 64\n",
+            "            && hex.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))\n",
+            "    })\n",
+            "}\n",
+        );
+        let dep_len = concat!(
+            "pub fn is_prefixed_lower_hex(input: &str, prefix: &str, len: usize) -> bool {\n",
+            "    input.strip_prefix(prefix).is_some_and(|h| {\n",
+            "        h.len() == len\n",
+            "            && h.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))\n",
+            "    })\n",
+            "}\n",
+        );
+        let (plan_ok, _) = run_dep_plan(&DepPlanInput {
+            fp_files: &[("src/lib.rs", fp_len_lit)],
+            fp_manifest: Some(manifest),
+            dep_repo,
+            dep_role: SourceRole::DirectDependency,
+            dep_pkg: "content-identity-core",
+            dep_files: &[("src/lib.rs", dep_len)],
+            ug: &ug,
+            policy: DepDelegationPolicy::Enabled,
+        });
+        assert_eq!(plan_ok.actions.len(), 1, "{:#?}", plan_ok.manual_plans);
+    }
+
+    #[test]
+    fn partial_local_const_inlining_does_not_bypass_body_portability() {
+        let dep_repo = "dep:cargo:content-identity-core@0.1.0";
+        let manifest = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ncontent-identity-core = \"0.1.0\"\n";
+        let ug = build_unit_graph_json("app", "content-identity-core", "0.1.0", None, true);
+
+        let cases = [
+            (
+                "method receiver on partially inlined const",
+                concat!(
+                    "const X: u8 = 1;\n",
+                    "pub fn f(n: u32) -> u32 {\n",
+                    "    let a = X;\n",
+                    "    let b = X.wrapping_add(255) as u32;\n",
+                    "    n.wrapping_add(a as u32).wrapping_add(b)\n",
+                    "}\n",
+                ),
+                concat!(
+                    "const X: u32 = 1;\n",
+                    "pub fn g(n: u32) -> u32 {\n",
+                    "    let a = X;\n",
+                    "    let b = X.wrapping_add(255) as u32;\n",
+                    "    n.wrapping_add(a as u32).wrapping_add(b)\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "reference &X on partially inlined const",
+                concat!(
+                    "const X: u8 = 1;\n",
+                    "pub fn f(n: usize) -> usize {\n",
+                    "    let a = X;\n",
+                    "    let sz = std::mem::size_of_val(&X);\n",
+                    "    n.wrapping_add(a as usize).wrapping_add(sz)\n",
+                    "}\n",
+                ),
+                concat!(
+                    "const X: u32 = 1;\n",
+                    "pub fn g(n: usize) -> usize {\n",
+                    "    let a = X;\n",
+                    "    let sz = std::mem::size_of_val(&X);\n",
+                    "    n.wrapping_add(a as usize).wrapping_add(sz)\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "format capture {X} on partially inlined const",
+                concat!(
+                    "const X: u8 = 1;\n",
+                    "pub fn f(s: &str) -> String {\n",
+                    "    let a = X as u32;\n",
+                    "    let mut out = format!(\"{s}:{X}:{a}\");\n",
+                    "    out.push('!');\n",
+                    "    out\n",
+                    "}\n",
+                ),
+                concat!(
+                    "const X: u8 = 2;\n",
+                    "pub fn g(s: &str) -> String {\n",
+                    "    let a = X as u32;\n",
+                    "    let mut out = format!(\"{s}:{X}:{a}\");\n",
+                    "    out.push('!');\n",
+                    "    out\n",
+                    "}\n",
+                ),
+            ),
+            (
+                "array length [u8; X] on partially inlined const",
+                concat!(
+                    "const X: usize = 4;\n",
+                    "pub fn f(v: u8) -> usize {\n",
+                    "    let _a = X;\n",
+                    "    let buf: [u8; X] = [v; 4];\n",
+                    "    buf.len().wrapping_add(1)\n",
+                    "}\n",
+                ),
+                concat!(
+                    "const X: usize = 4;\n",
+                    "pub fn g(v: u8) -> usize {\n",
+                    "    let _a = X;\n",
+                    "    let buf: [u8; X] = [v; 4];\n",
+                    "    buf.len().wrapping_add(1)\n",
+                    "}\n",
+                ),
+            ),
+        ];
+
+        for (label, fp_src, dep_src) in cases {
+            let (plan, _) = run_dep_plan(&DepPlanInput {
+                fp_files: &[("src/lib.rs", fp_src)],
+                fp_manifest: Some(manifest),
+                dep_repo,
+                dep_role: SourceRole::DirectDependency,
+                dep_pkg: "content-identity-core",
+                dep_files: &[("src/lib.rs", dep_src)],
+                ug: &ug,
+                policy: DepDelegationPolicy::Enabled,
+            });
+            assert!(
+                plan.actions.is_empty(),
+                "case `{label}` unexpectedly delegated: {:#?}",
+                plan.actions
+            );
         }
     }
 }

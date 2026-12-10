@@ -18,6 +18,9 @@ use std::collections::BTreeMap;
 
 use crate::Analyzer;
 use crate::cluster::canonical_unit_order;
+use crate::fleet_index::{
+    FleetExtractionMatch, FleetLeafIndex, FleetTypeEntry, extract_source_for_fleet_query,
+};
 use crate::index::{
     AnalysisConfig, AnalysisReport, BlockDetectionPolicy, CloneMatch, CodeUnitRef, CrossRepoPolicy,
     ExactMatchKind, TestPolicy, classify_exact,
@@ -34,6 +37,8 @@ pub const RULE_LITERAL_CLONE: &str = "vein/literal-clone";
 pub const RULE_NEAR_CLONE: &str = "vein/near-clone";
 /// Rule for `struct`/`enum`/`trait` declarations with identical structural shapes.
 pub const RULE_TYPE_SHAPE_CLONE: &str = "vein/type-shape-clone";
+/// Rule for candidate code or types duplicating an owned leaf-crate helper/type in a [`FleetLeafIndex`].
+pub const RULE_FLEET_LEAF_DUPLICATE: &str = "vein/fleet-leaf-duplicate";
 
 /// Lint severity of a seam diagnostic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -252,6 +257,214 @@ pub fn check_candidate_against_corpus(
         ));
     }
     out
+}
+
+/// Check a batch of `(repo, path, source)` triples against a pre-built [`FleetLeafIndex`].
+///
+/// Every returned diagnostic is anchored in one of `sources`, uses
+/// [`RULE_FLEET_LEAF_DUPLICATE`], and picks the single best leaf-crate match per
+/// candidate function or type. Sources belonging to an indexed leaf crate never
+/// flag against themselves, and output is independent of input slice ordering.
+pub fn check_sources_against_fleet_index(
+    sources: &[(String, String, String)],
+    index: &FleetLeafIndex,
+    config: &OctetSeamCheckConfig,
+) -> Vec<OctetSeamDiagnostic> {
+    let mut ordered: Vec<&(String, String, String)> = sources.iter().collect();
+    ordered.sort();
+    ordered.dedup_by(|later, first| later.0 == first.0 && later.1 == first.1);
+
+    let mut code_diags: Vec<(ExactMatchKind, OctetSeamDiagnostic)> = Vec::new();
+    let mut type_diags: Vec<OctetSeamDiagnostic> = Vec::new();
+
+    for (repo, path, source) in ordered {
+        collect_fleet_index_diagnostics(
+            repo,
+            path,
+            source,
+            index,
+            config,
+            &mut code_diags,
+            &mut type_diags,
+        );
+    }
+
+    finalize_fleet_diagnostics(code_diags, type_diags, config.analysis.max_matches)
+}
+
+/// Check one candidate Rust file at `(candidate_repo, candidate_path)` against a
+/// pre-built [`FleetLeafIndex`].
+///
+/// Uses the leaf-index token floor so tiny helpers (such as `hex_nibble` or
+/// `is_blake3_hex`) are detected immediately with an actionable 1-line delegation
+/// message pointing to the owning leaf crate. Unparsable sources yield no diagnostics.
+pub fn check_candidate_against_fleet_index(
+    candidate_repo: &str,
+    candidate_path: &str,
+    candidate_source: &str,
+    index: &FleetLeafIndex,
+    config: &OctetSeamCheckConfig,
+) -> Vec<OctetSeamDiagnostic> {
+    let mut code_diags: Vec<(ExactMatchKind, OctetSeamDiagnostic)> = Vec::new();
+    let mut type_diags: Vec<OctetSeamDiagnostic> = Vec::new();
+    collect_fleet_index_diagnostics(
+        candidate_repo,
+        candidate_path,
+        candidate_source,
+        index,
+        config,
+        &mut code_diags,
+        &mut type_diags,
+    );
+    finalize_fleet_diagnostics(code_diags, type_diags, config.analysis.max_matches)
+}
+
+fn collect_fleet_index_diagnostics(
+    candidate_repo: &str,
+    candidate_path: &str,
+    candidate_source: &str,
+    index: &FleetLeafIndex,
+    config: &OctetSeamCheckConfig,
+    code_diags: &mut Vec<(ExactMatchKind, OctetSeamDiagnostic)>,
+    type_diags: &mut Vec<OctetSeamDiagnostic>,
+) {
+    let Some(extracted) = extract_source_for_fleet_query(candidate_source, &config.analysis) else {
+        return;
+    };
+
+    for m in index.query_extraction(candidate_repo, &extracted, &config.analysis) {
+        let kind = m.best_match.match_kind;
+        code_diags.push((
+            kind,
+            fleet_code_diagnostic(candidate_repo, candidate_path, &m, config),
+        ));
+    }
+
+    if config.include_type_shapes {
+        for shape in &extracted.type_shapes {
+            if !admits(config.analysis.test_policy, shape.is_test) {
+                continue;
+            }
+            if let Some(best) = index
+                .query_type_shape(candidate_repo, shape)
+                .into_iter()
+                .next()
+            {
+                type_diags.push(fleet_type_diagnostic(
+                    candidate_repo,
+                    candidate_path,
+                    shape,
+                    &best.entry,
+                    config,
+                ));
+            }
+        }
+    }
+}
+
+fn finalize_fleet_diagnostics(
+    mut code_diags: Vec<(ExactMatchKind, OctetSeamDiagnostic)>,
+    mut type_diags: Vec<OctetSeamDiagnostic>,
+    max_matches: usize,
+) -> Vec<OctetSeamDiagnostic> {
+    code_diags.sort_by(|(ka, a), (kb, b)| {
+        kind_strength(*kb)
+            .cmp(&kind_strength(*ka))
+            .then_with(|| b.jaccard.total_cmp(&a.jaccard))
+            .then_with(|| fleet_diag_site_order(a, b))
+    });
+    type_diags.sort_by(fleet_diag_site_order);
+
+    let mut out: Vec<OctetSeamDiagnostic> = code_diags
+        .into_iter()
+        .take(max_matches)
+        .map(|(_, d)| d)
+        .collect();
+    out.extend(type_diags.into_iter().take(max_matches));
+    out
+}
+
+fn fleet_diag_site_order(a: &OctetSeamDiagnostic, b: &OctetSeamDiagnostic) -> Ordering {
+    (
+        a.repo.as_str(),
+        a.path.as_str(),
+        a.start_line,
+        a.end_line,
+        a.symbol.as_str(),
+        a.counterpart_symbol.as_str(),
+    )
+        .cmp(&(
+            b.repo.as_str(),
+            b.path.as_str(),
+            b.start_line,
+            b.end_line,
+            b.symbol.as_str(),
+            b.counterpart_symbol.as_str(),
+        ))
+}
+
+fn fleet_code_diagnostic(
+    repo: &str,
+    path: &str,
+    matched: &FleetExtractionMatch,
+    config: &OctetSeamCheckConfig,
+) -> OctetSeamDiagnostic {
+    let entry = &matched.best_match.entry;
+    let kind = matched.best_match.match_kind;
+    let jaccard = matched.best_match.jaccard;
+    OctetSeamDiagnostic {
+        rule_id: RULE_FLEET_LEAF_DUPLICATE.to_owned(),
+        severity: config.severity_for(kind),
+        repo: repo.to_owned(),
+        path: path.to_owned(),
+        start_line: matched.candidate_start_line,
+        end_line: matched.candidate_end_line,
+        symbol: matched.candidate_symbol.clone(),
+        counterpart_repo: entry.package_name.clone(),
+        counterpart_path: entry.source_path.clone(),
+        counterpart_symbol: entry.qualified_path.clone(),
+        counterpart_start_line: entry.start_line,
+        jaccard,
+        message: format!(
+            "duplicates owned leaf crate helper `{}` ({}; jaccard={jaccard:.2}) — \
+             delegate to `{}(...)` (add `{}` dependency if needed) instead of reimplementing",
+            entry.qualified_path,
+            crate::vein_shared::exact_kind_str(kind),
+            entry.qualified_path,
+            entry.package_name,
+        ),
+    }
+}
+
+fn fleet_type_diagnostic(
+    repo: &str,
+    path: &str,
+    shape: &TypeShape,
+    entry: &FleetTypeEntry,
+    config: &OctetSeamCheckConfig,
+) -> OctetSeamDiagnostic {
+    OctetSeamDiagnostic {
+        rule_id: RULE_FLEET_LEAF_DUPLICATE.to_owned(),
+        severity: config.type_shape_severity,
+        repo: repo.to_owned(),
+        path: path.to_owned(),
+        start_line: shape.line,
+        end_line: shape.line,
+        symbol: shape.name.clone(),
+        counterpart_repo: entry.package_name.clone(),
+        counterpart_path: entry.source_path.clone(),
+        counterpart_symbol: entry.qualified_path.clone(),
+        counterpart_start_line: entry.line,
+        jaccard: 1.0,
+        message: format!(
+            "duplicates owned leaf crate {} `{}` (type-shape; jaccard=1.00) — \
+             reuse `{}` (add `{}` dependency if needed) instead of redefining",
+            type_kind_label(entry.kind),
+            entry.qualified_path,
+            entry.qualified_path,
+            entry.package_name,
+        ),
+    }
 }
 
 /// One unit eligible for scoring, with its sorted, deduplicated shingle set.
@@ -788,12 +1001,351 @@ mod tests {
         assert!(!snippet_has_top_level_receiver_fn(
             "pub fn f() { let _ = \"fn helper(&self)\"; }"
         ));
-        assert!(!snippet_has_top_level_receiver_fn(
-            "fn a(selfish: u8) {}"
-        ));
+        assert!(!snippet_has_top_level_receiver_fn("fn a(selfish: u8) {}"));
         assert!(!snippet_has_top_level_receiver_fn(
             "impl Foo { pub fn a(&self) {} }"
         ));
         assert!(!snippet_has_top_level_receiver_fn("let x = 1;"));
+    }
+
+    fn fleet_test_index() -> FleetLeafIndex {
+        use crate::fleet_index::LeafCrateInput;
+
+        let content_identity_lib = r#"
+mod hex;
+pub use hex::{hex_nibble, is_blake3_hex, is_prefixed_blake3};
+
+pub struct DigestEnvelope {
+    pub algorithm: String,
+    pub digest_hex: String,
+}
+
+fn private_leaf_only(b: u8) -> bool {
+    b == b'0' || b == b'1'
+}
+"#;
+        let content_identity_hex = r#"
+pub fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+pub fn is_blake3_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+pub fn is_prefixed_blake3(s: &str, prefix: &str) -> bool {
+    s.strip_prefix(prefix)
+        .is_some_and(|rest| rest.len() == 64 && rest.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
+}
+"#;
+        let secret_screen_lib = r#"
+pub fn is_secret_value(s: &str) -> bool {
+    let trimmed = s.trim();
+    trimmed.starts_with("sk-")
+        || trimmed.starts_with("ghp_")
+        || trimmed.starts_with("AIza")
+}
+
+pub fn tiny_ten_tok(x: u8) -> bool {
+    x == 1
+}
+"#;
+        FleetLeafIndex::build(
+            &[
+                LeafCrateInput {
+                    crate_name: "content_identity_core".to_owned(),
+                    package_name: "content-identity-core".to_owned(),
+                    repo: "content-identity-core".to_owned(),
+                    files: vec![
+                        ("src/lib.rs".to_owned(), content_identity_lib.to_owned()),
+                        ("src/hex.rs".to_owned(), content_identity_hex.to_owned()),
+                    ],
+                },
+                LeafCrateInput {
+                    crate_name: "secret_screen_core".to_owned(),
+                    package_name: "secret-screen-core".to_owned(),
+                    repo: "secret-screen-core".to_owned(),
+                    files: vec![("src/lib.rs".to_owned(), secret_screen_lib.to_owned())],
+                },
+            ],
+            &AnalysisConfig::default(),
+        )
+    }
+
+    #[test]
+    fn fleet_gate_catches_duplicated_leaf_helpers_including_tiny_functions() {
+        let index = fleet_test_index();
+        let candidate = r#"
+fn parse_nibble(ch: u8) -> Option<u8> {
+    match ch {
+        b'0'..=b'9' => Some(ch - b'0'),
+        b'a'..=b'f' => Some(ch - b'a' + 10),
+        b'A'..=b'F' => Some(ch - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn check_digest(val: &str) -> bool {
+    val.len() == 64 && val.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+}
+
+pub fn looks_like_secret(raw: &str) -> bool {
+    let clean = raw.trim();
+    clean.starts_with("sk-")
+        || clean.starts_with("ghp_")
+        || clean.starts_with("AIza")
+}
+
+fn tiny_dup(n: u8) -> bool {
+    n == 1
+}
+
+fn unrelated_short(s: &str) -> bool {
+    s.is_empty()
+}
+"#;
+        // Default config has min_fn_tokens = 45, min_shared_shingles = 10 — tiny helpers MUST still fire!
+        let diags = check_candidate_against_fleet_index(
+            "cairn",
+            "src/hash.rs",
+            candidate,
+            &index,
+            &OctetSeamCheckConfig::default(),
+        );
+        let symbols: Vec<(&str, &str, &str)> = diags
+            .iter()
+            .map(|d| {
+                (
+                    d.symbol.as_str(),
+                    d.counterpart_repo.as_str(),
+                    d.counterpart_symbol.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            symbols,
+            vec![
+                (
+                    "parse_nibble",
+                    "content-identity-core",
+                    "content_identity_core::hex_nibble",
+                ),
+                (
+                    "check_digest",
+                    "content-identity-core",
+                    "content_identity_core::is_blake3_hex",
+                ),
+                (
+                    "looks_like_secret",
+                    "secret-screen-core",
+                    "secret_screen_core::is_secret_value",
+                ),
+                (
+                    "tiny_dup",
+                    "secret-screen-core",
+                    "secret_screen_core::tiny_ten_tok",
+                ),
+            ],
+            "{diags:#?}"
+        );
+        for d in &diags {
+            assert_eq!(d.rule_id, RULE_FLEET_LEAF_DUPLICATE);
+            assert_eq!(d.repo, "cairn");
+            assert_eq!(d.path, "src/hash.rs");
+            assert_eq!(d.severity, SeamSeverity::Warning);
+            assert!((d.jaccard - 1.0).abs() < 1e-9);
+            assert!(
+                d.message.contains("duplicates owned leaf crate helper"),
+                "{}",
+                d.message
+            );
+            assert!(d.message.contains("delegate to `"), "{}", d.message);
+            assert!(d.message.contains("dependency if needed"), "{}", d.message);
+        }
+        assert_eq!(
+            diags[0].message,
+            "duplicates owned leaf crate helper `content_identity_core::hex_nibble` \
+             (exact-normalized-ast; jaccard=1.00) — delegate to \
+             `content_identity_core::hex_nibble(...)` (add `content-identity-core` \
+             dependency if needed) instead of reimplementing"
+        );
+    }
+
+    #[test]
+    fn fleet_gate_check_sources_is_order_independent_and_handles_types() {
+        let index = fleet_test_index();
+        let src_a = r#"
+fn local_secret(v: &str) -> bool {
+    let t = v.trim();
+    t.starts_with("tok_")
+        || t.starts_with("pat_")
+        || t.starts_with("key_")
+}
+"#;
+        let src_b = r#"
+pub struct LocalEnvelope {
+    pub digest_hex: String,
+    pub algorithm: String,
+}
+"#;
+        let forward_sources = [
+            triple("repo-a", "src/sec.rs", src_a),
+            triple("repo-b", "src/env.rs", src_b),
+        ];
+        let reversed_sources = [
+            triple("repo-b", "src/env.rs", src_b),
+            triple("repo-a", "src/sec.rs", src_a),
+        ];
+        let mut cfg = OctetSeamCheckConfig::default();
+        let fwd = check_sources_against_fleet_index(&forward_sources, &index, &cfg);
+        let rev = check_sources_against_fleet_index(&reversed_sources, &index, &cfg);
+        assert_eq!(fwd, rev);
+        assert_eq!(fwd.len(), 2, "{fwd:#?}");
+        assert_eq!(fwd[0].symbol, "local_secret");
+        assert_eq!(fwd[0].rule_id, RULE_FLEET_LEAF_DUPLICATE);
+        assert!(
+            fwd[0].message.contains("literal-parameterized"),
+            "{}",
+            fwd[0].message
+        );
+        assert_eq!(fwd[1].symbol, "LocalEnvelope");
+        assert_eq!(fwd[1].rule_id, RULE_FLEET_LEAF_DUPLICATE);
+        assert_eq!(
+            fwd[1].counterpart_symbol,
+            "content_identity_core::DigestEnvelope"
+        );
+        assert!(fwd[1].message.contains("type-shape"), "{}", fwd[1].message);
+
+        cfg.include_type_shapes = false;
+        let without_types = check_sources_against_fleet_index(&forward_sources, &index, &cfg);
+        assert_eq!(without_types.len(), 1);
+        assert_eq!(without_types[0].symbol, "local_secret");
+    }
+
+    #[test]
+    fn fleet_gate_never_flags_leaf_crate_against_itself_or_private_leaf_helpers() {
+        let index = fleet_test_index();
+        let cfg = OctetSeamCheckConfig::default();
+        let self_src = r#"
+pub fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+pub struct DigestEnvelope {
+    pub algorithm: String,
+    pub digest_hex: String,
+}
+"#;
+        assert!(
+            check_candidate_against_fleet_index(
+                "content-identity-core",
+                "src/hex.rs",
+                self_src,
+                &index,
+                &cfg,
+            )
+            .is_empty()
+        );
+
+        // Duplicating a private helper in the leaf crate must NOT fire because it is not indexed.
+        let private_dup = "fn other_private(c: u8) -> bool { c == b'0' || c == b'1' }";
+        assert!(
+            check_candidate_against_fleet_index(
+                "other-repo",
+                "src/lib.rs",
+                private_dup,
+                &index,
+                &cfg,
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn fleet_gate_picks_single_best_match_deterministically_on_tie() {
+        use crate::fleet_index::LeafCrateInput;
+
+        let shared_fn = r#"
+pub fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+"#;
+        let index = FleetLeafIndex::build(
+            &[
+                LeafCrateInput {
+                    crate_name: "zeta_core".to_owned(),
+                    package_name: "zeta-core".to_owned(),
+                    repo: "zeta-core".to_owned(),
+                    files: vec![("src/lib.rs".to_owned(), shared_fn.to_owned())],
+                },
+                LeafCrateInput {
+                    crate_name: "alpha_core".to_owned(),
+                    package_name: "alpha-core".to_owned(),
+                    repo: "alpha-core".to_owned(),
+                    files: vec![("src/lib.rs".to_owned(), shared_fn.to_owned())],
+                },
+            ],
+            &AnalysisConfig::default(),
+        );
+        let diags = check_candidate_against_fleet_index(
+            "consumer",
+            "src/lib.rs",
+            shared_fn,
+            &index,
+            &OctetSeamCheckConfig::default(),
+        );
+        assert_eq!(diags.len(), 1);
+        assert_eq!(diags[0].counterpart_symbol, "alpha_core::hex_nibble");
+    }
+
+    #[test]
+    fn fleet_gate_detects_near_clone_with_note_severity() {
+        let index = fleet_test_index();
+        let near_secret = r#"
+fn check_api_secret(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    trimmed.starts_with("sk-")
+        || trimmed.starts_with("ghp_")
+        || trimmed.starts_with("AIza")
+}
+"#;
+        let diags = check_candidate_against_fleet_index(
+            "consumer",
+            "src/secret.rs",
+            near_secret,
+            &index,
+            &OctetSeamCheckConfig::default(),
+        );
+        assert_eq!(diags.len(), 1, "{diags:#?}");
+        assert_eq!(diags[0].rule_id, RULE_FLEET_LEAF_DUPLICATE);
+        assert_eq!(diags[0].severity, SeamSeverity::Note);
+        assert_eq!(
+            diags[0].counterpart_symbol,
+            "secret_screen_core::is_secret_value"
+        );
+        assert!(diags[0].jaccard > 0.5 && diags[0].jaccard < 1.0);
+        assert!(
+            diags[0].message.contains("near-clone"),
+            "{}",
+            diags[0].message
+        );
     }
 }

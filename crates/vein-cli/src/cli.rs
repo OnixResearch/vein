@@ -36,6 +36,7 @@ impl ExtractMode {
 pub enum VerifyMode {
     Off,
     CargoCheck,
+    Auto,
     CustomCommand(String),
 }
 
@@ -277,9 +278,18 @@ struct RawArgs {
     /// Write planned extraction edits to disk.
     #[arg(long)]
     apply: bool,
+    /// Apply a serialized `Vec<FileEdit>` JSON file (e.g. `edits.json` from `--emit-extract-dag`)
+    /// directly to a single repository directory with path-safety checks and rollback.
+    #[arg(long, value_name = "EDITS_JSON")]
+    apply_edits: Option<PathBuf>,
     /// Verify applied edits with `cargo check --all-targets`, rolling back failures.
     #[arg(long)]
     verify: bool,
+    /// Verify applied edits with zero-touch environment-aware `cargo check` (cached `flake.nix`
+    /// dev-shell detection, `rust-toolchain.toml` rustup precedence, `CARGO_INCREMENTAL=0`,
+    /// private `CARGO_TARGET_DIR`, linker fallback, and workspace package scoping).
+    #[arg(long, conflicts_with_all = ["verify", "verify_cmd"])]
+    verify_auto: bool,
     /// Verify applied edits with a custom shell command instead of `cargo check`.
     #[arg(long, value_name = "CMD")]
     verify_cmd: Option<String>,
@@ -454,8 +464,17 @@ struct RawArgs {
         value_parser = clap::value_parser!(u16).range(1..)
     )]
     max_extract_bundles: u16,
-    /// Repository directories to scan.
-    #[arg(value_name = "REPO_DIR", required = true)]
+    /// Build a pre-indexed fleet leaf-crate index JSON file at PATH from the given leaf repositories.
+    #[arg(long, value_name = "PATH", conflicts_with = "fleet_index")]
+    build_fleet_index: Option<PathBuf>,
+    /// Check scanned repositories against a pre-built fleet leaf-crate index JSON file.
+    #[arg(long, value_name = "PATH", conflicts_with = "build_fleet_index")]
+    fleet_index: Option<PathBuf>,
+    /// Exit non-zero when `--fleet-index` reports any duplicate of an indexed leaf-crate helper.
+    #[arg(long, requires = "fleet_index")]
+    fail_on_fleet_seams: bool,
+    /// Repository directories to scan (or single target repo for `--apply-edits`, defaulting to `.`).
+    #[arg(value_name = "REPO_DIR", required_unless_present = "apply_edits")]
     repos: Vec<PathBuf>,
 }
 
@@ -466,6 +485,8 @@ pub struct CliArgs {
     pub format: OutputFormat,
     pub cross_repo: Option<CrossRepoPolicy>,
     pub extract_mode: ExtractMode,
+    /// Serialized `Vec<FileEdit>` JSON file to apply directly (`--apply-edits`).
+    pub apply_edits: Option<PathBuf>,
     pub verify_mode: VerifyMode,
     pub extract_to: Option<String>,
     /// Repository-relative shared Nickel module for `--extract-nickel`.
@@ -510,6 +531,12 @@ pub struct CliArgs {
     pub offline: bool,
     /// Plan coherent shared-library bundles from the unit graph (`--plan-shared-libs`).
     pub plan_shared_libs: bool,
+    /// Output path for building a pre-indexed fleet leaf-crate index (`--build-fleet-index`).
+    pub build_fleet_index: Option<PathBuf>,
+    /// Pre-built fleet leaf-crate index JSON to check scanned repos against (`--fleet-index`).
+    pub fleet_index: Option<PathBuf>,
+    /// Exit non-zero when `--fleet-index` finds duplicates (`--fail-on-fleet-seams`).
+    pub fail_on_fleet_seams: bool,
 }
 
 impl CliArgs {
@@ -556,11 +583,17 @@ impl From<RawArgs> for CliArgs {
         }
         let verify_mode = match raw.verify_cmd {
             Some(cmd) => VerifyMode::CustomCommand(cmd),
+            None if raw.verify_auto => VerifyMode::Auto,
             None if raw.verify => VerifyMode::CargoCheck,
             None => VerifyMode::Off,
         };
+        let repos = if raw.apply_edits.is_some() && raw.repos.is_empty() {
+            vec![PathBuf::from(".")]
+        } else {
+            raw.repos
+        };
         Self {
-            repos: raw.repos,
+            repos,
             format: if raw.sarif {
                 OutputFormat::Sarif
             } else if raw.json {
@@ -570,6 +603,7 @@ impl From<RawArgs> for CliArgs {
             },
             cross_repo,
             extract_mode,
+            apply_edits: raw.apply_edits,
             verify_mode,
             extract_to: raw.extract_to,
             extract_nickel: raw.extract_nickel,
@@ -673,6 +707,9 @@ impl From<RawArgs> for CliArgs {
             owned_orgs: raw.owned_org,
             offline: raw.offline,
             plan_shared_libs: raw.plan_shared_libs,
+            build_fleet_index: raw.build_fleet_index,
+            fleet_index: raw.fleet_index,
+            fail_on_fleet_seams: raw.fail_on_fleet_seams,
         }
     }
 }
@@ -1169,5 +1206,34 @@ mod tests {
         assert!(
             parse_args_from(["--max-extract-bundles", "abc", "/tmp/a"].map(str::to_owned)).is_err()
         );
+    }
+
+    #[test]
+    fn wave11_verify_auto_and_apply_edits_flags_parse() {
+        let auto = parse(&["--extract", "--apply", "--verify-auto", "/tmp/repo-a"]);
+        assert_eq!(auto.extract_mode, ExtractMode::Apply);
+        assert_eq!(auto.verify_mode, VerifyMode::Auto);
+        assert!(auto.apply_edits.is_none());
+
+        // `--verify-auto` conflicts cleanly with `--verify` and `--verify-cmd`.
+        assert!(
+            parse_args_from(["--verify-auto", "--verify", "/tmp/a"].map(str::to_owned)).is_err()
+        );
+        assert!(
+            parse_args_from(["--verify-auto", "--verify-cmd", "true", "/tmp/a"].map(str::to_owned))
+                .is_err()
+        );
+
+        // `--apply-edits` defaults the target directory to `.` when omitted.
+        let default_dir = parse(&["--apply-edits", "edits.json", "--verify-auto"]);
+        assert_eq!(default_dir.apply_edits, Some(PathBuf::from("edits.json")));
+        assert_eq!(default_dir.repos, vec![PathBuf::from(".")]);
+        assert_eq!(default_dir.verify_mode, VerifyMode::Auto);
+
+        // Explicit target repo directory overrides the `.` default.
+        let explicit_dir = parse(&["--apply-edits", "edits.json", "--json", "/tmp/consumer"]);
+        assert_eq!(explicit_dir.apply_edits, Some(PathBuf::from("edits.json")));
+        assert_eq!(explicit_dir.repos, vec![PathBuf::from("/tmp/consumer")]);
+        assert_eq!(explicit_dir.format, OutputFormat::Json);
     }
 }

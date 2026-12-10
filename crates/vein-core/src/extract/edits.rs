@@ -4,8 +4,11 @@ use std::collections::BTreeSet;
 
 use proc_macro2::{LineColumn, Span, TokenStream, TokenTree};
 use quote::ToTokens;
+use syn::visit::Visit;
 
-use super::equivalence::{COPYABLE_FN_ATTRS, attr_name};
+use super::equivalence::{
+    COPYABLE_FN_ATTRS, all_called_methods_are_std_safe, attr_name, inline_format_captures,
+};
 use super::resolve::FileImportEnv;
 use super::{FileEdit, FileEditKind};
 
@@ -823,6 +826,771 @@ impl UseFilter {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Post-delegation dead-code pruning
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PruneCandidateKind {
+    Const,
+    Use { may_be_trait: bool },
+}
+
+#[derive(Debug, Clone)]
+struct PruneCandidate {
+    ident: String,
+    kind: PruneCandidateKind,
+    /// Deletion byte span `[del_start, del_end)` in the original source.
+    del_start: usize,
+    del_end: usize,
+    /// Item token byte span `[item_start, item_end)` in the original source.
+    item_start: usize,
+    item_end: usize,
+}
+
+/// Known standard-library non-trait types whose single-leaf `use` can never provide
+/// implicit trait methods to unrelated functions.
+const KNOWN_NON_TRAIT_STD_SUFFIXES: &[&str] = &[
+    "Arc",
+    "BTreeMap",
+    "BTreeSet",
+    "BinaryHeap",
+    "Cell",
+    "Cow",
+    "Duration",
+    "HashMap",
+    "HashSet",
+    "Instant",
+    "Mutex",
+    "OnceLock",
+    "Path",
+    "PathBuf",
+    "Rc",
+    "RefCell",
+    "RwLock",
+    "VecDeque",
+];
+
+struct SingleLeafUse {
+    bound_ident: String,
+    orig_leaf: String,
+    full_path: String,
+    is_aliased: bool,
+}
+
+fn is_known_std_non_trait_path(full_path: &str) -> bool {
+    let no_leading = full_path.strip_prefix("::").unwrap_or(full_path);
+    let is_std = no_leading.starts_with("std::")
+        || no_leading.starts_with("core::")
+        || no_leading.starts_with("alloc::");
+    is_std
+        && no_leading
+            .rsplit("::")
+            .next()
+            .is_some_and(|leaf| KNOWN_NON_TRAIT_STD_SUFFIXES.contains(&leaf))
+}
+
+/// Whether a single-leaf `use` may bring a trait into scope for implicit method or
+/// associated-item resolution.
+///
+/// Checks the *original* imported leaf segment (not just the alias) and treats any leaf
+/// starting with an uppercase ASCII character (including ALL_CAPS like `IO`) OR any
+/// aliased import (`as ...`) outside the small std non-trait allowlist as a potential
+/// trait import.
+fn is_pascal_case_trait_candidate(leaf: &SingleLeafUse) -> bool {
+    if is_known_std_non_trait_path(&leaf.full_path) {
+        return false;
+    }
+    let orig_starts_upper = leaf
+        .orig_leaf
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_uppercase());
+    let bound_starts_upper = leaf
+        .bound_ident
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_uppercase());
+    orig_starts_upper || bound_starts_upper || leaf.is_aliased
+}
+
+/// Extract binding details from a private, single-leaf `use` tree (`use foo::bar;` or
+/// `use foo::bar as baz;`), rejecting groups, globs, `self`, and `as _`.
+fn single_leaf_use_binding(u: &syn::ItemUse) -> Option<SingleLeafUse> {
+    let mut parts = Vec::new();
+    let mut tree = &u.tree;
+    loop {
+        match tree {
+            syn::UseTree::Path(p) => {
+                parts.push(p.ident.to_string());
+                tree = &p.tree;
+            }
+            syn::UseTree::Name(n) => {
+                let leaf = n.ident.to_string();
+                if leaf == "self" {
+                    return None;
+                }
+                parts.push(leaf.clone());
+                let prefix = if u.leading_colon.is_some() { "::" } else { "" };
+                return Some(SingleLeafUse {
+                    bound_ident: leaf.clone(),
+                    orig_leaf: leaf,
+                    full_path: format!("{prefix}{}", parts.join("::")),
+                    is_aliased: false,
+                });
+            }
+            syn::UseTree::Rename(r) => {
+                let orig = r.ident.to_string();
+                let alias = r.rename.to_string();
+                if orig == "self" || alias == "_" {
+                    return None;
+                }
+                parts.push(orig.clone());
+                let prefix = if u.leading_colon.is_some() { "::" } else { "" };
+                return Some(SingleLeafUse {
+                    bound_ident: alias,
+                    orig_leaf: orig,
+                    full_path: format!("{prefix}{}", parts.join("::")),
+                    is_aliased: true,
+                });
+            }
+            syn::UseTree::Group(_) | syn::UseTree::Glob(_) => return None,
+        }
+    }
+}
+
+fn has_only_doc_attrs(attrs: &[syn::Attribute]) -> bool {
+    attrs
+        .iter()
+        .all(|a| matches!(a.style, syn::AttrStyle::Outer) && a.path().is_ident("doc"))
+}
+
+fn item_deletion_spans(
+    src: &str,
+    attrs: &[syn::Attribute],
+    head_span: Span,
+    semi_span: Span,
+) -> Option<(usize, usize, usize, usize)> {
+    let first_span = attrs
+        .iter()
+        .find(|a| matches!(a.style, syn::AttrStyle::Outer))
+        .map_or(head_span, |a| a.pound_token.span);
+    let item_start = line_col_to_byte_offset(src, first_span.start())?;
+    let item_end = line_col_to_byte_offset(src, semi_span.end())?;
+    if item_start >= item_end || item_end > src.len() {
+        return None;
+    }
+
+    // Expand backwards over leading horizontal whitespace on the same line if nothing
+    // precedes this item on that line.
+    let prefix = src.get(..item_start)?;
+    let line_start = prefix.rfind('\n').map_or(0, |i| i + 1);
+    let del_start = if prefix[line_start..]
+        .bytes()
+        .all(|b| b == b' ' || b == b'\t')
+    {
+        line_start
+    } else {
+        item_start
+    };
+
+    // Expand forwards past trailing horizontal whitespace and optional line comment + newline
+    // when nothing else follows on the same line; otherwise consume only adjacent spaces.
+    let rest = src.get(item_end..)?;
+    let (line_body, line_end) = match rest.find('\n') {
+        Some(nl) => (&rest[..nl], item_end + nl + 1),
+        None => (rest, src.len()),
+    };
+    let trimmed_rest = line_body.trim();
+    let del_end = if trimmed_rest.is_empty() || trimmed_rest.starts_with("//") {
+        line_end
+    } else {
+        let mut end = item_end;
+        while matches!(src.as_bytes().get(end), Some(b' ' | b'\t')) {
+            end += 1;
+        }
+        end
+    };
+
+    if del_start >= del_end
+        || del_end > src.len()
+        || !src.is_char_boundary(del_start)
+        || !src.is_char_boundary(del_end)
+    {
+        return None;
+    }
+    Some((del_start, del_end, item_start, item_end))
+}
+
+fn collect_stream_idents(stream: TokenStream, out: &mut BTreeSet<String>) {
+    for tree in stream {
+        match tree {
+            TokenTree::Ident(id) => {
+                out.insert(id.to_string());
+            }
+            TokenTree::Group(g) => collect_stream_idents(g.stream(), out),
+            TokenTree::Punct(_) | TokenTree::Literal(_) => {}
+        }
+    }
+}
+
+fn stream_mentions_include_macro(stream: TokenStream) -> bool {
+    let trees: Vec<TokenTree> = stream.into_iter().collect();
+    for (idx, tree) in trees.iter().enumerate() {
+        match tree {
+            TokenTree::Group(g) if stream_mentions_include_macro(g.stream()) => return true,
+            TokenTree::Ident(id)
+                if id == "include"
+                    && matches!(trees.get(idx + 1), Some(TokenTree::Punct(p)) if p.as_char() == '!') =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether `items` (or any descendant inline module / item inside `items`) contains an
+/// out-of-line `mod child;` declaration or an `include!` macro that could observe private
+/// `const`/`use` items of this module via `super::` or textual inclusion.
+fn items_have_out_of_line_mod_or_include(items: &[syn::Item]) -> bool {
+    struct ExternalCodeFinder {
+        found: bool,
+    }
+
+    impl<'ast> Visit<'ast> for ExternalCodeFinder {
+        fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
+            if self.found {
+                return;
+            }
+            if node.content.is_none() {
+                self.found = true;
+                return;
+            }
+            syn::visit::visit_item_mod(self, node);
+        }
+
+        fn visit_macro(&mut self, node: &'ast syn::Macro) {
+            if self.found {
+                return;
+            }
+            if node
+                .path
+                .segments
+                .last()
+                .is_some_and(|s| s.ident == "include")
+                || stream_mentions_include_macro(node.tokens.clone())
+            {
+                self.found = true;
+            }
+        }
+    }
+
+    let mut finder = ExternalCodeFinder { found: false };
+    for item in items {
+        finder.visit_item(item);
+        if finder.found {
+            return true;
+        }
+    }
+    false
+}
+
+fn collect_idents_in_spans(src: &str, spans: &[(usize, usize)]) -> Option<BTreeSet<String>> {
+    let mut idents = BTreeSet::new();
+    for &(start, end) in spans {
+        let slice = src.get(start..end)?;
+        let stream = slice.parse::<TokenStream>().ok()?;
+        collect_stream_idents(stream, &mut idents);
+    }
+    Some(idents)
+}
+
+fn collect_prune_candidates_in_items(
+    src: &str,
+    items: &[syn::Item],
+    replaced_body_spans: &[(usize, usize)],
+    out: &mut Vec<PruneCandidate>,
+) {
+    let mut inline_mods: Vec<(usize, usize, &[syn::Item])> = Vec::new();
+    for item in items {
+        if let syn::Item::Mod(m) = item
+            && let Some((brace, inner)) = &m.content
+        {
+            let Some(ms) = line_col_to_byte_offset(src, brace.span.open().start()) else {
+                return;
+            };
+            let Some(me) = line_col_to_byte_offset(src, brace.span.close().end()) else {
+                return;
+            };
+            inline_mods.push((ms, me, inner.as_slice()));
+        }
+    }
+
+    // Collect candidates strictly from the module(s) directly containing replaced bodies.
+    let direct_spans: Vec<(usize, usize)> = replaced_body_spans
+        .iter()
+        .copied()
+        .filter(|&(bs, be)| !inline_mods.iter().any(|&(ms, me, _)| ms <= bs && be <= me))
+        .collect();
+
+    if !direct_spans.is_empty()
+        && !items_have_out_of_line_mod_or_include(items)
+        && let Some(direct_idents) = collect_idents_in_spans(src, &direct_spans)
+        && !direct_idents.is_empty()
+    {
+        for item in items {
+            match item {
+                syn::Item::Const(c) => {
+                    if !matches!(c.vis, syn::Visibility::Inherited)
+                        || c.ident == "_"
+                        || !has_only_doc_attrs(&c.attrs)
+                    {
+                        continue;
+                    }
+                    let ident = c.ident.to_string();
+                    if !direct_idents.contains(&ident) {
+                        continue;
+                    }
+                    if let Some((del_start, del_end, item_start, item_end)) =
+                        item_deletion_spans(src, &c.attrs, c.const_token.span, c.semi_token.span)
+                    {
+                        out.push(PruneCandidate {
+                            ident,
+                            kind: PruneCandidateKind::Const,
+                            del_start,
+                            del_end,
+                            item_start,
+                            item_end,
+                        });
+                    }
+                }
+                syn::Item::Use(u) => {
+                    if !matches!(u.vis, syn::Visibility::Inherited) || !has_only_doc_attrs(&u.attrs)
+                    {
+                        continue;
+                    }
+                    let Some(leaf) = single_leaf_use_binding(u) else {
+                        continue;
+                    };
+                    if !direct_idents.contains(&leaf.bound_ident) {
+                        continue;
+                    }
+                    if let Some((del_start, del_end, item_start, item_end)) =
+                        item_deletion_spans(src, &u.attrs, u.use_token.span, u.semi_token.span)
+                    {
+                        let kind = may_be_trait_kind(&leaf);
+                        out.push(PruneCandidate {
+                            ident: leaf.bound_ident,
+                            kind,
+                            del_start,
+                            del_end,
+                            item_start,
+                            item_end,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    for (ms, me, inner) in inline_mods {
+        let child_spans: Vec<(usize, usize)> = replaced_body_spans
+            .iter()
+            .copied()
+            .filter(|&(bs, be)| ms <= bs && be <= me)
+            .collect();
+        if !child_spans.is_empty() {
+            collect_prune_candidates_in_items(src, inner, &child_spans, out);
+        }
+    }
+}
+
+fn may_be_trait_kind(leaf: &SingleLeafUse) -> PruneCandidateKind {
+    PruneCandidateKind::Use {
+        may_be_trait: is_pascal_case_trait_candidate(leaf),
+    }
+}
+
+fn span_overlaps_any(span: (usize, usize), edits: &[&FileEdit]) -> bool {
+    edits.iter().any(|e| {
+        e.kind == FileEditKind::ReplaceSpan
+            && ((span.0 < e.end_byte && e.start_byte < span.1) || span.0 == e.start_byte)
+    })
+}
+
+/// Map a byte span `(start, end)` in `orig_src` into the post-edit coordinate space after
+/// applying non-overlapping `ReplaceSpan` edits (all strictly disjoint from `(start, end)`).
+fn shift_span_after_edits(span: (usize, usize), edits: &[&FileEdit]) -> Option<(usize, usize)> {
+    let mut delta: isize = 0;
+    for edit in edits {
+        if edit.kind != FileEditKind::ReplaceSpan {
+            continue;
+        }
+        if edit.end_byte <= span.0 {
+            let removed = isize::try_from(edit.end_byte - edit.start_byte).ok()?;
+            let added = isize::try_from(edit.replacement.len()).ok()?;
+            delta = delta.checked_add(added.checked_sub(removed)?)?;
+        } else if edit.start_byte < span.1 {
+            return None;
+        }
+    }
+    let new_start = usize::try_from(isize::try_from(span.0).ok()?.checked_add(delta)?).ok()?;
+    let new_end = usize::try_from(isize::try_from(span.1).ok()?.checked_add(delta)?).ok()?;
+    Some((new_start, new_end))
+}
+
+fn is_rust_ident_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn contains_whole_word(text: &str, word: &str) -> bool {
+    if word.is_empty() || text.len() < word.len() {
+        return false;
+    }
+    let mut search_from = 0usize;
+    while let Some(rel) = text[search_from..].find(word) {
+        let start = search_from + rel;
+        let end = start + word.len();
+        let prev_ok = text[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_rust_ident_char(c));
+        let next_ok = text[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !is_rust_ident_char(c));
+        if prev_ok && next_ok {
+            return true;
+        }
+        search_from = start + word.len();
+    }
+    false
+}
+
+/// Scan `stream` recursively (including macro inputs and attribute groups) for any
+/// occurrence of `target` as an `Ident` or inline format capture outside `excluded_span`.
+/// Returns `true` if referenced (or if any token span cannot be mapped — fail-closed).
+fn token_stream_references_ident(
+    src: &str,
+    stream: TokenStream,
+    target: &str,
+    excluded_span: (usize, usize),
+) -> bool {
+    for tree in stream {
+        match tree {
+            TokenTree::Group(g) => {
+                if token_stream_references_ident(src, g.stream(), target, excluded_span) {
+                    return true;
+                }
+            }
+            TokenTree::Ident(id) => {
+                if id == target {
+                    let Some(byte_off) = line_col_to_byte_offset(src, id.span().start()) else {
+                        return true;
+                    };
+                    if byte_off < excluded_span.0 || byte_off >= excluded_span.1 {
+                        return true;
+                    }
+                }
+            }
+            TokenTree::Literal(lit) => {
+                let raw = lit.to_string();
+                if (raw.starts_with('"') || raw.starts_with("r\"") || raw.starts_with("r#"))
+                    && let Ok(ls) = syn::parse_str::<syn::LitStr>(&raw)
+                    && inline_format_captures(&ls.value())
+                        .iter()
+                        .any(|cap| cap == target)
+                {
+                    let Some(byte_off) = line_col_to_byte_offset(src, lit.span().start()) else {
+                        return true;
+                    };
+                    if byte_off < excluded_span.0 || byte_off >= excluded_span.1 {
+                        return true;
+                    }
+                }
+            }
+            TokenTree::Punct(_) => {}
+        }
+    }
+    false
+}
+
+/// Scan all `#[doc = "..."]` / `#![doc = "..."]` attributes in `file` outside `excluded_span`
+/// for whole-word references to `target` (preventing broken rustdoc intra-doc links).
+fn file_docs_reference_ident(
+    src: &str,
+    file: &syn::File,
+    target: &str,
+    excluded_span: (usize, usize),
+) -> bool {
+    struct DocScanner<'a> {
+        src: &'a str,
+        target: &'a str,
+        excluded_span: (usize, usize),
+        found: bool,
+    }
+
+    impl<'ast> Visit<'ast> for DocScanner<'_> {
+        fn visit_attribute(&mut self, attr: &'ast syn::Attribute) {
+            if self.found {
+                return;
+            }
+            if !attr.path().is_ident("doc") {
+                return;
+            }
+            let Some(byte_off) = line_col_to_byte_offset(self.src, attr.pound_token.span.start())
+            else {
+                self.found = true;
+                return;
+            };
+            if byte_off >= self.excluded_span.0 && byte_off < self.excluded_span.1 {
+                return;
+            }
+            if let syn::Meta::NameValue(nv) = &attr.meta
+                && let syn::Expr::Lit(el) = &nv.value
+                && let syn::Lit::Str(ls) = &el.lit
+                && contains_whole_word(&ls.value(), self.target)
+            {
+                self.found = true;
+            }
+        }
+    }
+
+    let mut scanner = DocScanner {
+        src,
+        target,
+        excluded_span,
+        found: false,
+    };
+    scanner.visit_file(file);
+    scanner.found
+}
+
+/// Whether every function/method in `file` only calls guaranteed std inherent/prelude methods
+/// (so removing a PascalCase `use` cannot break implicit trait method dispatch).
+fn all_file_fns_use_only_std_safe_methods(file: &syn::File) -> bool {
+    struct SafeMethodChecker {
+        all_safe: bool,
+    }
+
+    impl<'ast> Visit<'ast> for SafeMethodChecker {
+        fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
+            if !self.all_safe {
+                return;
+            }
+            if !all_called_methods_are_std_safe(node) {
+                self.all_safe = false;
+                return;
+            }
+            syn::visit::visit_item_fn(self, node);
+        }
+
+        fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
+            if !self.all_safe {
+                return;
+            }
+            let view = syn::ItemFn {
+                attrs: Vec::new(),
+                vis: syn::Visibility::Inherited,
+                sig: node.sig.clone(),
+                block: Box::new(node.block.clone()),
+            };
+            if !all_called_methods_are_std_safe(&view) {
+                self.all_safe = false;
+                return;
+            }
+            syn::visit::visit_impl_item_fn(self, node);
+        }
+
+        fn visit_trait_item_fn(&mut self, node: &'ast syn::TraitItemFn) {
+            if !self.all_safe {
+                return;
+            }
+            if let Some(body) = &node.default {
+                let view = syn::ItemFn {
+                    attrs: Vec::new(),
+                    vis: syn::Visibility::Inherited,
+                    sig: node.sig.clone(),
+                    block: Box::new(body.clone()),
+                };
+                if !all_called_methods_are_std_safe(&view) {
+                    self.all_safe = false;
+                    return;
+                }
+            }
+            syn::visit::visit_trait_item_fn(self, node);
+        }
+
+        fn visit_item_const(&mut self, _: &'ast syn::ItemConst) {
+            self.all_safe = false;
+        }
+
+        fn visit_item_static(&mut self, _: &'ast syn::ItemStatic) {
+            self.all_safe = false;
+        }
+
+        fn visit_item_macro(&mut self, _: &'ast syn::ItemMacro) {
+            self.all_safe = false;
+        }
+
+        fn visit_impl_item_const(&mut self, _: &'ast syn::ImplItemConst) {
+            self.all_safe = false;
+        }
+
+        fn visit_impl_item_macro(&mut self, _: &'ast syn::ImplItemMacro) {
+            self.all_safe = false;
+        }
+
+        fn visit_trait_item_const(&mut self, _: &'ast syn::TraitItemConst) {
+            self.all_safe = false;
+        }
+
+        fn visit_trait_item_macro(&mut self, _: &'ast syn::TraitItemMacro) {
+            self.all_safe = false;
+        }
+    }
+
+    let mut checker = SafeMethodChecker { all_safe: true };
+    checker.visit_file(file);
+    checker.all_safe
+}
+
+/// Pure, conservative post-delegation dead-code pruner.
+///
+/// Given a source file `src`, the edits already planned for `(repo, path)`, and the byte
+/// spans of replaced function bodies in `src`, identifies private (`Visibility::Inherited`)
+/// same-file `const` items and private single-leaf `use` items whose bound identifier
+/// appeared in a replaced body and has ZERO remaining references (identifiers, macros,
+/// attributes, format captures, doc links, or potential trait-method dispatch) in the
+/// post-edit file. Returns non-overlapping `ReplaceSpan` deletion edits validated with
+/// `syn::parse_file`. Fails closed on any ambiguity.
+pub fn prune_unused_after_delegation(
+    repo: &str,
+    path: &str,
+    src: &str,
+    planned_edits: &[FileEdit],
+    replaced_body_spans: &[(usize, usize)],
+) -> Vec<FileEdit> {
+    if replaced_body_spans.is_empty() {
+        return Vec::new();
+    }
+    let Ok(orig_file) = syn::parse_file(src) else {
+        return Vec::new();
+    };
+    let same_file_planned: Vec<&FileEdit> = planned_edits
+        .iter()
+        .filter(|e| e.repo == repo && e.path == path)
+        .collect();
+    if same_file_planned.is_empty() {
+        return Vec::new();
+    }
+
+    // Validate all replaced body spans are well-formed token streams before collecting.
+    if collect_idents_in_spans(src, replaced_body_spans).is_none_or(|s| s.is_empty()) {
+        return Vec::new();
+    }
+
+    // Collect candidate private `const` and single-leaf `use` items strictly from the
+    // exact module(s) directly containing `replaced_body_spans` (refusing modules with
+    // out-of-line `mod` items or `include!` macros).
+    let mut candidates = Vec::new();
+    collect_prune_candidates_in_items(src, &orig_file.items, replaced_body_spans, &mut candidates);
+    // Discard any candidate overlapping an already-planned edit.
+    candidates.retain(|c| !span_overlaps_any((c.del_start, c.del_end), &same_file_planned));
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+
+    // Iteratively prune provably dead items (bounded fixed point handles dead const chains).
+    let mut accepted_edits: Vec<FileEdit> = Vec::new();
+    let mut remaining = candidates;
+    loop {
+        let mut base_refs: Vec<&FileEdit> = same_file_planned.clone();
+        base_refs.extend(accepted_edits.iter());
+        let Ok(post_src) = apply_file_edits(Some(src), &base_refs) else {
+            break;
+        };
+        let Ok(post_file) = syn::parse_file(&post_src) else {
+            break;
+        };
+        let Ok(post_stream) = post_src.parse::<TokenStream>() else {
+            break;
+        };
+        let std_safe_methods_only = all_file_fns_use_only_std_safe_methods(&post_file);
+
+        let mut pruned_this_round: Vec<FileEdit> = Vec::new();
+        let mut next_remaining = Vec::new();
+        for cand in remaining {
+            let mut active_refs: Vec<&FileEdit> = base_refs.clone();
+            active_refs.extend(pruned_this_round.iter());
+            if span_overlaps_any((cand.del_start, cand.del_end), &active_refs) {
+                continue;
+            }
+            if matches!(cand.kind, PruneCandidateKind::Use { may_be_trait: true })
+                && !std_safe_methods_only
+            {
+                next_remaining.push(cand);
+                continue;
+            }
+            let Some(shifted_item_span) =
+                shift_span_after_edits((cand.item_start, cand.item_end), &base_refs)
+            else {
+                next_remaining.push(cand);
+                continue;
+            };
+            if token_stream_references_ident(
+                &post_src,
+                post_stream.clone(),
+                &cand.ident,
+                shifted_item_span,
+            ) || file_docs_reference_ident(&post_src, &post_file, &cand.ident, shifted_item_span)
+            {
+                next_remaining.push(cand);
+                continue;
+            }
+            let kind_label = match cand.kind {
+                PruneCandidateKind::Const => "const",
+                PruneCandidateKind::Use { .. } => "use",
+            };
+            let edit = FileEdit {
+                repo: repo.to_owned(),
+                path: path.to_owned(),
+                kind: FileEditKind::ReplaceSpan,
+                start_byte: cand.del_start,
+                end_byte: cand.del_end,
+                replacement: String::new(),
+                description: format!(
+                    "Prune unused private `{kind_label}` `{}` after delegation",
+                    cand.ident
+                ),
+            };
+            // Fail closed: validate that applying this deletion still parses cleanly.
+            active_refs.push(&edit);
+            if apply_file_edits(Some(src), &active_refs)
+                .ok()
+                .and_then(|updated| syn::parse_file(&updated).ok())
+                .is_some()
+            {
+                pruned_this_round.push(edit);
+            } else {
+                next_remaining.push(cand);
+            }
+        }
+        let pruned_any = !pruned_this_round.is_empty();
+        accepted_edits.extend(pruned_this_round);
+        remaining = next_remaining;
+        if !pruned_any || remaining.is_empty() {
+            break;
+        }
+    }
+
+    accepted_edits.sort_by_key(|e| (e.start_byte, e.end_byte));
+    accepted_edits
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1055,5 +1823,318 @@ mod tests {
         // Unparseable Rust file fails safely with `Err`.
         let err = apply_file_edits(Some("pub fn broken( {"), &[&import_edit]).unwrap_err();
         assert!(err.contains("unparseable Rust file"), "{err}");
+    }
+
+    #[test]
+    fn prune_unused_after_delegation_removes_dead_private_consts_and_single_leaf_uses() {
+        let src = concat!(
+            "use std::collections::HashMap;\n",
+            "use crate::util::plain_helper;\n",
+            "use crate::util::helper as h_fn;\n",
+            "pub use crate::reexport::KeptPub;\n",
+            "use crate::grouped::{A, B};\n",
+            "use crate::glob::*;\n",
+            "/// Doc comment on dead const.\n",
+            "const DEAD_LEN: usize = 64;\n",
+            "const STILL_USED: usize = 32;\n",
+            "pub const PUB_LEN: usize = 16;\n",
+            "#[allow(dead_code)]\n",
+            "const ALLOWED_DEAD: usize = 8;\n",
+            "#[cfg(unix)]\n",
+            "const CFG_LEN: usize = 4;\n",
+            "const DOC_LINKED: usize = 2;\n",
+            "const FMT_CAPTURED: usize = 1;\n",
+            "\n",
+            "/// See [`DOC_LINKED`] for details.\n",
+            "pub fn check(s: &str) -> bool {\n",
+            "    let _m: HashMap<u8, usize> = HashMap::new();\n",
+            "    let _ = (plain_helper, h_fn, KeptPub, A, B, DEAD_LEN, STILL_USED, PUB_LEN, ALLOWED_DEAD, CFG_LEN, DOC_LINKED, FMT_CAPTURED);\n",
+            "    s.len() == DEAD_LEN\n",
+            "}\n",
+            "\n",
+            "pub fn other() -> String {\n",
+            "    let _ = STILL_USED;\n",
+            "    format!(\"{FMT_CAPTURED}\")\n",
+            "}\n",
+        );
+        let file = syn::parse_file(src).unwrap();
+        let check_fn = file
+            .items
+            .iter()
+            .find_map(|i| match i {
+                syn::Item::Fn(f) if f.sig.ident == "check" => Some(f),
+                _ => None,
+            })
+            .unwrap();
+        let body_span = block_byte_span(src, &check_fn.block).unwrap();
+        let body_edit = FileEdit {
+            repo: "app".to_owned(),
+            path: "src/lib.rs".to_owned(),
+            kind: FileEditKind::ReplaceSpan,
+            start_byte: body_span.0,
+            end_byte: body_span.1,
+            replacement: "{\n    ::dep::check(s)\n}".to_owned(),
+            description: "delegate".to_owned(),
+        };
+        let pruned = prune_unused_after_delegation(
+            "app",
+            "src/lib.rs",
+            src,
+            std::slice::from_ref(&body_edit),
+            &[body_span],
+        );
+        let mut all = vec![body_edit];
+        all.extend(pruned);
+        let refs: Vec<&FileEdit> = all.iter().collect();
+        let updated = apply_file_edits(Some(src), &refs).unwrap();
+        syn::parse_file(&updated).expect("pruned file parses cleanly");
+
+        // Dead private `const` (with its doc comment), std non-trait `use`, and unaliased
+        // lowercase `use` were pruned.
+        assert!(!updated.contains("DEAD_LEN"), "{updated}");
+        assert!(!updated.contains("Doc comment on dead const"), "{updated}");
+        assert!(
+            !updated.contains("use std::collections::HashMap;"),
+            "{updated}"
+        );
+        assert!(
+            !updated.contains("use crate::util::plain_helper;"),
+            "{updated}"
+        );
+
+        // Aliased non-std `use` is conservatively kept because `post_file` contains `Item::Const`
+        // and non-std associated path `::dep::check`.
+        assert!(
+            updated.contains("use crate::util::helper as h_fn;"),
+            "{updated}"
+        );
+
+        // Everything else was conservatively kept.
+        assert!(
+            updated.contains("pub use crate::reexport::KeptPub;"),
+            "{updated}"
+        );
+        assert!(updated.contains("use crate::grouped::{A, B};"), "{updated}");
+        assert!(updated.contains("use crate::glob::*;"), "{updated}");
+        assert!(
+            updated.contains("const STILL_USED: usize = 32;"),
+            "{updated}"
+        );
+        assert!(
+            updated.contains("pub const PUB_LEN: usize = 16;"),
+            "{updated}"
+        );
+        assert!(
+            updated.contains("const ALLOWED_DEAD: usize = 8;"),
+            "{updated}"
+        );
+        assert!(updated.contains("const CFG_LEN: usize = 4;"), "{updated}");
+        assert!(
+            updated.contains("const DOC_LINKED: usize = 2;"),
+            "{updated}"
+        );
+        assert!(
+            updated.contains("const FMT_CAPTURED: usize = 1;"),
+            "{updated}"
+        );
+    }
+
+    #[test]
+    fn prune_keeps_pascal_case_use_when_other_fn_calls_unknown_method() {
+        let src = concat!(
+            "use crate::traits::MyExt;\n",
+            "pub fn f(s: &str) -> bool { let _ = MyExt::tag(); s.is_empty() }\n",
+            "pub fn g(x: &Foo) { x.custom_method(); }\n",
+        );
+        let file = syn::parse_file(src).unwrap();
+        let f = first_fn(&file);
+        let body_span = block_byte_span(src, &f.block).unwrap();
+        let body_edit = FileEdit {
+            repo: "app".to_owned(),
+            path: "src/lib.rs".to_owned(),
+            kind: FileEditKind::ReplaceSpan,
+            start_byte: body_span.0,
+            end_byte: body_span.1,
+            replacement: "{ ::dep::f(s) }".to_owned(),
+            description: "delegate".to_owned(),
+        };
+        let pruned =
+            prune_unused_after_delegation("app", "src/lib.rs", src, &[body_edit], &[body_span]);
+        assert!(
+            pruned.is_empty(),
+            "must not prune potential trait import when another fn calls an unknown method: {pruned:?}"
+        );
+    }
+
+    #[test]
+    fn prune_soundness_guards_out_of_line_mod_include_nested_mod_and_trait_aliases() {
+        let prune_first_fn = |src: &str, replacement: &str| -> Vec<FileEdit> {
+            let file = syn::parse_file(src).unwrap();
+            let f = first_fn(&file);
+            let body_span = block_byte_span(src, &f.block).unwrap();
+            let body_edit = FileEdit {
+                repo: "app".to_owned(),
+                path: "src/lib.rs".to_owned(),
+                kind: FileEditKind::ReplaceSpan,
+                start_byte: body_span.0,
+                end_byte: body_span.1,
+                replacement: replacement.to_owned(),
+                description: "delegate".to_owned(),
+            };
+            prune_unused_after_delegation("app", "src/lib.rs", src, &[body_edit], &[body_span])
+        };
+
+        // 1. Out-of-line child module (`mod child;`) or `#[cfg(test)] mod tests;` blocks pruning.
+        let with_out_of_line_mod = concat!(
+            "const SHARED: usize = 64;\n",
+            "mod child;\n",
+            "pub fn f(s: &str) -> bool { s.len() == SHARED }\n",
+        );
+        assert!(prune_first_fn(with_out_of_line_mod, "{ s.is_empty() }").is_empty());
+
+        let with_cfg_tests_mod = concat!(
+            "const SHARED: usize = 64;\n",
+            "#[cfg(test)] mod tests;\n",
+            "pub fn f(s: &str) -> bool { s.len() == SHARED }\n",
+        );
+        assert!(prune_first_fn(with_cfg_tests_mod, "{ s.is_empty() }").is_empty());
+
+        let with_nested_out_of_line = concat!(
+            "const SHARED: usize = 64;\n",
+            "mod inner { mod grandchild; }\n",
+            "pub fn f(s: &str) -> bool { s.len() == SHARED }\n",
+        );
+        assert!(prune_first_fn(with_nested_out_of_line, "{ s.is_empty() }").is_empty());
+
+        // 2. `include!` macro blocks pruning.
+        let with_include = concat!(
+            "const SHARED: usize = 64;\n",
+            "include!(\"generated.rs\");\n",
+            "pub fn f(s: &str) -> bool { s.len() == SHARED }\n",
+        );
+        assert!(prune_first_fn(with_include, "{ s.is_empty() }").is_empty());
+
+        // 3. Nested inline `mod`: replacing a fn inside `mod inner` never prunes outer-module items.
+        let nested_src = concat!(
+            "const OUTER: usize = 64;\n",
+            "mod inner {\n",
+            "    const INNER_DEAD: usize = 32;\n",
+            "    pub fn f(s: &str) -> bool { s.len() == super::OUTER && s.len() == INNER_DEAD }\n",
+            "}\n",
+        );
+        let nested_file = syn::parse_file(nested_src).unwrap();
+        let syn::Item::Mod(m) = &nested_file.items[1] else {
+            panic!("expected mod");
+        };
+        let syn::Item::Fn(inner_fn) = &m.content.as_ref().unwrap().1[1] else {
+            panic!("expected inner fn");
+        };
+        let inner_span = block_byte_span(nested_src, &inner_fn.block).unwrap();
+        let inner_edit = FileEdit {
+            repo: "app".to_owned(),
+            path: "src/lib.rs".to_owned(),
+            kind: FileEditKind::ReplaceSpan,
+            start_byte: inner_span.0,
+            end_byte: inner_span.1,
+            replacement: "{ s.is_empty() }".to_owned(),
+            description: "delegate".to_owned(),
+        };
+        let nested_pruned = prune_unused_after_delegation(
+            "app",
+            "src/lib.rs",
+            nested_src,
+            std::slice::from_ref(&inner_edit),
+            &[inner_span],
+        );
+        let mut nested_all = vec![inner_edit];
+        nested_all.extend(nested_pruned);
+        let nested_refs: Vec<&FileEdit> = nested_all.iter().collect();
+        let nested_updated = apply_file_edits(Some(nested_src), &nested_refs).unwrap();
+        assert!(
+            nested_updated.contains("const OUTER: usize = 64;"),
+            "must never prune outer-module const from inner-mod edit:\n{nested_updated}"
+        );
+        assert!(
+            !nested_updated.contains("INNER_DEAD"),
+            "should still prune dead const inside the edited inner mod:\n{nested_updated}"
+        );
+
+        // 4. ALL_CAPS trait (`IO`), lowercase alias of trait (`MyTrait as my_trait`),
+        //    turbofish assoc call, assoc const, and `Item::Const`/`Item::Static`/`Item::Macro`
+        //    all fail closed and keep the potential trait import.
+        let keep_cases = [
+            (
+                "ALL_CAPS trait IO",
+                concat!(
+                    "use crate::traits::IO;\n",
+                    "pub fn f(s: &str) -> bool { let _ = IO::id(); s.is_empty() }\n",
+                    "pub fn g(x: &Foo) { x.read_custom(); }\n",
+                ),
+            ),
+            (
+                "lowercase alias of trait",
+                concat!(
+                    "use crate::traits::MyTrait as my_trait;\n",
+                    "pub fn f(s: &str) -> bool { let _ = my_trait::id(); s.is_empty() }\n",
+                    "pub fn g(x: &Foo) { x.read_custom(); }\n",
+                ),
+            ),
+            (
+                "turbofish associated call",
+                concat!(
+                    "use crate::traits::MyExt;\n",
+                    "pub fn f(s: &str) -> bool { let _ = MyExt::id(); s.is_empty() }\n",
+                    "pub fn g(x: &Foo) { MyType::trait_fn::<u8>(x); }\n",
+                ),
+            ),
+            (
+                "associated constant",
+                concat!(
+                    "use crate::traits::MyExt;\n",
+                    "pub fn f(s: &str) -> bool { let _ = MyExt::id(); s.is_empty() }\n",
+                    "pub fn g() -> usize { MyType::ASSOC }\n",
+                ),
+            ),
+            (
+                "Item::Static in post_file",
+                concat!(
+                    "use crate::traits::MyExt;\n",
+                    "static VAL: usize = MyType::ASSOC;\n",
+                    "pub fn f(s: &str) -> bool { let _ = MyExt::id(); s.is_empty() }\n",
+                ),
+            ),
+            (
+                "Item::Const in post_file",
+                concat!(
+                    "use crate::traits::MyExt;\n",
+                    "const VAL: usize = MyType::ASSOC;\n",
+                    "pub fn f(s: &str) -> bool { let _ = MyExt::id(); s.is_empty() }\n",
+                ),
+            ),
+            (
+                "Item::Macro in post_file",
+                concat!(
+                    "use crate::traits::MyExt;\n",
+                    "lazy_static! { static ref X: usize = 1; }\n",
+                    "pub fn f(s: &str) -> bool { let _ = MyExt::id(); s.is_empty() }\n",
+                ),
+            ),
+        ];
+        for (label, src) in keep_cases {
+            let pruned = prune_first_fn(src, "{ s.is_empty() }");
+            assert!(
+                pruned.is_empty(),
+                "case `{label}` must NOT prune potential trait import: {pruned:?}"
+            );
+        }
+
+        // 5. Positive control: aliased `use` IS pruned when no `const`/`static`/`macro` exists
+        //    and all remaining fns use only std-safe methods.
+        let clean_alias = concat!(
+            "use crate::util::helper as h_fn;\n",
+            "pub fn f(s: &str) -> bool { let _ = h_fn; s.is_empty() }\n",
+            "pub fn g(s: &str) -> usize { s.len() }\n",
+        );
+        assert_eq!(prune_first_fn(clean_alias, "{ s.is_empty() }").len(), 1);
     }
 }

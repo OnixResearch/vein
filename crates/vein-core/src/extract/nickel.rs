@@ -1216,6 +1216,855 @@ fn plan_repo(ctx: &RepoCtx<'_>, files: &[(&str, &str)], plan: &mut ExtractionPla
     planner.run();
 }
 
+// ---------------------------------------------------------------------------------------
+// Cross-repo Nickel contract library synthesis
+// ---------------------------------------------------------------------------------------
+
+/// Synthetic top-level binding name inserted once per rewritten consumer file.
+const SHARED_IMPORT_BINDING: &str = "__vein_shared";
+
+/// Nickel primitive types / contracts and standard library root available in every module.
+const NICKEL_BUILTINS: &[&str] = &["Array", "Bool", "Dyn", "Number", "Record", "String", "std"];
+
+/// Nickel record-field metadata annotations valid immediately after `|`.
+const NICKEL_FIELD_METADATA: &[&str] = &[
+    "default",
+    "doc",
+    "force",
+    "not_exported",
+    "optional",
+    "priority",
+];
+
+/// Pure output of [`plan_cross_repo_nickel_extraction`]: synthesized cross-repo shared
+/// Nickel contract module, per-repository consumer [`FileEdit`]s, and fail-closed
+/// [`ManualExtractionPlan`] diagnostics.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct CrossRepoNickelPlan {
+    pub shared_module_path: String,
+    pub shared_module_source: String,
+    pub exported_bindings: Vec<String>,
+    pub consumer_edits: BTreeMap<String, Vec<FileEdit>>,
+    pub manual_sites: Vec<ManualExtractionPlan>,
+}
+
+/// Plan extraction of duplicated top-level Nickel `let <Name> = <expr> in` contract/record
+/// bindings appearing across `>= 2` distinct repositories into one shared Nickel record
+/// module.
+///
+/// Soundness rules (anything unproven fails closed into `manual_sites`):
+/// - Only simple top-level `let [rec] Name = Rhs in` bindings (`>= DEFAULT_NICKEL_MIN_TOKENS`
+///   tokens) in non-mirrored `.ncl` files are candidates.
+/// - Conflicting definitions of the same binding name across repositories fail closed.
+/// - Every free identifier referenced by `Rhs` must be a Nickel builtin/primitive or an
+///   earlier top-level binding co-extracted into the same shared module with an identical
+///   definition; capturing an unextracted local or unbound identifier fails closed.
+/// - `Rhs` may not contain `import`, string interpolation, or self-reference.
+/// - Exported bindings are emitted in deterministic topological order (dependencies first,
+///   ties broken lexicographically).
+/// - Each rewritten consumer file gets `let __vein_shared = import "<path>" in` inserted
+///   once before its earliest extracted binding, and each extracted binding becomes
+///   `let <Name> = __vein_shared.<Name> in`.
+pub fn plan_cross_repo_nickel_extraction(
+    sources: &BTreeMap<SourceKey, String>,
+    shared_module_path: &str,
+    import_expr_for_repo: impl Fn(&str, &str) -> String,
+) -> CrossRepoNickelPlan {
+    let mut parsed_files: Vec<CrossParsedFile<'_>> = Vec::new();
+    for ((repo, path), src) in sources {
+        if !path.ends_with(".ncl") || synced_mirror_root(path).is_some() {
+            continue;
+        }
+        let Ok(file) = parse_file(path.as_str(), src.as_str()) else {
+            continue;
+        };
+        let raw_import = import_expr_for_repo(repo.as_str(), path.as_str());
+        let import_path = validate_import_expr(&raw_import).map(str::to_owned);
+        parsed_files.push(CrossParsedFile {
+            repo: repo.as_str(),
+            file,
+            import_path,
+        });
+    }
+
+    let mut planner = CrossRepoPlanner {
+        shared_module_path,
+        files: &parsed_files,
+        manual_sites: Vec::new(),
+    };
+    planner.run()
+}
+
+struct CrossParsedFile<'a> {
+    repo: &'a str,
+    file: ParsedFile<'a>,
+    import_path: Result<String, String>,
+}
+
+struct CrossGroup {
+    all: Vec<Occ>,
+    live: Vec<Occ>,
+}
+
+fn is_shared_member_projection(rhs: &[Tok<'_>]) -> bool {
+    matches!(
+        rhs,
+        [root, dot, name]
+            if root.kind == TokKind::Ident
+                && root.text == SHARED_IMPORT_BINDING
+                && dot.is_punct(".")
+                && name.kind == TokKind::Ident
+    )
+}
+
+fn validate_import_expr(expr: &str) -> Result<&str, String> {
+    if expr.is_empty() {
+        return Err("import expression for shared Nickel module is empty".to_owned());
+    }
+    if expr
+        .chars()
+        .any(|c| c == '"' || c == '\\' || c == '%' || c.is_control())
+    {
+        return Err(format!(
+            "import expression `{expr}` contains characters that cannot appear in a Nickel import string"
+        ));
+    }
+    Ok(expr)
+}
+
+#[derive(Debug, Clone, Copy)]
+enum DelimKind {
+    Record { expect_field: bool },
+    Other,
+}
+
+#[derive(Debug, Clone)]
+struct FunHeader<'a> {
+    depth: usize,
+    in_annotation: bool,
+    params: Vec<&'a str>,
+}
+
+#[derive(Debug, Clone)]
+struct FunScope<'a> {
+    depth: usize,
+    params: Vec<&'a str>,
+}
+
+/// Free value/contract identifiers referenced by `rhs`, excluding record field labels
+/// (only when followed by `|`, `:`, `=`, `?`, or `.` so punned fields are conservatively
+/// treated as references), `.field` projections, lexically scoped simple `fun` parameters,
+/// wildcard `_`, and record-field metadata annotations immediately following `|`.
+fn rhs_referenced_idents<'a>(rhs: &'a [Tok<'a>]) -> BTreeSet<&'a str> {
+    let mut refs = BTreeSet::new();
+    let mut stack: Vec<DelimKind> = Vec::new();
+    let mut fun_headers: Vec<FunHeader<'a>> = Vec::new();
+    let mut fun_scopes: Vec<FunScope<'a>> = Vec::new();
+    let mut after_pipe = false;
+
+    for (idx, tok) in rhs.iter().enumerate() {
+        if let Some(header) = fun_headers.last_mut()
+            && header.depth == stack.len()
+        {
+            if tok.is_punct("=>") {
+                if let Some(finished) = fun_headers.pop() {
+                    fun_scopes.push(FunScope {
+                        depth: finished.depth,
+                        params: finished.params,
+                    });
+                }
+                if let Some(DelimKind::Record { expect_field }) = stack.last_mut() {
+                    *expect_field = false;
+                }
+                after_pipe = false;
+                continue;
+            }
+            if tok.kind == TokKind::Punct && matches!(tok.text, "|" | ":" | "@" | "=" | "?") {
+                header.in_annotation = true;
+                after_pipe = false;
+                continue;
+            }
+            if !header.in_annotation && tok.kind == TokKind::Ident {
+                if tok.text != "_" {
+                    header.params.push(tok.text);
+                }
+                after_pipe = false;
+                continue;
+            }
+            // Annotated/destructuring `fun` parameter tokens (or delimiters/nested `fun`s)
+            // fall through so contract/type identifiers are recorded as references.
+        }
+
+        match tok.kind {
+            TokKind::Open => {
+                stack.push(if tok.text == "{" {
+                    DelimKind::Record { expect_field: true }
+                } else {
+                    DelimKind::Other
+                });
+                after_pipe = false;
+                continue;
+            }
+            TokKind::Close => {
+                stack.pop();
+                let new_depth = stack.len();
+                while fun_scopes.last().is_some_and(|s| s.depth > new_depth) {
+                    fun_scopes.pop();
+                }
+                while fun_headers.last().is_some_and(|h| h.depth > new_depth) {
+                    fun_headers.pop();
+                }
+                after_pipe = false;
+                continue;
+            }
+            TokKind::Keyword if tok.text == "fun" => {
+                fun_headers.push(FunHeader {
+                    depth: stack.len(),
+                    in_annotation: false,
+                    params: Vec::new(),
+                });
+                after_pipe = false;
+                continue;
+            }
+            TokKind::Keyword if matches!(tok.text, "in" | "then" | "else") => {
+                let cur_depth = stack.len();
+                while fun_scopes.last().is_some_and(|s| s.depth >= cur_depth) {
+                    fun_scopes.pop();
+                }
+                after_pipe = false;
+                continue;
+            }
+            TokKind::Punct => {
+                if tok.text == "," || tok.text == ";" {
+                    let cur_depth = stack.len();
+                    while fun_scopes.last().is_some_and(|s| s.depth >= cur_depth) {
+                        fun_scopes.pop();
+                    }
+                    if tok.text == ","
+                        && let Some(DelimKind::Record { expect_field }) = stack.last_mut()
+                    {
+                        *expect_field = true;
+                    }
+                    after_pipe = false;
+                } else if tok.text == "|" {
+                    let in_record = matches!(stack.last(), Some(DelimKind::Record { .. }));
+                    if let Some(DelimKind::Record { expect_field }) = stack.last_mut() {
+                        *expect_field = false;
+                    }
+                    after_pipe = in_record;
+                } else if matches!(tok.text, ":" | "=" | "?" | "=>") {
+                    if let Some(DelimKind::Record { expect_field }) = stack.last_mut() {
+                        *expect_field = false;
+                    }
+                    after_pipe = false;
+                } else {
+                    after_pipe = false;
+                }
+                continue;
+            }
+            TokKind::Ident => {
+                if tok.text == "_" {
+                    after_pipe = false;
+                    continue;
+                }
+
+                let projected = idx
+                    .checked_sub(1)
+                    .and_then(|p| rhs.get(p))
+                    .is_some_and(|p| p.is_punct("."));
+                if projected {
+                    after_pipe = false;
+                    continue;
+                }
+
+                let is_field_label =
+                    matches!(stack.last(), Some(DelimKind::Record { expect_field: true }))
+                        && rhs.get(idx + 1).is_some_and(|next| {
+                            next.is_punct("|")
+                                || next.is_punct(":")
+                                || next.is_punct("=")
+                                || next.is_punct("?")
+                                || next.is_punct(".")
+                        });
+                if is_field_label {
+                    let keeps_path = rhs.get(idx + 1).is_some_and(|next| next.is_punct("."));
+                    if !keeps_path
+                        && let Some(DelimKind::Record { expect_field }) = stack.last_mut()
+                    {
+                        *expect_field = false;
+                    }
+                    after_pipe = false;
+                    continue;
+                }
+
+                if after_pipe && NICKEL_FIELD_METADATA.contains(&tok.text) {
+                    after_pipe = false;
+                    continue;
+                }
+
+                let bound_by_fun = fun_scopes.iter().any(|s| s.params.contains(&tok.text));
+                if !bound_by_fun {
+                    refs.insert(tok.text);
+                }
+                after_pipe = false;
+            }
+            _ => {
+                after_pipe = false;
+            }
+        }
+    }
+
+    refs
+}
+
+fn render_field_value_from_file(f: &ParsedFile<'_>, binding: usize) -> String {
+    let rhs = f.rhs_toks(binding);
+    let text = f.src.get(f.rhs_bytes(binding)).unwrap_or("");
+    let multiline_string = rhs
+        .iter()
+        .any(|t| matches!(t.kind, TokKind::Str | TokKind::EnumTag) && t.text.contains('\n'));
+    let indented = if multiline_string {
+        text.to_owned()
+    } else {
+        text.lines()
+            .enumerate()
+            .map(|(idx, line)| {
+                if idx == 0 || line.trim().is_empty() {
+                    line.to_owned()
+                } else {
+                    format!("  {line}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    if has_top_level_annotation(rhs) {
+        format!("({indented})")
+    } else {
+        indented
+    }
+}
+
+fn line_indent_before(src: &str, byte: usize) -> String {
+    let prefix = src.get(..byte).unwrap_or(src);
+    let line_start = prefix.rfind('\n').map_or(0, |i| i + 1);
+    let line_prefix = prefix[line_start..].trim_start_matches('\u{feff}');
+    line_prefix
+        .chars()
+        .take_while(|c| *c == ' ' || *c == '\t')
+        .collect()
+}
+
+struct CrossRepoPlanner<'p, 'a> {
+    shared_module_path: &'p str,
+    files: &'p [CrossParsedFile<'a>],
+    manual_sites: Vec<ManualExtractionPlan>,
+}
+
+impl<'a> CrossRepoPlanner<'_, 'a> {
+    fn cf(&self, occ: Occ) -> Option<&CrossParsedFile<'a>> {
+        self.files.get(occ.file)
+    }
+
+    fn distinct_repos(&self, occs: &[Occ]) -> usize {
+        occs.iter()
+            .filter_map(|o| self.cf(*o).map(|cf| cf.repo))
+            .collect::<BTreeSet<_>>()
+            .len()
+    }
+
+    fn binding_name(&self, occ: Occ) -> &str {
+        self.cf(occ)
+            .and_then(|cf| cf.file.chain.get(occ.binding))
+            .map_or("", |b| b.name.as_str())
+    }
+
+    fn unit_ref(&self, occ: Occ) -> CodeUnitRef {
+        let (repo, path, start_line, end_line, tokens) = match self.cf(occ) {
+            Some(cf) => {
+                let f = &cf.file;
+                let (start, end) = f
+                    .chain
+                    .get(occ.binding)
+                    .and_then(|b| Some((f.toks.get(b.let_idx)?, f.toks.get(b.in_idx)?)))
+                    .map_or((0, 0), |(l, i)| (l.start, i.end));
+                (
+                    cf.repo,
+                    f.path,
+                    line_of(f.src, start),
+                    line_of(f.src, end),
+                    token_texts(f.rhs_toks(occ.binding)),
+                )
+            }
+            None => ("", "", 0, 0, Vec::new()),
+        };
+        let hash = tokens_hash(&tokens);
+        CodeUnitRef {
+            repo: repo.to_owned(),
+            path: path.to_owned(),
+            kind: UnitKind::Function,
+            symbol: self.binding_name(occ).to_owned(),
+            start_line,
+            end_line,
+            line_count: end_line.saturating_sub(start_line) + 1,
+            token_count: tokens.len(),
+            blake3: hash.clone(),
+            strict_blake3: hash.clone(),
+            literal_blake3: hash,
+            is_test: false,
+            role: Default::default(),
+            visibility: crate::normalize::Visibility::Public,
+            package_name: None,
+        }
+    }
+
+    fn record_manual(&mut self, occ: Occ, peer: Occ, exact: ExactMatchKind, detail: String) {
+        let name = self.binding_name(occ).to_owned();
+        let suggested_signature = self
+            .cf(occ)
+            .and_then(|cf| cf.import_path.as_ref().ok())
+            .map(|imp| format!("let {SHARED_IMPORT_BINDING} = import \"{imp}\" in let {name} = {SHARED_IMPORT_BINDING}.{name} in"));
+        let target = self.shared_module_path;
+        let guidance = format!(
+            "Cross-repo Nickel binding `{name}` was not auto-extracted: {detail}. Resolve this, then move `{name}` into `{target}` and import it from each consumer repository."
+        );
+        self.manual_sites.push(ManualExtractionPlan {
+            left: self.unit_ref(occ),
+            right: self.unit_ref(peer),
+            jaccard: if exact == ExactMatchKind::ExactNormalizedAst {
+                1.0
+            } else {
+                0.0
+            },
+            containment: if exact == ExactMatchKind::ExactNormalizedAst {
+                1.0
+            } else {
+                0.0
+            },
+            exact_ast_match: exact,
+            reason: ManualPlanReason::NotAutoExtractable { detail },
+            suggested_signature,
+            guidance,
+        });
+    }
+
+    fn find_peer(&self, occ: Occ, peers: &[Occ]) -> Occ {
+        let occ_repo = self.cf(occ).map(|c| c.repo);
+        peers
+            .iter()
+            .find(|p| self.cf(**p).map(|c| c.repo) != occ_repo)
+            .or_else(|| peers.iter().find(|p| p.file != occ.file))
+            .or_else(|| peers.iter().find(|p| **p != occ))
+            .copied()
+            .unwrap_or(occ)
+    }
+
+    fn group_blocker(&self, name: &str, first: Occ) -> Option<String> {
+        let cf = self.cf(first)?;
+        let rhs = cf.file.rhs_toks(first.binding);
+        if rhs.iter().any(|t| t.is_keyword("import")) {
+            return Some(format!(
+                "`{name}` contains `import`, whose relative path would change meaning in the shared contract module"
+            ));
+        }
+        if rhs.iter().any(|t| t.interpolated) {
+            return Some(format!(
+                "`{name}` contains string interpolation, which is not analyzed for references"
+            ));
+        }
+        if rhs.iter().any(|t| t.is_keyword("let")) {
+            return Some(format!(
+                "`{name}` contains a nested `let`, which is conservatively excluded from cross-repo contract extraction"
+            ));
+        }
+        if rhs_referenced_idents(rhs).contains(name) {
+            return Some(format!("`{name}` refers to its own name"));
+        }
+        None
+    }
+
+    fn occ_blocker(&self, occ: Occ, live: &BTreeMap<String, CrossGroup>) -> Option<String> {
+        let cf = self.cf(occ)?;
+        let f = &cf.file;
+        if let Err(err) = &cf.import_path {
+            return Some(err.clone());
+        }
+        if f.let_names.contains(SHARED_IMPORT_BINDING) {
+            return Some(format!(
+                "file `{}/{}` already defines `{SHARED_IMPORT_BINDING}`, which would collide with the generated shared import binding",
+                cf.repo, f.path
+            ));
+        }
+        let rhs = f.rhs_toks(occ.binding);
+        for ident in rhs_referenced_idents(rhs) {
+            if f.let_names.contains(ident) {
+                let earlier = f
+                    .chain
+                    .get(..occ.binding)?
+                    .iter()
+                    .rposition(|b| b.name == ident);
+                let Some(dep_idx) = earlier else {
+                    return Some(format!(
+                        "references `{ident}`, which a `let` of `{}/{}` binds outside earlier top-level bindings",
+                        cf.repo, f.path
+                    ));
+                };
+                let dep = Occ {
+                    file: occ.file,
+                    binding: dep_idx,
+                };
+                if !live.get(ident).is_some_and(|g| g.live.contains(&dep)) {
+                    return Some(format!(
+                        "captures unextracted local binding `{ident}` of `{}/{}`",
+                        cf.repo, f.path
+                    ));
+                }
+            } else if NICKEL_BUILTINS.contains(&ident) {
+                // Unshadowed Nickel primitive/builtin contract or `std`.
+            } else {
+                return Some(format!(
+                    "references unbound identifier `{ident}` in `{}/{}`, which is neither a Nickel builtin nor a co-extracted contract",
+                    cf.repo, f.path
+                ));
+            }
+        }
+        None
+    }
+
+    fn topological_order(&self, live: &BTreeMap<String, CrossGroup>) -> Vec<String> {
+        let mut in_degree: BTreeMap<String, usize> =
+            live.keys().map(|k| (k.clone(), 0usize)).collect();
+        let mut dependents: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+        for (name, group) in live {
+            let Some(first) = group.live.first().copied() else {
+                continue;
+            };
+            let Some(cf) = self.cf(first) else {
+                continue;
+            };
+            let refs = rhs_referenced_idents(cf.file.rhs_toks(first.binding));
+            for dep in refs {
+                if dep != name.as_str()
+                    && live.contains_key(dep)
+                    && dependents
+                        .entry(dep.to_owned())
+                        .or_default()
+                        .insert(name.clone())
+                {
+                    *in_degree.entry(name.clone()).or_insert(0) += 1;
+                }
+            }
+        }
+
+        let mut ready: BTreeSet<String> = in_degree
+            .iter()
+            .filter(|(_, deg)| **deg == 0)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut ordered = Vec::with_capacity(live.len());
+        while let Some(next) = ready.pop_first() {
+            ordered.push(next.clone());
+            if let Some(children) = dependents.get(&next) {
+                for child in children {
+                    if let Some(deg) = in_degree.get_mut(child) {
+                        *deg = deg.saturating_sub(1);
+                        if *deg == 0 {
+                            ready.insert(child.clone());
+                        }
+                    }
+                }
+            }
+        }
+        for name in live.keys() {
+            if !ordered.contains(name) {
+                ordered.push(name.clone());
+            }
+        }
+        ordered
+    }
+
+    fn run(&mut self) -> CrossRepoNickelPlan {
+        // 1. Collect all simple top-level bindings across all repos, grouped by name.
+        let mut by_name: BTreeMap<String, Vec<Occ>> = BTreeMap::new();
+        for (fi, cf) in self.files.iter().enumerate() {
+            for (bi, b) in cf.file.chain.iter().enumerate() {
+                let rhs = cf.file.rhs_toks(bi);
+                if !b.simple
+                    || b.name == SHARED_IMPORT_BINDING
+                    || is_import_projection(rhs)
+                    || is_shared_member_projection(rhs)
+                {
+                    continue;
+                }
+                by_name.entry(b.name.clone()).or_default().push(Occ {
+                    file: fi,
+                    binding: bi,
+                });
+            }
+        }
+
+        // 2. Keep bindings spanning >= 2 distinct repos; fail closed on conflicting definitions.
+        let mut live: BTreeMap<String, CrossGroup> = BTreeMap::new();
+        for (name, occs) in by_name {
+            if self.distinct_repos(&occs) < 2 {
+                continue;
+            }
+            let mut variants: BTreeMap<Vec<String>, Vec<Occ>> = BTreeMap::new();
+            for occ in &occs {
+                if let Some(cf) = self.cf(*occ) {
+                    let toks = token_texts(cf.file.rhs_toks(occ.binding));
+                    variants.entry(toks).or_default().push(*occ);
+                }
+            }
+            if variants.len() > 1 {
+                let mut iter = variants.into_values();
+                let first_group = iter.next().unwrap_or_default();
+                let second_group = iter.next().unwrap_or_default();
+                let repos: BTreeSet<&str> = occs
+                    .iter()
+                    .filter_map(|o| self.cf(*o).map(|c| c.repo))
+                    .collect();
+                let repo_list: Vec<&str> = repos.into_iter().collect();
+                if let (Some(&left), Some(&right)) = (first_group.first(), second_group.first()) {
+                    self.record_manual(
+                        left,
+                        right,
+                        ExactMatchKind::NearClone,
+                        format!(
+                            "conflicting definitions of `{name}` across repositories ({}); harmonize them before extracting into `{}`",
+                            repo_list.join(", "),
+                            self.shared_module_path
+                        ),
+                    );
+                }
+                continue;
+            }
+            let Some((tokens, group_occs)) = variants.into_iter().next() else {
+                continue;
+            };
+            if tokens.len() < DEFAULT_NICKEL_MIN_TOKENS {
+                continue;
+            }
+            if let Some(&first) = group_occs.first() {
+                if let Some(why) = self.group_blocker(&name, first) {
+                    let peer = self.find_peer(first, &group_occs);
+                    self.record_manual(first, peer, ExactMatchKind::ExactNormalizedAst, why);
+                    continue;
+                }
+                live.insert(
+                    name,
+                    CrossGroup {
+                        all: group_occs.clone(),
+                        live: group_occs,
+                    },
+                );
+            }
+        }
+
+        // 3. Fixpoint prune: drop any occurrence whose references/imports cannot be proven safe
+        //    and any binding that falls below 2 distinct repositories.
+        loop {
+            let mut changed = false;
+            let thin: Vec<String> = live
+                .iter()
+                .filter(|(_, g)| self.distinct_repos(&g.live) < 2)
+                .map(|(name, _)| name.clone())
+                .collect();
+            for name in thin {
+                if let Some(group) = live.remove(&name) {
+                    for occ in group.live {
+                        let peer = self.find_peer(occ, &group.all);
+                        self.record_manual(
+                            occ,
+                            peer,
+                            ExactMatchKind::ExactNormalizedAst,
+                            format!(
+                                "fewer than two distinct repositories retain an extractable copy of `{name}`"
+                            ),
+                        );
+                    }
+                    changed = true;
+                }
+            }
+            let mut drops = Vec::new();
+            for (name, group) in &live {
+                for &occ in &group.live {
+                    if let Some(why) = self.occ_blocker(occ, &live) {
+                        drops.push((name.clone(), occ, why));
+                    }
+                }
+            }
+            for (name, occ, why) in drops {
+                if let Some(group) = live.get_mut(&name) {
+                    group.live.retain(|o| *o != occ);
+                    let peers = group.all.clone();
+                    let peer = self.find_peer(occ, &peers);
+                    self.record_manual(occ, peer, ExactMatchKind::ExactNormalizedAst, why);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        if live.is_empty() {
+            return CrossRepoNickelPlan {
+                shared_module_path: self.shared_module_path.to_owned(),
+                shared_module_source: String::new(),
+                exported_bindings: Vec::new(),
+                consumer_edits: BTreeMap::new(),
+                manual_sites: std::mem::take(&mut self.manual_sites),
+            };
+        }
+
+        // 4. Emit shared module in deterministic topological order and verify lex/balance.
+        let ordered_names = self.topological_order(&live);
+        let mut shared_source = format!("{NICKEL_MODULE_HEADER}\n{{\n");
+        for name in &ordered_names {
+            if let Some(group) = live.get(name)
+                && let Some(&first) = group.live.first()
+                && let Some(cf) = self.cf(first)
+            {
+                let val = render_field_value_from_file(&cf.file, first.binding);
+                shared_source.push_str(&format!("  {name} = {val},\n"));
+            }
+        }
+        shared_source.push_str("}\n");
+
+        if let Err(err) = lex(&shared_source).and_then(|t| check_balanced(&t)) {
+            for group in live.values() {
+                if let Some(&first) = group.live.first() {
+                    let peer = self.find_peer(first, &group.all);
+                    self.record_manual(
+                        first,
+                        peer,
+                        ExactMatchKind::ExactNormalizedAst,
+                        format!("generated shared module failed lex verification: {err}"),
+                    );
+                }
+            }
+            return CrossRepoNickelPlan {
+                shared_module_path: self.shared_module_path.to_owned(),
+                shared_module_source: String::new(),
+                exported_bindings: Vec::new(),
+                consumer_edits: BTreeMap::new(),
+                manual_sites: std::mem::take(&mut self.manual_sites),
+            };
+        }
+
+        // 5. Build and self-verify per-consumer FileEdits grouped by repository.
+        let mut by_file: BTreeMap<usize, Vec<(usize, String)>> = BTreeMap::new();
+        for (name, group) in &live {
+            for occ in &group.live {
+                by_file
+                    .entry(occ.file)
+                    .or_default()
+                    .push((occ.binding, name.clone()));
+            }
+        }
+
+        let mut consumer_edits: BTreeMap<String, Vec<FileEdit>> = BTreeMap::new();
+        for (file_idx, mut items) in by_file {
+            items.sort_by_key(|(bi, _)| *bi);
+            let Some(cf) = self.files.get(file_idx) else {
+                continue;
+            };
+            let Ok(import_path) = cf.import_path.as_deref() else {
+                continue;
+            };
+            let Some(&(first_binding_idx, _)) = items.first() else {
+                continue;
+            };
+            let Some(first_let_tok) = cf
+                .file
+                .chain
+                .get(first_binding_idx)
+                .and_then(|b| cf.file.toks.get(b.let_idx))
+            else {
+                continue;
+            };
+
+            let insert_at = first_let_tok.start;
+            let indent = line_indent_before(cf.file.src, insert_at);
+            let mut file_edits = Vec::with_capacity(items.len() + 1);
+            file_edits.push(FileEdit {
+                repo: cf.repo.to_owned(),
+                path: cf.file.path.to_owned(),
+                kind: FileEditKind::ReplaceSpan,
+                start_byte: insert_at,
+                end_byte: insert_at,
+                replacement: format!(
+                    "let {SHARED_IMPORT_BINDING} = import \"{import_path}\" in\n{indent}"
+                ),
+                description: format!(
+                    "import shared Nickel contract module `{}`",
+                    self.shared_module_path
+                ),
+            });
+            for &(binding_idx, ref name) in &items {
+                let span = cf.file.rhs_bytes(binding_idx);
+                file_edits.push(FileEdit {
+                    repo: cf.repo.to_owned(),
+                    path: cf.file.path.to_owned(),
+                    kind: FileEditKind::ReplaceSpan,
+                    start_byte: span.start,
+                    end_byte: span.end,
+                    replacement: format!("{SHARED_IMPORT_BINDING}.{name}"),
+                    description: format!("delegate `{name}` to `{}`", self.shared_module_path),
+                });
+            }
+
+            let edit_refs: Vec<&FileEdit> = file_edits.iter().collect();
+            let check = apply_file_edits(Some(cf.file.src), &edit_refs)
+                .and_then(|updated| lex(&updated).and_then(|toks| check_balanced(&toks)));
+            if let Err(err) = check {
+                for (binding_idx, name) in items {
+                    let occ = Occ {
+                        file: file_idx,
+                        binding: binding_idx,
+                    };
+                    let peers = live.get(&name).map_or(&[][..], |g| g.all.as_slice());
+                    let peer = self.find_peer(occ, peers);
+                    self.record_manual(
+                        occ,
+                        peer,
+                        ExactMatchKind::ExactNormalizedAst,
+                        format!(
+                            "rewritten `{}/{}` failed verification: {err}",
+                            cf.repo, cf.file.path
+                        ),
+                    );
+                }
+                continue;
+            }
+
+            consumer_edits
+                .entry(cf.repo.to_owned())
+                .or_default()
+                .extend(file_edits);
+        }
+
+        for edits in consumer_edits.values_mut() {
+            edits.sort_by(|a, b| {
+                a.path
+                    .cmp(&b.path)
+                    .then_with(|| a.start_byte.cmp(&b.start_byte))
+                    .then_with(|| a.end_byte.cmp(&b.end_byte))
+            });
+        }
+
+        CrossRepoNickelPlan {
+            shared_module_path: self.shared_module_path.to_owned(),
+            shared_module_source: shared_source,
+            exported_bindings: ordered_names,
+            consumer_edits,
+            manual_sites: std::mem::take(&mut self.manual_sites),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1587,8 +2436,7 @@ mod tests {
 
     #[test]
     fn synced_mirror_root_files_are_never_rewritten_while_regular_files_extract() {
-        let policy_only =
-            "let PolicyOnly = { retention_days | Number, enforce | Bool } in\n{}\n";
+        let policy_only = "let PolicyOnly = { retention_days | Number, enforce | Bool } in\n{}\n";
         let shared = workflow("{ nodes | Array Node = [] }");
 
         // Mirror-only duplicates across every synced mirror root produce zero actions/plans.
@@ -1635,9 +2483,434 @@ mod tests {
         );
         apply(&mut mixed, &plan);
         assert_eq!(get(&mixed, "cairn-policy/default.ncl"), shared);
-        assert_eq!(get(&mixed, "cairn-policy/upstream-default.ncl"), policy_only);
+        assert_eq!(
+            get(&mixed, "cairn-policy/upstream-default.ncl"),
+            policy_only
+        );
         assert_eq!(get(&mixed, "workflows/solo.ncl"), policy_only);
         assert!(!get(&mixed, "workflows/shared.ncl").contains("PolicyOnly"));
         assert!(get(&mixed, "workflows/a.ncl").contains("(import \"./shared.ncl\").Port"));
+    }
+
+    fn apply_cross_repo_edits(srcs: &mut BTreeMap<SourceKey, String>, plan: &CrossRepoNickelPlan) {
+        for (repo, edits) in &plan.consumer_edits {
+            let mut by_path: BTreeMap<&str, Vec<&FileEdit>> = BTreeMap::new();
+            for edit in edits {
+                by_path.entry(edit.path.as_str()).or_default().push(edit);
+            }
+            for (path, path_edits) in by_path {
+                let key = (repo.clone(), path.to_owned());
+                let updated =
+                    apply_file_edits(srcs.get(&key).map(String::as_str), &path_edits).unwrap();
+                srcs.insert(key, updated);
+            }
+        }
+    }
+
+    #[test]
+    fn cross_repo_nickel_extracts_2_and_3_repo_lattice_contracts_in_topological_order() {
+        const META: &str = "{ name | String, description | String, created | String }";
+        const WORKFLOW: &str = "{ meta | Meta, nodes | Array Node, edges | Array Edge }";
+
+        let make_wf = |extra_local: &str, body: &str| {
+            format!(
+                "# lattice workflow\n\
+                 let Port = {PORT} in\n\
+                 let Edge = {EDGE} in\n\
+                 let Meta = {META} in\n\
+                 let Node = {NODE} in\n\
+                 let Workflow = {WORKFLOW} in\n\
+                 {extra_local}\
+                 {body}\n"
+            )
+        };
+
+        let mut srcs = BTreeMap::from([
+            (
+                ("repo-alpha".to_owned(), "workflows/audit.ncl".to_owned()),
+                make_wf(
+                    "let AlphaOnly = { alpha_flag | Bool, count | Number } in\n",
+                    "{ meta = { name = \"a\", description = \"a\", created = \"now\" }, nodes = [], edges = [] } | Workflow",
+                ),
+            ),
+            (
+                ("repo-beta".to_owned(), "workflows/deploy.ncl".to_owned()),
+                make_wf(
+                    "",
+                    "{ meta = { name = \"b\", description = \"b\", created = \"now\" }, nodes = [], edges = [] } | Workflow",
+                ),
+            ),
+            (
+                ("repo-gamma".to_owned(), "contracts/plan.ncl".to_owned()),
+                make_wf(
+                    "",
+                    "{ meta = { name = \"c\", description = \"c\", created = \"now\" }, nodes = [], edges = [] } | Workflow",
+                ),
+            ),
+            // Second copy of AlphaOnly inside repo-alpha only: must NOT extract cross-repo.
+            (
+                ("repo-alpha".to_owned(), "workflows/second.ncl".to_owned()),
+                "let AlphaOnly = { alpha_flag | Bool, count | Number } in\n{}\n".to_owned(),
+            ),
+        ]);
+
+        let plan = plan_cross_repo_nickel_extraction(
+            &srcs,
+            "shared-contracts/lattice.ncl",
+            |repo, path| {
+                let depth = path.matches('/').count();
+                format!("{}shared-contracts/lattice.ncl", "../".repeat(depth + 1))
+                    .replace("shared-contracts", &format!("shared-contracts-{repo}"))
+            },
+        );
+        assert!(
+            plan.manual_sites.is_empty(),
+            "unexpected manual sites: {:?}",
+            plan.manual_sites
+        );
+        assert_eq!(plan.shared_module_path, "shared-contracts/lattice.ncl");
+
+        // Topological ordering: Port MUST precede Node (even though "Node" < "Port"),
+        // and Edge, Meta, Node MUST all precede Workflow.
+        let pos = |name: &str| {
+            plan.exported_bindings
+                .iter()
+                .position(|b| b == name)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "missing exported binding {name}: {:?}",
+                        plan.exported_bindings
+                    )
+                })
+        };
+        assert_eq!(plan.exported_bindings.len(), 5);
+        assert!(!plan.exported_bindings.contains(&"AlphaOnly".to_owned()));
+        assert!(pos("Port") < pos("Node"), "{:?}", plan.exported_bindings);
+        assert!(
+            pos("Node") < pos("Workflow"),
+            "{:?}",
+            plan.exported_bindings
+        );
+        assert!(
+            pos("Edge") < pos("Workflow"),
+            "{:?}",
+            plan.exported_bindings
+        );
+        assert!(
+            pos("Meta") < pos("Workflow"),
+            "{:?}",
+            plan.exported_bindings
+        );
+
+        // Shared module source mirrors topological order and lexes cleanly.
+        let src_port = plan.shared_module_source.find("  Port = ").unwrap();
+        let src_node = plan.shared_module_source.find("  Node = ").unwrap();
+        let src_wf = plan.shared_module_source.find("  Workflow = ").unwrap();
+        assert!(
+            src_port < src_node && src_node < src_wf,
+            "{}",
+            plan.shared_module_source
+        );
+        lex(&plan.shared_module_source)
+            .and_then(|t| check_balanced(&t))
+            .expect("shared module must lex and balance");
+
+        // Consumer edits exist for all 3 repos.
+        assert_eq!(
+            plan.consumer_edits.keys().cloned().collect::<Vec<_>>(),
+            vec!["repo-alpha", "repo-beta", "repo-gamma"]
+        );
+
+        apply_cross_repo_edits(&mut srcs, &plan);
+        let alpha_updated = &srcs[&("repo-alpha".to_owned(), "workflows/audit.ncl".to_owned())];
+        assert_eq!(
+            alpha_updated.matches("let __vein_shared = import ").count(),
+            1,
+            "import binding must be inserted exactly once:\n{alpha_updated}"
+        );
+        assert!(
+            alpha_updated.contains(
+                "let __vein_shared = import \"../../shared-contracts-repo-alpha/lattice.ncl\" in\n"
+            ),
+            "{alpha_updated}"
+        );
+        assert!(alpha_updated.contains("let Port = __vein_shared.Port in"));
+        assert!(alpha_updated.contains("let Node = __vein_shared.Node in"));
+        assert!(alpha_updated.contains("let Workflow = __vein_shared.Workflow in"));
+        assert!(alpha_updated.contains("let AlphaOnly = { alpha_flag | Bool, count | Number } in"));
+
+        // Pass 2 is an idempotent no-op.
+        let again = plan_cross_repo_nickel_extraction(
+            &srcs,
+            "shared-contracts/lattice.ncl",
+            |_repo, _path| "../shared-contracts/lattice.ncl".to_owned(),
+        );
+        assert!(
+            again.exported_bindings.is_empty(),
+            "{:?}",
+            again.exported_bindings
+        );
+        assert!(again.consumer_edits.is_empty());
+        assert!(again.manual_sites.is_empty());
+    }
+
+    #[test]
+    fn cross_repo_nickel_fails_closed_on_conflicting_definitions_and_cascades_to_dependents() {
+        let repo_a =
+            format!("let Port = {PORT} in\nlet Edge = {EDGE} in\nlet Node = {NODE} in\n{{}}\n");
+        let repo_b = format!(
+            "let Port = {{ id | String, label | String, type_tag | String }} in\nlet Edge = {EDGE} in\nlet Node = {NODE} in\n{{}}\n"
+        );
+        let srcs = BTreeMap::from([
+            (("repo-a".to_owned(), "workflows/a.ncl".to_owned()), repo_a),
+            (("repo-b".to_owned(), "workflows/b.ncl".to_owned()), repo_b),
+        ]);
+
+        let plan =
+            plan_cross_repo_nickel_extraction(&srcs, "contracts/shared.ncl", |_repo, _path| {
+                "../contracts/shared.ncl".to_owned()
+            });
+        // `Edge` agrees across repos -> extracted; `Port` conflicts -> manual;
+        // `Node` depends on unextracted `Port` -> cascaded to manual!
+        assert_eq!(plan.exported_bindings, vec!["Edge".to_owned()]);
+        assert!(!plan.shared_module_source.contains("Port ="));
+        assert!(!plan.shared_module_source.contains("Node ="));
+
+        let reasons: Vec<(String, String)> = plan
+            .manual_sites
+            .iter()
+            .map(|m| {
+                let detail = match &m.reason {
+                    ManualPlanReason::NotAutoExtractable { detail } => detail.clone(),
+                    other => panic!("unexpected reason: {other:?}"),
+                };
+                (m.left.symbol.clone(), detail)
+            })
+            .collect();
+        assert!(
+            reasons
+                .iter()
+                .any(|(sym, d)| sym == "Port" && d.contains("conflicting definitions")),
+            "expected conflicting-definitions manual plan for Port: {reasons:?}"
+        );
+        assert!(
+            reasons
+                .iter()
+                .any(|(sym, d)| sym == "Node" && d.contains("local binding `Port`")),
+            "expected cascaded manual plan for Node referencing unextracted Port: {reasons:?}"
+        );
+    }
+
+    #[test]
+    fn cross_repo_nickel_fails_closed_on_local_capture_and_unbound_identifiers() {
+        let repo_a = format!(
+            "let tag = \"alpha\" in\n\
+             let Labeled = {{ tag_name | String | default = tag, name | String }} in\n\
+             let Unbound = {{ item | MissingExternalContract, count | Number }} in\n\
+             let Edge = {EDGE} in\n\
+             {{}}\n"
+        );
+        let repo_b = format!(
+            "let tag = \"beta\" in\n\
+             let Labeled = {{ tag_name | String | default = tag, name | String }} in\n\
+             let Unbound = {{ item | MissingExternalContract, count | Number }} in\n\
+             let Edge = {EDGE} in\n\
+             {{}}\n"
+        );
+        let srcs = BTreeMap::from([
+            (("repo-a".to_owned(), "workflows/a.ncl".to_owned()), repo_a),
+            (("repo-b".to_owned(), "workflows/b.ncl".to_owned()), repo_b),
+        ]);
+
+        let plan =
+            plan_cross_repo_nickel_extraction(&srcs, "contracts/shared.ncl", |_repo, _path| {
+                "../contracts/shared.ncl".to_owned()
+            });
+        assert_eq!(plan.exported_bindings, vec!["Edge".to_owned()]);
+        let reasons: Vec<(String, String)> = plan
+            .manual_sites
+            .iter()
+            .map(|m| {
+                let detail = match &m.reason {
+                    ManualPlanReason::NotAutoExtractable { detail } => detail.clone(),
+                    other => panic!("unexpected reason: {other:?}"),
+                };
+                (m.left.symbol.clone(), detail)
+            })
+            .collect();
+        assert!(
+            reasons.iter().any(|(sym, d)| sym == "Labeled"
+                && d.contains("captures unextracted local binding `tag`")),
+            "expected local-capture diagnostic for Labeled: {reasons:?}"
+        );
+        assert!(
+            reasons.iter().any(|(sym, d)| sym == "Unbound"
+                && d.contains("unbound identifier `MissingExternalContract`")),
+            "expected unbound-identifier diagnostic for Unbound: {reasons:?}"
+        );
+    }
+
+    #[test]
+    fn cross_repo_nickel_is_deterministic_and_skips_synced_mirrors() {
+        let wf = format!("let Port = {PORT} in\nlet Node = {NODE} in\n{{}}\n");
+        let srcs_1 = BTreeMap::from([
+            (
+                ("repo-a".to_owned(), "workflows/a.ncl".to_owned()),
+                wf.clone(),
+            ),
+            (
+                ("repo-b".to_owned(), "workflows/b.ncl".to_owned()),
+                wf.clone(),
+            ),
+            (
+                ("repo-c".to_owned(), "cairn-policy/default.ncl".to_owned()),
+                wf.clone(),
+            ),
+        ]);
+        let srcs_2 = BTreeMap::from([
+            (
+                ("repo-c".to_owned(), "cairn-policy/default.ncl".to_owned()),
+                wf.clone(),
+            ),
+            (
+                ("repo-b".to_owned(), "workflows/b.ncl".to_owned()),
+                wf.clone(),
+            ),
+            (("repo-a".to_owned(), "workflows/a.ncl".to_owned()), wf),
+        ]);
+
+        let p1 = plan_cross_repo_nickel_extraction(&srcs_1, "shared.ncl", |_, _| {
+            "../shared.ncl".to_owned()
+        });
+        let p2 = plan_cross_repo_nickel_extraction(&srcs_2, "shared.ncl", |_, _| {
+            "../shared.ncl".to_owned()
+        });
+        assert_eq!(p1.exported_bindings, vec!["Port", "Node"]);
+        assert_eq!(p1.exported_bindings, p2.exported_bindings);
+        assert_eq!(p1.shared_module_source, p2.shared_module_source);
+        assert_eq!(
+            serde_json::to_string(&p1).unwrap(),
+            serde_json::to_string(&p2).unwrap()
+        );
+        assert!(
+            !p1.consumer_edits.contains_key("repo-c"),
+            "synced mirror root must never be edited"
+        );
+    }
+
+    #[test]
+    fn cross_repo_nickel_tracks_fun_scopes_fun_contracts_and_match_arm_refs() {
+        // Direct unit assertions on `rhs_referenced_idents` for all 3 scoping/contract/match bugs.
+        let refs_of = |expr: &str| -> BTreeSet<String> {
+            let toks = lex(expr).expect("valid nickel expr");
+            rhs_referenced_idents(&toks)
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+        };
+
+        assert_eq!(
+            refs_of("{ f = fun tag => tag, g = tag }"),
+            BTreeSet::from(["tag".to_owned()]),
+            "`tag` outside `fun tag => tag` must be recorded as a free reference"
+        );
+        assert_eq!(
+            refs_of("fun x | LocalContract => x"),
+            BTreeSet::from(["LocalContract".to_owned()]),
+            "contract annotation on `fun` parameter must be recorded in refs"
+        );
+        assert_eq!(
+            refs_of("fun x : LocalType => x"),
+            BTreeSet::from(["LocalType".to_owned()]),
+            "type annotation on `fun` parameter must be recorded in refs"
+        );
+        assert_eq!(
+            refs_of("match { 'Foo => local_cfg.port, _ => 80 }"),
+            BTreeSet::from(["local_cfg".to_owned()]),
+            "`local_cfg` in match arm RHS before `.port` must be recorded in refs"
+        );
+        assert_eq!(
+            refs_of("{ f = fun tag => { a = tag, b = 1 }, g = tag }"),
+            BTreeSet::from(["tag".to_owned()]),
+            "nested record comma must not leak outer `fun` param past enclosing record comma"
+        );
+        assert_eq!(
+            refs_of("if cond then fun tag => tag else tag"),
+            BTreeSet::from(["cond".to_owned(), "tag".to_owned()]),
+            "`else` must end `fun` scope so `tag` in else branch is recorded"
+        );
+
+        // End-to-end cross-repo extraction must fail closed into `manual_sites` for all 3 cases,
+        // while still extracting a genuinely self-contained binding using `fun` and `match`.
+        let make_file = |tag_lit: &str, port_lit: &str, contract_body: &str| {
+            format!(
+                "let tag = \"{tag_lit}\" in\n\
+                 let local_cfg = {{ port = {port_lit} }} in\n\
+                 let LocalContract = {contract_body} in\n\
+                 let ScopedLeak = {{ f = fun tag => tag, g = tag }} in\n\
+                 let FunContract = fun x | LocalContract => {{ value = x, ok = true }} in\n\
+                 let FunType = fun x : LocalType => {{ value = x, ok = true }} in\n\
+                 let MatchRef = match {{ 'Foo => local_cfg.port, _ => 80 }} in\n\
+                 let PureHelper = {{ f = fun x => x + 1, m = match {{ 'A => 1, _ => 2 }} }} in\n\
+                 {{}}\n"
+            )
+        };
+        let srcs = BTreeMap::from([
+            (
+                ("repo-a".to_owned(), "workflows/a.ncl".to_owned()),
+                make_file("alpha", "8080", "{ a | Number, b | String }"),
+            ),
+            (
+                ("repo-b".to_owned(), "workflows/b.ncl".to_owned()),
+                make_file("beta", "9090", "{ a | String, b | Number }"),
+            ),
+        ]);
+
+        let plan =
+            plan_cross_repo_nickel_extraction(&srcs, "contracts/shared.ncl", |_repo, _path| {
+                "../contracts/shared.ncl".to_owned()
+            });
+
+        assert_eq!(
+            plan.exported_bindings,
+            vec!["PureHelper".to_owned()],
+            "only PureHelper is safe to extract; got {:?} (manual: {:?})",
+            plan.exported_bindings,
+            plan.manual_sites
+        );
+
+        let reasons: Vec<(String, String)> = plan
+            .manual_sites
+            .iter()
+            .map(|m| {
+                let detail = match &m.reason {
+                    ManualPlanReason::NotAutoExtractable { detail } => detail.clone(),
+                    other => panic!("unexpected reason: {other:?}"),
+                };
+                (m.left.symbol.clone(), detail)
+            })
+            .collect();
+
+        assert!(
+            reasons.iter().any(|(sym, d)| sym == "ScopedLeak"
+                && d.contains("captures unextracted local binding `tag`")),
+            "expected ScopedLeak to fail closed on captured `tag`: {reasons:?}"
+        );
+        assert!(
+            reasons.iter().any(|(sym, d)| sym == "FunContract"
+                && d.contains("captures unextracted local binding `LocalContract`")),
+            "expected FunContract to fail closed on captured `LocalContract`: {reasons:?}"
+        );
+        assert!(
+            reasons
+                .iter()
+                .any(|(sym, d)| sym == "FunType" && d.contains("unbound identifier `LocalType`")),
+            "expected FunType to fail closed on unbound `LocalType`: {reasons:?}"
+        );
+        assert!(
+            reasons.iter().any(|(sym, d)| sym == "MatchRef"
+                && d.contains("captures unextracted local binding `local_cfg`")),
+            "expected MatchRef to fail closed on captured `local_cfg`: {reasons:?}"
+        );
     }
 }

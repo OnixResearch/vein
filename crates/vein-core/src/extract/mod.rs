@@ -64,6 +64,7 @@ mod cross_crate;
 mod cross_struct;
 mod dep_delegate;
 mod diff;
+mod diff_proof;
 mod edits;
 mod equivalence;
 mod methods;
@@ -85,11 +86,12 @@ pub use cross_struct::{
     plan_cross_struct_trait_extract,
 };
 pub use diff::render_unified_diff;
-pub use edits::apply_file_edits;
+pub use diff_proof::synthesize_differential_test;
+pub use edits::{apply_file_edits, prune_unused_after_delegation};
 pub(crate) use edits::strip_unused_mut_param_edits;
 pub use nickel::{
-    DEFAULT_NICKEL_MIN_TOKENS, NICKEL_MODULE_HEADER, NickelExtractConfig, plan_nickel_extractions,
-    validate_nickel_target,
+    CrossRepoNickelPlan, DEFAULT_NICKEL_MIN_TOKENS, NICKEL_MODULE_HEADER, NickelExtractConfig,
+    plan_cross_repo_nickel_extraction, plan_nickel_extractions, validate_nickel_target,
 };
 pub use planner::{
     plan_extractions, plan_extractions_with_unit_graph, plan_extractions_with_workspace,

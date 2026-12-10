@@ -4,7 +4,8 @@
 //!   vein [--json | --sarif] [--include-same-repo | --cross-repo-only] [--lang LIST]
 //!        [--deps MODE] [--dep-scope SCOPE] [--include-private-deps] [--owned-org ORG]...
 //!        [--offline] [--plan-shared-libs]
-//!        [--extract | --fix] [--apply] [--verify] [--verify-cmd CMD] [--extract-to REL_PATH]
+//!        [--extract | --fix] [--apply] [--verify | --verify-auto | --verify-cmd CMD]
+//!        [--apply-edits EDITS_JSON] [--extract-to REL_PATH]
 //!        [--extract-nickel REL_PATH]
 //!        [--parameterize | --parameterize-closures] [--max-params N] [--semantic]
 //!        [--extract-methods | --extract-traits] [--extract-blocks] [--inline-private]
@@ -41,12 +42,16 @@ use vein_core::config::VeinFileConfig;
 use vein_core::extract::{
     AutoParameterize, BlockExtractionPolicy, CreateSharedCratePolicy, CrossCrateExtraction,
     DEFAULT_NICKEL_MIN_TOKENS, DepDelegationPolicy, ExtractConfig, ExtractionActionKind,
-    ExtractionPlan, ManualPlanReason, MethodExtraction, NickelExtractConfig, PrivateInlinePolicy,
-    SemanticInferencePolicy, SourceKey, plan_extractions_with_unit_graph, plan_nickel_extractions,
-    validate_nickel_target,
+    ExtractionPlan, FileEdit, ManualPlanReason, MethodExtraction, NickelExtractConfig,
+    PrivateInlinePolicy, SemanticInferencePolicy, SourceKey, plan_extractions_with_unit_graph,
+    plan_nickel_extractions, validate_nickel_target,
 };
 use vein_core::extract_dag::{ExtractDagConfig, build_extract_dag};
+use vein_core::fleet_index::{FleetLeafIndex, LeafCrateInput, parse_lib_target};
 use vein_core::index::{AnalysisConfig, AnalysisReport, BlockDetectionPolicy};
+use vein_core::octet_api::{
+    OctetSeamCheckConfig, OctetSeamDiagnostic, check_sources_against_fleet_index,
+};
 use vein_core::ratchet::{BaselineSnapshot, diff_against_baseline};
 use vein_core::unit_graph::{UnitGraph, plan_shared_lib_bundles};
 use vein_core::workspace::WorkspaceGraph;
@@ -60,7 +65,10 @@ use crate::cli::{
 };
 use crate::deps::{DepDepth, DepEcosystem, DepResolveOptions, DepsMode};
 use crate::render::{CratePlacements, LanguageCounts};
-use crate::runner::{ActionOutcome, ActionStatus, ApplyCtx, execute_plan};
+use crate::runner::{
+    ActionOutcome, ActionStatus, ApplyCtx, ApplyEditsResult, ApplyEditsStatus, apply_edits_to_repo,
+    execute_plan,
+};
 use crate::walk::{
     WalkOptions, resolve_repo_name, walk_cargo_manifests, walk_dep_source_files, walk_source_files,
 };
@@ -736,14 +744,16 @@ fn plan_nickel(
     original_sources.extend(ncl_sources);
 }
 
-/// `--verify` runs `cargo check`, which cannot check Nickel: refuse it before anything is
-/// written when a Nickel extraction targets a repository without a `Cargo.toml`.
+/// `--verify` / `--verify-auto` run `cargo check`, which cannot check Nickel: refuse them
+/// before anything is written when a Nickel extraction targets a repository without a `Cargo.toml`.
 fn check_nickel_verify(
     cli: &CliArgs,
     plan: &ExtractionPlan,
     repo_roots: &BTreeMap<String, PathBuf>,
 ) -> Result<(), String> {
-    if cli.extract_mode != ExtractMode::Apply || cli.verify_mode != VerifyMode::CargoCheck {
+    if cli.extract_mode != ExtractMode::Apply
+        || !matches!(cli.verify_mode, VerifyMode::CargoCheck | VerifyMode::Auto)
+    {
         return Ok(());
     }
     let without_cargo: BTreeSet<&str> = plan
@@ -760,13 +770,413 @@ fn check_nickel_verify(
     if without_cargo.is_empty() {
         return Ok(());
     }
+    let flag = if cli.verify_mode == VerifyMode::Auto {
+        "--verify-auto"
+    } else {
+        "--verify"
+    };
     Err(format!(
-        "--verify runs `cargo check --all-targets`, but Nickel extractions target repositories without a Cargo.toml ({}); pass a Nickel verifier instead, e.g. --verify-cmd 'nickel typecheck <file>.ncl' or --verify-cmd 'lattice import --check <workflow>.ncl'",
+        "{flag} runs `cargo check --all-targets`, but Nickel extractions target repositories without a Cargo.toml ({}); pass a Nickel verifier instead, e.g. --verify-cmd 'nickel typecheck <file>.ncl' or --verify-cmd 'lattice import --check <workflow>.ncl'",
         without_cargo.into_iter().collect::<Vec<_>>().join(", ")
     ))
 }
 
+fn render_apply_edits_human(out: &mut impl Write, result: &ApplyEditsResult) -> Result<(), String> {
+    let label = match &result.status {
+        ApplyEditsStatus::AppliedVerified => "applied (verified)",
+        ApplyEditsStatus::AppliedUnverified => "applied (unverified)",
+        ApplyEditsStatus::RolledBack(_) => "rolled-back",
+        ApplyEditsStatus::Failed(_) => "failed",
+        ApplyEditsStatus::RollbackFailed { .. } => "rollback-failed",
+    };
+    writeln!(
+        out,
+        "apply-edits [{}]: {} ({} file(s))",
+        result.repo,
+        label,
+        result.files_touched.len()
+    )
+    .map_err(|e| format!("failed to write output: {e}"))?;
+    for path in &result.files_touched {
+        writeln!(out, "  - {path}").map_err(|e| format!("failed to write output: {e}"))?;
+    }
+    if let Some(err) = result.error_message() {
+        writeln!(out, "  error: {err}").map_err(|e| format!("failed to write output: {e}"))?;
+    }
+    if let ApplyEditsStatus::RollbackFailed {
+        unrestored_paths, ..
+    } = &result.status
+    {
+        writeln!(out, "  unrestored: {}", unrestored_paths.join(", "))
+            .map_err(|e| format!("failed to write output: {e}"))?;
+    }
+    Ok(())
+}
+
+fn run_apply_edits(cli: &CliArgs, edits_path: &Path) -> Result<(), String> {
+    if cli.format == OutputFormat::Sarif {
+        return Err("--sarif cannot be combined with --apply-edits".to_owned());
+    }
+    if cli.repos.len() != 1 {
+        return Err(format!(
+            "--apply-edits accepts a single target repository directory (got {})",
+            cli.repos.len()
+        ));
+    }
+    let raw = fs::read_to_string(edits_path)
+        .map_err(|e| format!("failed to read edits file {}: {e}", edits_path.display()))?;
+    let edits: Vec<FileEdit> = serde_json::from_str(&raw)
+        .map_err(|e| format!("invalid edits JSON {}: {e}", edits_path.display()))?;
+    let repo_dir = &cli.repos[0];
+    let repo_name = resolve_repo_name(repo_dir);
+    let result = apply_edits_to_repo(repo_dir, &repo_name, &edits, &cli.verify_mode);
+
+    let mut out = std::io::stdout().lock();
+    match cli.format {
+        OutputFormat::Sarif => {
+            return Err("--sarif cannot be combined with --apply-edits".to_owned());
+        }
+        OutputFormat::Json => {
+            serde_json::to_writer_pretty(&mut out, &result.to_json())
+                .map_err(|e| format!("failed to write JSON output: {e}"))?;
+            writeln!(out).map_err(|e| format!("failed to write output: {e}"))?;
+        }
+        OutputFormat::Human => {
+            render_apply_edits_human(&mut out, &result)?;
+        }
+    }
+    out.flush()
+        .map_err(|e| format!("failed to flush output: {e}"))?;
+
+    if !result.is_ok() {
+        let msg = result
+            .error_message()
+            .unwrap_or("apply-edits failed")
+            .to_owned();
+        return Err(msg);
+    }
+    Ok(())
+}
+
+fn write_bytes_atomically(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create directory {}: {e}", parent.display()))?;
+    }
+    let tmp_name = format!(
+        ".{}.tmp.{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("fleet-index"),
+        std::process::id()
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    fs::write(&tmp_path, bytes)
+        .map_err(|e| format!("failed to write temporary file {}: {e}", tmp_path.display()))?;
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "failed to rename {} to {}: {e}",
+            tmp_path.display(),
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn normalize_crate_rel_path(path: &str) -> String {
+    let mut normalized = path.replace('\\', "/");
+    while let Some(stripped) = normalized.strip_prefix("./") {
+        normalized = stripped.to_owned();
+    }
+    normalized
+}
+
+fn run_build_fleet_index(cli: &CliArgs, out_path: &Path) -> Result<(), String> {
+    if cli.format == OutputFormat::Sarif {
+        return Err("--sarif cannot be combined with --build-fleet-index".to_owned());
+    }
+    let file_cfg = load_file_config(cli)?;
+    let mut cfg = file_cfg.apply_to_analysis_config(AnalysisConfig {
+        test_policy: TestPolicy::ExcludeTests,
+        ..Default::default()
+    });
+    if let Some(min_tokens) = cli.min_tokens {
+        cfg.min_fn_tokens = min_tokens;
+    }
+
+    let mut excludes = file_cfg.exclude.clone();
+    excludes.extend(cli.excludes.iter().cloned());
+    let walk_opts = WalkOptions {
+        include_tests: false,
+        excludes,
+    };
+    let rust_only = BTreeSet::from([SourceLanguage::Rust]);
+    let repos = resolve_repo_names(&cli.repos)?;
+
+    let mut manifests = BTreeMap::new();
+    let mut repo_files: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    for (repo_name, repo_dir) in &repos {
+        let mfs = walk_cargo_manifests(repo_dir, &walk_opts)?;
+        for (rel_path, source) in mfs {
+            manifests.insert((repo_name.clone(), rel_path), source);
+        }
+        let files = walk_source_files(repo_dir, &walk_opts, &rust_only)?;
+        let entries = repo_files.entry(repo_name.clone()).or_default();
+        for (file, _) in files {
+            entries.push((file.rel_path, file.source));
+        }
+    }
+
+    let ws_graph = WorkspaceGraph::from_manifests(&manifests);
+    // Maps `(repo, package_name)` -> `(input, expected_lib_path, has_cargo_manifest)`.
+    let mut crate_inputs: BTreeMap<(String, String), (LeafCrateInput, String, bool)> =
+        BTreeMap::new();
+    for (repo_name, files) in repo_files {
+        for (rel_path, source) in files {
+            if let Some(ws_crate) = ws_graph.crate_for_file(&repo_name, &rel_path) {
+                let Some(manifest_toml) =
+                    manifests.get(&(repo_name.clone(), ws_crate.manifest_path.clone()))
+                else {
+                    continue;
+                };
+                let Some(lib_target) = parse_lib_target(manifest_toml, &ws_crate.name) else {
+                    continue;
+                };
+                let crate_rel = normalize_crate_rel_path(
+                    rel_path
+                        .strip_prefix(&ws_crate.root_prefix)
+                        .unwrap_or(&rel_path),
+                );
+                let key = (repo_name.clone(), ws_crate.name.clone());
+                let (entry, _, _) = crate_inputs.entry(key).or_insert_with(|| {
+                    (
+                        LeafCrateInput {
+                            crate_name: lib_target.crate_name,
+                            package_name: ws_crate.name.clone(),
+                            repo: repo_name.clone(),
+                            files: Vec::new(),
+                        },
+                        lib_target.lib_path,
+                        true,
+                    )
+                });
+                entry.files.push((crate_rel, source));
+            } else {
+                let key = (repo_name.clone(), repo_name.clone());
+                let (entry, _, _) = crate_inputs.entry(key).or_insert_with(|| {
+                    (
+                        LeafCrateInput {
+                            crate_name: repo_name.replace('-', "_"),
+                            package_name: repo_name.clone(),
+                            repo: repo_name.clone(),
+                            files: Vec::new(),
+                        },
+                        "src/lib.rs".to_owned(),
+                        false,
+                    )
+                });
+                entry
+                    .files
+                    .push((normalize_crate_rel_path(&rel_path), source));
+            }
+        }
+    }
+
+    // Only index crates that actually contain their library root (`[lib].path` or `src/lib.rs`).
+    // Binary-only crates (`src/main.rs` + submodules without a library root) are skipped.
+    let lib_crates: Vec<(LeafCrateInput, Option<String>)> = crate_inputs
+        .into_values()
+        .filter_map(|(input, lib_path, has_manifest)| {
+            let has_lib_root = input
+                .files
+                .iter()
+                .any(|(path, _)| path == &lib_path || (!has_manifest && path == "lib.rs"));
+            if !has_lib_root {
+                return None;
+            }
+            let custom_root = (lib_path != "src/lib.rs").then_some(lib_path);
+            Some((input, custom_root))
+        })
+        .collect();
+    let inputs_with_roots: Vec<(&LeafCrateInput, Option<&str>)> = lib_crates
+        .iter()
+        .map(|(input, root)| (input, root.as_deref()))
+        .collect();
+    let index = FleetLeafIndex::build_with_lib_paths(&inputs_with_roots, &cfg);
+    let bytes = index.to_json_bytes()?;
+    write_bytes_atomically(out_path, &bytes)?;
+
+    let mut out = std::io::stdout().lock();
+    match cli.format {
+        OutputFormat::Sarif => {
+            return Err("--sarif cannot be combined with --build-fleet-index".to_owned());
+        }
+        OutputFormat::Json => {
+            let payload = serde_json::json!({
+                "mode": "build-fleet-index",
+                "output": out_path.display().to_string(),
+                "schema_version": index.schema_version,
+                "crates": index.crates.len(),
+                "functions": index.entries.len(),
+                "types": index.type_entries.len(),
+            });
+            serde_json::to_writer_pretty(&mut out, &payload)
+                .map_err(|e| format!("failed to write JSON output: {e}"))?;
+            writeln!(out).map_err(|e| format!("failed to write output: {e}"))?;
+        }
+        OutputFormat::Human => {
+            writeln!(
+                out,
+                "fleet-index: indexed {} crate(s), {} public fn(s), {} public type(s) -> {}",
+                index.crates.len(),
+                index.entries.len(),
+                index.type_entries.len(),
+                out_path.display()
+            )
+            .map_err(|e| format!("failed to write output: {e}"))?;
+        }
+    }
+    out.flush()
+        .map_err(|e| format!("failed to flush output: {e}"))?;
+    Ok(())
+}
+
+fn render_fleet_diagnostics_human(
+    out: &mut impl Write,
+    index_path: &Path,
+    diagnostics: &[OctetSeamDiagnostic],
+) -> Result<(), String> {
+    if diagnostics.is_empty() {
+        writeln!(
+            out,
+            "fleet-index [{}]: clean (0 leaf-crate duplicates)",
+            index_path.display()
+        )
+        .map_err(|e| format!("failed to write output: {e}"))?;
+        return Ok(());
+    }
+    writeln!(
+        out,
+        "fleet-index [{}]: {} leaf-crate duplicate(s) found",
+        index_path.display(),
+        diagnostics.len()
+    )
+    .map_err(|e| format!("failed to write output: {e}"))?;
+    for diag in diagnostics {
+        writeln!(
+            out,
+            "  {}/{}:{} [{}] {}: {}",
+            diag.repo, diag.path, diag.start_line, diag.rule_id, diag.symbol, diag.message
+        )
+        .map_err(|e| format!("failed to write output: {e}"))?;
+    }
+    Ok(())
+}
+
+fn run_check_fleet_index(cli: &CliArgs, index_path: &Path) -> Result<(), String> {
+    if cli.format == OutputFormat::Sarif {
+        return Err("--sarif cannot be combined with --fleet-index".to_owned());
+    }
+    let raw = fs::read(index_path)
+        .map_err(|e| format!("failed to read fleet index {}: {e}", index_path.display()))?;
+    let index = FleetLeafIndex::from_json_bytes(&raw)
+        .map_err(|e| format!("invalid fleet index {}: {e}", index_path.display()))?;
+
+    let file_cfg = load_file_config(cli)?;
+    let mut analysis = file_cfg.apply_to_analysis_config(AnalysisConfig {
+        test_policy: if cli.include_tests {
+            TestPolicy::IncludeTests
+        } else {
+            TestPolicy::ExcludeTests
+        },
+        min_jaccard: cli.min_jaccard,
+        min_containment: cli.min_containment,
+        max_matches: cli.max_matches,
+        ..Default::default()
+    });
+    if let Some(j) = cli.explicit_min_jaccard {
+        analysis.min_jaccard = j;
+    }
+    if let Some(c) = cli.explicit_min_containment {
+        analysis.min_containment = c;
+    }
+    if let Some(m) = cli.explicit_max_matches {
+        analysis.max_matches = m;
+    }
+    if let Some(min_tokens) = cli.min_tokens {
+        analysis.min_fn_tokens = min_tokens;
+    }
+    validate_unit_interval("--min-jaccard", analysis.min_jaccard)?;
+    validate_unit_interval("--min-containment", analysis.min_containment)?;
+
+    let mut excludes = file_cfg.exclude.clone();
+    excludes.extend(cli.excludes.iter().cloned());
+    let walk_opts = WalkOptions {
+        include_tests: analysis.test_policy != TestPolicy::ExcludeTests,
+        excludes,
+    };
+    let rust_only = BTreeSet::from([SourceLanguage::Rust]);
+    let repos = resolve_repo_names(&cli.repos)?;
+    let mut sources = Vec::new();
+    for (repo_name, repo_dir) in &repos {
+        let files = walk_source_files(repo_dir, &walk_opts, &rust_only)?;
+        for (file, _) in files {
+            sources.push((repo_name.clone(), file.rel_path, file.source));
+        }
+    }
+
+    let check_cfg = OctetSeamCheckConfig {
+        analysis,
+        include_type_shapes: true,
+        ..OctetSeamCheckConfig::default()
+    };
+    let diagnostics = check_sources_against_fleet_index(&sources, &index, &check_cfg);
+
+    let mut out = std::io::stdout().lock();
+    match cli.format {
+        OutputFormat::Sarif => {
+            return Err("--sarif cannot be combined with --fleet-index".to_owned());
+        }
+        OutputFormat::Json => {
+            let payload = serde_json::json!({
+                "mode": "fleet-index",
+                "index": index_path.display().to_string(),
+                "diagnostic_count": diagnostics.len(),
+                "diagnostics": diagnostics,
+            });
+            serde_json::to_writer_pretty(&mut out, &payload)
+                .map_err(|e| format!("failed to write JSON output: {e}"))?;
+            writeln!(out).map_err(|e| format!("failed to write output: {e}"))?;
+        }
+        OutputFormat::Human => {
+            render_fleet_diagnostics_human(&mut out, index_path, &diagnostics)?;
+        }
+    }
+    out.flush()
+        .map_err(|e| format!("failed to flush output: {e}"))?;
+
+    if cli.fail_on_fleet_seams && !diagnostics.is_empty() {
+        return Err(format!(
+            "found {} duplicate(s) of indexed fleet leaf-crate helpers",
+            diagnostics.len()
+        ));
+    }
+    Ok(())
+}
+
 fn run(cli: &CliArgs) -> Result<(), String> {
+    if let Some(edits_path) = &cli.apply_edits {
+        return run_apply_edits(cli, edits_path);
+    }
+    if let Some(out_path) = &cli.build_fleet_index {
+        return run_build_fleet_index(cli, out_path);
+    }
+    if let Some(index_path) = &cli.fleet_index {
+        return run_check_fleet_index(cli, index_path);
+    }
     if cli.format == OutputFormat::Sarif && cli.extract_mode != ExtractMode::Off {
         return Err("--sarif cannot be combined with --extract/--apply".to_owned());
     }

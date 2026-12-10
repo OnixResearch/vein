@@ -16,6 +16,8 @@ use syn::visit::Visit;
 
 use super::resolve::PatternEnv;
 use crate::macro_ast::{FormatMacroArg, ParsedMacroBody, parse_known_macro};
+use crate::normalize::{PrimitiveConstMap, PrimitiveConstScope, canonicalize_fn_block};
+use crate::scope::ConstScope;
 
 /// Outcome of comparing two candidate functions for safe mechanical delegation.
 pub(super) enum EquivalenceCheck {
@@ -317,7 +319,7 @@ fn tokens_of<T: ToTokens>(node: &T) -> String {
     node.to_token_stream().to_string()
 }
 
-fn check_signatures(left: &syn::ItemFn, right: &syn::ItemFn) -> Result<(), String> {
+pub(super) fn check_signatures(left: &syn::ItemFn, right: &syn::ItemFn) -> Result<(), String> {
     if let Some(attr) = blocked_attr(&left.attrs).or_else(|| blocked_attr(&right.attrs)) {
         return Err(format!(
             "attribute `{attr}` is not on the safe-attribute allowlist (test, bench, FFI-exported, unsafe, cfg_attr, and procedural attributes are excluded from auto-delegation)"
@@ -346,7 +348,8 @@ fn check_signatures(left: &syn::ItemFn, right: &syn::ItemFn) -> Result<(), Strin
     Ok(())
 }
 
-/// Compare two top-level functions under scope-aware strict alpha-equivalence.
+/// Compare two top-level functions under scope-aware strict alpha-equivalence (including
+/// pure ASCII lowercase hex predicate canonicalization).
 ///
 /// Each side carries the [`PatternEnv`] of its enclosing file so that bare pattern
 /// identifiers naming visible constants are compared literally instead of being
@@ -356,6 +359,30 @@ pub(super) fn check_strict_alpha_equivalence(
     left_env: &PatternEnv,
     right: &syn::ItemFn,
     right_env: &PatternEnv,
+) -> EquivalenceCheck {
+    let empty_consts = PrimitiveConstMap::new();
+    check_semantic_equivalence(
+        left,
+        left_env,
+        &empty_consts,
+        right,
+        right_env,
+        &empty_consts,
+    )
+}
+
+/// Compare two top-level functions under scope-aware semantic equivalence:
+/// - canonicalizes pure Rust ASCII lowercase hex predicates across idioms,
+/// - safely inlines unambiguous, unshadowed same-module primitive `const` values
+///   (`left_consts` / `right_consts`), and
+/// - proves strict alpha-equivalence of the resulting normalized bodies.
+pub(super) fn check_semantic_equivalence(
+    left: &syn::ItemFn,
+    left_env: &PatternEnv,
+    left_consts: &PrimitiveConstMap,
+    right: &syn::ItemFn,
+    right_env: &PatternEnv,
+    right_consts: &PrimitiveConstMap,
 ) -> EquivalenceCheck {
     if let Err(reason) = check_signatures(left, right) {
         return EquivalenceCheck::NotEquivalent(reason);
@@ -387,16 +414,27 @@ pub(super) fn check_strict_alpha_equivalence(
         (Ok(l), Ok(r)) => (l, r),
         (Err(e), _) | (_, Err(e)) => return EquivalenceCheck::NotEquivalent(e),
     };
-    let left_norm = match strict_normalize_body(left, &left_env) {
+    let left_norm = match strict_normalize_body_semantic(left, &left_env, left_consts) {
         Ok(n) => n,
         Err(e) => return EquivalenceCheck::NotEquivalent(e),
     };
-    let right_norm = match strict_normalize_body(right, &right_env) {
+    let right_norm = match strict_normalize_body_semantic(right, &right_env, right_consts) {
         Ok(n) => n,
         Err(e) => return EquivalenceCheck::NotEquivalent(e),
     };
 
-    if left_norm.tokens_with_literals == right_norm.tokens_with_literals {
+    if left_norm.tokens_with_literals.len() == right_norm.tokens_with_literals.len()
+        && (0..left_norm.tokens_with_literals.len()).all(|idx| {
+            semantic_token_eq(
+                &left_norm.tokens_with_literals[idx],
+                left_norm.const_types_by_idx.get(&idx).copied(),
+                left_norm.fixed_int_types_by_idx.get(&idx).copied(),
+                &right_norm.tokens_with_literals[idx],
+                right_norm.const_types_by_idx.get(&idx).copied(),
+                right_norm.fixed_int_types_by_idx.get(&idx).copied(),
+            )
+        })
+    {
         return EquivalenceCheck::StrictMatch;
     }
 
@@ -408,13 +446,16 @@ pub(super) fn check_strict_alpha_equivalence(
             .filter(|(l, r)| l != r)
             .map(|(l, r)| (l.clone(), r.clone()))
             .collect();
-        if !diffs.is_empty() {
+        if !diffs.is_empty()
+            && left_norm.const_types_by_idx.is_empty()
+            && right_norm.const_types_by_idx.is_empty()
+        {
             return EquivalenceCheck::LiteralOnlyDivergence(diffs);
         }
     }
 
     EquivalenceCheck::NotEquivalent(
-        "free identifiers, method calls, or control flow differ under strict alpha-equivalence"
+        "free identifiers, method calls, inlined constant types, or control flow differ under strict alpha-equivalence"
             .to_owned(),
     )
 }
@@ -439,12 +480,92 @@ fn is_keyword(name: &str) -> bool {
     KEYWORDS.contains(&name)
 }
 
+/// Type of an unsuffixed integer literal proven fixed by its immediate AST context
+/// (e.g. comparison against `.len()` or a typed integer parameter).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct FixedIntLit {
+    pub(super) ty: &'static str,
+    pub(super) negated: bool,
+}
+
+fn static_int_type_name(name: &str) -> Option<&'static str> {
+    match name {
+        "u8" => Some("u8"),
+        "u16" => Some("u16"),
+        "u32" => Some("u32"),
+        "u64" => Some("u64"),
+        "u128" => Some("u128"),
+        "usize" => Some("usize"),
+        "i8" => Some("i8"),
+        "i16" => Some("i16"),
+        "i32" => Some("i32"),
+        "i64" => Some("i64"),
+        "i128" => Some("i128"),
+        "isize" => Some("isize"),
+        _ => None,
+    }
+}
+
+fn is_signed_int_type_name(name: &str) -> bool {
+    matches!(name, "i8" | "i16" | "i32" | "i64" | "i128" | "isize")
+}
+
+fn resolved_int_literal(
+    tok: &str,
+    const_ty: Option<&'static str>,
+    fixed_int: Option<FixedIntLit>,
+) -> Option<(u128, &'static str)> {
+    let raw = tok.strip_prefix("LIT:")?;
+    let li = syn::parse_str::<syn::LitInt>(raw).ok()?;
+    let val = li.base10_parse::<u128>().ok()?;
+    if let Some(cty) = const_ty {
+        return static_int_type_name(cty).map(|ty| (val, ty));
+    }
+    let suffix = li.suffix();
+    if !suffix.is_empty() {
+        return static_int_type_name(suffix).map(|ty| (val, ty));
+    }
+    fixed_int.map(|f| (val, f.ty))
+}
+
+/// Compare two normalized tokens while enforcing declared integer types on any inlined
+/// integer `const` position.
+pub(super) fn semantic_token_eq(
+    l_tok: &str,
+    l_const_ty: Option<&'static str>,
+    l_fixed_int: Option<FixedIntLit>,
+    r_tok: &str,
+    r_const_ty: Option<&'static str>,
+    r_fixed_int: Option<FixedIntLit>,
+) -> bool {
+    let l_is_inlined_int = l_const_ty.and_then(static_int_type_name).is_some()
+        && l_tok
+            .strip_prefix("LIT:")
+            .is_some_and(|raw| syn::parse_str::<syn::LitInt>(raw).is_ok());
+    let r_is_inlined_int = r_const_ty.and_then(static_int_type_name).is_some()
+        && r_tok
+            .strip_prefix("LIT:")
+            .is_some_and(|raw| syn::parse_str::<syn::LitInt>(raw).is_ok());
+    if l_is_inlined_int || r_is_inlined_int {
+        let Some((l_val, l_ty)) = resolved_int_literal(l_tok, l_const_ty, l_fixed_int) else {
+            return false;
+        };
+        let Some((r_val, r_ty)) = resolved_int_literal(r_tok, r_const_ty, r_fixed_int) else {
+            return false;
+        };
+        return l_val == r_val && l_ty == r_ty;
+    }
+    l_tok == r_tok
+}
+
 /// Normalized token streams of one function body.
 #[derive(Default)]
 struct StrictNormalizedBody {
     tokens_with_literals: Vec<String>,
     tokens_without_literals: Vec<String>,
     literals: Vec<String>,
+    const_types_by_idx: BTreeMap<usize, &'static str>,
+    fixed_int_types_by_idx: BTreeMap<usize, FixedIntLit>,
 }
 
 /// Source position of a token, used to attach scope-resolved tags to identifier tokens.
@@ -718,7 +839,7 @@ fn is_fmt_align(c: char) -> bool {
 
 /// Names captured inline by a decoded format string (`{name}`, `{name:?}`, `{:w$}`,
 /// `{:.p$}`, `{x:0>w$.p$}`, etc.).
-fn inline_format_captures(text: &str) -> Vec<String> {
+pub(super) fn inline_format_captures(text: &str) -> Vec<String> {
     let chars: Vec<char> = text.chars().collect();
     let mut names = Vec::new();
     let mut i = 0usize;
@@ -925,9 +1046,7 @@ impl<'ast> Visit<'ast> for ScopeResolver {
                     .collect::<Vec<_>>()
                     .join("::");
                 self.unparseable_macro.get_or_insert_with(|| {
-                    format!(
-                        "body uses macro `{path_str}!`, whose syntax cannot be parsed as AST"
-                    )
+                    format!("body uses macro `{path_str}!`, whose syntax cannot be parsed as AST")
                 });
             }
         }
@@ -966,6 +1085,8 @@ impl IdentContext {
 struct StrictNormContext<'a> {
     self_fn_name: String,
     resolved: &'a BTreeMap<SpanKey, String>,
+    inlined_const_types: &'a BTreeMap<SpanKey, &'static str>,
+    fixed_int_spans: &'a BTreeMap<SpanKey, FixedIntLit>,
     out: StrictNormalizedBody,
 }
 
@@ -997,15 +1118,28 @@ impl StrictNormContext<'_> {
                 TokenTree::Punct(p) => self.push(p.as_char().to_string()),
                 TokenTree::Literal(lit) => {
                     let s = lit.to_string();
+                    let tok_idx = self.out.tokens_with_literals.len();
+                    let key = span_key(lit.span());
+                    if let Some(&ty) = self.inlined_const_types.get(&key) {
+                        self.out.const_types_by_idx.insert(tok_idx, ty);
+                    } else if let Some(&fixed) = self.fixed_int_spans.get(&key) {
+                        self.out.fixed_int_types_by_idx.insert(tok_idx, fixed);
+                    }
                     self.out.tokens_with_literals.push(format!("LIT:{s}"));
                     self.out.tokens_without_literals.push("$LIT".to_owned());
                     self.out.literals.push(s);
-                    if let Some(captures) = self.resolved.get(&span_key(lit.span())) {
+                    if let Some(captures) = self.resolved.get(&key) {
                         self.push(captures.clone());
                     }
                 }
                 TokenTree::Ident(id) => {
                     let token = self.normalize_ident(id, &IdentContext::at(&trees, idx));
+                    let tok_idx = self.out.tokens_with_literals.len();
+                    if matches!(token.as_str(), "ID:true" | "ID:false")
+                        && let Some(&ty) = self.inlined_const_types.get(&span_key(id.span()))
+                    {
+                        self.out.const_types_by_idx.insert(tok_idx, ty);
+                    }
                     self.push(token);
                 }
             }
@@ -1025,40 +1159,529 @@ impl StrictNormContext<'_> {
     }
 }
 
-/// Resolve every bound identifier of `func` (parameters and locals).
-fn resolve_bindings(func: &syn::ItemFn, env: &PatternEnv) -> ScopeResolver {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KnownIntBinding {
+    Val(&'static str),
+    Ref(&'static str),
+}
+
+fn parse_prim_int_type(ty: &syn::Type) -> Option<&'static str> {
+    match ty {
+        syn::Type::Paren(p) => parse_prim_int_type(&p.elem),
+        syn::Type::Group(g) => parse_prim_int_type(&g.elem),
+        syn::Type::Path(tp)
+            if tp.qself.is_none()
+                && tp.path.leading_colon.is_none()
+                && tp.path.segments.len() == 1
+                && matches!(tp.path.segments[0].arguments, syn::PathArguments::None) =>
+        {
+            static_int_type_name(&tp.path.segments[0].ident.to_string())
+        }
+        _ => None,
+    }
+}
+
+fn parse_int_binding(ty: &syn::Type) -> Option<KnownIntBinding> {
+    match ty {
+        syn::Type::Paren(p) => parse_int_binding(&p.elem),
+        syn::Type::Group(g) => parse_int_binding(&g.elem),
+        syn::Type::Reference(r) => parse_prim_int_type(&r.elem).map(KnownIntBinding::Ref),
+        other => parse_prim_int_type(other).map(KnownIntBinding::Val),
+    }
+}
+
+fn collect_pat_ident_names(pat: &syn::Pat, out: &mut Vec<String>) {
+    match pat {
+        syn::Pat::Ident(pi) => {
+            out.push(pi.ident.to_string());
+            if let Some((_, sub)) = &pi.subpat {
+                collect_pat_ident_names(sub, out);
+            }
+        }
+        syn::Pat::Or(p) => p.cases.iter().for_each(|c| collect_pat_ident_names(c, out)),
+        syn::Pat::Paren(p) => collect_pat_ident_names(&p.pat, out),
+        syn::Pat::Reference(p) => collect_pat_ident_names(&p.pat, out),
+        syn::Pat::Slice(p) => p.elems.iter().for_each(|e| collect_pat_ident_names(e, out)),
+        syn::Pat::Struct(p) => p
+            .fields
+            .iter()
+            .for_each(|f| collect_pat_ident_names(&f.pat, out)),
+        syn::Pat::Tuple(p) => p.elems.iter().for_each(|e| collect_pat_ident_names(e, out)),
+        syn::Pat::TupleStruct(p) => p.elems.iter().for_each(|e| collect_pat_ident_names(e, out)),
+        syn::Pat::Type(p) => collect_pat_ident_names(&p.pat, out),
+        _ => {}
+    }
+}
+
+/// Collect unsuffixed integer literal spans whose integer type is strictly fixed by
+/// immediate syntactic context (comparison against `.len()`, comparison against a typed
+/// integer binding/literal/cast, explicitly typed `let x: T = lit`, or direct primitive
+/// integer `return`/tail). Never infers through casts (`as`), shifts (`<<`/`>>`), unary `!`,
+/// `&lit`, or untyped `let`.
+fn collect_type_fixed_int_spans(
+    func: &syn::ItemFn,
+    inlined_const_types: &BTreeMap<SpanKey, &'static str>,
+) -> BTreeMap<SpanKey, FixedIntLit> {
+    struct FixedIntCollector<'a> {
+        inlined_const_types: &'a BTreeMap<SpanKey, &'static str>,
+        scopes: Vec<BTreeMap<String, Option<KnownIntBinding>>>,
+        return_int_ty: Option<&'static str>,
+        nested_fn_depth: usize,
+        out: BTreeMap<SpanKey, FixedIntLit>,
+        conflicts: BTreeSet<SpanKey>,
+    }
+
+    impl FixedIntCollector<'_> {
+        fn push_scope(&mut self) {
+            self.scopes.push(BTreeMap::new());
+        }
+
+        fn pop_scope(&mut self) {
+            self.scopes.pop();
+        }
+
+        fn lookup(&self, name: &str) -> Option<KnownIntBinding> {
+            for frame in self.scopes.iter().rev() {
+                if let Some(entry) = frame.get(name) {
+                    return *entry;
+                }
+            }
+            None
+        }
+
+        fn bind_name(&mut self, name: String, binding: Option<KnownIntBinding>) {
+            if let Some(frame) = self.scopes.last_mut() {
+                frame.insert(name, binding);
+            }
+        }
+
+        fn shadow_pat(&mut self, pat: &syn::Pat) {
+            let mut names = Vec::new();
+            collect_pat_ident_names(pat, &mut names);
+            for name in names {
+                self.bind_name(name, None);
+            }
+        }
+
+        fn record_span(&mut self, span: Span, fixed: FixedIntLit) {
+            let key = span_key(span);
+            if self.conflicts.contains(&key) {
+                return;
+            }
+            match self.out.get(&key) {
+                Some(&prev) if prev != fixed => {
+                    self.out.remove(&key);
+                    self.conflicts.insert(key);
+                }
+                Some(_) => {}
+                None => {
+                    self.out.insert(key, fixed);
+                }
+            }
+        }
+
+        fn record_fixed_int_expr(&mut self, expr: &syn::Expr, ty: &'static str) {
+            match expr {
+                syn::Expr::Paren(p) if p.attrs.is_empty() => {
+                    self.record_fixed_int_expr(&p.expr, ty);
+                }
+                syn::Expr::Group(g) if g.attrs.is_empty() => {
+                    self.record_fixed_int_expr(&g.expr, ty);
+                }
+                syn::Expr::Lit(el) if el.attrs.is_empty() => {
+                    if let syn::Lit::Int(li) = &el.lit
+                        && li.suffix().is_empty()
+                    {
+                        self.record_span(li.span(), FixedIntLit { ty, negated: false });
+                    }
+                }
+                syn::Expr::Unary(u)
+                    if u.attrs.is_empty()
+                        && matches!(u.op, syn::UnOp::Neg(_))
+                        && is_signed_int_type_name(ty) =>
+                {
+                    let mut inner = u.expr.as_ref();
+                    loop {
+                        match inner {
+                            syn::Expr::Paren(p) if p.attrs.is_empty() => inner = &p.expr,
+                            syn::Expr::Group(g) if g.attrs.is_empty() => inner = &g.expr,
+                            _ => break,
+                        }
+                    }
+                    if let syn::Expr::Lit(el) = inner
+                        && el.attrs.is_empty()
+                        && let syn::Lit::Int(li) = &el.lit
+                        && li.suffix().is_empty()
+                    {
+                        self.record_span(li.span(), FixedIntLit { ty, negated: true });
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        fn known_int_expr_type(&self, expr: &syn::Expr) -> Option<&'static str> {
+            match expr {
+                syn::Expr::Paren(p) if p.attrs.is_empty() => self.known_int_expr_type(&p.expr),
+                syn::Expr::Group(g) if g.attrs.is_empty() => self.known_int_expr_type(&g.expr),
+                syn::Expr::MethodCall(mc)
+                    if mc.attrs.is_empty()
+                        && mc.turbofish.is_none()
+                        && mc.args.is_empty()
+                        && mc.method == "len" =>
+                {
+                    Some("usize")
+                }
+                syn::Expr::Cast(c) if c.attrs.is_empty() => parse_prim_int_type(&c.ty),
+                syn::Expr::Lit(el) if el.attrs.is_empty() => {
+                    let syn::Lit::Int(li) = &el.lit else {
+                        return None;
+                    };
+                    if let Some(&cty) = self.inlined_const_types.get(&span_key(li.span())) {
+                        return static_int_type_name(cty);
+                    }
+                    static_int_type_name(li.suffix())
+                }
+                syn::Expr::Path(ep)
+                    if ep.attrs.is_empty()
+                        && ep.qself.is_none()
+                        && ep.path.leading_colon.is_none()
+                        && ep.path.segments.len() == 1
+                        && matches!(ep.path.segments[0].arguments, syn::PathArguments::None) =>
+                {
+                    match self.lookup(&ep.path.segments[0].ident.to_string()) {
+                        Some(KnownIntBinding::Val(ty)) => Some(ty),
+                        _ => None,
+                    }
+                }
+                syn::Expr::Unary(u)
+                    if u.attrs.is_empty() && matches!(u.op, syn::UnOp::Deref(_)) =>
+                {
+                    if let syn::Expr::Path(ep) = u.expr.as_ref()
+                        && ep.attrs.is_empty()
+                        && ep.qself.is_none()
+                        && ep.path.leading_colon.is_none()
+                        && ep.path.segments.len() == 1
+                        && matches!(ep.path.segments[0].arguments, syn::PathArguments::None)
+                    {
+                        match self.lookup(&ep.path.segments[0].ident.to_string()) {
+                            Some(KnownIntBinding::Ref(ty)) => Some(ty),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        }
+    }
+
+    impl<'ast> Visit<'ast> for FixedIntCollector<'_> {
+        fn visit_item(&mut self, _: &'ast syn::Item) {
+            // Nested items have independent scopes and return types.
+        }
+
+        fn visit_block(&mut self, node: &'ast syn::Block) {
+            self.push_scope();
+            syn::visit::visit_block(self, node);
+            self.pop_scope();
+        }
+
+        fn visit_local(&mut self, node: &'ast syn::Local) {
+            if let Some(init) = &node.init {
+                self.visit_expr(&init.expr);
+                if let Some((_, diverge)) = &init.diverge {
+                    self.visit_expr(diverge);
+                }
+            }
+            if let syn::Pat::Type(pt) = &node.pat {
+                if let Some(ty) = parse_prim_int_type(&pt.ty)
+                    && let Some(init) = &node.init
+                {
+                    self.record_fixed_int_expr(&init.expr, ty);
+                }
+                if let syn::Pat::Ident(pi) = pt.pat.as_ref()
+                    && pi.by_ref.is_none()
+                    && pi.subpat.is_none()
+                {
+                    self.bind_name(pi.ident.to_string(), parse_int_binding(&pt.ty));
+                } else {
+                    self.shadow_pat(&node.pat);
+                }
+            } else {
+                self.shadow_pat(&node.pat);
+            }
+        }
+
+        fn visit_expr_binary(&mut self, node: &'ast syn::ExprBinary) {
+            if matches!(
+                node.op,
+                syn::BinOp::Eq(_)
+                    | syn::BinOp::Ne(_)
+                    | syn::BinOp::Lt(_)
+                    | syn::BinOp::Le(_)
+                    | syn::BinOp::Gt(_)
+                    | syn::BinOp::Ge(_)
+            ) {
+                if let Some(lty) = self.known_int_expr_type(&node.left) {
+                    self.record_fixed_int_expr(&node.right, lty);
+                }
+                if let Some(rty) = self.known_int_expr_type(&node.right) {
+                    self.record_fixed_int_expr(&node.left, rty);
+                }
+            }
+            syn::visit::visit_expr_binary(self, node);
+        }
+
+        fn visit_expr_return(&mut self, node: &'ast syn::ExprReturn) {
+            if self.nested_fn_depth == 0
+                && let Some(ret_ty) = self.return_int_ty
+                && let Some(expr) = &node.expr
+            {
+                self.record_fixed_int_expr(expr, ret_ty);
+            }
+            syn::visit::visit_expr_return(self, node);
+        }
+
+        fn visit_expr_closure(&mut self, node: &'ast syn::ExprClosure) {
+            self.push_scope();
+            for input in &node.inputs {
+                if let syn::Pat::Type(pt) = input
+                    && let syn::Pat::Ident(pi) = pt.pat.as_ref()
+                    && pi.by_ref.is_none()
+                    && pi.subpat.is_none()
+                {
+                    self.bind_name(pi.ident.to_string(), parse_int_binding(&pt.ty));
+                } else {
+                    self.shadow_pat(input);
+                }
+            }
+            self.nested_fn_depth += 1;
+            self.visit_expr(&node.body);
+            self.nested_fn_depth -= 1;
+            self.pop_scope();
+        }
+
+        fn visit_expr_async(&mut self, node: &'ast syn::ExprAsync) {
+            self.nested_fn_depth += 1;
+            self.visit_block(&node.block);
+            self.nested_fn_depth -= 1;
+        }
+
+        fn visit_expr_for_loop(&mut self, node: &'ast syn::ExprForLoop) {
+            self.visit_expr(&node.expr);
+            self.push_scope();
+            self.shadow_pat(&node.pat);
+            self.visit_block(&node.body);
+            self.pop_scope();
+        }
+
+        fn visit_arm(&mut self, node: &'ast syn::Arm) {
+            self.push_scope();
+            self.shadow_pat(&node.pat);
+            if let Some((_, guard)) = &node.guard {
+                self.visit_expr(guard);
+            }
+            self.visit_expr(&node.body);
+            self.pop_scope();
+        }
+
+        fn visit_expr_if(&mut self, node: &'ast syn::ExprIf) {
+            self.push_scope();
+            self.visit_expr(&node.cond);
+            self.visit_block(&node.then_branch);
+            self.pop_scope();
+            if let Some((_, else_branch)) = &node.else_branch {
+                self.visit_expr(else_branch);
+            }
+        }
+
+        fn visit_expr_while(&mut self, node: &'ast syn::ExprWhile) {
+            self.push_scope();
+            self.visit_expr(&node.cond);
+            self.visit_block(&node.body);
+            self.pop_scope();
+        }
+
+        fn visit_expr_let(&mut self, node: &'ast syn::ExprLet) {
+            self.visit_expr(&node.expr);
+            self.shadow_pat(&node.pat);
+        }
+    }
+
+    let return_int_ty = match &func.sig.output {
+        syn::ReturnType::Type(_, ty) => parse_prim_int_type(ty),
+        syn::ReturnType::Default => None,
+    };
+    let mut collector = FixedIntCollector {
+        inlined_const_types,
+        scopes: Vec::new(),
+        return_int_ty,
+        nested_fn_depth: 0,
+        out: BTreeMap::new(),
+        conflicts: BTreeSet::new(),
+    };
+    collector.push_scope();
+    for input in &func.sig.inputs {
+        if let syn::FnArg::Typed(pt) = input {
+            if let syn::Pat::Ident(pi) = pt.pat.as_ref()
+                && pi.by_ref.is_none()
+                && pi.subpat.is_none()
+            {
+                collector.bind_name(pi.ident.to_string(), parse_int_binding(&pt.ty));
+            } else {
+                collector.shadow_pat(&pt.pat);
+            }
+        }
+    }
+    if let Some(ret_ty) = return_int_ty
+        && let Some(syn::Stmt::Expr(tail, None)) = func.block.stmts.last()
+    {
+        collector.record_fixed_int_expr(tail, ret_ty);
+    }
+    collector.visit_block(&func.block);
+    collector.pop_scope();
+    collector.out
+}
+
+/// Resolve every bound identifier of `func` (parameters and locals), optionally mapping
+/// parameters at `extra_param_indices` to `$EXTRA{k}` placeholders instead of `$arg{N}`.
+fn resolve_bindings_with_extras(
+    func: &syn::ItemFn,
+    env: &PatternEnv,
+    extra_param_indices: &[usize],
+) -> ScopeResolver {
     let mut resolver = ScopeResolver {
         env: env.clone(),
         ..ScopeResolver::default()
     };
     resolver.push_scope();
     let mut arg_idx = 0usize;
+    let mut param_idx = 0usize;
     for input in &func.sig.inputs {
         if let syn::FnArg::Typed(pat_ty) = input
             && let syn::Pat::Ident(pat_ident) = pat_ty.pat.as_ref()
         {
-            resolver.bind(&pat_ident.ident, format!("$arg{arg_idx}"), false);
-            arg_idx += 1;
+            if let Some(extra_pos) = extra_param_indices.iter().position(|&i| i == param_idx) {
+                resolver.bind(&pat_ident.ident, format!("$EXTRA{extra_pos}"), false);
+            } else {
+                resolver.bind(&pat_ident.ident, format!("$arg{arg_idx}"), false);
+                arg_idx += 1;
+            }
+            param_idx += 1;
         }
     }
     resolver.visit_block(&func.block);
     resolver
 }
 
-fn strict_normalize_body(
+/// Resolve every bound identifier of `func` (parameters and locals).
+fn resolve_bindings(func: &syn::ItemFn, env: &PatternEnv) -> ScopeResolver {
+    resolve_bindings_with_extras(func, env, &[])
+}
+
+fn pattern_const_scope(env: &PatternEnv) -> ConstScope {
+    let call_span = Span::call_site();
+    let frame = env
+        .constants
+        .iter()
+        .filter_map(|name| {
+            syn::parse_str::<Ident>(name)
+                .ok()
+                .map(|_| (name.clone(), Ident::new(name, call_span)))
+        })
+        .collect();
+    ConstScope::new(frame)
+}
+
+/// Result of normalizing a function body with semantic canonicalization and
+/// optional designated extra parameters mapped to `$EXTRA{k}` placeholders.
+pub(super) struct SemanticBodyTokens {
+    pub(super) tokens: Vec<String>,
+    /// Declared primitive types of literals produced by inlining local `const` items,
+    /// keyed by token index in `tokens`.
+    pub(super) const_types_by_idx: BTreeMap<usize, &'static str>,
+    /// Types of unsuffixed integer literals proven fixed by immediate AST context,
+    /// keyed by token index in `tokens`.
+    pub(super) fixed_int_types_by_idx: BTreeMap<usize, FixedIntLit>,
+    /// Names of local primitive `const` items completely inlined with zero remaining
+    /// free references in the post-canonicalization function.
+    pub(super) inlined_const_names: BTreeSet<String>,
+}
+
+/// Safety-check and semantically canonicalize `func`'s body (hex predicates + local
+/// primitive `const` inlining), mapping `extra_param_indices` to `$EXTRA{k}` placeholders.
+pub(super) fn normalize_body_semantic(
     func: &syn::ItemFn,
     env: &PatternEnv,
-) -> Result<StrictNormalizedBody, String> {
-    let resolver = resolve_bindings(func, env);
+    consts: &PrimitiveConstMap,
+    extra_param_indices: &[usize],
+) -> Result<SemanticBodyTokens, String> {
+    let pat_env = body_pattern_env(func, env)?;
+    let mut canon_fn = func.clone();
+    let const_scope = PrimitiveConstScope::new(consts.clone());
+    let pat_consts = pattern_const_scope(&pat_env);
+    let record = canonicalize_fn_block(
+        &canon_fn.sig,
+        &mut canon_fn.block,
+        &const_scope,
+        &pat_consts,
+    );
+    let resolver = resolve_bindings_with_extras(&canon_fn, &pat_env, extra_param_indices);
     if let Some(err) = resolver.unparseable_macro {
         return Err(err);
     }
+    let fixed_int_spans = collect_type_fixed_int_spans(&canon_fn, &record.inlined_const_types);
+    let post_canon_free = free_identifiers(&canon_fn, &pat_env);
+    let fully_inlined_consts: BTreeSet<String> = record
+        .inlined_const_names
+        .into_iter()
+        .filter(|name| !post_canon_free.contains(name))
+        .collect();
     let mut ctx = StrictNormContext {
-        self_fn_name: func.sig.ident.to_string(),
+        self_fn_name: canon_fn.sig.ident.to_string(),
         resolved: &resolver.resolved,
+        inlined_const_types: &record.inlined_const_types,
+        fixed_int_spans: &fixed_int_spans,
         out: StrictNormalizedBody::default(),
     };
-    ctx.walk(func.block.to_token_stream());
+    ctx.walk(canon_fn.block.to_token_stream());
+    Ok(SemanticBodyTokens {
+        tokens: ctx.out.tokens_with_literals,
+        const_types_by_idx: ctx.out.const_types_by_idx,
+        fixed_int_types_by_idx: ctx.out.fixed_int_types_by_idx,
+        inlined_const_names: fully_inlined_consts,
+    })
+}
+
+fn strict_normalize_body_semantic(
+    func: &syn::ItemFn,
+    env: &PatternEnv,
+    consts: &PrimitiveConstMap,
+) -> Result<StrictNormalizedBody, String> {
+    let mut canon_fn = func.clone();
+    let const_scope = PrimitiveConstScope::new(consts.clone());
+    let pat_consts = pattern_const_scope(env);
+    let record = canonicalize_fn_block(
+        &canon_fn.sig,
+        &mut canon_fn.block,
+        &const_scope,
+        &pat_consts,
+    );
+    let resolver = resolve_bindings(&canon_fn, env);
+    if let Some(err) = resolver.unparseable_macro {
+        return Err(err);
+    }
+    let fixed_int_spans = collect_type_fixed_int_spans(&canon_fn, &record.inlined_const_types);
+    let mut ctx = StrictNormContext {
+        self_fn_name: canon_fn.sig.ident.to_string(),
+        resolved: &resolver.resolved,
+        inlined_const_types: &record.inlined_const_types,
+        fixed_int_spans: &fixed_int_spans,
+        out: StrictNormalizedBody::default(),
+    };
+    ctx.walk(canon_fn.block.to_token_stream());
     Ok(ctx.out)
 }
 
@@ -1153,8 +1776,42 @@ fn collect_free_idents(
     }
 }
 
-/// Whether `func` may call a trait method that needs a trait import in scope: `.m(..)`,
-/// `.m::<..>(..)`, `Type::m(..)` calls, or `write!`/`writeln!`.
+fn is_primitive_type_ident(name: &str) -> bool {
+    matches!(
+        name,
+        "u8" | "u16"
+            | "u32"
+            | "u64"
+            | "u128"
+            | "usize"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "i128"
+            | "isize"
+            | "f32"
+            | "f64"
+            | "bool"
+            | "char"
+            | "str"
+    )
+}
+
+fn is_allowlisted_std_assoc(owner: &str, name: &str) -> bool {
+    matches!(
+        (owner, name),
+        ("BTreeMap" | "BTreeSet" | "Box" | "String" | "Vec", "new")
+            | ("String" | "Vec", "with_capacity")
+            | ("String", "from")
+            | ("Option", "Some" | "None")
+            | ("Result", "Ok" | "Err")
+    )
+}
+
+/// Whether `func` may call a trait method or reference a trait associated item that needs
+/// a trait import in scope: `.m(..)`, `.m::<..>(..)`, `Type::item` (including turbofish
+/// and associated constants), or `write!`/`writeln!`.
 pub(super) fn uses_method_calls(func: &syn::ItemFn) -> bool {
     fn scan(stream: TokenStream) -> bool {
         let trees: Vec<TokenTree> = stream.into_iter().collect();
@@ -1166,10 +1823,23 @@ pub(super) fn uses_method_calls(func: &syn::ItemFn) -> bool {
                     trees.get(idx + 1),
                     Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis
                 );
+                let next_is_turbofish = ctx.next_is_path
+                    && matches!(trees.get(idx + 3), Some(TokenTree::Punct(p)) if p.as_char() == '<');
+                let prev_owner_is_type = ctx.prev_is_path
+                    && match idx.checked_sub(3).and_then(|i| trees.get(i)) {
+                        Some(TokenTree::Ident(o)) => {
+                            let s = o.to_string();
+                            s.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                                || is_primitive_type_ident(&s)
+                        }
+                        Some(TokenTree::Punct(p)) if p.as_char() == '>' => true,
+                        _ => false,
+                    };
                 let macro_write = ctx.next_is_bang && (id == "write" || id == "writeln");
                 macro_write
                     || (ctx.prev_is_dot && (next_is_call || ctx.next_is_path))
-                    || (ctx.prev_is_path && next_is_call)
+                    || (ctx.prev_is_path
+                        && (next_is_call || next_is_turbofish || prev_owner_is_type))
             }
             TokenTree::Punct(_) | TokenTree::Literal(_) => false,
         })
@@ -1177,11 +1847,93 @@ pub(super) fn uses_method_calls(func: &syn::ItemFn) -> bool {
     scan(func.block.to_token_stream())
 }
 
+/// Additional guaranteed std inherent methods (ASCII/char/Option predicates) that never
+/// require a non-prelude trait import.
+const EXTRA_SAFE_STD_METHODS: &[&str] = &[
+    "is_ascii",
+    "is_ascii_alphabetic",
+    "is_ascii_alphanumeric",
+    "is_ascii_digit",
+    "is_ascii_hexdigit",
+    "is_ascii_lowercase",
+    "is_ascii_uppercase",
+    "is_none_or",
+    "is_some_and",
+];
+
+/// Whether every call or associated path in `func.block` is a guaranteed std
+/// inherent/prelude method or allowlisted std constructor/variant (rejecting any
+/// non-allowlisted `Type::item` path, turbofish `::<>` associated call, or associated
+/// constant that could resolve through a trait import).
+pub(super) fn all_called_methods_are_std_safe(func: &syn::ItemFn) -> bool {
+    fn scan(stream: TokenStream) -> bool {
+        let trees: Vec<TokenTree> = stream.into_iter().collect();
+        for (idx, tree) in trees.iter().enumerate() {
+            match tree {
+                TokenTree::Group(g) => {
+                    if !scan(g.stream()) {
+                        return false;
+                    }
+                }
+                TokenTree::Ident(id) => {
+                    let ctx = IdentContext::at(&trees, idx);
+                    let name = id.to_string();
+                    let next_is_call = matches!(
+                        trees.get(idx + 1),
+                        Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis
+                    );
+                    let next_is_turbofish = ctx.next_is_path
+                        && matches!(trees.get(idx + 3), Some(TokenTree::Punct(p)) if p.as_char() == '<');
+                    if ctx.next_is_bang && (name == "write" || name == "writeln") {
+                        return false;
+                    }
+                    if ctx.prev_is_dot && (next_is_call || ctx.next_is_path) {
+                        if !crate::semantic::is_safe_inherent_or_prelude_method(&name)
+                            && !EXTRA_SAFE_STD_METHODS.contains(&name.as_str())
+                        {
+                            return false;
+                        }
+                    } else if ctx.prev_is_path {
+                        let owner = idx.checked_sub(3).and_then(|i| trees.get(i));
+                        match owner {
+                            Some(TokenTree::Ident(o)) => {
+                                let o_str = o.to_string();
+                                let owner_is_type =
+                                    o_str.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                                        || is_primitive_type_ident(&o_str);
+                                if owner_is_type {
+                                    if next_is_turbofish || !is_allowlisted_std_assoc(&o_str, &name)
+                                    {
+                                        return false;
+                                    }
+                                } else if next_is_call || next_is_turbofish {
+                                    return false;
+                                }
+                            }
+                            Some(TokenTree::Punct(p)) if p.as_char() == '>' => {
+                                return false;
+                            }
+                            _ => {
+                                if next_is_call || next_is_turbofish {
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                }
+                TokenTree::Punct(_) | TokenTree::Literal(_) => {}
+            }
+        }
+        true
+    }
+    scan(func.block.to_token_stream())
+}
+
 /// Whether `func` makes a call whose resolution may depend on a non-prelude trait import:
 /// it calls methods ([`uses_method_calls`]) and at least one call or macro falls outside
-/// the guaranteed inherent/prelude set ([`crate::semantic::all_called_methods_are_safe`]).
+/// the guaranteed inherent/prelude set.
 pub(super) fn uses_potentially_ambiguous_trait_calls(func: &syn::ItemFn) -> bool {
-    uses_method_calls(func) && !crate::semantic::all_called_methods_are_safe(func)
+    uses_method_calls(func) && !all_called_methods_are_std_safe(func)
 }
 
 #[cfg(test)]
@@ -1356,7 +2108,9 @@ mod tests {
         let safe = parse("fn f(v: &[u8]) -> usize { v.len().wrapping_add(v.iter().count()) }");
         assert!(uses_method_calls(&safe));
         assert!(!uses_potentially_ambiguous_trait_calls(&safe));
-        assert!(!uses_potentially_ambiguous_trait_calls(&parse("fn g(a: u8) -> u8 { a + 1 }")));
+        assert!(!uses_potentially_ambiguous_trait_calls(&parse(
+            "fn g(a: u8) -> u8 { a + 1 }"
+        )));
         for src in [
             "fn f(x: &S) { x.helper(); }",
             "fn f(o: &mut String) { let _ = write!(o, \"x\"); }",
@@ -1436,7 +2190,10 @@ mod tests {
         assert_eq!(inline_format_captures("{:}<w$}"), vec!["w"]);
         assert_eq!(inline_format_captures("{:+#0w$.p$x?}"), vec!["w", "p"]);
         assert_eq!(inline_format_captures("{:0>+#0w$.p$x?}"), vec!["w", "p"]);
-        assert_eq!(inline_format_captures("{{:w$}} {:x} {0:1$.2$}"), Vec::<String>::new());
+        assert_eq!(
+            inline_format_captures("{{:w$}} {:x} {0:1$.2$}"),
+            Vec::<String>::new()
+        );
 
         // Finding #1 repro: swapped locals `w`/`z` captured via `{:w$}` must NOT match.
         let left = r#"fn a(x: u32) -> String { let w = 4usize; let z = 8usize; format!("{:w$} {:z$}", x, x) }"#;
@@ -1444,8 +2201,10 @@ mod tests {
         assert!(!is_strict(&check(left, right)));
 
         // Dynamic precision `{:.p$}` and combined `{val:0>w$.p$}` with swapped locals.
-        let left_prec = r#"fn a(x: f64) -> String { let p = 2usize; let q = 5usize; format!("{:.p$}", x) }"#;
-        let right_prec = r#"fn b(y: f64) -> String { let q = 2usize; let p = 5usize; format!("{:.p$}", y) }"#;
+        let left_prec =
+            r#"fn a(x: f64) -> String { let p = 2usize; let q = 5usize; format!("{:.p$}", x) }"#;
+        let right_prec =
+            r#"fn b(y: f64) -> String { let q = 2usize; let p = 5usize; format!("{:.p$}", y) }"#;
         assert!(!is_strict(&check(left_prec, right_prec)));
 
         // Unbound dynamic width/precision captures show up in `free_identifiers`.
@@ -1460,16 +2219,20 @@ mod tests {
     #[test]
     fn allowed_macro_bodies_are_ast_parsed_for_shorthands_matches_and_named_args() {
         // Finding #2 repro: `vec![Pair { a, b }; 3]` vs `vec![Pair { b, a }; 3]` with swapped locals.
-        let left = "fn a(x: u8, y: u8) -> Vec<Pair> { let a = x; let b = y; vec![Pair { a, b }; 3] }";
-        let right = "fn b(x: u8, y: u8) -> Vec<Pair> { let b = x; let a = y; vec![Pair { b, a }; 3] }";
+        let left =
+            "fn a(x: u8, y: u8) -> Vec<Pair> { let a = x; let b = y; vec![Pair { a, b }; 3] }";
+        let right =
+            "fn b(x: u8, y: u8) -> Vec<Pair> { let b = x; let a = y; vec![Pair { b, a }; 3] }";
         assert!(!is_strict(&check(left, right)));
 
         // Swapped bindings with identical shorthand field order also differ.
-        let swapped = "fn c(x: u8, y: u8) -> Vec<Pair> { let b = x; let a = y; vec![Pair { a, b }; 3] }";
+        let swapped =
+            "fn c(x: u8, y: u8) -> Vec<Pair> { let b = x; let a = y; vec![Pair { a, b }; 3] }";
         assert!(!is_strict(&check(left, swapped)));
 
         // Same bindings and shorthand order match strictly.
-        let same = "fn d(p: u8, q: u8) -> Vec<Pair> { let a = p; let b = q; vec![Pair { a, b }; 3] }";
+        let same =
+            "fn d(p: u8, q: u8) -> Vec<Pair> { let a = p; let b = q; vec![Pair { a, b }; 3] }";
         assert!(is_strict(&check(left, same)));
 
         // `matches!` binds pattern variables visible in the `if` guard.
@@ -1486,8 +2249,10 @@ mod tests {
         assert!(!is_strict(&check(m_good, m_bad)));
 
         // Named format arguments preserve label unrenamed while resolving RHS and avoiding false free idents.
-        let fmt_l = r#"fn a(p: u8) -> String { let val = 9u8; let x = p; format!("{val}", val = x) }"#;
-        let fmt_r = r#"fn b(q: u8) -> String { let tmp = 9u8; let y = q; format!("{val}", val = y) }"#;
+        let fmt_l =
+            r#"fn a(p: u8) -> String { let val = 9u8; let x = p; format!("{val}", val = x) }"#;
+        let fmt_r =
+            r#"fn b(q: u8) -> String { let tmp = 9u8; let y = q; format!("{val}", val = y) }"#;
         assert!(is_strict(&check(fmt_l, fmt_r)));
         let fmt_fn: syn::ItemFn = syn::parse_str(fmt_l).unwrap();
         let free = free_identifiers(&fmt_fn, &PatternEnv::default());
@@ -1530,5 +2295,145 @@ mod tests {
         let std_l = r#"fn a(p: u8) -> String { format!("{:?}", ::std::vec![p]) }"#;
         let std_r = r#"fn b(q: u8) -> String { format!("{:?}", ::std::vec![q]) }"#;
         assert!(is_strict(&check(std_l, std_r)));
+    }
+
+    #[test]
+    fn semantic_equivalence_matches_ascii_lower_hex_idioms_and_local_consts() {
+        let idioms = [
+            "fn a(s: &str) -> bool { s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) }",
+            "fn b(s: &str) -> bool { s.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) }",
+            "fn c(s: &str) -> bool { s.bytes().all(|x| x.is_ascii_hexdigit() && !x.is_ascii_uppercase()) }",
+            "fn d(s: &str) -> bool { s.bytes().all(|b| (b'0'..=b'9').contains(&b) || (b'a'..=b'f').contains(&b)) }",
+            "fn e(s: &str) -> bool { s.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')) }",
+        ];
+        for other in &idioms[1..] {
+            assert!(is_strict(&check(idioms[0], other)), "{other}");
+        }
+
+        // Char variants match each other, too.
+        let c1 = "fn a(c: char) -> bool { c.is_ascii_digit() || ('a'..='f').contains(&c) }";
+        let c2 = "fn b(ch: char) -> bool { matches!(ch, '0'..='9' | 'a'..='f') }";
+        let c3 = "fn c(x: char) -> bool { !x.is_ascii_uppercase() && x.is_ascii_hexdigit() }";
+        assert!(is_strict(&check(c1, c2)));
+        assert!(is_strict(&check(c1, c3)));
+
+        // Local primitive const inlining via `check_semantic_equivalence`.
+        let file_l = syn::parse_file(
+            "const BLAKE3_HEX_LEN: usize = 64;\nconst PREFIX: &str = \"blake3:\";\nfn a(s: &str) -> bool { s.strip_prefix(PREFIX).is_some_and(|h| h.len() == BLAKE3_HEX_LEN) }\n",
+        )
+        .unwrap();
+        let file_r = syn::parse_file(
+            "fn b(s: &str) -> bool { s.strip_prefix(\"blake3:\").is_some_and(|h| h.len() == 64) }\n",
+        )
+        .unwrap();
+        let env_l = super::super::resolve::FileImportEnv::from_file(&file_l).pattern_env();
+        let env_r = super::super::resolve::FileImportEnv::from_file(&file_r).pattern_env();
+        let consts_l = crate::normalize::collect_primitive_consts(&file_l.items);
+        let consts_r = crate::normalize::collect_primitive_consts(&file_r.items);
+        let syn::Item::Fn(fn_l) = &file_l.items[2] else {
+            panic!("expected fn");
+        };
+        let syn::Item::Fn(fn_r) = &file_r.items[0] else {
+            panic!("expected fn");
+        };
+        assert!(is_strict(&check_semantic_equivalence(
+            fn_l, &env_l, &consts_l, fn_r, &env_r, &consts_r
+        )));
+    }
+
+    #[test]
+    fn const_int_types_are_enforced_in_semantic_equivalence() {
+        let check_files = |left_src: &str, right_src: &str| -> EquivalenceCheck {
+            let file_l = syn::parse_file(left_src).unwrap();
+            let file_r = syn::parse_file(right_src).unwrap();
+            let env_l = super::super::resolve::FileImportEnv::from_file(&file_l).pattern_env();
+            let env_r = super::super::resolve::FileImportEnv::from_file(&file_r).pattern_env();
+            let consts_l = crate::normalize::collect_primitive_consts(&file_l.items);
+            let consts_r = crate::normalize::collect_primitive_consts(&file_r.items);
+            let fn_l = file_l
+                .items
+                .iter()
+                .find_map(|i| match i {
+                    syn::Item::Fn(f) => Some(f),
+                    _ => None,
+                })
+                .unwrap();
+            let fn_r = file_r
+                .items
+                .iter()
+                .find_map(|i| match i {
+                    syn::Item::Fn(f) => Some(f),
+                    _ => None,
+                })
+                .unwrap();
+            check_semantic_equivalence(fn_l, &env_l, &consts_l, fn_r, &env_r, &consts_r)
+        };
+
+        // Mismatched integer const types (`u8` vs `u16` or untyped `i32` literal) must NOT match.
+        let u8_not = "const A: u8 = 1;\nfn f() -> u32 { (!A) as u32 }\n";
+        let u16_not = "const B: u16 = 1;\nfn g() -> u32 { (!B) as u32 }\n";
+        let untyped_not = "fn h() -> u32 { (!1) as u32 }\n";
+        let u8_suffixed_not = "fn h2() -> u32 { (!1u8) as u32 }\n";
+        let u8_other = "const C: u8 = 1;\nfn k() -> u32 { (!C) as u32 }\n";
+        assert!(!is_strict(&check_files(u8_not, u16_not)));
+        assert!(!is_strict(&check_files(u8_not, untyped_not)));
+        assert!(is_strict(&check_files(u8_not, u8_suffixed_not)));
+        assert!(is_strict(&check_files(u8_not, u8_other)));
+
+        // Untyped `let v = STEP;` must not equate `u8` with `u32` or untyped `1`.
+        let step_u8 =
+            "const STEP: u8 = 1;\nfn f() -> u32 { let v = STEP; v.wrapping_add(100) as u32 }\n";
+        let step_u32 =
+            "const STEP: u32 = 1;\nfn g() -> u32 { let v = STEP; v.wrapping_add(100) as u32 }\n";
+        let step_untyped = "fn h() -> u32 { let v = 1; v.wrapping_add(100) as u32 }\n";
+        assert!(!is_strict(&check_files(step_u8, step_u32)));
+        assert!(!is_strict(&check_files(step_u8, step_untyped)));
+
+        // Signed negative consts: `i8` vs `i16` or untyped `(-1) as i32` must NOT match.
+        let neg_i8 = "const N: i8 = -1;\nfn f() -> i32 { N as i32 }\n";
+        let neg_i16 = "const N: i16 = -1;\nfn g() -> i32 { N as i32 }\n";
+        let neg_untyped = "fn h() -> i32 { (-1) as i32 }\n";
+        assert!(!is_strict(&check_files(neg_i8, neg_i16)));
+        assert!(!is_strict(&check_files(neg_i8, neg_untyped)));
+
+        // Type-fixed comparisons against `.len()` (`usize`) and typed parameters STILL match.
+        let len_const = "const LEN: usize = 64;\nfn a(s: &str) -> bool { s.len() == LEN }\n";
+        let len_lit = "fn b(s: &str) -> bool { s.len() == 64 }\n";
+        let len_suffixed = "fn c(s: &str) -> bool { s.len() == 64usize }\n";
+        assert!(is_strict(&check_files(len_const, len_lit)));
+        assert!(is_strict(&check_files(len_const, len_suffixed)));
+
+        let param_const = "const TARGET: u32 = 42;\nfn a(n: u32) -> bool { n == TARGET }\n";
+        let param_lit = "fn b(n: u32) -> bool { n == 42 }\n";
+        assert!(is_strict(&check_files(param_const, param_lit)));
+    }
+
+    #[test]
+    fn std_safe_methods_rejects_turbofish_assoc_calls_and_assoc_consts() {
+        let parse = |src: &str| -> syn::ItemFn { syn::parse_str(src).unwrap() };
+        for unsafe_src in [
+            "fn f(x: &S) { MyType::trait_fn::<u8>(x); }",
+            "fn f() -> usize { MyType::ASSOC }",
+            "fn f() -> usize { Foo::<u8>::ASSOC }",
+            "fn f() -> usize { u8::ASSOC }",
+            "fn f(x: u8) -> u8 { u8::ext::<u8>(x) }",
+            "fn f() -> Vec<u8> { Vec::new::<u8>() }",
+        ] {
+            let func = parse(unsafe_src);
+            assert!(
+                !all_called_methods_are_std_safe(&func),
+                "expected non-safe for `{unsafe_src}`"
+            );
+            assert!(
+                uses_potentially_ambiguous_trait_calls(&func),
+                "expected ambiguous trait call for `{unsafe_src}`"
+            );
+        }
+        assert!(all_called_methods_are_std_safe(&parse(
+            "fn f() -> Vec<u8> { Vec::new() }"
+        )));
+        assert!(all_called_methods_are_std_safe(&parse(
+            "fn f(s: &str) -> bool { s.bytes().all(|b| b.is_ascii_digit()) }"
+        )));
     }
 }

@@ -14,6 +14,7 @@ pub mod config;
 pub mod diff_explain;
 pub mod extract;
 pub mod extract_dag;
+pub mod fleet_index;
 pub mod index;
 pub mod intern;
 pub mod lang;
@@ -37,6 +38,10 @@ use crate::intern::compute_shingles_tokens;
 use crate::normalize::{FileExtraction, extract_syn_file};
 
 pub use crate::cluster::{SeamCategory, SeamCluster, StructuralTypeCluster, TypeMemberRef};
+pub use crate::fleet_index::{
+    FLEET_INDEX_SCHEMA_VERSION, FleetCrateSummary, FleetExtractionMatch, FleetLeafEntry,
+    FleetLeafIndex, FleetLeafMatch, FleetTypeEntry, FleetTypeMatch, LeafCrateInput,
+};
 pub use crate::index::{
     BlockDetectionPolicy, CloneMatch, CrossRepoPolicy, DepMatchScope, ExactMatchKind,
     REPORT_SCHEMA_VERSION, RepeatedType, SourceRole, TestPolicy,
