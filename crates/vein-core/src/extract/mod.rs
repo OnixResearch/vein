@@ -86,6 +86,7 @@ pub use cross_struct::{
 };
 pub use diff::render_unified_diff;
 pub use edits::apply_file_edits;
+pub(crate) use edits::strip_unused_mut_param_edits;
 pub use nickel::{
     DEFAULT_NICKEL_MIN_TOKENS, NICKEL_MODULE_HEADER, NickelExtractConfig, plan_nickel_extractions,
     validate_nickel_target,
@@ -1762,5 +1763,80 @@ pub fn run_b(raw: &[u8]) -> usize {
             &plan.manual_plans[0].reason,
             ManualPlanReason::LiteralDivergence { .. }
         ));
+    }
+
+    #[test]
+    fn forwarding_wrappers_strip_unused_mut_binding_and_preserve_mut_refs_and_helper_mut() {
+        let src = r#"pub fn append_head(mut output: String, buf: &mut Vec<u8>, name: &str) -> String {
+    output.push_str("head:");
+    output.push_str(name);
+    buf.push(1u8);
+    output.push('\n');
+    output
+}
+
+pub fn append_tail(mut output: String, buf: &mut Vec<u8>, name: &str) -> String {
+    output.push_str("tail:");
+    output.push_str(name);
+    buf.push(2u8);
+    output.push('\n');
+    output
+}
+"#;
+        let (_, plan, _) = analyze_and_plan(
+            &[("demo", "src/lib.rs", src)],
+            ExtractConfig {
+                auto_parameterize: AutoParameterize::Enabled { max_params: 2 },
+                ..ExtractConfig::default()
+            },
+        );
+        assert_eq!(plan.actions.len(), 1, "{:#?}", plan.manual_plans);
+        let edit_refs: Vec<&FileEdit> = plan.actions[0].edits.iter().collect();
+        let updated = apply_file_edits(Some(src), &edit_refs).expect("apply edits");
+        syn::parse_file(&updated).expect("updated file must parse");
+        assert!(
+            updated.contains("fn append_head_shared(mut output: String, buf: &mut Vec<u8>"),
+            "shared helper must keep `mut output`:\n{updated}"
+        );
+        assert!(
+            updated.contains("pub fn append_head(output: String, buf: &mut Vec<u8>, name: &str)"),
+            "canonical wrapper must strip unused `mut` while keeping `&mut Vec<u8>`:\n{updated}"
+        );
+        assert!(
+            updated.contains("pub fn append_tail(output: String, buf: &mut Vec<u8>, name: &str)"),
+            "duplicate wrapper must strip unused `mut` while keeping `&mut Vec<u8>`:\n{updated}"
+        );
+    }
+
+    #[test]
+    fn same_file_delegate_strips_unused_mut_on_duplicate_only() {
+        let src = r#"pub fn normalize_a(mut acc: String, tag: &str) -> String {
+    acc.push_str(tag);
+    acc.push(':');
+    acc.push_str("ok");
+    acc
+}
+
+pub fn normalize_b(mut acc: String, tag: &str) -> String {
+    acc.push_str(tag);
+    acc.push(':');
+    acc.push_str("ok");
+    acc
+}
+"#;
+        let (_, plan, _) =
+            analyze_and_plan(&[("demo", "src/lib.rs", src)], ExtractConfig::default());
+        assert_eq!(plan.actions.len(), 1, "{:#?}", plan.manual_plans);
+        let edit_refs: Vec<&FileEdit> = plan.actions[0].edits.iter().collect();
+        let updated = apply_file_edits(Some(src), &edit_refs).expect("apply edits");
+        syn::parse_file(&updated).expect("updated file must parse");
+        assert!(
+            updated.contains("pub fn normalize_a(mut acc: String, tag: &str)"),
+            "canonical function must retain `mut acc`:\n{updated}"
+        );
+        assert!(
+            updated.contains("pub fn normalize_b(acc: String, tag: &str)"),
+            "delegating wrapper must strip unused `mut acc`:\n{updated}"
+        );
     }
 }

@@ -26,7 +26,9 @@ use syn::punctuated::Punctuated;
 use syn::visit::Visit;
 
 use crate::cluster::{SeamCluster, StructuralTypeCluster, TypeMemberRef};
-use crate::extract::{FileEdit, FileEditKind, apply_file_edits, render_unified_diff};
+use crate::extract::{
+    FileEdit, FileEditKind, apply_file_edits, render_unified_diff, strip_unused_mut_param_edits,
+};
 use crate::index::{AnalysisReport, CodeUnitRef};
 use crate::lang::SourceLanguage;
 use crate::macro_ast::{FormatMacroArg, ParsedMacroBody, parse_known_macro};
@@ -863,36 +865,62 @@ impl<'a> FoundType<'a> {
     }
 }
 
-fn find_module_type<'a>(file: &'a syn::File, member: &TypeMemberRef) -> Option<FoundType<'a>> {
+fn find_module_type_with_items<'a>(
+    file: &'a syn::File,
+    member: &TypeMemberRef,
+) -> Option<(FoundType<'a>, &'a [syn::Item])> {
+    fn walk<'a>(
+        items: &'a [syn::Item],
+        module: &mut Vec<String>,
+        member: &TypeMemberRef,
+        leaf: &str,
+        exact: &mut Vec<(FoundType<'a>, &'a [syn::Item])>,
+        by_name: &mut Vec<(FoundType<'a>, &'a [syn::Item])>,
+    ) {
+        for item in items {
+            match item {
+                syn::Item::Struct(s) => {
+                    let qual = qualify_mod(module, &s.ident.to_string());
+                    if (qual == member.name || s.ident == leaf)
+                        && s.ident.span().start().line == member.line
+                    {
+                        exact.push((FoundType::Struct(s), items));
+                    } else if qual == member.name || (module.is_empty() && s.ident == leaf) {
+                        by_name.push((FoundType::Struct(s), items));
+                    }
+                }
+                syn::Item::Enum(e) => {
+                    let qual = qualify_mod(module, &e.ident.to_string());
+                    if (qual == member.name || e.ident == leaf)
+                        && e.ident.span().start().line == member.line
+                    {
+                        exact.push((FoundType::Enum(e), items));
+                    } else if qual == member.name || (module.is_empty() && e.ident == leaf) {
+                        by_name.push((FoundType::Enum(e), items));
+                    }
+                }
+                syn::Item::Mod(m) => {
+                    if let Some((_, sub)) = &m.content {
+                        module.push(m.ident.to_string());
+                        walk(sub, module, member, leaf, exact, by_name);
+                        module.pop();
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     let mut exact = Vec::new();
     let mut by_name = Vec::new();
     let leaf = member.name.rsplit("::").next().unwrap_or(&member.name);
-    walk_modules(
+    walk(
         &file.items,
         &mut Vec::new(),
-        &mut |item, module| match item {
-            syn::Item::Struct(s) => {
-                let qual = qualify_mod(module, &s.ident.to_string());
-                if (qual == member.name || s.ident == leaf)
-                    && s.ident.span().start().line == member.line
-                {
-                    exact.push(FoundType::Struct(s));
-                } else if qual == member.name || (module.is_empty() && s.ident == leaf) {
-                    by_name.push(FoundType::Struct(s));
-                }
-            }
-            syn::Item::Enum(e) => {
-                let qual = qualify_mod(module, &e.ident.to_string());
-                if (qual == member.name || e.ident == leaf)
-                    && e.ident.span().start().line == member.line
-                {
-                    exact.push(FoundType::Enum(e));
-                } else if qual == member.name || (module.is_empty() && e.ident == leaf) {
-                    by_name.push(FoundType::Enum(e));
-                }
-            }
-            _ => {}
-        },
+        member,
+        leaf,
+        &mut exact,
+        &mut by_name,
     );
     if exact.len() == 1 {
         exact.pop()
@@ -1350,6 +1378,23 @@ fn flatten_use_tree(tree: &syn::UseTree, prefix: &mut Vec<String>, out: &mut Vec
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
+struct CandidateConst {
+    rendered: String,
+    normalized_tokens: String,
+    uses: BTreeSet<String>,
+    referenced_types: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone)]
+struct CandidateImpl {
+    rendered: String,
+    uses: BTreeSet<String>,
+    referenced_types: BTreeSet<String>,
+    referenced_consts: BTreeMap<String, CandidateConst>,
+    assoc_items: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone)]
 struct CandidateType {
     name: String,
     rendered: String,
@@ -1357,6 +1402,20 @@ struct CandidateType {
     referenced_types: BTreeSet<String>,
     uses_serde_derive: bool,
     is_generic: bool,
+    variants: BTreeSet<String>,
+    derived_traits: BTreeSet<String>,
+    inherent_impls: Vec<CandidateImpl>,
+    assoc_items: BTreeSet<String>,
+    unextracted_inherent_methods: BTreeSet<String>,
+}
+
+impl CandidateType {
+    fn allows_assoc_item(&self, item: &str) -> bool {
+        self.variants.contains(item)
+            || self.assoc_items.contains(item)
+            || (item == "default" && self.derived_traits.contains("Default"))
+            || (item == "clone" && self.derived_traits.contains("Clone"))
+    }
 }
 
 fn is_allowed_root(root: &str, allowed_crates: &BTreeSet<String>) -> bool {
@@ -1401,7 +1460,7 @@ fn collect_candidate_types(
         for m in members {
             let key = (m.repo.clone(), m.path.clone());
             if let (Some(parsed), Some(src)) = (parsed_sources.get(&key), sources.get(&key))
-                && let Some(found) = find_module_type(&parsed.file, m)
+                && let Some((found, _)) = find_module_type_with_items(&parsed.file, m)
             {
                 all_candidate_names.insert(found.ident().to_string());
                 raw_entries.push((m, parsed, src.as_str()));
@@ -1410,8 +1469,9 @@ fn collect_candidate_types(
     }
 
     let mut candidates: BTreeMap<String, CandidateType> = BTreeMap::new();
-    for (m, parsed, _src) in raw_entries {
-        let Some(found) = find_module_type(&parsed.file, m) else {
+    let mut type_origins: BTreeMap<String, (&ParsedSource, &str, &[syn::Item])> = BTreeMap::new();
+    for (m, parsed, src) in raw_entries {
+        let Some((found, module_items)) = find_module_type_with_items(&parsed.file, m) else {
             continue;
         };
         let name = found.ident().to_string();
@@ -1425,7 +1485,8 @@ fn collect_candidate_types(
             &all_candidate_names,
             allow_serde,
         ) {
-            candidates.insert(name, cand);
+            candidates.insert(name.clone(), cand);
+            type_origins.insert(name, (parsed, src, module_items));
         }
     }
 
@@ -1443,7 +1504,709 @@ fn collect_candidate_types(
         }
     }
 
+    // Second pass: co-extract safe inherent `impl` blocks (and pure same-module `const`s
+    // referenced by them) for every surviving candidate type.
+    let snapshot = candidates.clone();
+    let mut collected_impls: BTreeMap<String, (Vec<CandidateImpl>, BTreeSet<String>)> =
+        BTreeMap::new();
+    for name in snapshot.keys() {
+        let Some(&(parsed, src, module_items)) = type_origins.get(name) else {
+            continue;
+        };
+        let (impls, unextracted) = collect_inherent_impls_for_type(
+            name,
+            src,
+            module_items,
+            &parsed.use_map,
+            allowed_crates,
+            &snapshot,
+        );
+        collected_impls.insert(name.clone(), (impls, unextracted));
+    }
+
+    // Detect conflicting module `const` definitions (same name, different token streams) across
+    // different candidate types and drop any `impl` block referencing a conflicting const.
+    let mut const_tokens_by_name: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (impls, _) in collected_impls.values() {
+        for imp in impls {
+            for (cname, cval) in &imp.referenced_consts {
+                const_tokens_by_name
+                    .entry(cname.clone())
+                    .or_default()
+                    .insert(cval.normalized_tokens.clone());
+            }
+        }
+    }
+    let conflicting_consts: BTreeSet<String> = const_tokens_by_name
+        .into_iter()
+        .filter(|(_, variants)| variants.len() > 1)
+        .map(|(name, _)| name)
+        .collect();
+
+    for (name, (impls, mut unextracted)) in collected_impls {
+        let Some(cand) = candidates.get_mut(&name) else {
+            continue;
+        };
+        let mut kept_impls = Vec::new();
+        for imp in impls {
+            if imp
+                .referenced_consts
+                .keys()
+                .any(|c| conflicting_consts.contains(c))
+            {
+                unextracted.extend(imp.assoc_items);
+                continue;
+            }
+            cand.assoc_items.extend(imp.assoc_items.iter().cloned());
+            cand.referenced_types
+                .extend(imp.referenced_types.iter().cloned());
+            for c in imp.referenced_consts.values() {
+                cand.referenced_types
+                    .extend(c.referenced_types.iter().cloned());
+            }
+            kept_impls.push(imp);
+        }
+        cand.inherent_impls = kept_impls;
+        cand.unextracted_inherent_methods = unextracted;
+    }
+
     candidates
+}
+
+struct PendingImplBlock {
+    header: String,
+    uses: BTreeSet<String>,
+    referenced_types: BTreeSet<String>,
+    items: Vec<ValidatedImplItem>,
+}
+
+struct ValidatedImplItem {
+    name: String,
+    rendered: String,
+    uses: BTreeSet<String>,
+    referenced_types: BTreeSet<String>,
+    referenced_consts: BTreeMap<String, CandidateConst>,
+    called_self_assocs: BTreeSet<String>,
+    called_methods: BTreeSet<String>,
+}
+
+fn impl_self_type_name(ty: &syn::Type) -> Option<String> {
+    let syn::Type::Path(tp) = ty else {
+        return None;
+    };
+    if tp.qself.is_some() || tp.path.leading_colon.is_some() || tp.path.segments.len() != 1 {
+        return None;
+    }
+    tp.path.segments.first().map(|s| s.ident.to_string())
+}
+
+fn collect_inherent_impls_for_type(
+    type_name: &str,
+    src: &str,
+    module_items: &[syn::Item],
+    use_map: &FileUseMap,
+    allowed_crates: &BTreeSet<String>,
+    candidate_types: &BTreeMap<String, CandidateType>,
+) -> (Vec<CandidateImpl>, BTreeSet<String>) {
+    let mut module_consts: BTreeMap<String, &syn::ItemConst> = BTreeMap::new();
+    for item in module_items {
+        if let syn::Item::Const(c) = item {
+            module_consts.insert(c.ident.to_string(), c);
+        }
+    }
+
+    let sibling_names: BTreeSet<String> = candidate_types.keys().cloned().collect();
+    let type_variants: BTreeSet<String> = candidate_types
+        .get(type_name)
+        .map(|ct| ct.variants.clone())
+        .unwrap_or_default();
+    let type_derives: BTreeSet<String> = candidate_types
+        .get(type_name)
+        .map(|ct| ct.derived_traits.clone())
+        .unwrap_or_default();
+
+    let mut per_block_items: Vec<PendingImplBlock> = Vec::new();
+    let mut unextracted: BTreeSet<String> = BTreeSet::new();
+
+    for item in module_items {
+        let syn::Item::Impl(imp) = item else {
+            continue;
+        };
+        if imp.trait_.is_some() || impl_self_type_name(&imp.self_ty).as_deref() != Some(type_name) {
+            continue;
+        }
+        let all_method_names: Vec<String> = imp
+            .items
+            .iter()
+            .filter_map(|ii| match ii {
+                syn::ImplItem::Fn(f) => Some(f.sig.ident.to_string()),
+                syn::ImplItem::Const(c) => Some(c.ident.to_string()),
+                _ => None,
+            })
+            .collect();
+
+        if imp.unsafety.is_some()
+            || find_cfg_attr(&imp.attrs).is_some()
+            || imp.attrs.iter().any(|a| {
+                matches!(a.style, syn::AttrStyle::Outer)
+                    && attr_ident_name(a).is_none_or(|n| !SAFE_FN_ATTRS.contains(&n.as_str()))
+            })
+        {
+            unextracted.extend(all_method_names);
+            continue;
+        }
+
+        let mut impl_generics = BTreeSet::new();
+        for p in imp.generics.type_params() {
+            impl_generics.insert(p.ident.to_string());
+        }
+        for p in imp.generics.const_params() {
+            impl_generics.insert(p.ident.to_string());
+        }
+        let mut header_checker = TypePathChecker {
+            own_name: type_name,
+            generic_params: &impl_generics,
+            use_map,
+            allowed_crates,
+            sibling_types: &sibling_names,
+            needed_uses: BTreeSet::new(),
+            referenced_siblings: BTreeSet::new(),
+            error: None,
+        };
+        header_checker.visit_generics(&imp.generics);
+        header_checker.visit_type(&imp.self_ty);
+        if header_checker.error.is_some() {
+            unextracted.extend(all_method_names);
+            continue;
+        }
+
+        let header = render_impl_header(imp);
+        let mut validated = Vec::new();
+        for ii in &imp.items {
+            match ii {
+                syn::ImplItem::Fn(method) => {
+                    let mname = method.sig.ident.to_string();
+                    match validate_inherent_method(
+                        type_name,
+                        &impl_generics,
+                        method,
+                        src,
+                        &ImplCheckCtx {
+                            use_map,
+                            allowed_crates,
+                            candidate_types,
+                            module_consts: &module_consts,
+                        },
+                    ) {
+                        Ok(item) => validated.push(item),
+                        Err(_) => {
+                            unextracted.insert(mname);
+                        }
+                    }
+                }
+                syn::ImplItem::Const(c) => {
+                    let cname = c.ident.to_string();
+                    match validate_inherent_const(
+                        type_name,
+                        &impl_generics,
+                        c,
+                        src,
+                        &ImplCheckCtx {
+                            use_map,
+                            allowed_crates,
+                            candidate_types,
+                            module_consts: &module_consts,
+                        },
+                    ) {
+                        Ok(item) => validated.push(item),
+                        Err(_) => {
+                            unextracted.insert(cname);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !validated.is_empty() {
+            per_block_items.push(PendingImplBlock {
+                header,
+                uses: header_checker.needed_uses,
+                referenced_types: header_checker.referenced_siblings,
+                items: validated,
+            });
+        }
+    }
+
+    // Fixed-point prune: drop any inherent item calling an unextracted `Self::assoc` or
+    // unextracted inherent method on `Self`.
+    loop {
+        let surviving: BTreeSet<String> = per_block_items
+            .iter()
+            .flat_map(|b| b.items.iter().map(|i| i.name.clone()))
+            .collect();
+        let before = surviving.len();
+        for block in &mut per_block_items {
+            block.items.retain(|item| {
+                let self_assocs_ok = item.called_self_assocs.iter().all(|a| {
+                    surviving.contains(a)
+                        || type_variants.contains(a)
+                        || (a == "default" && type_derives.contains("Default"))
+                        || (a == "clone" && type_derives.contains("Clone"))
+                });
+                let methods_ok = item.called_methods.iter().all(|m| !unextracted.contains(m));
+                if self_assocs_ok && methods_ok {
+                    true
+                } else {
+                    unextracted.insert(item.name.clone());
+                    false
+                }
+            });
+        }
+        let after = per_block_items.iter().flat_map(|b| b.items.iter()).count();
+        if after == before {
+            break;
+        }
+    }
+
+    let mut out_impls = Vec::new();
+    for block in per_block_items {
+        if block.items.is_empty() {
+            continue;
+        }
+        let mut uses = block.uses;
+        let mut referenced_types = block.referenced_types;
+        let mut referenced_consts = BTreeMap::new();
+        let mut assoc_items = BTreeSet::new();
+        let mut body = String::new();
+        for (idx, item) in block.items.iter().enumerate() {
+            if idx > 0 {
+                body.push('\n');
+            }
+            for line in item.rendered.lines() {
+                if line.is_empty() {
+                    body.push('\n');
+                } else {
+                    let _ = writeln!(body, "    {line}");
+                }
+            }
+            uses.extend(item.uses.iter().cloned());
+            referenced_types.extend(item.referenced_types.iter().cloned());
+            for (k, v) in &item.referenced_consts {
+                referenced_consts.insert(k.clone(), v.clone());
+            }
+            assoc_items.insert(item.name.clone());
+        }
+        let rendered = format!("{} {{\n{body}}}", block.header);
+        if syn::parse_str::<syn::ItemImpl>(&rendered).is_err() {
+            unextracted.extend(assoc_items);
+            continue;
+        }
+        out_impls.push(CandidateImpl {
+            rendered,
+            uses,
+            referenced_types,
+            referenced_consts,
+            assoc_items,
+        });
+    }
+
+    (out_impls, unextracted)
+}
+
+struct ImplCheckCtx<'a> {
+    use_map: &'a FileUseMap,
+    allowed_crates: &'a BTreeSet<String>,
+    candidate_types: &'a BTreeMap<String, CandidateType>,
+    module_consts: &'a BTreeMap<String, &'a syn::ItemConst>,
+}
+
+fn render_impl_header(imp: &syn::ItemImpl) -> String {
+    let mut out = String::from("impl");
+    if !imp.generics.params.is_empty() {
+        let _ = write!(out, "{}", imp.generics.to_token_stream());
+    }
+    let _ = write!(out, " {}", imp.self_ty.to_token_stream());
+    if let Some(wc) = &imp.generics.where_clause {
+        let _ = write!(out, " {}", wc.to_token_stream());
+    }
+    out
+}
+
+fn validate_inherent_method(
+    type_name: &str,
+    impl_generics: &BTreeSet<String>,
+    method: &syn::ImplItemFn,
+    src: &str,
+    ctx: &ImplCheckCtx<'_>,
+) -> Result<ValidatedImplItem, String> {
+    if method.sig.unsafety.is_some() || has_unsafe_in_block(&method.block) {
+        return Err("inherent method contains `unsafe` code".to_owned());
+    }
+    if ctx
+        .use_map
+        .globs
+        .iter()
+        .any(|g| !is_allowed_root(&g.root_segment, ctx.allowed_crates))
+    {
+        return Err("source file contains disallowed glob import".to_owned());
+    }
+    for attr in &method.attrs {
+        if attr_ident_name(attr).is_some_and(|n| is_cfg_attr_name(&n)) {
+            return Err("inherent method has conditional compilation attribute".to_owned());
+        }
+        if matches!(attr.style, syn::AttrStyle::Outer)
+            && attr_ident_name(attr).is_none_or(|n| !SAFE_FN_ATTRS.contains(&n.as_str()))
+        {
+            return Err("inherent method has non-extractable attribute".to_owned());
+        }
+    }
+
+    let mut generic_params = impl_generics.clone();
+    for p in method.sig.generics.type_params() {
+        generic_params.insert(p.ident.to_string());
+    }
+    for p in method.sig.generics.const_params() {
+        generic_params.insert(p.ident.to_string());
+    }
+
+    let mut checker = FnSafetyChecker {
+        fn_name: method.sig.ident.to_string(),
+        self_type_name: Some(type_name),
+        generic_params,
+        use_map: ctx.use_map,
+        allowed_crates: ctx.allowed_crates,
+        candidate_types: ctx.candidate_types,
+        module_consts: Some(ctx.module_consts),
+        env: LexicalEnv::new(ConstScope::default()),
+        in_signature: false,
+        sig_uses_co_extracted_type: false,
+        uses_methods: false,
+        uses_write_macro: false,
+        called_methods: BTreeSet::new(),
+        called_self_assocs: BTreeSet::new(),
+        needed_uses: BTreeSet::new(),
+        referenced_types: BTreeSet::new(),
+        referenced_consts: BTreeSet::new(),
+        visiting_consts: BTreeSet::new(),
+        error: None,
+    };
+
+    checker.env.scopes.push();
+    for input in &method.sig.inputs {
+        match input {
+            syn::FnArg::Receiver(_) => {
+                checker
+                    .env
+                    .scopes
+                    .insert_all(BTreeMap::from([("self".to_owned(), ())]));
+            }
+            syn::FnArg::Typed(pt) => {
+                checker.bind_pattern(&pt.pat);
+            }
+        }
+    }
+    checker.in_signature = true;
+    checker.visit_signature(&method.sig);
+    checker.in_signature = false;
+    checker.visit_block(&method.block);
+    checker.env.scopes.pop();
+
+    if let Some(err) = checker.error {
+        return Err(err);
+    }
+
+    if checker.uses_methods {
+        let mut method_names = checker.called_methods.clone();
+        if checker.uses_write_macro {
+            method_names.insert("write_fmt".to_owned());
+        }
+        if method_names
+            .iter()
+            .any(|m| ctx.use_map.local_trait_methods.contains(m.as_str()))
+        {
+            return Err("inherent method calls local trait method".to_owned());
+        }
+        check_method_trait_imports(
+            ctx.use_map,
+            ctx.allowed_crates,
+            ctx.candidate_types,
+            &method_names,
+            checker.uses_write_macro,
+            &mut checker.needed_uses,
+        )?;
+    }
+
+    let referenced_consts = render_referenced_consts(
+        &checker.referenced_consts,
+        ctx.module_consts,
+        src,
+        ctx.use_map,
+        ctx.allowed_crates,
+        ctx.candidate_types,
+    )?;
+
+    let rendered = extract_impl_fn_source_as_pub(src, method)?;
+    Ok(ValidatedImplItem {
+        name: method.sig.ident.to_string(),
+        rendered,
+        uses: checker.needed_uses,
+        referenced_types: checker.referenced_types,
+        referenced_consts,
+        called_self_assocs: checker.called_self_assocs,
+        called_methods: checker.called_methods,
+    })
+}
+
+fn validate_inherent_const(
+    type_name: &str,
+    impl_generics: &BTreeSet<String>,
+    item_const: &syn::ImplItemConst,
+    src: &str,
+    ctx: &ImplCheckCtx<'_>,
+) -> Result<ValidatedImplItem, String> {
+    if has_unsafe_in_expr(&item_const.expr) {
+        return Err("inherent const contains `unsafe` code".to_owned());
+    }
+    if find_cfg_attr(&item_const.attrs).is_some() {
+        return Err("inherent const has conditional compilation attribute".to_owned());
+    }
+
+    let mut checker = FnSafetyChecker {
+        fn_name: item_const.ident.to_string(),
+        self_type_name: Some(type_name),
+        generic_params: impl_generics.clone(),
+        use_map: ctx.use_map,
+        allowed_crates: ctx.allowed_crates,
+        candidate_types: ctx.candidate_types,
+        module_consts: Some(ctx.module_consts),
+        env: LexicalEnv::new(ConstScope::default()),
+        in_signature: false,
+        sig_uses_co_extracted_type: false,
+        uses_methods: false,
+        uses_write_macro: false,
+        called_methods: BTreeSet::new(),
+        called_self_assocs: BTreeSet::new(),
+        needed_uses: BTreeSet::new(),
+        referenced_types: BTreeSet::new(),
+        referenced_consts: BTreeSet::new(),
+        visiting_consts: BTreeSet::new(),
+        error: None,
+    };
+    checker.visit_type(&item_const.ty);
+    checker.visit_expr(&item_const.expr);
+    if let Some(err) = checker.error {
+        return Err(err);
+    }
+
+    let referenced_consts = render_referenced_consts(
+        &checker.referenced_consts,
+        ctx.module_consts,
+        src,
+        ctx.use_map,
+        ctx.allowed_crates,
+        ctx.candidate_types,
+    )?;
+
+    let rendered = format!(
+        "pub const {}: {} = {};",
+        item_const.ident,
+        item_const.ty.to_token_stream(),
+        item_const.expr.to_token_stream()
+    );
+    Ok(ValidatedImplItem {
+        name: item_const.ident.to_string(),
+        rendered,
+        uses: checker.needed_uses,
+        referenced_types: checker.referenced_types,
+        referenced_consts,
+        called_self_assocs: checker.called_self_assocs,
+        called_methods: checker.called_methods,
+    })
+}
+
+fn render_referenced_consts(
+    const_names: &BTreeSet<String>,
+    module_consts: &BTreeMap<String, &syn::ItemConst>,
+    src: &str,
+    use_map: &FileUseMap,
+    allowed_crates: &BTreeSet<String>,
+    candidate_types: &BTreeMap<String, CandidateType>,
+) -> Result<BTreeMap<String, CandidateConst>, String> {
+    let mut out = BTreeMap::new();
+    for name in const_names {
+        let item = module_consts
+            .get(name)
+            .ok_or_else(|| format!("referenced const `{name}` missing from module"))?;
+        let mut checker = FnSafetyChecker {
+            fn_name: name.clone(),
+            self_type_name: None,
+            generic_params: BTreeSet::new(),
+            use_map,
+            allowed_crates,
+            candidate_types,
+            module_consts: Some(module_consts),
+            env: LexicalEnv::new(ConstScope::default()),
+            in_signature: false,
+            sig_uses_co_extracted_type: false,
+            uses_methods: false,
+            uses_write_macro: false,
+            called_methods: BTreeSet::new(),
+            called_self_assocs: BTreeSet::new(),
+            needed_uses: BTreeSet::new(),
+            referenced_types: BTreeSet::new(),
+            referenced_consts: BTreeSet::new(),
+            visiting_consts: BTreeSet::from([name.clone()]),
+            error: None,
+        };
+        checker.visit_type(&item.ty);
+        checker.visit_expr(&item.expr);
+        if let Some(err) = checker.error {
+            return Err(err);
+        }
+        let rendered = extract_const_source(src, item)?;
+        let normalized_tokens = format!(
+            "{} = {}",
+            item.ty.to_token_stream(),
+            item.expr.to_token_stream()
+        );
+        out.insert(
+            name.clone(),
+            CandidateConst {
+                rendered,
+                normalized_tokens,
+                uses: checker.needed_uses,
+                referenced_types: checker.referenced_types,
+            },
+        );
+    }
+    Ok(out)
+}
+
+fn extract_impl_fn_source_as_pub(src: &str, method: &syn::ImplItemFn) -> Result<String, String> {
+    let sig_start = span_start_byte(src, first_sig_token_span(&method.sig), "method signature")?;
+    let head_start = match &method.vis {
+        syn::Visibility::Public(token) => span_start_byte(src, token.span, "visibility")?,
+        syn::Visibility::Restricted(r) => span_start_byte(src, r.pub_token.span, "visibility")?,
+        syn::Visibility::Inherited => sig_start,
+    };
+    let outer: Vec<&syn::Attribute> = method
+        .attrs
+        .iter()
+        .filter(|a| matches!(a.style, syn::AttrStyle::Outer))
+        .collect();
+    let starts = outer
+        .iter()
+        .map(|a| span_start_byte(src, a.pound_token.span, "attribute"))
+        .collect::<Result<Vec<usize>, String>>()?;
+    let mut attrs = String::new();
+    for (idx, (attr, start)) in outer.iter().zip(&starts).enumerate() {
+        let end = starts.get(idx + 1).copied().unwrap_or(head_start);
+        let chunk = src
+            .get(*start..end)
+            .ok_or_else(|| "attribute span precedes method head inconsistently".to_owned())?;
+        if attr_ident_name(attr).is_some_and(|n| COPYABLE_FN_ATTRS.contains(&n.as_str())) {
+            attrs.push_str(chunk);
+        }
+    }
+    let (_, block_end) = block_byte_span(src, &method.block)?;
+    let rest = src
+        .get(sig_start..block_end)
+        .ok_or_else(|| "method signature span is inconsistent".to_owned())?;
+    let rendered = dedent_item(&format!("{attrs}pub {rest}"));
+    syn::parse_str::<syn::ImplItemFn>(&rendered).map_err(|e| {
+        format!(
+            "rendered pub method `{}` failed parse: {e}",
+            method.sig.ident
+        )
+    })?;
+    Ok(rendered)
+}
+
+fn extract_const_source(src: &str, item_const: &syn::ItemConst) -> Result<String, String> {
+    let start = span_start_byte(src, item_const.const_token.span, "const start")?;
+    let end = span_end_byte(src, item_const.semi_token.span, "const end")?;
+    let slice = src
+        .get(start..end)
+        .ok_or_else(|| "const byte span is inconsistent".to_owned())?;
+    let rendered = dedent_item(slice);
+    syn::parse_file(&rendered).map_err(|e| {
+        format!(
+            "rendered const `{}` failed syn::parse_file: {e}",
+            item_const.ident
+        )
+    })?;
+    Ok(rendered)
+}
+
+fn check_method_trait_imports(
+    use_map: &FileUseMap,
+    allowed_crates: &BTreeSet<String>,
+    candidate_types: &BTreeMap<String, CandidateType>,
+    method_names: &BTreeSet<String>,
+    uses_write_macro: bool,
+    needed_uses: &mut BTreeSet<String>,
+) -> Result<(), String> {
+    let needs_trait_import = uses_write_macro
+        || method_names
+            .iter()
+            .any(|m| !crate::semantic::is_safe_inherent_or_prelude_method(m));
+
+    for leaf in &use_map.anon_traits {
+        if is_allowed_root(&leaf.root_segment, allowed_crates) {
+            if known_import_methods(&leaf.path) != Some(&[]) {
+                needed_uses.insert(leaf.statement.clone());
+            }
+        } else if known_import_methods(&leaf.path)
+            .is_none_or(|methods| methods.iter().any(|m| method_names.contains(*m)))
+        {
+            return Err(format!(
+                "method calls while source file imports disallowed anonymous trait `{}`",
+                leaf.statement
+            ));
+        }
+    }
+
+    for g in &use_map.globs {
+        needed_uses.insert(g.statement.clone());
+    }
+
+    for leaves in use_map.by_binding.values() {
+        for leaf in leaves {
+            if !is_pascal_case_trait_ident(&leaf.orig_ident)
+                || candidate_types.contains_key(&leaf.orig_ident)
+            {
+                continue;
+            }
+            match known_import_methods(&leaf.path) {
+                Some(&[]) => {}
+                Some(methods) => {
+                    if methods.iter().any(|m| method_names.contains(*m)) {
+                        if is_allowed_root(&leaf.root_segment, allowed_crates) {
+                            needed_uses.insert(leaf.statement.clone());
+                        } else {
+                            return Err(format!(
+                                "calls method provided by disallowed trait `{}`",
+                                leaf.statement
+                            ));
+                        }
+                    }
+                }
+                None => {
+                    if is_allowed_root(&leaf.root_segment, allowed_crates) {
+                        if needs_trait_import {
+                            needed_uses.insert(leaf.statement.clone());
+                        }
+                    } else {
+                        return Err(format!(
+                            "calls methods while source file imports disallowed PascalCase trait candidate `{}`",
+                            leaf.statement
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_and_render_type(
@@ -1546,15 +2309,19 @@ fn validate_and_render_type(
 
     let mut needed_uses = checker.needed_uses;
     let referenced_siblings = checker.referenced_siblings;
-    let mut uses_serde_derive = false;
+    let mut attr_effects = TypeAttrEffects::default();
     let filtered_attrs = filter_type_attrs(
         found.attrs(),
         use_map,
         allowed_crates,
         allow_serde,
         &mut needed_uses,
-        &mut uses_serde_derive,
+        &mut attr_effects,
     );
+    let variants: BTreeSet<String> = match found {
+        FoundType::Struct(_) => BTreeSet::new(),
+        FoundType::Enum(e) => e.variants.iter().map(|v| v.ident.to_string()).collect(),
+    };
 
     let pub_vis: syn::Visibility =
         syn::parse_str("pub").map_err(|e| format!("failed to construct `pub` visibility: {e}"))?;
@@ -1591,8 +2358,13 @@ fn validate_and_render_type(
         rendered,
         uses: needed_uses,
         referenced_types: referenced_siblings,
-        uses_serde_derive,
+        uses_serde_derive: attr_effects.uses_serde_derive,
         is_generic,
+        variants,
+        derived_traits: attr_effects.derived_traits,
+        inherent_impls: Vec::new(),
+        assoc_items: BTreeSet::new(),
+        unextracted_inherent_methods: BTreeSet::new(),
     })
 }
 
@@ -1714,13 +2486,19 @@ fn filter_member_attrs(attrs: &[syn::Attribute], allow_serde: bool) -> Vec<syn::
         .collect()
 }
 
+#[derive(Default)]
+struct TypeAttrEffects {
+    uses_serde_derive: bool,
+    derived_traits: BTreeSet<String>,
+}
+
 fn filter_type_attrs(
     attrs: &[syn::Attribute],
     use_map: &FileUseMap,
     allowed_crates: &BTreeSet<String>,
     allow_serde: bool,
     needed_uses: &mut BTreeSet<String>,
-    uses_serde_derive: &mut bool,
+    effects: &mut TypeAttrEffects,
 ) -> Vec<syn::Attribute> {
     let mut out = Vec::new();
     for attr in attrs {
@@ -1741,13 +2519,15 @@ fn filter_type_attrs(
                 let segs: Vec<String> = p.segments.iter().map(|s| s.ident.to_string()).collect();
                 match segs.as_slice() {
                     [single] if STD_DERIVES.contains(&single.as_str()) => {
+                        effects.derived_traits.insert(single.clone());
                         kept.push(p.to_token_stream().to_string());
                     }
                     [single]
                         if allow_serde
                             && matches!(single.as_str(), "Serialize" | "Deserialize") =>
                     {
-                        *uses_serde_derive = true;
+                        effects.uses_serde_derive = true;
+                        effects.derived_traits.insert(single.clone());
                         if let Some(leaf) = use_map.lookup_binding(single)
                             && is_allowed_root(&leaf.root_segment, allowed_crates)
                         {
@@ -1759,11 +2539,15 @@ fn filter_type_attrs(
                     }
                     [root, tail] if root == "serde" && allow_serde => {
                         if matches!(tail.as_str(), "Serialize" | "Deserialize") {
-                            *uses_serde_derive = true;
+                            effects.uses_serde_derive = true;
+                            effects.derived_traits.insert(tail.clone());
                         }
                         kept.push(p.to_token_stream().to_string());
                     }
                     [root, ..] if is_allowed_root(root, allowed_crates) => {
+                        if let Some(last) = segs.last() {
+                            effects.derived_traits.insert(last.clone());
+                        }
                         kept.push(p.to_token_stream().to_string());
                     }
                     _ => {}
@@ -1923,34 +2707,46 @@ fn has_impl_trait_in_inputs(sig: &syn::Signature) -> bool {
     finder.0
 }
 
-fn has_unsafe_code(func: &syn::ItemFn) -> bool {
-    struct UnsafeFinder(bool);
-    impl<'ast> Visit<'ast> for UnsafeFinder {
-        fn visit_expr_unsafe(&mut self, _: &'ast syn::ExprUnsafe) {
+struct UnsafeFinder(bool);
+
+impl<'ast> Visit<'ast> for UnsafeFinder {
+    fn visit_expr_unsafe(&mut self, _: &'ast syn::ExprUnsafe) {
+        self.0 = true;
+    }
+    fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
+        if node.sig.unsafety.is_some() {
             self.0 = true;
         }
-        fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
-            if node.sig.unsafety.is_some() {
-                self.0 = true;
-            }
-            syn::visit::visit_item_fn(self, node);
-        }
-        fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
-            if node.unsafety.is_some() {
-                self.0 = true;
-            }
-            syn::visit::visit_item_impl(self, node);
-        }
-        fn visit_item_trait(&mut self, node: &'ast syn::ItemTrait) {
-            if node.unsafety.is_some() {
-                self.0 = true;
-            }
-            syn::visit::visit_item_trait(self, node);
-        }
+        syn::visit::visit_item_fn(self, node);
     }
-    let mut finder = UnsafeFinder(func.sig.unsafety.is_some());
-    finder.visit_block(&func.block);
+    fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
+        if node.unsafety.is_some() {
+            self.0 = true;
+        }
+        syn::visit::visit_item_impl(self, node);
+    }
+    fn visit_item_trait(&mut self, node: &'ast syn::ItemTrait) {
+        if node.unsafety.is_some() {
+            self.0 = true;
+        }
+        syn::visit::visit_item_trait(self, node);
+    }
+}
+
+fn has_unsafe_in_block(block: &syn::Block) -> bool {
+    let mut finder = UnsafeFinder(false);
+    finder.visit_block(block);
     finder.0
+}
+
+fn has_unsafe_in_expr(expr: &syn::Expr) -> bool {
+    let mut finder = UnsafeFinder(false);
+    finder.visit_expr(expr);
+    finder.0
+}
+
+fn has_unsafe_code(func: &syn::ItemFn) -> bool {
+    func.sig.unsafety.is_some() || has_unsafe_in_block(&func.block)
 }
 
 fn check_fn_extractable(
@@ -2005,18 +2801,23 @@ fn check_fn_extractable(
 
     let mut checker = FnSafetyChecker {
         fn_name: func.sig.ident.to_string(),
+        self_type_name: None,
         generic_params,
         use_map,
         allowed_crates,
         candidate_types,
+        module_consts: None,
         env: LexicalEnv::new(ConstScope::default()),
         in_signature: false,
         sig_uses_co_extracted_type: false,
         uses_methods: false,
         uses_write_macro: false,
         called_methods: BTreeSet::new(),
+        called_self_assocs: BTreeSet::new(),
         needed_uses: BTreeSet::new(),
         referenced_types: BTreeSet::new(),
+        referenced_consts: BTreeSet::new(),
+        visiting_consts: BTreeSet::new(),
         error: None,
     };
 
@@ -2050,6 +2851,18 @@ fn check_fn_extractable(
             return Err(format!(
                 "function calls method `.{local_method}()` which may dispatch to a local trait in the source file"
             ));
+        }
+
+        for type_name in &checker.referenced_types {
+            if let Some(ct) = candidate_types.get(type_name)
+                && let Some(missing_method) = method_names
+                    .iter()
+                    .find(|m| ct.unextracted_inherent_methods.contains(m.as_str()))
+            {
+                return Err(format!(
+                    "function calls inherent method `.{missing_method}()` on `{type_name}` which could not be co-extracted"
+                ));
+            }
         }
 
         let needs_trait_import = profile.needs_trait_import
@@ -2132,18 +2945,23 @@ fn check_fn_extractable(
 
 struct FnSafetyChecker<'a> {
     fn_name: String,
+    self_type_name: Option<&'a str>,
     generic_params: BTreeSet<String>,
     use_map: &'a FileUseMap,
     allowed_crates: &'a BTreeSet<String>,
     candidate_types: &'a BTreeMap<String, CandidateType>,
+    module_consts: Option<&'a BTreeMap<String, &'a syn::ItemConst>>,
     env: LexicalEnv<()>,
     in_signature: bool,
     sig_uses_co_extracted_type: bool,
     uses_methods: bool,
     uses_write_macro: bool,
     called_methods: BTreeSet<String>,
+    called_self_assocs: BTreeSet<String>,
     needed_uses: BTreeSet<String>,
     referenced_types: BTreeSet<String>,
+    referenced_consts: BTreeSet<String>,
+    visiting_consts: BTreeSet<String>,
     error: Option<String>,
 }
 
@@ -2172,6 +2990,18 @@ impl FnSafetyChecker<'_> {
         }
     }
 
+    fn check_candidate_type_assoc(&mut self, ct: &CandidateType, assoc: Option<&syn::PathSegment>) {
+        if let Some(seg) = assoc {
+            let assoc_name = seg.ident.to_string();
+            if !ct.allows_assoc_item(&assoc_name) {
+                self.fail(format!(
+                    "references associated item `{}::{assoc_name}` not available on co-extracted type `{}`",
+                    ct.name, ct.name
+                ));
+            }
+        }
+    }
+
     fn check_path(&mut self, path: &syn::Path, is_value_pos: bool) {
         if self.error.is_some() {
             return;
@@ -2181,16 +3011,41 @@ impl FnSafetyChecker<'_> {
         };
         let first = first_seg.ident.to_string();
 
+        // Allow `Self` and `Self::assoc` inside inherent `impl` methods on a co-extracted type.
+        if first == "Self" && path.leading_colon.is_none() {
+            if self.self_type_name.is_some() {
+                if let Some(second) = path.segments.get(1) {
+                    self.called_self_assocs.insert(second.ident.to_string());
+                }
+                return;
+            }
+            self.fail("references `Self` outside an inherent `impl`".to_owned());
+            return;
+        }
+
         // Handle internal crate/self/super paths.
         if first == "crate" || first == "self" || first == "super" {
-            // Allow `crate::<CoExtractedType>` (or `crate::<CoExtractedType>::Variant`) only when
-            // the type will live at the root of the synthesized crate.
+            // Allow `self` local binding when checking an inherent method with a receiver.
+            if first == "self"
+                && is_value_pos
+                && path.segments.len() == 1
+                && self.env.scopes.lookup("self").is_some()
+            {
+                return;
+            }
+            // Allow `crate::<CoExtractedType>` (or `crate::<CoExtractedType>::Variant/Assoc`)
+            // only when the type will live at the root of the synthesized crate.
             if first == "crate"
                 && path.segments.len() >= 2
                 && let Some(second) = path.segments.get(1)
             {
                 let second_name = second.ident.to_string();
-                if self.candidate_types.contains_key(&second_name) {
+                if let Some(ct) = self.candidate_types.get(&second_name) {
+                    if self.self_type_name != Some(second_name.as_str()) {
+                        self.check_candidate_type_assoc(ct, path.segments.get(2));
+                    } else if let Some(third) = path.segments.get(2) {
+                        self.called_self_assocs.insert(third.ident.to_string());
+                    }
                     self.referenced_types.insert(second_name);
                     if self.in_signature {
                         self.sig_uses_co_extracted_type = true;
@@ -2231,8 +3086,13 @@ impl FnSafetyChecker<'_> {
         if let Some(leaves) = self.use_map.lookup_bindings(&first) {
             if leaves.len() == 1
                 && matches!(leaves[0].root_segment.as_str(), "crate" | "self" | "super")
-                && self.candidate_types.contains_key(&first)
+                && let Some(ct) = self.candidate_types.get(&first)
             {
+                if self.self_type_name != Some(first.as_str()) {
+                    self.check_candidate_type_assoc(ct, path.segments.get(1));
+                } else if let Some(second) = path.segments.get(1) {
+                    self.called_self_assocs.insert(second.ident.to_string());
+                }
                 self.referenced_types.insert(first);
                 if self.in_signature {
                     self.sig_uses_co_extracted_type = true;
@@ -2258,10 +3118,35 @@ impl FnSafetyChecker<'_> {
             return;
         }
 
-        if self.candidate_types.contains_key(&first) {
+        if let Some(ct) = self.candidate_types.get(&first) {
+            if self.self_type_name != Some(first.as_str()) {
+                self.check_candidate_type_assoc(ct, path.segments.get(1));
+            } else if let Some(second) = path.segments.get(1) {
+                self.called_self_assocs.insert(second.ident.to_string());
+            }
             self.referenced_types.insert(first);
             if self.in_signature {
                 self.sig_uses_co_extracted_type = true;
+            }
+            return;
+        }
+
+        // Allow pure same-module `const` items when validating inherent `impl` blocks.
+        if is_value_pos
+            && path.segments.len() == 1
+            && let Some(consts) = self.module_consts
+            && let Some(item_const) = consts.get(&first)
+        {
+            if find_cfg_attr(&item_const.attrs).is_some() || has_unsafe_in_expr(&item_const.expr) {
+                self.fail(format!("references non-extractable module const `{first}`"));
+                return;
+            }
+            if self.referenced_consts.insert(first.clone())
+                && self.visiting_consts.insert(first.clone())
+            {
+                self.visit_type(&item_const.ty);
+                self.visit_expr(&item_const.expr);
+                self.visiting_consts.remove(&first);
             }
             return;
         }
@@ -2934,14 +3819,30 @@ fn synthesize_new_lib_bundle(
 
     // Assemble `libs/<slug>/src/lib.rs` and verify with `syn::parse_file`.
     let mut all_uses: BTreeSet<String> = BTreeSet::new();
+    let mut co_consts: BTreeMap<String, &CandidateConst> = BTreeMap::new();
     for ct in &co_types {
         all_uses.extend(ct.uses.iter().cloned());
+        for imp in &ct.inherent_impls {
+            all_uses.extend(imp.uses.iter().cloned());
+            for (cname, cval) in &imp.referenced_consts {
+                all_uses.extend(cval.uses.iter().cloned());
+                co_consts.entry(cname.clone()).or_insert(cval);
+            }
+        }
     }
     for f in &fn_records {
         all_uses.extend(f.needed_uses.iter().cloned());
     }
+    let co_const_list: Vec<&CandidateConst> = co_consts.into_values().collect();
 
-    let lib_rs = render_shared_lib_rs(ctx.slug, &ctx.bundle.id, &all_uses, &co_types, &fn_records);
+    let lib_rs = render_shared_lib_rs(
+        ctx.slug,
+        &ctx.bundle.id,
+        &all_uses,
+        &co_const_list,
+        &co_types,
+        &fn_records,
+    );
     let any_unsafe = fn_records.iter().any(|f| f.has_unsafe);
     let needs_serde_derive = co_types.iter().any(|t| t.uses_serde_derive);
 
@@ -3030,12 +3931,12 @@ fn synthesize_new_lib_bundle(
                     parsed_sources: ctx.parsed_sources,
                 };
                 match plan_member_delegation(member, extracted, &dctx, &mut claimed_spans) {
-                    Ok((site, edit)) => {
+                    Ok((site, member_edits)) => {
                         delegated_sites.push(site);
                         repo_edits
                             .entry(consumer.repo.clone())
                             .or_default()
-                            .push(edit);
+                            .extend(member_edits);
                     }
                     Err(reason) => {
                         manual_sites.push(format!(
@@ -3236,13 +4137,13 @@ fn synthesize_existing_unit_bundle(
                         parsed_sources: ctx.parsed_sources,
                     };
                     match plan_member_delegation(member, &rec, &dctx, &mut claimed_spans) {
-                        Ok((site, edit)) => {
+                        Ok((site, member_edits)) => {
                             extracted_functions.insert(fn_name.clone());
                             delegated_sites.push(site);
                             repo_edits
                                 .entry(consumer.repo.clone())
                                 .or_default()
-                                .push(edit);
+                                .extend(member_edits);
                             continue;
                         }
                         Err(reason) => {
@@ -4381,7 +5282,7 @@ fn plan_member_delegation(
     extracted: &ExtractedFnRecord<'_>,
     dctx: &DelegationCtx<'_>,
     claimed_spans: &mut BTreeMap<(String, String), Vec<(usize, usize)>>,
-) -> Result<(DelegatedConsumerSite, FileEdit), String> {
+) -> Result<(DelegatedConsumerSite, Vec<FileEdit>), String> {
     let key = (member.repo.clone(), member.path.clone());
     let src = dctx
         .sources
@@ -4419,11 +5320,17 @@ fn plan_member_delegation(
         dctx.allowed_crates,
     )?;
 
+    let mut edits = strip_unused_mut_param_edits(&member.repo, &member.path, src, &func.sig, false);
     let (start_byte, end_byte) = block_byte_span(src, &func.block)?;
     let existing = claimed_spans.entry(key).or_default();
-    if existing
+    let new_spans: Vec<(usize, usize)> = edits
         .iter()
-        .any(|&(s, e)| !(end_byte <= s || start_byte >= e))
+        .map(|e| (e.start_byte, e.end_byte))
+        .chain(std::iter::once((start_byte, end_byte)))
+        .collect();
+    if new_spans
+        .iter()
+        .any(|&(ns, ne)| existing.iter().any(|&(s, e)| !(ne <= s || ns >= e)))
     {
         return Err("overlapping delegation span in consumer file".to_owned());
     }
@@ -4445,7 +5352,7 @@ fn plan_member_delegation(
     let indent = line_indent_at_offset(src, fn_start);
     let replacement = format!("{{\n{indent}    {delegation_call}\n{indent}}}");
 
-    let edit = FileEdit {
+    edits.push(FileEdit {
         repo: member.repo.clone(),
         path: member.path.clone(),
         kind: FileEditKind::ReplaceSpan,
@@ -4456,13 +5363,14 @@ fn plan_member_delegation(
             "delegate `{}` to `::{crate_ident}::{}`",
             member.symbol, extracted.helper_name
         ),
-    };
+    });
 
-    let patched = apply_file_edits(Some(src), &[&edit])?;
+    let edit_refs: Vec<&FileEdit> = edits.iter().collect();
+    let patched = apply_file_edits(Some(src), &edit_refs)?;
     syn::parse_file(&patched)
         .map_err(|e| format!("delegated consumer file failed syn::parse_file: {e}"))?;
 
-    existing.push((start_byte, end_byte));
+    existing.extend(new_spans);
     let unified_diff = render_unified_diff(&member.path, src, &patched);
 
     Ok((
@@ -4474,7 +5382,7 @@ fn plan_member_delegation(
             delegation_call,
             unified_diff,
         },
-        edit,
+        edits,
     ))
 }
 
@@ -4670,6 +5578,7 @@ fn render_shared_lib_rs(
     slug: &str,
     bundle_id: &str,
     uses: &BTreeSet<String>,
+    co_consts: &[&CandidateConst],
     co_types: &[&CandidateType],
     fns: &[&ExtractedFnRecord<'_>],
 ) -> String {
@@ -4688,10 +5597,23 @@ fn render_shared_lib_rs(
         }
     }
 
+    if !co_consts.is_empty() {
+        out.push('\n');
+        for c in co_consts {
+            out.push_str(c.rendered.trim_end());
+            out.push('\n');
+        }
+    }
+
     for ct in co_types {
         out.push('\n');
         out.push_str(ct.rendered.trim_end());
         out.push('\n');
+        for imp in &ct.inherent_impls {
+            out.push('\n');
+            out.push_str(imp.rendered.trim_end());
+            out.push('\n');
+        }
     }
 
     for f in fns {
@@ -7171,5 +8093,199 @@ pub fn hash_nums(nums: &[u64], seed: u64) -> u64 {
             .filter_map(toml::Value::as_str)
             .collect();
         assert_eq!(bad_feats, BTreeSet::from(["alloc", "std"]));
+    }
+
+    #[test]
+    fn co_extracts_inherent_impl_and_pure_module_consts_for_bundle_type() {
+        let src = r#"
+const TOKEN_RUN_MIN_BYTES: usize = 20;
+const WORD_RUN_MEAN_BYTES: usize = 3;
+
+struct RunShape {
+    length_bytes: usize,
+    uppercase_bytes: usize,
+    lowercase_bytes: usize,
+    digit_bytes: usize,
+    lowercase_runs: usize,
+    is_after_lowercase: bool,
+}
+
+impl RunShape {
+    const fn new() -> Self {
+        Self {
+            length_bytes: 0,
+            uppercase_bytes: 0,
+            lowercase_bytes: 0,
+            digit_bytes: 0,
+            lowercase_runs: 0,
+            is_after_lowercase: false,
+        }
+    }
+
+    fn push(&mut self, byte: u8) -> bool {
+        let is_lowercase = byte.is_ascii_lowercase();
+        if is_lowercase && !self.is_after_lowercase {
+            self.lowercase_runs = self.lowercase_runs.saturating_add(1);
+        }
+        self.is_after_lowercase = is_lowercase;
+        self.length_bytes = self.length_bytes.saturating_add(1);
+        if byte.is_ascii_uppercase() {
+            self.uppercase_bytes = self.uppercase_bytes.saturating_add(1);
+            true
+        } else if is_lowercase {
+            self.lowercase_bytes = self.lowercase_bytes.saturating_add(1);
+            true
+        } else if byte.is_ascii_digit() {
+            self.digit_bytes = self.digit_bytes.saturating_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn is_token_shaped(&self) -> bool {
+        let has_mixed_classes =
+            self.uppercase_bytes > 0 && self.lowercase_bytes > 0 && self.digit_bytes > 0;
+        let is_word_free =
+            self.lowercase_bytes < self.lowercase_runs.saturating_mul(WORD_RUN_MEAN_BYTES);
+        self.length_bytes >= TOKEN_RUN_MIN_BYTES && has_mixed_classes && is_word_free
+    }
+}
+
+pub fn has_token_shaped_run(component: &str) -> bool {
+    component.split('.').any(|piece| {
+        let mut shape = RunShape::new();
+        let is_alphanumeric = piece
+            .bytes()
+            .filter(|byte| !matches!(byte, b'-' | b'_'))
+            .all(|byte| shape.push(byte));
+        is_alphanumeric && shape.is_token_shaped()
+    })
+}
+"#;
+        let plan = build_two_repo_plan(src, src);
+        assert_eq!(plan.bundles.len(), 1);
+        let b = &plan.bundles[0];
+        assert!(
+            b.extracted_functions
+                .iter()
+                .any(|f| f == "has_token_shaped_run"),
+            "expected has_token_shaped_run to extract: {:?}",
+            b.extracted_functions
+        );
+        let lib_dir = b.lib_dir.as_ref().expect("lib_dir");
+        let lib_rs = plan
+            .files
+            .get(&format!("{lib_dir}/src/lib.rs"))
+            .expect("lib.rs");
+        syn::parse_file(lib_rs).expect("synthesized lib.rs must parse");
+        assert!(
+            lib_rs.contains("const TOKEN_RUN_MIN_BYTES: usize = 20;"),
+            "missing const TOKEN_RUN_MIN_BYTES:\n{lib_rs}"
+        );
+        assert!(
+            lib_rs.contains("const WORD_RUN_MEAN_BYTES: usize = 3;"),
+            "missing const WORD_RUN_MEAN_BYTES:\n{lib_rs}"
+        );
+        assert!(
+            lib_rs.contains("impl RunShape {"),
+            "missing inherent impl RunShape:\n{lib_rs}"
+        );
+        assert!(
+            lib_rs.contains("pub const fn new() -> Self"),
+            "missing pub const fn new:\n{lib_rs}"
+        );
+        assert!(
+            lib_rs.contains("pub fn push(&mut self, byte: u8) -> bool"),
+            "missing pub fn push:\n{lib_rs}"
+        );
+        assert!(
+            lib_rs.contains("pub fn is_token_shaped(&self) -> bool"),
+            "missing pub fn is_token_shaped:\n{lib_rs}"
+        );
+    }
+
+    #[test]
+    fn fails_closed_when_function_calls_unextracted_inherent_assoc_or_method() {
+        let src = r#"
+mod internal {
+    pub fn secret_seed() -> u64 {
+        42
+    }
+}
+
+struct SecretBox {
+    value: u64,
+}
+
+impl SecretBox {
+    fn new() -> Self {
+        Self {
+            value: crate::internal::secret_seed(),
+        }
+    }
+
+    fn verify(&self, x: u64) -> bool {
+        self.value == x.wrapping_add(crate::internal::secret_seed())
+    }
+}
+
+pub fn check_secret_box(values: &[u64]) -> bool {
+    let bx = SecretBox::new();
+    let mut matched = false;
+    for &v in values {
+        if bx.verify(v) {
+            matched = true;
+        }
+    }
+    matched
+}
+"#;
+        let plan = build_two_repo_plan(src, src);
+        for b in &plan.bundles {
+            assert!(
+                !b.extracted_functions
+                    .iter()
+                    .any(|f| f == "check_secret_box"),
+                "function calling unextracted SecretBox::new must fail closed: {:?}",
+                b.extracted_functions
+            );
+        }
+    }
+
+    #[test]
+    fn consumer_delegation_strips_unused_mut_on_forwarding_parameter() {
+        let src = r#"
+pub fn append_framed(mut out: String, label: &str, count: usize) -> String {
+    for idx in 0..count {
+        out.push_str(label);
+        if idx > 0 {
+            out.push(':');
+        }
+    }
+    out
+}
+"#;
+        let plan = build_two_repo_plan(src, src);
+        assert_eq!(plan.bundles.len(), 1);
+        let b = &plan.bundles[0];
+        let lib_dir = b.lib_dir.as_ref().expect("lib_dir");
+        let lib_rs = plan
+            .files
+            .get(&format!("{lib_dir}/src/lib.rs"))
+            .expect("lib.rs");
+        assert!(
+            lib_rs.contains("pub fn append_framed(mut out: String, label: &str, count: usize)"),
+            "shared library must keep `mut out`:\n{lib_rs}"
+        );
+        for consumer in &b.consumers {
+            assert_eq!(consumer.delegated_sites.len(), 1);
+            let diff = &consumer.delegated_sites[0].unified_diff;
+            assert!(
+                diff.contains("-pub fn append_framed(mut out: String")
+                    && diff.contains("+pub fn append_framed(out: String"),
+                "consumer delegation diff must strip unused `mut` on `out`:\n{diff}"
+            );
+        }
     }
 }

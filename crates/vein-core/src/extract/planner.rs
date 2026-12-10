@@ -1603,6 +1603,34 @@ pub(super) fn build_delegation_call(
     Ok(expr)
 }
 
+/// Build edits delegating a function (`sig` + `block`) to `call_expr`, stripping any
+/// now-unused `mut` binding qualifiers from forwarding parameters.
+pub(super) fn delegate_fn_edits(
+    unit: &CodeUnitRef,
+    src: &str,
+    sig: &syn::Signature,
+    block: &syn::Block,
+    call_expr: &str,
+    description: String,
+) -> Result<Vec<FileEdit>, String> {
+    let strip_self_mut = !call_expr.contains("&mut self");
+    let mut edits = super::edits::strip_unused_mut_param_edits(
+        &unit.repo,
+        &unit.path,
+        src,
+        sig,
+        strip_self_mut,
+    );
+    edits.push(delegate_body_edit(
+        unit,
+        src,
+        block,
+        call_expr,
+        description,
+    )?);
+    Ok(edits)
+}
+
 /// Build an edit replacing `block` (the body of `unit` in `src`) with a single call.
 pub(super) fn delegate_body_edit(
     unit: &CodeUnitRef,
@@ -1622,12 +1650,6 @@ pub(super) fn delegate_body_edit(
         replacement: format!("{{\n{indent}    {call_expr}\n{indent}}}"),
         description,
     })
-}
-
-/// Apply `edits` (all for `path`) to `original` and render their preview diff.
-fn preview(path: &str, original: Option<&str>, edits: &[&FileEdit]) -> Result<String, String> {
-    let updated = apply_file_edits(original, edits)?;
-    Ok(render_unified_diff(path, original.unwrap_or(""), &updated))
 }
 
 /// Apply single-file `edits` to `src`, require the result to parse, and render the diff.
@@ -1651,9 +1673,10 @@ fn build_same_file_delegate_action(
         &[],
         &[],
     )?;
-    let edit = delegate_body_edit(
+    let edits = delegate_fn_edits(
         duplicate.unit,
         duplicate.src,
+        &duplicate.func.sig,
         &duplicate.func.block,
         &call_expr,
         format!(
@@ -1661,7 +1684,7 @@ fn build_same_file_delegate_action(
             duplicate.unit.symbol, canonical.unit.symbol
         ),
     )?;
-    let preview_diff = preview(&duplicate.unit.path, Some(duplicate.src), &[&edit])?;
+    let preview_diff = checked_preview(&duplicate.unit.path, duplicate.src, &edits)?;
 
     Ok(ExtractionAction {
         id: format!("extract-{seq}"),
@@ -1672,7 +1695,7 @@ fn build_same_file_delegate_action(
             "Delegate {}/{}::{} -> {}",
             duplicate.unit.repo, duplicate.unit.path, duplicate.unit.symbol, canonical.unit.symbol
         ),
-        edits: vec![edit],
+        edits,
         preview_diff,
     })
 }
@@ -1695,34 +1718,34 @@ fn build_parameterized_action(
     let canon_call = build_delegation_call(&path, &func.sig, &[], &au.left_args())?;
     let dup_call = build_delegation_call(&path, &duplicate.func.sig, &[], &au.right_args())?;
 
-    let edits = vec![
-        FileEdit {
-            repo: canonical.unit.repo.clone(),
-            path: canonical.unit.path.clone(),
-            kind: FileEditKind::ReplaceSpan,
-            start_byte: insert_at,
-            end_byte: insert_at,
-            replacement: format!("{helper}\n\n{indent}"),
-            description: format!(
-                "Insert parameterized helper `{name}` before `{}`",
-                canonical.unit.symbol
-            ),
-        },
-        delegate_body_edit(
-            canonical.unit,
-            src,
-            &func.block,
-            &canon_call,
-            format!("Delegate `{}` to `{name}`", canonical.unit.symbol),
-        )?,
-        delegate_body_edit(
-            duplicate.unit,
-            duplicate.src,
-            &duplicate.func.block,
-            &dup_call,
-            format!("Delegate `{}` to `{name}`", duplicate.unit.symbol),
-        )?,
-    ];
+    let mut edits = vec![FileEdit {
+        repo: canonical.unit.repo.clone(),
+        path: canonical.unit.path.clone(),
+        kind: FileEditKind::ReplaceSpan,
+        start_byte: insert_at,
+        end_byte: insert_at,
+        replacement: format!("{helper}\n\n{indent}"),
+        description: format!(
+            "Insert parameterized helper `{name}` before `{}`",
+            canonical.unit.symbol
+        ),
+    }];
+    edits.extend(delegate_fn_edits(
+        canonical.unit,
+        src,
+        &func.sig,
+        &func.block,
+        &canon_call,
+        format!("Delegate `{}` to `{name}`", canonical.unit.symbol),
+    )?);
+    edits.extend(delegate_fn_edits(
+        duplicate.unit,
+        duplicate.src,
+        &duplicate.func.sig,
+        &duplicate.func.block,
+        &dup_call,
+        format!("Delegate `{}` to `{name}`", duplicate.unit.symbol),
+    )?);
     let preview_diff = checked_preview(&canonical.unit.path, src, &edits)?;
     Ok(ExtractionAction {
         id: format!("extract-{seq}"),
@@ -1826,14 +1849,15 @@ fn build_method_delegate_action(
         receiver_args,
         &[],
     )?;
-    let edit = delegate_body_edit(
+    let edits = delegate_fn_edits(
         dup_ref,
         src,
+        &dup_method.method.sig,
         &dup_method.method.block,
         &call,
         format!("Delegate `{}` to `{}`", dup_ref.symbol, canon_ref.symbol),
     )?;
-    let preview_diff = checked_preview(&dup_ref.path, src, std::slice::from_ref(&edit))?;
+    let preview_diff = checked_preview(&dup_ref.path, src, &edits)?;
     Ok(ExtractionAction {
         id: format!("extract-{seq}"),
         kind: ExtractionActionKind::SameImplMethodDelegate,
@@ -1843,7 +1867,7 @@ fn build_method_delegate_action(
             "Delegate method {}/{}::{} -> {}",
             dup_ref.repo, dup_ref.path, dup_ref.symbol, canon_ref.symbol
         ),
-        edits: vec![edit],
+        edits,
         preview_diff,
     })
 }

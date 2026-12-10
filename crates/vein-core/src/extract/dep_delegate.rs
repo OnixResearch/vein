@@ -27,7 +27,7 @@ use super::equivalence::{
     has_impl_trait_in_inputs,
 };
 use super::planner::{
-    FnSite, Planner, UnitIdentity, build_delegation_call, checked_preview, delegate_body_edit,
+    FnSite, Planner, UnitIdentity, build_delegation_call, checked_preview, delegate_fn_edits,
     parse_dep_repo_id, split_crate_src_prefix,
 };
 use super::resolve::{BodyNeeds, FileImportEnv, check_cross_file_resolution};
@@ -212,21 +212,25 @@ impl Planner<'_> {
         // 3. Signature, nominal-type, and strict alpha-equivalence + body resolution proof.
         check_dep_delegation_equivalence(&fp_site, &dep_site)?;
 
-        // 4. Build single first-party-only edit and verify it parses cleanly.
+        // 4. Build first-party-only edits (stripping unused `mut` on forwarding params) and verify parse.
         let call_expr = build_delegation_call(&dep_pub_path, &fp_site.func.sig, &[], &[])?;
-        let edit = delegate_body_edit(
+        let edits = delegate_fn_edits(
             fp_site.unit,
             fp_site.src,
+            &fp_site.func.sig,
             &fp_site.func.block,
             &call_expr,
             format!("Delegate `{}` body to `{dep_pub_path}`", fp.symbol),
         )?;
-        if edit.repo != fp.repo || edit.repo == dep.repo {
+        if edits
+            .iter()
+            .any(|e| e.repo != fp.repo || e.repo == dep.repo)
+        {
             return Err(
                 "internal guard: delegation edit must target only the first-party repo".to_owned(),
             );
         }
-        let preview_diff = checked_preview(&fp.path, fp_site.src, std::slice::from_ref(&edit))?;
+        let preview_diff = checked_preview(&fp.path, fp_site.src, &edits)?;
 
         let action = ExtractionAction {
             id: format!("extract-{}", self.next_seq()),
@@ -237,7 +241,7 @@ impl Planner<'_> {
                 "Delegate {}/{}::{} -> {dep_pub_path}",
                 fp.repo, fp.path, fp.symbol
             ),
-            edits: vec![edit],
+            edits,
             preview_diff,
         };
         self.commit(action)?;

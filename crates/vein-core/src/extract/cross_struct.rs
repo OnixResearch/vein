@@ -1177,16 +1177,25 @@ fn narrowed_type(
     Ok(all_ok.then_some(target))
 }
 
-/// Body-replacement edit delegating `method` to `call`.
-fn delegate_edit(
+/// Body-replacement edits delegating `method` to `call`, stripping unused `mut` binding
+/// qualifiers on forwarding parameters.
+fn delegate_edits(
     t: &CrossStructTarget<'_>,
     method: &syn::ImplItemFn,
     call: &str,
     description: String,
-) -> Result<FileEdit, String> {
+) -> Result<Vec<FileEdit>, String> {
+    let strip_self_mut = !call.contains("&mut self");
+    let mut edits = super::edits::strip_unused_mut_param_edits(
+        t.repo,
+        t.path,
+        t.src,
+        &method.sig,
+        strip_self_mut,
+    );
     let (start_byte, end_byte) = block_byte_span(t.src, &method.block)?;
     let indent = line_indent_at_offset(t.src, start_byte);
-    Ok(FileEdit {
+    edits.push(FileEdit {
         repo: t.repo.to_owned(),
         path: t.path.to_owned(),
         kind: FileEditKind::ReplaceSpan,
@@ -1194,7 +1203,8 @@ fn delegate_edit(
         end_byte,
         replacement: format!("{{\n{indent}    {call}\n{indent}}}"),
         description,
-    })
+    });
+    Ok(edits)
 }
 
 fn insert_after_impl(
@@ -1429,7 +1439,7 @@ pub fn plan_cross_struct_field_helper(
     let mut file_edits = Vec::new();
     for (owner, method) in [(a_name, pair.a), (b_name, pair.b)] {
         let call = build_delegation_call(&name, &method_view(method).func.sig, &arg_refs, &[])?;
-        file_edits.push(delegate_edit(
+        file_edits.extend(delegate_edits(
             target,
             method,
             &call,
@@ -1659,7 +1669,7 @@ pub fn plan_cross_struct_trait_extract(
                 &["self"],
                 &[],
             )?;
-            file_edits.push(delegate_edit(
+            file_edits.extend(delegate_edits(
                 target,
                 method,
                 &call,

@@ -381,6 +381,63 @@ pub(super) fn block_byte_span(src: &str, block: &syn::Block) -> Result<(usize, u
     Ok((start, end))
 }
 
+/// Build non-overlapping `ReplaceSpan` edits stripping redundant `mut ` binding qualifiers
+/// from simple parameter patterns (and optional by-value `mut self` receivers) in `sig`
+/// when a function body is rewritten into a thin forwarding call.
+///
+/// Never touches `&mut T` reference types, `&mut self` receivers, or `ref mut x` patterns.
+pub(crate) fn strip_unused_mut_param_edits(
+    repo: &str,
+    path: &str,
+    src: &str,
+    sig: &syn::Signature,
+    strip_value_self_mut: bool,
+) -> Vec<FileEdit> {
+    let mut edits = Vec::new();
+    for input in &sig.inputs {
+        let (mut_span, label) = match input {
+            syn::FnArg::Typed(pat_type) => match pat_type.pat.as_ref() {
+                syn::Pat::Ident(pi) if pi.by_ref.is_none() => match pi.mutability {
+                    Some(mut_tok) => (mut_tok.span, pi.ident.to_string()),
+                    None => continue,
+                },
+                _ => continue,
+            },
+            syn::FnArg::Receiver(receiver)
+                if strip_value_self_mut && receiver.reference.is_none() =>
+            {
+                match receiver.mutability {
+                    Some(mut_tok) => (mut_tok.span, "self".to_owned()),
+                    None => continue,
+                }
+            }
+            syn::FnArg::Receiver(_) => continue,
+        };
+        let Some(start_byte) = line_col_to_byte_offset(src, mut_span.start()) else {
+            continue;
+        };
+        let Some(mut end_byte) = line_col_to_byte_offset(src, mut_span.end()) else {
+            continue;
+        };
+        if src.get(start_byte..end_byte) != Some("mut") {
+            continue;
+        }
+        while matches!(src.as_bytes().get(end_byte), Some(b' ' | b'\t')) {
+            end_byte += 1;
+        }
+        edits.push(FileEdit {
+            repo: repo.to_owned(),
+            path: path.to_owned(),
+            kind: FileEditKind::ReplaceSpan,
+            start_byte,
+            end_byte,
+            replacement: String::new(),
+            description: format!("Remove unused `mut` on forwarding parameter `{label}`"),
+        });
+    }
+    edits
+}
+
 fn span_start_byte(src: &str, span: Span, what: &str) -> Result<usize, String> {
     line_col_to_byte_offset(src, span.start()).ok_or_else(|| format!("unable to map {what} offset"))
 }

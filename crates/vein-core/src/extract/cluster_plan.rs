@@ -25,7 +25,7 @@ use super::edits::{
 use super::equivalence::{EquivalenceCheck, check_strict_alpha_equivalence, free_identifiers};
 use super::methods::plan_private_inline;
 use super::planner::{
-    FnSite, Planner, UnitIdentity, build_delegation_call, delegate_body_edit, find_crate_root_file,
+    FnSite, Planner, UnitIdentity, build_delegation_call, delegate_fn_edits, find_crate_root_file,
     module_path_from_crate_file, resolve_extract_target, spans_overlap, split_crate_src_prefix,
     visibility_rank,
 };
@@ -422,9 +422,10 @@ impl<'a> Planner<'a> {
                 continue;
             }
             let call = build_delegation_call(&call_path, &site.func.sig, &[], &[])?;
-            edits.push(delegate_body_edit(
+            edits.extend(delegate_fn_edits(
                 site.unit,
                 site.src,
+                &site.func.sig,
                 &site.func.block,
                 &call,
                 format!("Delegate `{}` to `{call_path}`", site.unit.symbol),
@@ -736,16 +737,18 @@ impl<'a> Planner<'a> {
         let canon_call =
             build_delegation_call(&canon_call_path, &canon.func.sig, &[], &au.left_args())?;
         let dup_call = build_delegation_call(&dup_call_path, &dup.func.sig, &[], &au.right_args())?;
-        edits.push(delegate_body_edit(
+        edits.extend(delegate_fn_edits(
             canon.unit,
             canon.src,
+            &canon.func.sig,
             &canon.func.block,
             &canon_call,
             format!("Delegate `{}` to `{canon_call_path}`", canon.unit.symbol),
         )?);
-        edits.push(delegate_body_edit(
+        edits.extend(delegate_fn_edits(
             dup.unit,
             dup.src,
+            &dup.func.sig,
             &dup.func.block,
             &dup_call,
             format!("Delegate `{}` to `{dup_call_path}`", dup.unit.symbol),
