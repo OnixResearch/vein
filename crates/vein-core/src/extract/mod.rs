@@ -62,6 +62,7 @@ mod block_extract;
 mod cluster_plan;
 mod cross_crate;
 mod cross_struct;
+mod dep_delegate;
 mod diff;
 mod edits;
 mod equivalence;
@@ -224,6 +225,19 @@ pub enum CreateSharedCratePolicy {
     Enabled,
 }
 
+/// Whether first-party functions duplicating an exported `pub fn` in an already-direct
+/// dependency are mechanically rewritten to delegate to the dependency function.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DepDelegationPolicy {
+    /// Emit a Tier 2 `ReplaceWithDependency` plan (default).
+    #[default]
+    Disabled,
+    /// Rewrite the first-party function body to delegate to `::<crate>::<pub_path>(...)`
+    /// when direct dependency, public reachability, and equivalence proofs succeed.
+    Enabled,
+}
+
 /// Configuration for the layered extraction planner (no bare booleans).
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct ExtractConfig {
@@ -247,6 +261,8 @@ pub struct ExtractConfig {
     pub read_only_repos: BTreeSet<String>,
     #[serde(default)]
     pub create_shared_crate: CreateSharedCratePolicy,
+    #[serde(default)]
+    pub delegate_to_deps: DepDelegationPolicy,
 }
 
 /// Kind of automatic extraction action.
@@ -255,7 +271,7 @@ pub struct ExtractConfig {
 pub enum ExtractionActionKind {
     SameFileDelegate,
     SameCrateExtractToModule,
-    /// Same-file literal anti-unification into a private parameterized helper.
+    /// Literal anti-unification into a parameterized helper (same-file or cross-file).
     ParameterizedDelegate,
     /// Same-file, same inherent-`impl` method delegation.
     SameImplMethodDelegate,
@@ -275,6 +291,8 @@ pub enum ExtractionActionKind {
     CrossStructTraitExtract,
     /// Duplicated top-level Nickel `let` bindings lifted into one shared `.ncl` module.
     NickelContractExtract,
+    /// First-party function rewritten to delegate to a `pub fn` in a direct dependency.
+    DelegateToDependency,
 }
 
 /// How a single file edit should be applied.
@@ -1614,5 +1632,135 @@ where
         );
         assert!(plan.actions.is_empty(), "{:?}", plan.actions);
         assert_eq!(plan.manual_plans.len(), 1);
+    }
+
+    #[test]
+    fn cross_file_same_crate_parameterize_extracts_pub_crate_helper_with_semantic_inference() {
+        let lib_rs = "pub mod a;\npub mod b;\n";
+        let a_rs = r#"pub fn clamp_alpha(bytes: &[u8]) -> usize {
+    let mut acc: usize = "alpha".len();
+    for b in bytes {
+        acc = acc.wrapping_mul(64).wrapping_add(*b as usize);
+    }
+    acc
+}
+"#;
+        let b_rs = r#"pub fn clamp_beta(raw: &[u8]) -> usize {
+    let mut total: usize = "beta".len();
+    for item in raw {
+        total = total.wrapping_mul(40).wrapping_add(*item as usize);
+    }
+    total
+}
+"#;
+        // Without `--extract-to`, cross-file literal divergence falls back to LiteralDivergence.
+        let (_, fallback_plan, _) = analyze_and_plan(
+            &[
+                ("demo", "src/lib.rs", lib_rs),
+                ("demo", "src/a.rs", a_rs),
+                ("demo", "src/b.rs", b_rs),
+            ],
+            ExtractConfig {
+                auto_parameterize: AutoParameterize::Enabled { max_params: 3 },
+                semantic_inference: SemanticInferencePolicy::Enabled,
+                ..ExtractConfig::default()
+            },
+        );
+        assert!(fallback_plan.actions.is_empty());
+        assert!(matches!(
+            &fallback_plan.manual_plans[0].reason,
+            ManualPlanReason::LiteralDivergence { .. }
+        ));
+
+        // With `--extract-to`, emits `pub(crate)` parameterized helper and delegates both files.
+        let (_, plan, sources) = analyze_and_plan(
+            &[
+                ("demo", "src/lib.rs", lib_rs),
+                ("demo", "src/a.rs", a_rs),
+                ("demo", "src/b.rs", b_rs),
+            ],
+            ExtractConfig {
+                extract_to: Some("src/vein_shared.rs".to_owned()),
+                auto_parameterize: AutoParameterize::Enabled { max_params: 3 },
+                semantic_inference: SemanticInferencePolicy::Enabled,
+                ..ExtractConfig::default()
+            },
+        );
+        assert!(plan.manual_plans.is_empty(), "{:#?}", plan.manual_plans);
+        assert_eq!(plan.actions.len(), 1);
+        let action = &plan.actions[0];
+        assert_eq!(action.kind, ExtractionActionKind::ParameterizedDelegate);
+
+        let shared = render_target(action, "src/vein_shared.rs");
+        syn::parse_file(&shared).unwrap();
+        assert!(
+            shared.contains("pub(crate) fn clamp_alpha_shared(")
+                && shared.contains("param_0: &'static str")
+                && shared.contains("param_1: usize"),
+            "unexpected shared module:\n{shared}"
+        );
+
+        let render_existing = |path: &str| {
+            let edits: Vec<&FileEdit> = action.edits.iter().filter(|e| e.path == path).collect();
+            let orig = sources
+                .get(&("demo".to_owned(), path.to_owned()))
+                .map(String::as_str);
+            let out = apply_file_edits(orig, &edits).unwrap();
+            syn::parse_file(&out).unwrap();
+            out
+        };
+        let lib_out = render_existing("src/lib.rs");
+        let a_out = render_existing("src/a.rs");
+        let b_out = render_existing("src/b.rs");
+        assert!(lib_out.contains("pub(crate) mod vein_shared;"));
+        assert!(
+            a_out.contains("crate::vein_shared::clamp_alpha_shared(bytes, \"alpha\", 64)"),
+            "unexpected a.rs:\n{a_out}"
+        );
+        assert!(
+            b_out.contains("crate::vein_shared::clamp_alpha_shared(raw, \"beta\", 40)"),
+            "unexpected b.rs:\n{b_out}"
+        );
+    }
+
+    #[test]
+    fn cross_file_parameterize_rejects_diverging_free_identifier_imports() {
+        let lib_rs = "pub mod a;\npub mod b;\npub mod m1 { pub fn helper(x: usize) -> usize { x } }\npub mod m2 { pub fn helper(x: usize) -> usize { x + 1 } }\n";
+        let a_rs = r#"use crate::m1::helper;
+pub fn run_a(bytes: &[u8]) -> usize {
+    let mut acc = 10usize;
+    for b in bytes {
+        acc = helper(acc.wrapping_add(*b as usize));
+    }
+    acc
+}
+"#;
+        let b_rs = r#"use crate::m2::helper;
+pub fn run_b(raw: &[u8]) -> usize {
+    let mut total = 20usize;
+    for item in raw {
+        total = helper(total.wrapping_add(*item as usize));
+    }
+    total
+}
+"#;
+        let (_, plan, _) = analyze_and_plan(
+            &[
+                ("demo", "src/lib.rs", lib_rs),
+                ("demo", "src/a.rs", a_rs),
+                ("demo", "src/b.rs", b_rs),
+            ],
+            ExtractConfig {
+                extract_to: Some("src/vein_shared.rs".to_owned()),
+                auto_parameterize: AutoParameterize::Enabled { max_params: 2 },
+                ..ExtractConfig::default()
+            },
+        );
+        assert!(plan.actions.is_empty(), "{:#?}", plan.actions);
+        assert_eq!(plan.manual_plans.len(), 1);
+        assert!(matches!(
+            &plan.manual_plans[0].reason,
+            ManualPlanReason::LiteralDivergence { .. }
+        ));
     }
 }

@@ -639,6 +639,7 @@ fn build_extract_config(cli: &CliArgs, read_only_repos: BTreeSet<String>) -> Ext
         semantic_inference,
         read_only_repos,
         create_shared_crate,
+        delegate_to_deps: vein_core::extract::DepDelegationPolicy::Disabled,
     }
 }
 
