@@ -240,11 +240,13 @@ impl WorkspaceGraph {
     }
 }
 
-/// `0` for conventional shared-foundation names (`*-core`, `*_common`, ...), else `1`.
-fn preference_rank(name: &str) -> u8 {
+/// `0` for conventional shared-foundation names (`core`, `*-core`, `*_common`, ...), else `1`.
+pub(crate) fn preference_rank(name: &str) -> u8 {
     let preferred = PREFERRED_SHARED_SUFFIXES.iter().any(|suffix| {
-        name.strip_suffix(suffix)
-            .is_some_and(|stem| stem.ends_with('-') || stem.ends_with('_'))
+        name == *suffix
+            || name
+                .strip_suffix(suffix)
+                .is_some_and(|stem| stem.ends_with('-') || stem.ends_with('_'))
     });
     u8::from(!preferred)
 }
@@ -342,7 +344,7 @@ fn resolve_local_dep(
 /// Lexically join `base` (a `root_prefix`) with a relative `path`, returning a
 /// `root_prefix`-shaped directory (`""` or ending in `/`). `None` for absolute paths or
 /// paths escaping the repository root.
-fn join_relative(base: &str, path: &str) -> Option<String> {
+pub(crate) fn join_relative(base: &str, path: &str) -> Option<String> {
     if path.starts_with('/') || path.contains('\\') {
         return None;
     }

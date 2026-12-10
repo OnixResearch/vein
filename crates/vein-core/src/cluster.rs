@@ -107,7 +107,16 @@ pub struct ClusterEdge {
 /// Why a seam cluster exists: genuine duplicated logic, standard trait boilerplate,
 /// a verbatim synced/vendored mirror, or first-party code re-implementing a dependency.
 #[derive(
-    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    serde::Serialize,
+    serde::Deserialize,
 )]
 #[serde(rename_all = "kebab-case")]
 pub enum SeamCategory {
@@ -162,6 +171,25 @@ const TRAIT_BOILERPLATE_MARKERS: &[&str] = &[
     " as std::hash::Hash>::hash",
     " as Drop>::drop",
     " as Clone>::clone",
+    " as Serialize>::serialize",
+    " as serde::Serialize>::serialize",
+    " as Deserialize<",
+    " as serde::Deserialize<",
+    " as AsyncRead>::",
+    " as tokio::io::AsyncRead>::",
+    " as futures_io::AsyncRead>::",
+    " as AsyncWrite>::",
+    " as tokio::io::AsyncWrite>::",
+    " as futures_io::AsyncWrite>::",
+    " as FromStr>::from_str",
+    " as std::str::FromStr>::from_str",
+    " as core::str::FromStr>::from_str",
+    " as Deref>::deref",
+    " as std::ops::Deref>::deref",
+    " as core::ops::Deref>::deref",
+    " as AsRef<",
+    " as std::convert::AsRef<",
+    " as core::convert::AsRef<",
 ];
 
 /// Largest Nickel unit (in normalized tokens) treated as a predicate wrapper such as
@@ -172,7 +200,9 @@ const NICKEL_WRAPPER_MAX_TOKENS: usize = 25;
 const SYNCED_MIRROR_ROOTS: &[&str] = &["cairn-policy", "vendor", ".cairn", "third_party"];
 
 fn is_boilerplate_member(m: &CodeUnitRef) -> bool {
-    TRAIT_BOILERPLATE_MARKERS.iter().any(|marker| m.symbol.contains(marker))
+    TRAIT_BOILERPLATE_MARKERS
+        .iter()
+        .any(|marker| m.symbol.contains(marker))
         || (SourceLanguage::from_path(&m.path) == Some(SourceLanguage::Nickel)
             && m.token_count <= NICKEL_WRAPPER_MAX_TOKENS)
 }
@@ -194,7 +224,10 @@ pub fn classify_seam(members: &[CodeUnitRef]) -> SeamCategory {
     if !members.is_empty() && members.iter().all(is_boilerplate_member) {
         return SeamCategory::TraitBoilerplate;
     }
-    let repos = members.iter().map(|m| m.repo.as_str()).collect::<BTreeSet<_>>();
+    let repos = members
+        .iter()
+        .map(|m| m.repo.as_str())
+        .collect::<BTreeSet<_>>();
     if let Some(first) = members.first()
         && let Some(first_canon) = canonical_mirror_path(&first.path)
         && members.len() >= 2
@@ -329,7 +362,10 @@ pub fn build_seam_clusters(
             }
         }
     }
-    for e in edges.iter().filter(|e| e.exact_kind != ExactMatchKind::NearClone) {
+    for e in edges
+        .iter()
+        .filter(|e| e.exact_kind != ExactMatchKind::NearClone)
+    {
         cores.union(e.left, e.right);
     }
 
@@ -364,7 +400,9 @@ pub fn build_seam_clusters(
         if a == b {
             continue;
         }
-        let entry = pair_jaccard.entry((a.min(b), a.max(b))).or_insert(e.jaccard);
+        let entry = pair_jaccard
+            .entry((a.min(b), a.max(b)))
+            .or_insert(e.jaccard);
         *entry = entry.max(e.jaccard);
     }
     let mut neighbors: BTreeMap<usize, Vec<(usize, f64)>> = BTreeMap::new();
@@ -379,7 +417,11 @@ pub fn build_seam_clusters(
     // Greedy bounded-density agglomeration over strongest-first near-clone edges.
     let mut candidates: Vec<(usize, usize, f64)> =
         pair_jaccard.iter().map(|(&(a, b), &j)| (a, b, j)).collect();
-    candidates.sort_by(|x, y| y.2.total_cmp(&x.2).then_with(|| x.0.cmp(&y.0)).then_with(|| x.1.cmp(&y.1)));
+    candidates.sort_by(|x, y| {
+        y.2.total_cmp(&x.2)
+            .then_with(|| x.0.cmp(&y.0))
+            .then_with(|| x.1.cmp(&y.1))
+    });
     let mut communities = DisjointSet::new(n);
     let mut community_nodes: BTreeMap<usize, Vec<usize>> =
         node_members.keys().map(|&k| (k, vec![k])).collect();
@@ -388,11 +430,15 @@ pub fn build_seam_clusters(
         if ca == cb {
             continue;
         }
-        let (Some(na), Some(nb)) = (community_nodes.remove(&ca), community_nodes.remove(&cb)) else {
+        let (Some(na), Some(nb)) = (community_nodes.remove(&ca), community_nodes.remove(&cb))
+        else {
             continue;
         };
-        let ((big_root, mut big), (small_root, small)) =
-            if na.len() >= nb.len() { ((ca, na), (cb, nb)) } else { ((cb, nb), (ca, na)) };
+        let ((big_root, mut big), (small_root, small)) = if na.len() >= nb.len() {
+            ((ca, na), (cb, nb))
+        } else {
+            ((cb, nb), (ca, na))
+        };
         if can_merge(&big, &small, big_root, &neighbors, &mut communities) {
             let root = communities.union(big_root, small_root);
             big.extend(small);
@@ -497,7 +543,11 @@ fn make_cluster(
     let id: String = hasher.finalize().to_hex().chars().take(16).collect();
 
     let member_count = members.len();
-    let repo_count = members.iter().map(|m| m.repo.as_str()).collect::<BTreeSet<_>>().len();
+    let repo_count = members
+        .iter()
+        .map(|m| m.repo.as_str())
+        .collect::<BTreeSet<_>>()
+        .len();
     let crate_count = members
         .iter()
         .map(|m| (m.repo.as_str(), crate_prefix(&m.path)))
@@ -507,12 +557,21 @@ fn make_cluster(
     let avg_lines = total_lines / member_count.max(1);
     let duplicated_lines = member_count.saturating_sub(1) * avg_lines;
     let min_jaccard = jaccards.iter().copied().fold(f64::INFINITY, f64::min);
-    let min_jaccard = if min_jaccard.is_finite() { min_jaccard } else { 0.0 };
+    let min_jaccard = if min_jaccard.is_finite() {
+        min_jaccard
+    } else {
+        0.0
+    };
     let avg_jaccard = jaccards.iter().sum::<f64>() / jaccards.len().max(1) as f64;
     let kind = members.first().map_or(UnitKind::Function, |m| m.kind);
     let category = classify_seam(&members);
-    let roi = roi_score(exact_kind, avg_jaccard, duplicated_lines, repo_count, crate_count)
-        * category.roi_multiplier();
+    let roi = roi_score(
+        exact_kind,
+        avg_jaccard,
+        duplicated_lines,
+        repo_count,
+        crate_count,
+    ) * category.roi_multiplier();
 
     SeamCluster {
         id,
@@ -637,7 +696,11 @@ pub fn build_structural_type_clusters_with_scope(
                     .then_with(|| a.line.cmp(&b.line))
                     .then_with(|| a.name.cmp(&b.name))
             });
-            let repo_count = group.iter().map(|s| s.repo.as_str()).collect::<BTreeSet<_>>().len();
+            let repo_count = group
+                .iter()
+                .map(|s| s.repo.as_str())
+                .collect::<BTreeSet<_>>()
+                .len();
             if cross_repo == CrossRepoPolicy::CrossRepoOnly && repo_count < 2 {
                 return None;
             }
@@ -764,7 +827,10 @@ mod tests {
 
     #[test]
     fn components_without_edges_are_not_emitted() {
-        let units = vec![unit("a", "src/x.rs", "f", 10), unit("a", "src/y.rs", "g", 10)];
+        let units = vec![
+            unit("a", "src/x.rs", "f", 10),
+            unit("a", "src/y.rs", "g", 10),
+        ];
         assert!(build_seam_clusters(&units, &[vec![0, 1]], &[]).is_empty());
     }
 
@@ -819,8 +885,14 @@ mod tests {
         };
         let shapes = vec![
             lang(shape("rust", "Pair", "kv", 2, &[]), SourceLanguage::Rust),
-            lang(shape("ncl-a", "EnvVar", "kv", 2, &[]), SourceLanguage::Nickel),
-            lang(shape("ncl-b", "EnvVar", "kv", 2, &[]), SourceLanguage::Nickel),
+            lang(
+                shape("ncl-a", "EnvVar", "kv", 2, &[]),
+                SourceLanguage::Nickel,
+            ),
+            lang(
+                shape("ncl-b", "EnvVar", "kv", 2, &[]),
+                SourceLanguage::Nickel,
+            ),
         ];
         let clusters = build_structural_type_clusters(&shapes, CrossRepoPolicy::CrossRepoOnly);
         assert_eq!(clusters.len(), 1, "{clusters:?}");
@@ -840,7 +912,10 @@ mod tests {
 
     /// Clusters of `units`/`edges`, and of the same input with unit indices and edge
     /// order reversed, serialized to JSON.
-    fn clusters_both_orders(units: &[CodeUnitRef], edges: &[ClusterEdge]) -> (Vec<SeamCluster>, String, String) {
+    fn clusters_both_orders(
+        units: &[CodeUnitRef],
+        edges: &[ClusterEdge],
+    ) -> (Vec<SeamCluster>, String, String) {
         let forward = build_seam_clusters(units, &[], edges);
         let n = units.len();
         let rev_units: Vec<CodeUnitRef> = units.iter().rev().cloned().collect();
@@ -857,8 +932,10 @@ mod tests {
 
     #[test]
     fn near_clone_chains_do_not_collapse_but_dense_cliques_do() {
-        let units: Vec<CodeUnitRef> =
-            ["a", "b", "c", "d"].iter().map(|r| unit(r, "src/lib.rs", "f", 20)).collect();
+        let units: Vec<CodeUnitRef> = ["a", "b", "c", "d"]
+            .iter()
+            .map(|r| unit(r, "src/lib.rs", "f", 20))
+            .collect();
 
         // A—B—C—D: each node only touches its neighbours.
         let chain = [near(0, 1, 0.9), near(1, 2, 0.8), near(2, 3, 0.7)];
@@ -870,7 +947,9 @@ mod tests {
         assert_eq!(sizes, vec![3]);
 
         // An 8-node chain is cut into small pieces instead of one mega-cluster.
-        let long: Vec<CodeUnitRef> = (0..8).map(|r| unit(&format!("r{r}"), "src/lib.rs", "f", 20)).collect();
+        let long: Vec<CodeUnitRef> = (0..8)
+            .map(|r| unit(&format!("r{r}"), "src/lib.rs", "f", 20))
+            .collect();
         let long_chain: Vec<ClusterEdge> = (0..7).map(|i| near(i, i + 1, 0.8)).collect();
         let (clusters, fwd, rev) = clusters_both_orders(&long, &long_chain);
         assert_eq!(fwd, rev);
@@ -891,23 +970,36 @@ mod tests {
 
     #[test]
     fn near_clone_pair_always_merges_and_weak_third_member_is_rejected() {
-        let units: Vec<CodeUnitRef> = ["a", "b", "c"].iter().map(|r| unit(r, "src/lib.rs", "f", 20)).collect();
+        let units: Vec<CodeUnitRef> = ["a", "b", "c"]
+            .iter()
+            .map(|r| unit(r, "src/lib.rs", "f", 20))
+            .collect();
         // A single weak verified edge still forms a 2-member cluster.
         let clusters = build_seam_clusters(&units, &[], &[near(0, 1, 0.26)]);
         assert_eq!(clusters.len(), 1);
         assert_eq!(clusters[0].member_count, 2);
         // C joins {A, B} only through edges above the community Jaccard floors.
-        let weak = build_seam_clusters(&units, &[], &[near(0, 1, 0.9), near(0, 2, 0.26), near(1, 2, 0.26)]);
+        let weak = build_seam_clusters(
+            &units,
+            &[],
+            &[near(0, 1, 0.9), near(0, 2, 0.26), near(1, 2, 0.26)],
+        );
         let sizes: Vec<usize> = weak.iter().map(|c| c.member_count).collect();
         assert_eq!(sizes, vec![2]);
-        let strong = build_seam_clusters(&units, &[], &[near(0, 1, 0.9), near(0, 2, 0.6), near(1, 2, 0.5)]);
+        let strong = build_seam_clusters(
+            &units,
+            &[],
+            &[near(0, 1, 0.9), near(0, 2, 0.6), near(1, 2, 0.5)],
+        );
         let sizes: Vec<usize> = strong.iter().map(|c| c.member_count).collect();
         assert_eq!(sizes, vec![3]);
     }
 
     #[test]
     fn exact_core_stays_together_and_absorbs_near_clone() {
-        let mut units: Vec<CodeUnitRef> = (0..4).map(|r| unit(&format!("r{r}"), "src/lib.rs", "f", 20)).collect();
+        let mut units: Vec<CodeUnitRef> = (0..4)
+            .map(|r| unit(&format!("r{r}"), "src/lib.rs", "f", 20))
+            .collect();
         units.push(unit("x", "src/lib.rs", "g", 20));
         let exact = |l, r| ClusterEdge {
             left: l,
@@ -922,7 +1014,12 @@ mod tests {
         assert_eq!(clusters[0].exact_kind, ExactMatchKind::NearClone);
     }
 
-    fn exact_pair(units: &mut Vec<CodeUnitRef>, edges: &mut Vec<ClusterEdge>, a: CodeUnitRef, b: CodeUnitRef) {
+    fn exact_pair(
+        units: &mut Vec<CodeUnitRef>,
+        edges: &mut Vec<ClusterEdge>,
+        a: CodeUnitRef,
+        b: CodeUnitRef,
+    ) {
         let left = units.len();
         units.push(a);
         units.push(b);
@@ -939,7 +1036,12 @@ mod tests {
         let mut units = Vec::new();
         let mut edges = Vec::new();
         let display = "<MyErr as fmt::Display>::fmt";
-        exact_pair(&mut units, &mut edges, unit("a", "src/err.rs", display, 20), unit("b", "src/err.rs", display, 20));
+        exact_pair(
+            &mut units,
+            &mut edges,
+            unit("a", "src/err.rs", display, 20),
+            unit("b", "src/err.rs", display, 20),
+        );
         exact_pair(
             &mut units,
             &mut edges,
@@ -947,22 +1049,36 @@ mod tests {
             unit("b", "src/cfg.rs", "parse_config", 20),
         );
         let mirror = "cairn-policy/contracts.ncl";
-        exact_pair(&mut units, &mut edges, unit("a", mirror, "Stage", 20), unit("b", mirror, "Stage", 20));
+        exact_pair(
+            &mut units,
+            &mut edges,
+            unit("a", mirror, "Stage", 20),
+            unit("b", mirror, "Stage", 20),
+        );
         let clusters = build_seam_clusters(&units, &[], &edges);
 
         let categories: Vec<SeamCategory> = clusters.iter().map(|c| c.category).collect();
         assert_eq!(
             categories,
-            vec![SeamCategory::Logic, SeamCategory::SyncedMirror, SeamCategory::TraitBoilerplate]
+            vec![
+                SeamCategory::Logic,
+                SeamCategory::SyncedMirror,
+                SeamCategory::TraitBoilerplate
+            ]
         );
         let logic = clusters[0].roi_score;
         assert!((clusters[1].roi_score - logic * 0.35).abs() < 1e-9);
         assert!((clusters[2].roi_score - logic * 0.20).abs() < 1e-9);
         // `Logic` keeps the documented formula unchanged.
-        assert!((logic - roi_score(ExactMatchKind::ExactNormalizedAst, 1.0, 20, 2, 2)).abs() < 1e-9);
+        assert!(
+            (logic - roi_score(ExactMatchKind::ExactNormalizedAst, 1.0, 20, 2, 2)).abs() < 1e-9
+        );
 
         let json = serde_json::to_string(&clusters[2]).unwrap_or_default();
-        assert!(json.contains("\"category\":\"trait-boilerplate\""), "{json}");
+        assert!(
+            json.contains("\"category\":\"trait-boilerplate\""),
+            "{json}"
+        );
     }
 
     #[test]
@@ -972,15 +1088,24 @@ mod tests {
             u.token_count = 20;
             u
         };
-        assert_eq!(classify_seam(&[tiny_ncl("a"), tiny_ncl("b")]), SeamCategory::TraitBoilerplate);
+        assert_eq!(
+            classify_seam(&[tiny_ncl("a"), tiny_ncl("b")]),
+            SeamCategory::TraitBoilerplate
+        );
         // One logic member keeps the whole cluster `Logic`.
-        let mixed = [unit("a", "src/x.rs", "<E as From<io::Error>>::from", 5), unit("b", "src/x.rs", "convert", 5)];
+        let mixed = [
+            unit("a", "src/x.rs", "<E as From<io::Error>>::from", 5),
+            unit("b", "src/x.rs", "convert", 5),
+        ];
         assert_eq!(classify_seam(&mixed), SeamCategory::Logic);
         // Mirrors are classified whenever every copy across >= 2 repos lives under a synced root
         // (including renamed mirrors such as `cairn-policy/default.ncl` vs `upstream-default.ncl`).
         let vend = |repo: &str, path: &str| unit(repo, path, "f", 20);
         assert_eq!(
-            classify_seam(&[vend("a", "vendor/x/src/lib.rs"), vend("b", "vendor/x/src/lib.rs")]),
+            classify_seam(&[
+                vend("a", "vendor/x/src/lib.rs"),
+                vend("b", "vendor/x/src/lib.rs")
+            ]),
             SeamCategory::SyncedMirror
         );
         assert_eq!(
@@ -991,20 +1116,32 @@ mod tests {
             SeamCategory::SyncedMirror
         );
         assert_eq!(
-            classify_seam(&[vend("a", "vendor/x/src/lib.rs"), vend("a", "vendor/x/src/lib.rs")]),
+            classify_seam(&[
+                vend("a", "vendor/x/src/lib.rs"),
+                vend("a", "vendor/x/src/lib.rs")
+            ]),
             SeamCategory::Logic
         );
         assert_eq!(
-            classify_seam(&[vend("a", "vendor/x/src/lib.rs"), vend("b", "vendor/y/src/lib.rs")]),
+            classify_seam(&[
+                vend("a", "vendor/x/src/lib.rs"),
+                vend("b", "vendor/y/src/lib.rs")
+            ]),
             SeamCategory::Logic
         );
-        assert_eq!(classify_seam(&[vend("a", "src/vendor.rs"), vend("b", "src/vendor.rs")]), SeamCategory::Logic);
+        assert_eq!(
+            classify_seam(&[vend("a", "src/vendor.rs"), vend("b", "src/vendor.rs")]),
+            SeamCategory::Logic
+        );
     }
 
     #[test]
     fn legacy_cluster_json_without_new_fields_deserializes() {
         let mut value = serde_json::to_value(make_cluster(
-            &[unit("a", "src/x.rs", "f", 10), unit("b", "src/x.rs", "f", 10)],
+            &[
+                unit("a", "src/x.rs", "f", 10),
+                unit("b", "src/x.rs", "f", 10),
+            ],
             &[0, 1],
             &[1.0],
             ExactMatchKind::ExactNormalizedAst,
@@ -1023,7 +1160,10 @@ mod tests {
         let mut dep = unit("dep:cargo:aaa@1.0", "src/lib.rs", "compute", 40);
         dep.role = SourceRole::DirectDependency;
 
-        assert_eq!(classify_seam(&[fp.clone(), dep.clone()]), SeamCategory::DependencyReuse);
+        assert_eq!(
+            classify_seam(&[fp.clone(), dep.clone()]),
+            SeamCategory::DependencyReuse
+        );
         assert!((SeamCategory::DependencyReuse.roi_multiplier() - 1.35).abs() < 1e-9);
 
         let logic_cluster = make_cluster(
@@ -1044,18 +1184,33 @@ mod tests {
         assert_eq!(reuse_cluster.members[0].repo, "zzz-app");
         assert_eq!(reuse_cluster.members[1].repo, "dep:cargo:aaa@1.0");
 
-        // TraitBoilerplate takes precedence over DependencyReuse.
-        let mut fp_disp = unit("app", "src/lib.rs", "<A as fmt::Display>::fmt", 10);
-        let mut dep_disp = unit("dep:cargo:x@1.0", "src/lib.rs", "<B as fmt::Display>::fmt", 10);
-        dep_disp.role = SourceRole::DirectDependency;
-        fp_disp.role = SourceRole::FirstParty;
-        assert_eq!(classify_seam(&[fp_disp, dep_disp]), SeamCategory::TraitBoilerplate);
+        // TraitBoilerplate takes precedence over DependencyReuse (including serde & async I/O).
+        for sym in [
+            "<A as fmt::Display>::fmt",
+            "<BoundedText as serde::Serialize>::serialize",
+            "<Blake3Hex as Deserialize<'de>>::deserialize",
+            "<PrefixedIo<T> as AsyncWrite>::poll_write",
+            "<Framed as AsyncRead>::poll_read",
+        ] {
+            let mut fp_trait = unit("app", "src/lib.rs", sym, 10);
+            let mut dep_trait = unit("dep:cargo:url@2.5.8", "src/lib.rs", sym, 10);
+            dep_trait.role = SourceRole::DirectDependency;
+            fp_trait.role = SourceRole::FirstParty;
+            assert_eq!(
+                classify_seam(&[fp_trait, dep_trait]),
+                SeamCategory::TraitBoilerplate,
+                "expected TraitBoilerplate for {sym}"
+            );
+        }
 
         // SyncedMirror takes precedence over DependencyReuse.
         let fp_mir = unit("app", "vendor/pol/x.rs", "f", 20);
         let mut dep_mir = unit("dep:cargo:x@1.0", "vendor/pol/x.rs", "f", 20);
         dep_mir.role = SourceRole::DirectDependency;
-        assert_eq!(classify_seam(&[fp_mir, dep_mir]), SeamCategory::SyncedMirror);
+        assert_eq!(
+            classify_seam(&[fp_mir, dep_mir]),
+            SeamCategory::SyncedMirror
+        );
     }
 
     #[test]

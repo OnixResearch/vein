@@ -1724,7 +1724,8 @@ fn parse_manifest_dep_source(
         }),
         toml::Value::Table(t) => {
             if let Some(path) = t.get("path").and_then(toml::Value::as_str) {
-                let canonical_root = join_relative_prefix(base_root_prefix, path).ok_or_else(
+                let canonical_root = crate::workspace::join_relative(base_root_prefix, path)
+                    .ok_or_else(
                     || {
                         format!(
                             "`{manifest_path}` declares `{dep_key}` with path `{path}` escaping the repository root"
@@ -1767,23 +1768,6 @@ fn parse_manifest_dep_source(
             "`{manifest_path}` has an unsupported dependency specification for `{dep_key}`"
         )),
     }
-}
-
-fn join_relative_prefix(base: &str, path: &str) -> Option<String> {
-    if path.starts_with('/') || path.contains('\\') {
-        return None;
-    }
-    let mut parts: Vec<&str> = base.split('/').filter(|p| !p.is_empty()).collect();
-    for segment in path.split('/') {
-        match segment {
-            "" | "." => {}
-            ".." => {
-                parts.pop()?;
-            }
-            other => parts.push(other),
-        }
-    }
-    Some(parts.iter().map(|p| format!("{p}/")).collect())
 }
 
 fn parse_semver_tuple(raw: &str) -> Option<(u64, Option<u64>, Option<u64>)> {

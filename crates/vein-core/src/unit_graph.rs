@@ -19,10 +19,7 @@ use syn::visit::Visit;
 use crate::cluster::SeamCategory;
 use crate::index::{AnalysisReport, CodeUnitRef, SourceRole};
 use crate::normalize::UnitKind;
-use crate::workspace::WorkspaceGraph;
-
-/// Crate-name suffixes that conventionally mark a shared foundation crate.
-const PREFERRED_SHARED_SUFFIXES: &[&str] = &["core", "common", "shared", "types"];
+use crate::workspace::{WorkspaceGraph, preference_rank};
 
 /// Exact crates.io registry index URLs recognized by Cargo.
 const CRATES_IO_GIT_INDEX: &str = "registry+https://github.com/rust-lang/crates.io-index";
@@ -732,16 +729,6 @@ fn pick_version_req(reqs: &BTreeSet<String>) -> String {
         .or_else(|| reqs.iter().next())
         .cloned()
         .unwrap_or_else(|| "*".to_owned())
-}
-
-fn preference_rank(name: &str) -> u8 {
-    let preferred = PREFERRED_SHARED_SUFFIXES.iter().any(|suffix| {
-        name == *suffix
-            || name
-                .strip_suffix(suffix)
-                .is_some_and(|stem| stem.ends_with('-') || stem.ends_with('_'))
-    });
-    u8::from(!preferred)
 }
 
 fn suggest_shared_lib_name(consumers: &[UnitId]) -> String {

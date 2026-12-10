@@ -18,15 +18,24 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::cluster::{
-    ClusterEdge, DisjointSet, SeamCluster, StructuralTypeCluster, TypeShape,
-    build_seam_clusters, build_structural_type_clusters_with_scope, canonical_unit_order,
+    ClusterEdge, DisjointSet, SeamCluster, StructuralTypeCluster, TypeShape, build_seam_clusters,
+    build_structural_type_clusters_with_scope, canonical_unit_order,
 };
 use crate::intern::{MinHashSignature, lsh_band_keys, sorted_intersection_count};
 use crate::normalize::{UnitKind, Visibility};
 
 /// Provenance of a scanned repository or package.
 #[derive(
-    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize,
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
     serde::Deserialize,
 )]
 #[serde(rename_all = "kebab-case")]
@@ -51,9 +60,7 @@ impl SourceRole {
 
 /// Controls whether dependency code units are matched only against first-party
 /// code or also against other dependencies.
-#[derive(
-    Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize,
-)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum DepMatchScope {
     #[default]
@@ -496,20 +503,19 @@ impl Ctx<'_> {
         if self.config.cross_repo == CrossRepoPolicy::CrossRepoOnly && ua.repo == ub.repo {
             return false;
         }
+        // Suppress cross-repo self-clones between two discovered dependency checkouts
+        // of the exact same package (e.g. `syn@1` vs `syn@2`, or two git revisions of
+        // an `--owned-org` dependency such as `artifact-auth-core:rev1` vs `:rev2`).
+        // Explicitly scanned CLI repos have `package_name: None`.
+        if ua.repo != ub.repo
+            && let (Some(pa), Some(pb)) = (&ua.package_name, &ub.package_name)
+            && pa == pb
+        {
+            return false;
+        }
         match self.config.dep_match_scope {
-            DepMatchScope::FirstPartyVsDeps => {
-                ua.role.is_first_party() || ub.role.is_first_party()
-            }
-            DepMatchScope::IncludeDepVsDep => {
-                if ua.role.is_dependency()
-                    && ub.role.is_dependency()
-                    && let (Some(pa), Some(pb)) = (&ua.package_name, &ub.package_name)
-                    && pa == pb
-                {
-                    return false;
-                }
-                true
-            }
+            DepMatchScope::FirstPartyVsDeps => ua.role.is_first_party() || ub.role.is_first_party(),
+            DepMatchScope::IncludeDepVsDep => true,
         }
     }
 
@@ -574,8 +580,19 @@ impl Ctx<'_> {
         (shared, jaccard, containment)
     }
 
-    fn make_match(&self, a: usize, b: usize, shared: usize, jaccard: f64, containment: f64) -> CloneMatch {
-        let (l, r) = if self.unit_order(a, b) == Ordering::Greater { (b, a) } else { (a, b) };
+    fn make_match(
+        &self,
+        a: usize,
+        b: usize,
+        shared: usize,
+        jaccard: f64,
+        containment: f64,
+    ) -> CloneMatch {
+        let (l, r) = if self.unit_order(a, b) == Ordering::Greater {
+            (b, a)
+        } else {
+            (a, b)
+        };
         CloneMatch {
             kind: self.units[l].kind,
             jaccard,
@@ -597,10 +614,7 @@ impl Ctx<'_> {
     ) {
         let anchor = match self.config.dep_match_scope {
             DepMatchScope::FirstPartyVsDeps => {
-                let Some(&fp) = group
-                    .iter()
-                    .find(|&&m| self.units[m].role.is_first_party())
-                else {
+                let Some(&fp) = group.iter().find(|&&m| self.units[m].role.is_first_party()) else {
                     return;
                 };
                 fp
@@ -659,7 +673,11 @@ impl Ctx<'_> {
         } else {
             star
         };
-        for (rank, (a, b)) in pairs.into_iter().take(EXACT_MAX_PAIRS_PER_BUCKET).enumerate() {
+        for (rank, (a, b)) in pairs
+            .into_iter()
+            .take(EXACT_MAX_PAIRS_PER_BUCKET)
+            .enumerate()
+        {
             let (shared, jaccard, containment) = self.overlap(a, b);
             ranked.push((rank, self.make_match(a, b, shared, jaccard, containment)));
         }
@@ -693,9 +711,7 @@ impl Ctx<'_> {
                     .iter()
                     .all(|&m| &self.units[m].repo == repo)
                     .then(|| repo.clone());
-                let has_first_party = members
-                    .iter()
-                    .any(|&m| self.units[m].role.is_first_party());
+                let has_first_party = members.iter().any(|&m| self.units[m].role.is_first_party());
                 Some(Node {
                     rep: i,
                     members,
@@ -721,7 +737,9 @@ impl Ctx<'_> {
         let mut out: Vec<(usize, usize)> = Vec::new();
         for (p, node) in nodes.iter().enumerate() {
             for h in &self.shingles[node.rep] {
-                let Some(list) = postings.get(h) else { continue };
+                let Some(list) = postings.get(h) else {
+                    continue;
+                };
                 let start = list.partition_point(|&q| q <= p);
                 for &q in &list[start..] {
                     if fp_only_scope && !node.has_first_party && !nodes[q].has_first_party {
@@ -755,7 +773,9 @@ impl Ctx<'_> {
             .enumerate()
             .flat_map(|(ni, node)| {
                 let sig = MinHashSignature::from_shingles(&self.shingles[node.rep]);
-                lsh_band_keys(&sig).into_iter().map(move |(band, key)| (band, key, ni))
+                lsh_band_keys(&sig)
+                    .into_iter()
+                    .map(move |(band, key)| (band, key, ni))
             })
             .collect();
         entries.sort_unstable();
@@ -785,11 +805,7 @@ impl Ctx<'_> {
             DepMatchScope::IncludeDepVsDep => {
                 for run in entries.chunk_by(|x, y| x.0 == y.0 && x.1 == y.1) {
                     for (pi, &(_, _, p)) in run.iter().enumerate() {
-                        out.extend(
-                            run[pi + 1..]
-                                .iter()
-                                .map(|&(_, _, q)| (p.min(q), p.max(q))),
-                        );
+                        out.extend(run[pi + 1..].iter().map(|&(_, _, q)| (p.min(q), p.max(q))));
                     }
                 }
             }
@@ -904,7 +920,12 @@ mod tests {
 
     fn tokens(seed: u64, len: usize) -> Vec<String> {
         (0..len as u64)
-            .map(|i| format!("t{}", mix64(seed.wrapping_mul(1_000_003).wrapping_add(i)) % 512))
+            .map(|i| {
+                format!(
+                    "t{}",
+                    mix64(seed.wrapping_mul(1_000_003).wrapping_add(i)) % 512
+                )
+            })
             .collect()
     }
 
@@ -941,12 +962,23 @@ mod tests {
         }
 
         fn score(&self, cfg: &AnalysisConfig) -> AnalysisReport {
-            score_index_fast(&self.units, &self.shingles, &BTreeMap::new(), &[], 0, 0, cfg)
+            score_index_fast(
+                &self.units,
+                &self.shingles,
+                &BTreeMap::new(),
+                &[],
+                0,
+                0,
+                cfg,
+            )
         }
     }
 
     fn strict_of(m: &CloneMatch) -> (&str, &str) {
-        (m.left.strict_blake3.as_str(), m.right.strict_blake3.as_str())
+        (
+            m.left.strict_blake3.as_str(),
+            m.right.strict_blake3.as_str(),
+        )
     }
 
     #[test]
@@ -974,9 +1006,18 @@ mod tests {
         assert_eq!(big_cluster.exact_kind, ExactMatchKind::ExactNormalizedAst);
         assert_eq!(report.clusters.len(), 2);
 
-        let big_pairs = report.matches.iter().filter(|m| strict_of(m).0 == "big").count();
+        let big_pairs = report
+            .matches
+            .iter()
+            .filter(|m| strict_of(m).0 == "big")
+            .count();
         assert_eq!(big_pairs, EXACT_MAX_PAIRS_PER_BUCKET);
-        assert!(report.matches.iter().any(|m| strict_of(m) == ("pair", "pair")));
+        assert!(
+            report
+                .matches
+                .iter()
+                .any(|m| strict_of(m) == ("pair", "pair"))
+        );
 
         // Even with a tiny match budget, the second seam is not crowded out.
         let tight = fx.score(&AnalysisConfig {
@@ -984,7 +1025,12 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(tight.matches.len(), 2);
-        assert!(tight.matches.iter().any(|m| strict_of(m) == ("pair", "pair")));
+        assert!(
+            tight
+                .matches
+                .iter()
+                .any(|m| strict_of(m) == ("pair", "pair"))
+        );
         assert_eq!(tight.clusters[0].member_count, 25);
     }
 
@@ -994,8 +1040,14 @@ mod tests {
             let base = tokens(100 + k, 200);
             let mut variant = base.clone();
             variant[100] = "MUTATED".to_owned();
-            fx.add(unit(&format!("a{k}"), &format!("f{k}"), &format!("s{k}a"), 40), &base);
-            fx.add(unit(&format!("b{k}"), &format!("f{k}"), &format!("s{k}b"), 40), &variant);
+            fx.add(
+                unit(&format!("a{k}"), &format!("f{k}"), &format!("s{k}a"), 40),
+                &base,
+            );
+            fx.add(
+                unit(&format!("b{k}"), &format!("f{k}"), &format!("s{k}b"), 40),
+                &variant,
+            );
         }
         fx
     }
@@ -1058,9 +1110,15 @@ mod tests {
         let mut legacy_b = unit("b", "f", "", 10);
         legacy_a.blake3 = "h".to_owned();
         legacy_b.blake3 = "h".to_owned();
-        assert_eq!(classify_exact(&legacy_a, &legacy_b), ExactMatchKind::ExactNormalizedAst);
+        assert_eq!(
+            classify_exact(&legacy_a, &legacy_b),
+            ExactMatchKind::ExactNormalizedAst
+        );
         legacy_b.blake3 = "g".to_owned();
-        assert_eq!(classify_exact(&legacy_a, &legacy_b), ExactMatchKind::NearClone);
+        assert_eq!(
+            classify_exact(&legacy_a, &legacy_b),
+            ExactMatchKind::NearClone
+        );
     }
 
     #[test]
@@ -1080,9 +1138,27 @@ mod tests {
         let kinds: Vec<ExactMatchKind> = report.matches.iter().map(|m| m.exact_ast_match).collect();
         // Clique of 3 (one strict pair, two literal pairs) + exactly one Tier 2 pair.
         assert_eq!(report.matches.len(), 4);
-        assert_eq!(kinds.iter().filter(|k| **k == ExactMatchKind::ExactNormalizedAst).count(), 1);
-        assert_eq!(kinds.iter().filter(|k| **k == ExactMatchKind::LiteralParameterized).count(), 2);
-        assert_eq!(kinds.iter().filter(|k| **k == ExactMatchKind::NearClone).count(), 1);
+        assert_eq!(
+            kinds
+                .iter()
+                .filter(|k| **k == ExactMatchKind::ExactNormalizedAst)
+                .count(),
+            1
+        );
+        assert_eq!(
+            kinds
+                .iter()
+                .filter(|k| **k == ExactMatchKind::LiteralParameterized)
+                .count(),
+            2
+        );
+        assert_eq!(
+            kinds
+                .iter()
+                .filter(|k| **k == ExactMatchKind::NearClone)
+                .count(),
+            1
+        );
         assert_eq!(report.clusters.len(), 1);
         assert_eq!(report.clusters[0].member_count, 4);
         assert_eq!(report.clusters[0].exact_kind, ExactMatchKind::NearClone);
@@ -1193,8 +1269,14 @@ mod tests {
         let json = serde_json::to_string(&v1).unwrap_or_default();
         assert!(json.contains("\"schema_version\":1"), "{json}");
         assert!(!json.contains("literal-parameterized"), "{json}");
-        assert_eq!(v1.matches[0].exact_ast_match, ExactMatchKind::ExactNormalizedAst);
-        assert_eq!(v1.clusters[0].exact_kind, ExactMatchKind::ExactNormalizedAst);
+        assert_eq!(
+            v1.matches[0].exact_ast_match,
+            ExactMatchKind::ExactNormalizedAst
+        );
+        assert_eq!(
+            v1.clusters[0].exact_kind,
+            ExactMatchKind::ExactNormalizedAst
+        );
     }
 
     fn dep_unit(
@@ -1353,10 +1435,12 @@ mod tests {
         assert_eq!(report.matches.len(), 1);
         assert_eq!(report.matches[0].left.package_name.as_deref(), Some("bar"));
         assert_eq!(report.matches[0].right.package_name.as_deref(), Some("foo"));
-        assert!(report
-            .matches
-            .iter()
-            .all(|m| m.left.package_name.as_deref() != Some("syn")));
+        assert!(
+            report
+                .matches
+                .iter()
+                .all(|m| m.left.package_name.as_deref() != Some("syn"))
+        );
     }
 
     #[test]
@@ -1461,9 +1545,49 @@ mod tests {
 
         let report = fx.score(&cfg);
         assert!(!report.matches.is_empty());
-        assert!(report
-            .matches
-            .iter()
-            .all(|m| m.left.role.is_first_party() && m.right.role.is_dependency()));
+        assert!(
+            report
+                .matches
+                .iter()
+                .all(|m| m.left.role.is_first_party() && m.right.role.is_dependency())
+        );
+    }
+
+    #[test]
+    fn owned_dep_multi_revision_self_clones_are_suppressed_while_cli_repo_still_matches() {
+        let mut fx = Fixture::default();
+        let toks = tokens(99, 120);
+
+        let mut rev1 = unit("artifact-auth-core:2ea438ea", "validate_policy", "same", 40);
+        rev1.role = SourceRole::FirstParty;
+        rev1.package_name = Some("artifact-auth-core".to_owned());
+
+        let mut rev2 = unit("artifact-auth-core:b10f0c71", "validate_policy", "same", 40);
+        rev2.role = SourceRole::FirstParty;
+        rev2.package_name = Some("artifact-auth-core".to_owned());
+
+        fx.add(rev1.clone(), &toks);
+        fx.add(rev2.clone(), &toks);
+
+        let report_only_revs = fx.score(&AnalysisConfig::default());
+        assert!(
+            report_only_revs.matches.is_empty() && report_only_revs.clusters.is_empty(),
+            "two revisions of the same discovered package must never self-match: {:?}",
+            report_only_revs.matches
+        );
+
+        // An explicitly scanned CLI repo (`package_name: None`) still matches against it.
+        let cli_repo = unit("kiln", "validate_policy", "same", 40);
+        fx.add(cli_repo, &toks);
+        let report_with_cli = fx.score(&AnalysisConfig::default());
+        assert!(!report_with_cli.matches.is_empty());
+        assert!(
+            report_with_cli
+                .matches
+                .iter()
+                .all(|m| m.left.repo == "kiln" || m.right.repo == "kiln"),
+            "every match must involve the CLI repo, not rev1 <-> rev2: {:?}",
+            report_with_cli.matches
+        );
     }
 }
