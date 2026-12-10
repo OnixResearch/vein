@@ -19,7 +19,9 @@ pub mod typescript;
 use std::collections::BTreeMap;
 use std::ops::Range;
 
-use crate::normalize::{ExtractedUnit, FileExtraction, UnitKind, extract_syn_file, hash_tokens};
+use crate::normalize::{
+    ExtractedUnit, FileExtraction, UnitKind, Visibility, extract_syn_file, hash_tokens,
+};
 
 /// Source language of one ingested file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
@@ -600,6 +602,7 @@ pub(crate) fn build_unit(spec: UnitSpec, stream: NormStream) -> ExtractedUnit {
         strict_blake3,
         literal_blake3,
         is_test: spec.is_test,
+        visibility: Visibility::Public,
     }
 }
 

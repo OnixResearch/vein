@@ -42,6 +42,27 @@ pub enum UnitKind {
     Block,
 }
 
+/// API visibility of an extracted code unit.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize,
+    serde::Deserialize,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum Visibility {
+    #[default]
+    Private,
+    Restricted,
+    Public,
+}
+
+pub(crate) fn rust_visibility(vis: &syn::Visibility) -> Visibility {
+    match vis {
+        syn::Visibility::Public(_) => Visibility::Public,
+        syn::Visibility::Restricted(_) => Visibility::Restricted,
+        syn::Visibility::Inherited => Visibility::Private,
+    }
+}
+
 /// Kind of a declared domain type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -71,6 +92,9 @@ pub struct ExtractedUnit {
     pub literal_blake3: String,
     /// `#[test]`-like attribute, `#[cfg(test)]`, or nested in a `#[cfg(test)]` item.
     pub is_test: bool,
+    /// Declared visibility of this unit (`Private` when absent in legacy JSON).
+    #[serde(default)]
+    pub visibility: Visibility,
 }
 
 /// One declared domain type (`struct`, `enum`, or `trait`).
@@ -614,6 +638,12 @@ struct FileVisitor {
     ctx: ItemPathContext,
     /// Pattern-resolvable items of the file, enclosing modules, and blocks.
     consts: ConstScope,
+    /// Stack tracking whether each enclosing `impl` block is a trait impl (`impl Trait for Ty`).
+    impl_is_trait: Vec<bool>,
+    /// Stack tracking the declared visibility of each enclosing `trait` block.
+    trait_vis: Vec<Visibility>,
+    /// Nesting depth inside function/method bodies; items declared inside a body are always `Private`.
+    fn_depth: usize,
     units: Vec<ExtractedUnit>,
     type_decls: Vec<TypeDecl>,
 }
@@ -623,6 +653,7 @@ struct UnitSite {
     kind: UnitKind,
     name: String,
     is_test: bool,
+    visibility: Visibility,
     start_line: usize,
     end_line: usize,
 }
@@ -640,6 +671,7 @@ impl FileVisitor {
         &mut self,
         kind: UnitKind,
         site: &FnSite,
+        visibility: Visibility,
         sig: &syn::Signature,
         body: &syn::Block,
         tokens: TokenStream,
@@ -658,6 +690,7 @@ impl FileVisitor {
             kind,
             name: site.symbol.clone(),
             is_test: site.is_test,
+            visibility,
             start_line,
             end_line,
         };
@@ -681,6 +714,7 @@ fn build_unit(site: UnitSite, normalized: NormalizedUnit) -> ExtractedUnit {
         strict_blake3,
         literal_blake3,
         is_test: site.is_test,
+        visibility: site.visibility,
     }
 }
 
@@ -706,25 +740,43 @@ impl<'ast> Visit<'ast> for FileVisitor {
 
     fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
         let site = self.ctx.fn_site(&node.attrs, &node.sig.ident);
+        let vis = if self.fn_depth > 0 {
+            Visibility::Private
+        } else {
+            rust_visibility(&node.vis)
+        };
         let mut stripped = node.clone();
         stripped.attrs.clear();
         let tokens = stripped.to_token_stream();
-        self.record_fn(UnitKind::Function, &site, &node.sig, &node.block, tokens);
+        self.record_fn(UnitKind::Function, &site, vis, &node.sig, &node.block, tokens);
         // Nested items inside the body (helper fns, local impls, types).
+        self.fn_depth += 1;
         self.with_fn(site, |v| syn::visit::visit_item_fn(v, node));
+        self.fn_depth -= 1;
     }
 
     fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
+        self.impl_is_trait.push(node.trait_.is_some());
         self.with_impl(node, |v| syn::visit::visit_item_impl(v, node));
+        self.impl_is_trait.pop();
     }
 
     fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
         let site = self.ctx.method_site(&node.attrs, &node.sig.ident);
+        let vis = if self.fn_depth > 0 {
+            Visibility::Private
+        } else if self.impl_is_trait.last().copied().unwrap_or(false) {
+            Visibility::Public
+        } else {
+            rust_visibility(&node.vis)
+        };
         let mut stripped = node.clone();
         stripped.attrs.clear();
         let tokens = stripped.to_token_stream();
-        self.record_fn(UnitKind::Method, &site, &node.sig, &node.block, tokens);
+        self.record_fn(UnitKind::Method, &site, vis, &node.sig, &node.block, tokens);
+        self.fn_depth += 1;
         self.with_fn(site, |v| syn::visit::visit_impl_item_fn(v, node));
+        self.fn_depth -= 1;
     }
 
     fn visit_item_trait(&mut self, node: &'ast syn::ItemTrait) {
@@ -733,7 +785,14 @@ impl<'ast> Visit<'ast> for FileVisitor {
             name: node.ident.to_string(),
             line: node.ident.span().start().line,
         });
+        let vis = if self.fn_depth > 0 {
+            Visibility::Private
+        } else {
+            rust_visibility(&node.vis)
+        };
+        self.trait_vis.push(vis);
         self.with_trait(node, |v| syn::visit::visit_item_trait(v, node));
+        self.trait_vis.pop();
     }
 
     fn visit_trait_item_fn(&mut self, node: &'ast syn::TraitItemFn) {
@@ -741,11 +800,18 @@ impl<'ast> Visit<'ast> for FileVisitor {
             return;
         };
         let site = self.ctx.method_site(&node.attrs, &node.sig.ident);
+        let vis = if self.fn_depth > 0 {
+            Visibility::Private
+        } else {
+            self.trait_vis.last().copied().unwrap_or(Visibility::Private)
+        };
         let mut stripped = node.clone();
         stripped.attrs.clear();
         let tokens = stripped.to_token_stream();
-        self.record_fn(UnitKind::Method, &site, &node.sig, body, tokens);
+        self.record_fn(UnitKind::Method, &site, vis, &node.sig, body, tokens);
+        self.fn_depth += 1;
         self.with_fn(site, |v| syn::visit::visit_trait_item_fn(v, node));
+        self.fn_depth -= 1;
     }
 
     fn visit_item_struct(&mut self, node: &'ast syn::ItemStruct) {
@@ -778,6 +844,9 @@ pub fn extract_syn_file(
         min_fn_tokens,
         ctx: ItemPathContext::default(),
         consts: file_consts.clone(),
+        impl_is_trait: Vec::new(),
+        trait_vis: Vec::new(),
+        fn_depth: 0,
         units: Vec::new(),
         type_decls: Vec::new(),
     };
@@ -799,6 +868,7 @@ pub fn extract_syn_file(
             kind: UnitKind::File,
             name: "<file>".to_owned(),
             is_test: false,
+            visibility: Visibility::Public,
             start_line: 1,
             end_line: lines,
         };
@@ -1126,5 +1196,63 @@ mod tests {
         let f2 = only_unit(r#"fn b(q: u8) -> String { let tmp = 1u8; let y = q; format!("{val}", val = y) }"#);
         assert_eq!(f1.strict_blake3, f2.strict_blake3);
         assert!(f1.strict_tokens.join(" ").contains("val = $l1"), "{:?}", f1.strict_tokens);
+    }
+
+    #[test]
+    fn visibility_extracted_for_fns_methods_traits_nested_items_and_file() {
+        let src = r#"
+            pub fn top_pub(x: u8) -> u8 {
+                pub fn nested_in_body(y: u8) -> u8 { y }
+                nested_in_body(x)
+            }
+            pub(crate) fn top_crate(x: u8) -> u8 { x }
+            fn top_priv(x: u8) -> u8 { x }
+            mod inner {
+                pub fn mod_pub(x: u8) -> u8 { x }
+                fn mod_priv(x: u8) -> u8 { x }
+            }
+            pub struct S;
+            impl S {
+                pub fn inherent_pub(&self) -> u8 { 1 }
+                pub(super) fn inherent_restricted(&self) -> u8 { 2 }
+                fn inherent_priv(&self) -> u8 { 3 }
+            }
+            pub trait PubTrait {
+                fn default_pub(&self) -> u8 { 4 }
+                fn req(&self) -> u8;
+            }
+            trait PrivTrait {
+                fn default_priv(&self) -> u8 { 5 }
+            }
+            impl PubTrait for S {
+                fn req(&self) -> u8 { 6 }
+            }
+        "#;
+        let file = syn::parse_file(src).expect("parses");
+        let ex = extract_syn_file(&file, src.lines().count(), 0, 0);
+        let vis = |name: &str| unit_named(&ex.units, name).visibility;
+
+        assert_eq!(vis("top_pub"), Visibility::Public);
+        assert_eq!(vis("top_pub::nested_in_body"), Visibility::Private);
+        assert_eq!(vis("top_crate"), Visibility::Restricted);
+        assert_eq!(vis("top_priv"), Visibility::Private);
+        assert_eq!(vis("inner::mod_pub"), Visibility::Public);
+        assert_eq!(vis("inner::mod_priv"), Visibility::Private);
+        assert_eq!(vis("S::inherent_pub"), Visibility::Public);
+        assert_eq!(vis("S::inherent_restricted"), Visibility::Restricted);
+        assert_eq!(vis("S::inherent_priv"), Visibility::Private);
+        assert_eq!(vis("PubTrait::default_pub"), Visibility::Public);
+        assert_eq!(vis("PrivTrait::default_priv"), Visibility::Private);
+        assert_eq!(vis("<S as PubTrait>::req"), Visibility::Public);
+        assert_eq!(vis("<file>"), Visibility::Public);
+
+        // Legacy JSON without `visibility` defaults cleanly to `Private`.
+        let mut val = serde_json::to_value(unit_named(&ex.units, "top_pub")).expect("to_value");
+        assert_eq!(val["visibility"], "public");
+        if let Some(obj) = val.as_object_mut() {
+            obj.remove("visibility");
+        }
+        let legacy: ExtractedUnit = serde_json::from_value(val).expect("legacy unit");
+        assert_eq!(legacy.visibility, Visibility::Private);
     }
 }

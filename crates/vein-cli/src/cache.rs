@@ -41,13 +41,13 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use rayon::prelude::*;
 use vein_core::normalize::{ExtractedUnit, FileExtraction, TypeDecl};
-use vein_core::{Analyzer, SourceLanguage, TypeDeclKind, TypeShape, UnitKind};
+use vein_core::{Analyzer, SourceLanguage, TypeDeclKind, TypeShape, UnitKind, Visibility};
 
 use crate::cli::{CacheMode, CacheOptions};
 use crate::walk::SourceFile;
 
 /// Bumped whenever the on-disk layout or the meaning of a cached entry changes.
-pub const CACHE_SCHEMA_VERSION: u32 = 2;
+pub const CACHE_SCHEMA_VERSION: u32 = 3;
 
 /// Cache file name under `<cache dir>/vein/`.
 const CACHE_FILE_NAME: &str = "extract-cache-v2.bin";
@@ -545,6 +545,7 @@ impl<'a> EntryEncoder<'a, '_> {
             self.hash(&unit.literal_blake3);
         }
         self.bool(unit.is_test);
+        self.out.push(visibility_tag(unit.visibility));
     }
 
     fn strict_tokens(&mut self, normalized: &'a [String], strict: &'a [String]) {
@@ -607,6 +608,23 @@ fn unit_kind_from_tag(tag: u8) -> Option<UnitKind> {
         1 => Some(UnitKind::Method),
         2 => Some(UnitKind::File),
         3 => Some(UnitKind::Block),
+        _ => None,
+    }
+}
+
+fn visibility_tag(vis: Visibility) -> u8 {
+    match vis {
+        Visibility::Private => 0,
+        Visibility::Restricted => 1,
+        Visibility::Public => 2,
+    }
+}
+
+fn visibility_from_tag(tag: u8) -> Option<Visibility> {
+    match tag {
+        0 => Some(Visibility::Private),
+        1 => Some(Visibility::Restricted),
+        2 => Some(Visibility::Public),
         _ => None,
     }
 }
@@ -902,6 +920,7 @@ impl<'a> EntryDecoder<'a, '_> {
             self.hash()?
         };
         let is_test = self.r.bool()?;
+        let visibility = visibility_from_tag(self.r.u8()?)?;
         Some(ExtractedUnit {
             kind,
             symbol_name,
@@ -914,6 +933,7 @@ impl<'a> EntryDecoder<'a, '_> {
             strict_blake3,
             literal_blake3,
             is_test,
+            visibility,
         })
     }
 
@@ -1252,6 +1272,18 @@ impl State {
         if verbose { out.push_str(&"suffix".repeat(2)); }
         out
     }
+
+    pub(crate) fn tag_code(&self) -> u32 {
+        match self {
+            State::Idle => 0,
+            State::Busy(n) => *n,
+            State::Done { code } => (*code).unsigned_abs(),
+        }
+    }
+
+    fn secret_len(&self) -> usize {
+        self.describe(false).len()
+    }
 }
 
 #[cfg(test)]
@@ -1421,6 +1453,9 @@ mod tests {
             assert!(kinds.contains(&kind), "fixture lacks {kind:?}: {kinds:?}");
         }
         assert!(rich.units.iter().any(|u| u.is_test));
+        assert!(rich.units.iter().any(|u| u.visibility == Visibility::Public));
+        assert!(rich.units.iter().any(|u| u.visibility == Visibility::Restricted));
+        assert!(rich.units.iter().any(|u| u.visibility == Visibility::Private));
         assert!(
             rich.units
                 .iter()

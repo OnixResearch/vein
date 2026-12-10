@@ -328,6 +328,9 @@ mod tests {
             strict_blake3: String::new(),
             literal_blake3: String::new(),
             is_test: false,
+            role: Default::default(),
+            visibility: Default::default(),
+            package_name: None,
         }
     }
 
@@ -355,6 +358,7 @@ mod tests {
             name: name.to_owned(),
             line,
             serde_attrs: Vec::new(),
+            role: Default::default(),
         }
     }
 

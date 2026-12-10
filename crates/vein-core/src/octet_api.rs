@@ -299,6 +299,9 @@ fn push_units(
                 strict_blake3: unit.strict_blake3.clone(),
                 literal_blake3: unit.literal_blake3.clone(),
                 is_test: unit.is_test,
+                role: Default::default(),
+                visibility: unit.visibility,
+                package_name: None,
             },
             shingles,
         });

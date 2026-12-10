@@ -36,7 +36,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::index::{CodeUnitRef, CrossRepoPolicy, ExactMatchKind};
+use crate::index::{CodeUnitRef, CrossRepoPolicy, DepMatchScope, ExactMatchKind, SourceRole};
 use crate::lang::SourceLanguage;
 use crate::normalize::{TypeDeclKind, UnitKind};
 
@@ -104,8 +104,8 @@ pub struct ClusterEdge {
     pub exact_kind: ExactMatchKind,
 }
 
-/// Why a seam cluster exists: genuine duplicated logic, standard trait boilerplate, or
-/// a verbatim synced/vendored mirror.
+/// Why a seam cluster exists: genuine duplicated logic, standard trait boilerplate,
+/// a verbatim synced/vendored mirror, or first-party code re-implementing a dependency.
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
 )]
@@ -118,6 +118,8 @@ pub enum SeamCategory {
     TraitBoilerplate,
     /// The same relative path under a synced-policy or vendored root in `>= 2` repos.
     SyncedMirror,
+    /// At least one first-party unit matches at least one dependency unit: reuse the dependency.
+    DependencyReuse,
 }
 
 impl SeamCategory {
@@ -127,6 +129,7 @@ impl SeamCategory {
             Self::Logic => 1.0,
             Self::TraitBoilerplate => 0.20,
             Self::SyncedMirror => 0.35,
+            Self::DependencyReuse => 1.35,
         }
     }
 }
@@ -202,6 +205,11 @@ pub fn classify_seam(members: &[CodeUnitRef]) -> SeamCategory {
     {
         return SeamCategory::SyncedMirror;
     }
+    let has_first_party = members.iter().any(|m| m.role.is_first_party());
+    let has_dep = members.iter().any(|m| m.role.is_dependency());
+    if has_first_party && has_dep {
+        return SeamCategory::DependencyReuse;
+    }
     SeamCategory::Logic
 }
 
@@ -271,11 +279,15 @@ fn member_order(a: &CodeUnitRef, b: &CodeUnitRef) -> std::cmp::Ordering {
         .then_with(|| a.symbol.cmp(&b.symbol))
 }
 
-/// Total, content-only order over unit metadata: site first (`repo`, `path`,
-/// `start_line`, `symbol`), then every remaining field. Units comparing `Equal` are
-/// indistinguishable in any report, so sorting by this key erases input order.
+/// Total, content-only order over unit metadata: provenance role first (so
+/// `FirstParty` always leads mixed clusters/matches ahead of `"dep:..."`), then
+/// site (`repo`, `path`, `start_line`, `symbol`), then every remaining field.
+/// Units comparing `Equal` are indistinguishable in any report, so sorting by
+/// this key erases input order.
 pub(crate) fn canonical_unit_order(a: &CodeUnitRef, b: &CodeUnitRef) -> std::cmp::Ordering {
-    member_order(a, b)
+    a.role
+        .cmp(&b.role)
+        .then_with(|| member_order(a, b))
         .then_with(|| a.kind.cmp(&b.kind))
         .then_with(|| a.end_line.cmp(&b.end_line))
         .then_with(|| a.line_count.cmp(&b.line_count))
@@ -284,6 +296,8 @@ pub(crate) fn canonical_unit_order(a: &CodeUnitRef, b: &CodeUnitRef) -> std::cmp
         .then_with(|| a.literal_blake3.cmp(&b.literal_blake3))
         .then_with(|| a.blake3.cmp(&b.blake3))
         .then_with(|| a.is_test.cmp(&b.is_test))
+        .then_with(|| a.visibility.cmp(&b.visibility))
+        .then_with(|| a.package_name.cmp(&b.package_name))
 }
 
 /// Group units into bounded-density seam communities (see module docs).
@@ -535,6 +549,8 @@ pub struct TypeShape {
     /// Source language; `None` when unknown (legacy input).
     #[serde(default)]
     pub language: Option<SourceLanguage>,
+    #[serde(default)]
+    pub role: SourceRole,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -544,6 +560,8 @@ pub struct TypeMemberRef {
     pub name: String,
     pub line: usize,
     pub serde_attrs: Vec<String>,
+    #[serde(default)]
+    pub role: SourceRole,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -578,6 +596,16 @@ pub fn build_structural_type_clusters(
     shapes: &[TypeShape],
     cross_repo: CrossRepoPolicy,
 ) -> Vec<StructuralTypeCluster> {
+    build_structural_type_clusters_with_scope(shapes, cross_repo, DepMatchScope::FirstPartyVsDeps)
+}
+
+/// Like [`build_structural_type_clusters`], honoring [`DepMatchScope`]: under
+/// [`DepMatchScope::FirstPartyVsDeps`], dependency-only type clusters are omitted.
+pub fn build_structural_type_clusters_with_scope(
+    shapes: &[TypeShape],
+    cross_repo: CrossRepoPolicy,
+    dep_match_scope: DepMatchScope,
+) -> Vec<StructuralTypeCluster> {
     type BucketKey<'a> = (Option<SourceLanguage>, u8, &'a str);
     let mut buckets: BTreeMap<BucketKey<'_>, Vec<&TypeShape>> = BTreeMap::new();
     for s in shapes {
@@ -596,9 +624,15 @@ pub fn build_structural_type_clusters(
             if group.len() < 2 {
                 return None;
             }
+            if dep_match_scope == DepMatchScope::FirstPartyVsDeps
+                && !group.iter().any(|s| s.role.is_first_party())
+            {
+                return None;
+            }
             group.sort_by(|a, b| {
-                a.repo
-                    .cmp(&b.repo)
+                a.role
+                    .cmp(&b.role)
+                    .then_with(|| a.repo.cmp(&b.repo))
                     .then_with(|| a.path.cmp(&b.path))
                     .then_with(|| a.line.cmp(&b.line))
                     .then_with(|| a.name.cmp(&b.name))
@@ -622,6 +656,7 @@ pub fn build_structural_type_clusters(
                         name: s.name.clone(),
                         line: s.line,
                         serde_attrs: s.serde_attrs.clone(),
+                        role: s.role,
                     })
                     .collect(),
                 language: first.language,
@@ -657,6 +692,9 @@ mod tests {
             strict_blake3: String::new(),
             literal_blake3: String::new(),
             is_test: false,
+            role: SourceRole::FirstParty,
+            visibility: Default::default(),
+            package_name: None,
         }
     }
 
@@ -742,6 +780,7 @@ mod tests {
             field_count: fields,
             serde_attrs: serde.iter().map(|s| (*s).to_owned()).collect(),
             language: None,
+            role: SourceRole::FirstParty,
         }
     }
 
@@ -976,5 +1015,76 @@ mod tests {
         }
         let back: SeamCluster = serde_json::from_value(value).expect("legacy seam cluster");
         assert_eq!(back.category, SeamCategory::Logic);
+    }
+
+    #[test]
+    fn dependency_reuse_category_boosts_roi_and_yields_to_boilerplate_and_mirror() {
+        let fp = unit("zzz-app", "src/lib.rs", "compute", 40);
+        let mut dep = unit("dep:cargo:aaa@1.0", "src/lib.rs", "compute", 40);
+        dep.role = SourceRole::DirectDependency;
+
+        assert_eq!(classify_seam(&[fp.clone(), dep.clone()]), SeamCategory::DependencyReuse);
+        assert!((SeamCategory::DependencyReuse.roi_multiplier() - 1.35).abs() < 1e-9);
+
+        let logic_cluster = make_cluster(
+            &[fp.clone(), unit("other-app", "src/lib.rs", "compute", 40)],
+            &[0, 1],
+            &[1.0],
+            ExactMatchKind::ExactNormalizedAst,
+        );
+        let reuse_cluster = make_cluster(
+            &[dep.clone(), fp.clone()],
+            &[0, 1],
+            &[1.0],
+            ExactMatchKind::ExactNormalizedAst,
+        );
+        assert_eq!(reuse_cluster.category, SeamCategory::DependencyReuse);
+        assert!((reuse_cluster.roi_score - logic_cluster.roi_score * 1.35).abs() < 1e-9);
+        // Role-first canonical order ensures FirstParty leads members[0].
+        assert_eq!(reuse_cluster.members[0].repo, "zzz-app");
+        assert_eq!(reuse_cluster.members[1].repo, "dep:cargo:aaa@1.0");
+
+        // TraitBoilerplate takes precedence over DependencyReuse.
+        let mut fp_disp = unit("app", "src/lib.rs", "<A as fmt::Display>::fmt", 10);
+        let mut dep_disp = unit("dep:cargo:x@1.0", "src/lib.rs", "<B as fmt::Display>::fmt", 10);
+        dep_disp.role = SourceRole::DirectDependency;
+        fp_disp.role = SourceRole::FirstParty;
+        assert_eq!(classify_seam(&[fp_disp, dep_disp]), SeamCategory::TraitBoilerplate);
+
+        // SyncedMirror takes precedence over DependencyReuse.
+        let fp_mir = unit("app", "vendor/pol/x.rs", "f", 20);
+        let mut dep_mir = unit("dep:cargo:x@1.0", "vendor/pol/x.rs", "f", 20);
+        dep_mir.role = SourceRole::DirectDependency;
+        assert_eq!(classify_seam(&[fp_mir, dep_mir]), SeamCategory::SyncedMirror);
+    }
+
+    #[test]
+    fn structural_type_clusters_with_scope_drops_dep_only_under_first_party_vs_deps() {
+        let mut dep_a = shape("dep:cargo:a@1.0", "JobA", "dep-only", 2, &[]);
+        dep_a.role = SourceRole::DirectDependency;
+        let mut dep_b = shape("dep:cargo:b@1.0", "JobB", "dep-only", 2, &[]);
+        dep_b.role = SourceRole::TransitiveDependency;
+
+        let fp = shape("zzz-app", "MyJob", "mixed", 2, &[]);
+        let mut dep_mix = shape("dep:cargo:aaa@1.0", "LibJob", "mixed", 2, &[]);
+        dep_mix.role = SourceRole::DirectDependency;
+
+        let shapes = vec![dep_a, dep_b, dep_mix, fp];
+        let fp_only = build_structural_type_clusters_with_scope(
+            &shapes,
+            CrossRepoPolicy::CrossRepoOnly,
+            DepMatchScope::FirstPartyVsDeps,
+        );
+        assert_eq!(fp_only.len(), 1);
+        assert_eq!(fp_only[0].shape_blake3, "mixed");
+        assert_eq!(fp_only[0].members[0].repo, "zzz-app");
+        assert_eq!(fp_only[0].members[0].role, SourceRole::FirstParty);
+
+        let all = build_structural_type_clusters_with_scope(
+            &shapes,
+            CrossRepoPolicy::CrossRepoOnly,
+            DepMatchScope::IncludeDepVsDep,
+        );
+        assert_eq!(all.len(), 2);
     }
 }

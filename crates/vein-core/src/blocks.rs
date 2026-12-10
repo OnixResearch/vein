@@ -23,7 +23,7 @@ use quote::{ToTokens, quote};
 use syn::visit::Visit;
 
 use crate::index::{CloneMatch, CodeUnitRef};
-use crate::normalize::{ExtractedUnit, UnitKind, extract_syn_file, hash_tokens};
+use crate::normalize::{ExtractedUnit, UnitKind, Visibility, extract_syn_file, hash_tokens};
 use crate::scope::{
     self, ConstScope, FnSite, ItemPathContext, ItemPathHost, LexicalEnv, LexicalHost,
     collect_const_names, collect_mod_const_names,
@@ -223,6 +223,7 @@ impl<'ast> BlockWalker<'ast> {
             strict_blake3,
             literal_blake3,
             is_test: enclosing.is_test,
+            visibility: Visibility::Private,
         });
     }
 
@@ -635,6 +636,9 @@ mod tests {
             strict_blake3: String::new(),
             literal_blake3: String::new(),
             is_test: false,
+            role: Default::default(),
+            visibility: Default::default(),
+            package_name: None,
         }
     }
 

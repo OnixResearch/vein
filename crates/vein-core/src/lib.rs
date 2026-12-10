@@ -25,22 +25,23 @@ pub mod sarif;
 pub(crate) mod scope;
 pub mod semantic;
 pub mod types;
+pub mod unit_graph;
 pub mod workspace;
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::cluster::TypeShape as IndexedTypeShape;
-use crate::index::{AnalysisConfig, AnalysisReport, CodeUnitRef, score_index_fast};
+use crate::index::{AnalysisConfig, AnalysisReport, CodeUnitRef, ScoreInput, score_index_with_input};
 use crate::intern::compute_shingles_tokens;
 use crate::normalize::{FileExtraction, extract_syn_file};
 
 pub use crate::cluster::{SeamCategory, SeamCluster, StructuralTypeCluster, TypeMemberRef};
 pub use crate::index::{
-    BlockDetectionPolicy, CloneMatch, CrossRepoPolicy, ExactMatchKind, REPORT_SCHEMA_VERSION,
-    RepeatedType, TestPolicy,
+    BlockDetectionPolicy, CloneMatch, CrossRepoPolicy, DepMatchScope, ExactMatchKind,
+    REPORT_SCHEMA_VERSION, RepeatedType, SourceRole, TestPolicy,
 };
 pub use crate::lang::SourceLanguage;
-pub use crate::normalize::{TypeDecl, TypeDeclKind, UnitKind};
+pub use crate::normalize::{TypeDecl, TypeDeclKind, UnitKind, Visibility};
 pub use crate::types::TypeShape;
 
 /// Stateful, pure in-memory analyzer for cross-repo Rust structural similarity.
@@ -52,6 +53,7 @@ pub struct Analyzer {
     shingles: Vec<Vec<u64>>,
     type_repos: BTreeMap<String, BTreeSet<String>>,
     type_shapes: Vec<IndexedTypeShape>,
+    repo_roles: BTreeMap<String, (SourceRole, Option<String>)>,
 }
 
 impl Analyzer {
@@ -65,7 +67,18 @@ impl Analyzer {
             shingles: Vec::new(),
             type_repos: BTreeMap::new(),
             type_shapes: Vec::new(),
+            repo_roles: BTreeMap::new(),
         }
+    }
+
+    /// Assign provenance role and optional package name for `repo`.
+    ///
+    /// May be called before or after ingesting files from `repo`; roles are also
+    /// reconciled in [`Analyzer::finish`]. Unset repositories default to
+    /// [`SourceRole::FirstParty`] with `package_name: None`.
+    pub fn set_repo_role(&mut self, repo: &str, role: SourceRole, package_name: Option<String>) {
+        self.repo_roles
+            .insert(repo.to_owned(), (role, package_name));
     }
 
     /// Parse and ingest one Rust source string from `(repo, relative_path)`.
@@ -161,6 +174,11 @@ impl Analyzer {
                 .or_default()
                 .insert(repo.to_owned());
         }
+        let (role, package_name) = self
+            .repo_roles
+            .get(repo)
+            .cloned()
+            .unwrap_or((SourceRole::FirstParty, None));
         for ts in &extracted.type_shapes {
             let admitted = match self.config.test_policy {
                 TestPolicy::ExcludeTests => !ts.is_test,
@@ -179,6 +197,7 @@ impl Analyzer {
                     field_count: ts.member_count,
                     serde_attrs: ts.serde_attrs.clone(),
                     language,
+                    role,
                 });
             }
         }
@@ -200,6 +219,9 @@ impl Analyzer {
                 strict_blake3: unit.strict_blake3.clone(),
                 literal_blake3: unit.literal_blake3.clone(),
                 is_test: unit.is_test,
+                role,
+                visibility: unit.visibility,
+                package_name: package_name.clone(),
             });
             self.shingles.push(sh);
         }
@@ -207,16 +229,36 @@ impl Analyzer {
 
     /// Finalize indexing and compute ranked cross-repo similarity seams, clusters,
     /// repeated domain types, and structural type clusters.
-    pub fn finish(self) -> AnalysisReport {
-        score_index_fast(
-            &self.units,
-            &self.shingles,
-            &self.type_repos,
-            &self.type_shapes,
-            self.files_indexed,
-            self.files_skipped_parse_error,
-            &self.config,
-        )
+    pub fn finish(mut self) -> AnalysisReport {
+        if !self.repo_roles.is_empty() {
+            for u in &mut self.units {
+                if let Some((role, pkg)) = self.repo_roles.get(&u.repo) {
+                    u.role = *role;
+                    u.package_name = pkg.clone();
+                }
+            }
+            for ts in &mut self.type_shapes {
+                if let Some((role, _)) = self.repo_roles.get(&ts.repo) {
+                    ts.role = *role;
+                }
+            }
+        }
+        let dep_only_repos: BTreeSet<String> = self
+            .repo_roles
+            .iter()
+            .filter(|(_, (role, _))| role.is_dependency())
+            .map(|(repo, _)| repo.clone())
+            .collect();
+        score_index_with_input(ScoreInput {
+            units: &self.units,
+            shingles: &self.shingles,
+            type_repos: &self.type_repos,
+            type_shapes: &self.type_shapes,
+            dep_only_repos: &dep_only_repos,
+            files_indexed: self.files_indexed,
+            files_skipped_parse_error: self.files_skipped_parse_error,
+            config: &self.config,
+        })
     }
 }
 
@@ -438,6 +480,77 @@ mod tests {
         let rev_json = serde_json::to_string(&reversed).unwrap_or_default();
         assert!(!fwd_json.is_empty());
         assert_eq!(fwd_json, rev_json);
+    }
+
+    #[test]
+    fn set_repo_role_works_before_and_after_ingest_and_filters_repeated_types() {
+        let pub_fn = r#"
+            pub struct DomainPacket {
+                pub seq: u64,
+                pub payload: String,
+            }
+            pub fn fold_packet(bytes: &[u8], seed: u64) -> u64 {
+                let mut acc = seed;
+                for b in bytes {
+                    acc = acc.wrapping_mul(31).wrapping_add(*b as u64);
+                }
+                acc
+            }
+        "#;
+        let priv_dep_fn = r#"
+            pub struct DepOnlyWidget {
+                pub a: u64,
+                pub b: u64,
+            }
+            fn internal_helper(xs: &[u8], init: u64) -> u64 {
+                let mut total = init;
+                for x in xs {
+                    total = total.wrapping_mul(31).wrapping_add(*x as u64);
+                }
+                total
+            }
+        "#;
+        let cfg = AnalysisConfig {
+            min_fn_tokens: 15,
+            min_file_tokens: usize::MAX,
+            min_shared_shingles: 4,
+            min_type_repos: 2,
+            dep_public_only: true,
+            ..Default::default()
+        };
+        let mut analyzer = Analyzer::new(cfg);
+        // Set role BEFORE ingest for dep-pub, and AFTER ingest for dep-priv to test retroactive reconciliation.
+        analyzer.set_repo_role(
+            "dep:cargo:publib@1.0",
+            SourceRole::DirectDependency,
+            Some("publib".to_owned()),
+        );
+        analyzer.ingest_source("dep:cargo:publib@1.0", "src/lib.rs", pub_fn);
+        analyzer.ingest_source("dep:cargo:privlib@1.0", "src/lib.rs", priv_dep_fn);
+        analyzer.ingest_source("dep:cargo:privlib2@1.0", "src/lib.rs", priv_dep_fn);
+        analyzer.ingest_source("my-app", "src/lib.rs", pub_fn);
+        analyzer.set_repo_role(
+            "dep:cargo:privlib@1.0",
+            SourceRole::DirectDependency,
+            Some("privlib".to_owned()),
+        );
+        analyzer.set_repo_role(
+            "dep:cargo:privlib2@1.0",
+            SourceRole::TransitiveDependency,
+            Some("privlib2".to_owned()),
+        );
+
+        let report = analyzer.finish();
+        // Public dep matches my-app -> DependencyReuse; private dep functions were filtered by dep_public_only.
+        assert_eq!(report.clusters.len(), 1);
+        assert_eq!(report.clusters[0].category, SeamCategory::DependencyReuse);
+        assert_eq!(report.clusters[0].members[0].repo, "my-app");
+        assert_eq!(report.clusters[0].members[1].repo, "dep:cargo:publib@1.0");
+        assert_eq!(report.clusters[0].members[1].package_name.as_deref(), Some("publib"));
+
+        // `DepOnlyWidget` appeared in 2 dep-only repos -> excluded from repeated_types under FirstPartyVsDeps!
+        let repeated_names: Vec<&str> = report.repeated_types.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(repeated_names, vec!["DomainPacket"]);
     }
 }
 pub(crate) mod vein_shared;

@@ -482,6 +482,9 @@ mod tests {
             strict_blake3: String::new(),
             literal_blake3: String::new(),
             is_test: false,
+            role: Default::default(),
+            visibility: Default::default(),
+            package_name: None,
         }
     }
 

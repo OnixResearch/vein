@@ -215,7 +215,8 @@ impl WorkspaceGraph {
         })
     }
 
-    fn is_library(&self, repo: &str, name: &str) -> bool {
+    /// Whether `(repo, name)` can be depended upon as a library crate.
+    pub fn is_library(&self, repo: &str, name: &str) -> bool {
         !self
             .binary_only
             .contains(&(repo.to_owned(), name.to_owned()))

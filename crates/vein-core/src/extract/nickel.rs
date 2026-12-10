@@ -727,6 +727,9 @@ impl Planner<'_, '_> {
             strict_blake3: hash.clone(),
             literal_blake3: hash,
             is_test: false,
+            role: Default::default(),
+            visibility: crate::normalize::Visibility::Public,
+            package_name: None,
         }
     }
 

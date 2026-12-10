@@ -293,6 +293,7 @@ pub fn human_scan(
                 SeamCategory::Logic => "",
                 SeamCategory::TraitBoilerplate => " boilerplate",
                 SeamCategory::SyncedMirror => " mirror",
+                SeamCategory::DependencyReuse => " dep-reuse",
             };
             let lead = c
                 .members
