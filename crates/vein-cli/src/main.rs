@@ -38,10 +38,11 @@ use std::process::ExitCode;
 use vein_core::cairn::emit_cairn_proposals;
 use vein_core::config::VeinFileConfig;
 use vein_core::extract::{
-    AutoParameterize, BlockExtractionPolicy, CrossCrateExtraction, DEFAULT_NICKEL_MIN_TOKENS,
-    ExtractConfig, ExtractionActionKind, ExtractionPlan, ManualPlanReason, MethodExtraction,
-    NickelExtractConfig, PrivateInlinePolicy, SemanticInferencePolicy, SourceKey,
-    plan_extractions_with_workspace, plan_nickel_extractions, validate_nickel_target,
+    AutoParameterize, BlockExtractionPolicy, CreateSharedCratePolicy, CrossCrateExtraction,
+    DEFAULT_NICKEL_MIN_TOKENS, ExtractConfig, ExtractionActionKind, ExtractionPlan,
+    ManualPlanReason, MethodExtraction, NickelExtractConfig, PrivateInlinePolicy,
+    SemanticInferencePolicy, SourceKey, plan_extractions_with_workspace, plan_nickel_extractions,
+    validate_nickel_target,
 };
 use vein_core::index::{AnalysisConfig, AnalysisReport, BlockDetectionPolicy};
 use vein_core::ratchet::{BaselineSnapshot, diff_against_baseline};
@@ -378,6 +379,8 @@ fn build_extract_config(cli: &CliArgs) -> ExtractConfig {
         cross_crate,
         block_extraction,
         semantic_inference,
+        read_only_repos: BTreeSet::new(),
+        create_shared_crate: CreateSharedCratePolicy::Disabled,
     }
 }
 

@@ -11,6 +11,7 @@ use super::anti_unify::{
 };
 use super::block_extract::plan_same_file_block_extraction;
 use super::cluster_plan::{GroupMode, GroupTarget, PlannedHelper};
+use super::cross_crate::{CrossCrateOutcome, PlannedSharedCrate};
 use super::cross_struct::{
     CrossStructPlan, CrossStructTarget, plan_cross_struct_field_helper,
     plan_cross_struct_trait_extract,
@@ -27,13 +28,14 @@ use super::methods::{
 };
 use super::resolve::{FileImportEnv, TargetModuleState};
 use super::{
-    BlockExtractionPolicy, CrossCrateExtraction, ExtractConfig, ExtractionAction,
-    ExtractionActionKind, ExtractionPlan, FileEdit, FileEditKind, ManualExtractionPlan,
-    ManualPlanReason, MethodExtraction, SemanticInferencePolicy, SourceKey,
+    BlockExtractionPolicy, CreateSharedCratePolicy, CrossCrateExtraction, ExtractConfig,
+    ExtractionAction, ExtractionActionKind, ExtractionPlan, FileEdit, FileEditKind,
+    ManualExtractionPlan, ManualPlanReason, MethodExtraction, SemanticInferencePolicy, SourceKey,
 };
-use crate::index::{AnalysisReport, CloneMatch, CodeUnitRef, ExactMatchKind};
+use crate::index::{AnalysisReport, CloneMatch, CodeUnitRef, ExactMatchKind, SourceRole};
 use crate::normalize::UnitKind;
 use crate::semantic;
+use crate::unit_graph::UnitGraph;
 use crate::workspace::WorkspaceGraph;
 
 /// Plan safe Tier 1 mechanical extractions and Tier 2 manual refactoring plans.
@@ -61,6 +63,19 @@ pub fn plan_extractions_with_workspace(
     manifests: &BTreeMap<SourceKey, String>,
     config: &ExtractConfig,
 ) -> ExtractionPlan {
+    plan_extractions_with_unit_graph(report, sources, manifests, None, config)
+}
+
+/// [`plan_extractions_with_workspace`] enriched with an optional [`UnitGraph`] for
+/// dependency-reuse version/directness checks, feature-aware external dependency
+/// validation, and workspace shared-crate synthesis.
+pub fn plan_extractions_with_unit_graph(
+    report: &AnalysisReport,
+    sources: &BTreeMap<SourceKey, String>,
+    manifests: &BTreeMap<SourceKey, String>,
+    unit_graph: Option<&UnitGraph>,
+    config: &ExtractConfig,
+) -> ExtractionPlan {
     let parsed_files: BTreeMap<SourceKey, syn::File> = sources
         .iter()
         .filter_map(|(key, src)| syn::parse_file(src).ok().map(|file| (key.clone(), file)))
@@ -69,7 +84,9 @@ pub fn plan_extractions_with_workspace(
         .iter()
         .map(|(key, file)| (key.clone(), FileImportEnv::from_file(file)))
         .collect();
-    let workspace = (config.cross_crate == CrossCrateExtraction::Enabled && !manifests.is_empty())
+    let cross_crate_active = config.cross_crate == CrossCrateExtraction::Enabled
+        || config.create_shared_crate == CreateSharedCratePolicy::Enabled;
+    let workspace = (cross_crate_active && !manifests.is_empty())
         .then(|| WorkspaceGraph::from_manifests(manifests));
 
     let mut planner = Planner {
@@ -79,12 +96,14 @@ pub fn plan_extractions_with_workspace(
         file_envs: &file_envs,
         config,
         workspace: workspace.as_ref(),
+        unit_graph,
         actions: Vec::new(),
         manual_plans: Vec::new(),
         delegated_to: BTreeMap::new(),
         target_modules: BTreeMap::new(),
         planned_helpers: BTreeMap::new(),
         planned_mod_decls: BTreeMap::new(),
+        created_crates: BTreeMap::new(),
         reused_helpers: BTreeSet::new(),
         rewritten: BTreeSet::new(),
         removed: BTreeSet::new(),
@@ -132,6 +151,8 @@ pub(super) struct Planner<'a> {
     pub(super) config: &'a ExtractConfig,
     /// Crate graph, present only when cross-crate extraction is enabled.
     pub(super) workspace: Option<&'a WorkspaceGraph>,
+    /// Optional unified dependency/unit graph for dep metadata and feature checks.
+    pub(super) unit_graph: Option<&'a UnitGraph>,
     actions: Vec<ExtractionAction>,
     manual_plans: Vec<ManualExtractionPlan>,
     /// Units already rewritten to delegate to a canonical root, so clusters produce a
@@ -144,6 +165,8 @@ pub(super) struct Planner<'a> {
     pub(super) planned_helpers: BTreeMap<SourceKey, Vec<PlannedHelper>>,
     /// `mod` declaration lines planned per crate root file, keyed by module name.
     pub(super) planned_mod_decls: BTreeMap<SourceKey, BTreeMap<String, String>>,
+    /// Newly synthesized shared crates planned in this run, keyed by `(repo, crate_name)`.
+    pub(super) created_crates: BTreeMap<(String, String), PlannedSharedCrate>,
     /// `(repo, target path, name)` of existing target-module helpers an action reuses.
     pub(super) reused_helpers: BTreeSet<(String, String, String)>,
     /// Units whose body (or whole definition) an earlier action already rewrites.
@@ -199,6 +222,12 @@ fn module_env<'e>(
 }
 
 impl<'a> Planner<'a> {
+    /// Whether `unit` belongs to a read-only dependency or explicitly read-only repository
+    /// and must never be modified by any Tier 1 auto-extraction.
+    pub(super) fn is_read_only(&self, unit: &CodeUnitRef) -> bool {
+        unit.role.is_dependency() || self.config.read_only_repos.contains(&unit.repo)
+    }
+
     fn manual(
         &mut self,
         m: &CloneMatch,
@@ -261,16 +290,34 @@ impl<'a> Planner<'a> {
 
     /// Whether `span` in `key` overlaps an earlier action's span edit (byte-identical
     /// edits shared by several actions do not count as overlapping).
-    pub(super) fn span_claimed(&self, key: &SourceKey, span: (usize, usize), replacement: &str) -> bool {
+    pub(super) fn span_claimed(
+        &self,
+        key: &SourceKey,
+        span: (usize, usize),
+        replacement: &str,
+    ) -> bool {
         self.claimed.get(key).is_some_and(|taken| {
-            taken.iter().any(|(t, r)| {
-                spans_overlap(*t, span) && !(*t == span && r == replacement)
-            })
+            taken
+                .iter()
+                .any(|(t, r)| spans_overlap(*t, span) && !(*t == span && r == replacement))
         })
     }
 
-    /// Record `action` unless one of its span edits overlaps an earlier action's.
+    /// Record `action` unless it targets a read-only repo/unit or one of its span edits
+    /// overlaps an earlier action's.
     pub(super) fn commit(&mut self, action: ExtractionAction) -> Result<(), String> {
+        if self.is_read_only(&action.canonical)
+            || self.is_read_only(&action.duplicate)
+            || action
+                .edits
+                .iter()
+                .any(|e| self.config.read_only_repos.contains(&e.repo))
+        {
+            return Err(
+                "refusing to emit auto-extraction touching a read-only dependency or repository"
+                    .to_owned(),
+            );
+        }
         let spans: Vec<(SourceKey, (usize, usize), &str)> = action
             .edits
             .iter()
@@ -335,14 +382,55 @@ impl<'a> Planner<'a> {
     /// Whether `helper` is an existing shared helper an action already delegates the
     /// (rewritten) `other` to.
     fn already_served(&self, helper: &CodeUnitRef, other: &CodeUnitRef) -> bool {
-        self.reused_helpers
-            .contains(&(helper.repo.clone(), helper.path.clone(), helper.symbol.clone()))
-            && self.rewritten.contains(&UnitIdentity::from_ref(other))
+        self.reused_helpers.contains(&(
+            helper.repo.clone(),
+            helper.path.clone(),
+            helper.symbol.clone(),
+        )) && self.rewritten.contains(&UnitIdentity::from_ref(other))
     }
 
     fn plan_match(&mut self, m: &CloneMatch) {
         if self.already_served(&m.left, &m.right) || self.already_served(&m.right, &m.left) {
             return;
+        }
+        let left_ro = self.is_read_only(&m.left);
+        let right_ro = self.is_read_only(&m.right);
+        if left_ro || right_ro {
+            if left_ro && right_ro {
+                return self.not_auto(
+                    m,
+                    format!(
+                        "both `{}` and `{}` are read-only dependencies/repositories and will not be modified",
+                        m.left.repo, m.right.repo
+                    ),
+                    None,
+                );
+            }
+            let (fp, ro) = if left_ro {
+                (&m.right, &m.left)
+            } else {
+                (&m.left, &m.right)
+            };
+            let sig = self
+                .lookup_fn(fp)
+                .or_else(|| self.lookup_fn(ro))
+                .map(format_signature_scaffold);
+            if ro.role.is_dependency() {
+                let reason = self.replace_with_dependency_reason(fp, ro);
+                let guidance = match &reason {
+                    ManualPlanReason::ReplaceWithDependency { detail, .. } => detail.clone(),
+                    _ => String::new(),
+                };
+                return self.manual(m, reason, sig, guidance);
+            }
+            return self.not_auto(
+                m,
+                format!(
+                    "repository `{}` is marked read-only and will not be modified",
+                    ro.repo
+                ),
+                sig,
+            );
         }
         match m.kind {
             UnitKind::File => {
@@ -431,6 +519,67 @@ impl<'a> Planner<'a> {
         self.plan_exact_pair(m, &canonical_ref, &duplicate_ref);
     }
 
+    /// Build a [`ManualPlanReason::ReplaceWithDependency`] describing how first-party unit
+    /// `fp` can reuse read-only dependency unit `dep`.
+    fn replace_with_dependency_reason(
+        &self,
+        fp: &CodeUnitRef,
+        dep: &CodeUnitRef,
+    ) -> ManualPlanReason {
+        let (parsed_pkg, parsed_ver) = parse_dep_repo_id(&dep.repo);
+        let package = dep
+            .package_name
+            .clone()
+            .unwrap_or_else(|| parsed_pkg.unwrap_or_else(|| dep.repo.clone()));
+        let version = self
+            .unit_graph
+            .and_then(|ug| {
+                ug.unit_for_file(&dep.repo, &dep.path)
+                    .or_else(|| {
+                        ug.nodes().find(|n| {
+                            n.id.repo == dep.repo
+                                || (n.role.is_dependency() && n.id.unit == package)
+                        })
+                    })
+                    .and_then(|n| n.version.clone())
+            })
+            .or(parsed_ver);
+        let already_direct_dep = match self.unit_graph {
+            Some(ug) => match ug.unit_for_file(&fp.repo, &fp.path) {
+                Some(fp_node) => fp_node.direct_deps.iter().any(|edge| {
+                    edge.target.repo == dep.repo
+                        || edge.target.unit == package
+                        || edge.dep_key == package
+                }),
+                None => dep.role == SourceRole::DirectDependency,
+            },
+            None => dep.role == SourceRole::DirectDependency,
+        };
+        let ver_suffix = version
+            .as_deref()
+            .map(|v| format!(" (v{v})"))
+            .unwrap_or_default();
+        let symbol = dep.symbol.clone();
+        let detail = if already_direct_dep {
+            format!(
+                "replace `{}/{}`::`{}` with existing direct dependency `{package}`{ver_suffix} symbol `{symbol}`",
+                fp.repo, fp.path, fp.symbol
+            )
+        } else {
+            format!(
+                "add `{package}`{ver_suffix} to `[dependencies]` and replace `{}/{}`::`{}` with `{package}` symbol `{symbol}`",
+                fp.repo, fp.path, fp.symbol
+            )
+        };
+        ManualPlanReason::ReplaceWithDependency {
+            package,
+            version,
+            symbol,
+            already_direct_dep,
+            detail,
+        }
+    }
+
     fn manual_method(&mut self, m: &CloneMatch, why: Option<&str>) {
         let base = "Extract shared method logic into a trait default method or free helper function taking shared fields.";
         let guidance = match why {
@@ -483,7 +632,11 @@ impl<'a> Planner<'a> {
         let (Some(file), Some(src), Some(file_env)) =
             (parsed.get(&key), sources.get(&key), envs.get(&key))
         else {
-            return self.not_auto(m, "source file unavailable or failed to parse".to_owned(), None);
+            return self.not_auto(
+                m,
+                "source file unavailable or failed to parse".to_owned(),
+                None,
+            );
         };
         let (Some(canon), Some(dup)) = (
             find_impl_method(file, &canonical_ref),
@@ -538,9 +691,12 @@ impl<'a> Planner<'a> {
         .and_then(|action| self.commit(action));
         match result {
             Ok(()) => {
-                self.delegated_to
-                    .insert(UnitIdentity::from_ref(&duplicate_ref), canonical_ref.clone());
-                self.rewritten.insert(UnitIdentity::from_ref(&duplicate_ref));
+                self.delegated_to.insert(
+                    UnitIdentity::from_ref(&duplicate_ref),
+                    canonical_ref.clone(),
+                );
+                self.rewritten
+                    .insert(UnitIdentity::from_ref(&duplicate_ref));
             }
             Err(detail) => self.not_auto(m, detail, scaffold),
         }
@@ -581,8 +737,7 @@ impl<'a> Planner<'a> {
         idents_in(canon.file.to_token_stream(), &mut file_idents);
         let planned = self.helper_names.get(&key).cloned().unwrap_or_default();
         let name = helper_name(&canon.func.sig.ident, &file_idents, &planned);
-        let action =
-            build_parameterized_action(self.actions.len() + 1, canon, dup, &au, &name)?;
+        let action = build_parameterized_action(self.actions.len() + 1, canon, dup, &au, &name)?;
         self.commit(action)?;
         self.helper_names.entry(key).or_default().insert(name);
         self.delegated_to
@@ -723,7 +878,9 @@ impl<'a> Planner<'a> {
 
     /// `m` as an exact same-module clone of inherent methods on two different structs.
     fn cross_struct_pair(&self, m: &CloneMatch) -> Option<CrossStructPair> {
-        if m.kind != UnitKind::Method
+        if self.is_read_only(&m.left)
+            || self.is_read_only(&m.right)
+            || m.kind != UnitKind::Method
             || m.exact_ast_match != ExactMatchKind::ExactNormalizedAst
             || !same_file(&m.left, &m.right)
         {
@@ -896,8 +1053,7 @@ impl<'a> Planner<'a> {
         }
         let seq = self.actions.len() + 1;
         let mut result = Err(String::new());
-        if self.config.inline_private.inlines_same_file() && !self.is_delegation_target(dup.unit)
-        {
+        if self.config.inline_private.inlines_same_file() && !self.is_delegation_target(dup.unit) {
             result = build_inline_action(seq, canon, dup).and_then(|a| self.commit(a));
         }
         if result.is_err() {
@@ -1030,17 +1186,21 @@ impl<'a> Planner<'a> {
         };
         if prefix_a != prefix_b {
             if self.workspace.is_some() {
-                if let Err(detail) = self.plan_cross_crate_pair(canonical_ref, duplicate_ref) {
-                    self.manual(
-                        m,
-                        ManualPlanReason::NotAutoExtractable {
-                            detail: detail.clone(),
-                        },
-                        Some(scaffold),
-                        format!("Skipped cross-crate auto-extract ({detail})."),
-                    );
+                match self.plan_cross_crate_pair(canonical_ref, duplicate_ref) {
+                    CrossCrateOutcome::Planned => return,
+                    CrossCrateOutcome::Disabled => {}
+                    CrossCrateOutcome::Rejected(detail) => {
+                        self.manual(
+                            m,
+                            ManualPlanReason::NotAutoExtractable {
+                                detail: detail.clone(),
+                            },
+                            Some(scaffold),
+                            format!("Skipped cross-crate auto-extract ({detail})."),
+                        );
+                        return;
+                    }
                 }
-                return;
             }
             return self.manual(
                 m,
@@ -1305,7 +1465,10 @@ fn choose_canonical_and_duplicate(
     }
 }
 
-pub(super) fn visibility_rank(u: &CodeUnitRef, parsed_files: &BTreeMap<SourceKey, syn::File>) -> u8 {
+pub(super) fn visibility_rank(
+    u: &CodeUnitRef,
+    parsed_files: &BTreeMap<SourceKey, syn::File>,
+) -> u8 {
     let vis = parsed_files
         .get(&(u.repo.clone(), u.path.clone()))
         .and_then(|file| unit_visibility(file, u));
@@ -1632,7 +1795,10 @@ pub(super) fn resolve_extract_target(crate_prefix: &str, extract_to: &str) -> St
     }
 }
 
-pub(super) fn module_path_from_crate_file(crate_prefix: &str, target_path: &str) -> Option<Vec<String>> {
+pub(super) fn module_path_from_crate_file(
+    crate_prefix: &str,
+    target_path: &str,
+) -> Option<Vec<String>> {
     let expected_src = format!("{crate_prefix}src/");
     let rel = target_path.strip_prefix(&expected_src)?;
     let no_ext = rel.strip_suffix(".rs")?;
@@ -1667,4 +1833,24 @@ pub(super) fn find_crate_root_file<'a>(
                 .get(&(repo.to_owned(), path.clone()))
                 .map(|src| (path, src.as_str()))
         })
+}
+
+/// Extract `(package_name, version)` from a dependency repo identifier such as
+/// `dep:cargo:serde@1.0.200` or `dep:nix:nixpkgs`.
+fn parse_dep_repo_id(repo: &str) -> (Option<String>, Option<String>) {
+    if let Some(rest) = repo.strip_prefix("dep:cargo:") {
+        let rest = rest.split('#').next().unwrap_or(rest);
+        if let Some((pkg, ver)) = rest.split_once('@') {
+            return (
+                (!pkg.is_empty()).then(|| pkg.to_owned()),
+                (!ver.is_empty()).then(|| ver.to_owned()),
+            );
+        }
+        return ((!rest.is_empty()).then(|| rest.to_owned()), None);
+    }
+    if let Some(rest) = repo.strip_prefix("dep:nix:") {
+        let rest = rest.split('#').next().unwrap_or(rest);
+        return ((!rest.is_empty()).then(|| rest.to_owned()), None);
+    }
+    (None, None)
 }

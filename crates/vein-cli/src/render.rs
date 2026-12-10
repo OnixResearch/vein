@@ -513,6 +513,7 @@ fn reason_label(reason: &ManualPlanReason) -> &'static str {
         ManualPlanReason::NearCloneDivergence => "NEAR-CLONE",
         ManualPlanReason::MethodWithReceiver => "METHOD",
         ManualPlanReason::WholeFileMatch => "WHOLE-FILE",
+        ManualPlanReason::ReplaceWithDependency { .. } => "REPLACE-WITH-DEP",
         ManualPlanReason::NotAutoExtractable { .. } => "MANUAL",
     }
 }

@@ -21,17 +21,36 @@ pub(super) const TARGET_MODULE_HEADER: &str =
 /// Byte-identical span edits and appended items emitted by several actions (a reused
 /// shared helper, a shared `Cargo.toml` dependency line) are applied once.
 pub fn apply_file_edits(original: Option<&str>, edits: &[&FileEdit]) -> Result<String, String> {
-    let mut content = original.unwrap_or("").to_owned();
+    let mut create_file: Option<&FileEdit> = None;
     let mut span_edits: Vec<&FileEdit> = Vec::new();
     let mut appends: Vec<&FileEdit> = Vec::new();
     let mut ensure_lines: Vec<&FileEdit> = Vec::new();
     let mut headers: BTreeSet<&str> = BTreeSet::new();
     let mut imports: BTreeSet<&str> = BTreeSet::new();
+    let mut dependencies: BTreeSet<&str> = BTreeSet::new();
     let mut seen_spans: BTreeSet<(usize, usize, &str)> = BTreeSet::new();
     let mut seen_appends: BTreeSet<&str> = BTreeSet::new();
 
     for edit in edits {
         match edit.kind {
+            FileEditKind::CreateFile => {
+                if original.is_some() {
+                    return Err(format!(
+                        "cannot create `{}`: file already exists",
+                        edit.path
+                    ));
+                }
+                if let Some(prev) = create_file {
+                    if prev.replacement != edit.replacement {
+                        return Err(format!(
+                            "conflicting file creation contents for `{}`",
+                            edit.path
+                        ));
+                    }
+                } else {
+                    create_file = Some(*edit);
+                }
+            }
             FileEditKind::ReplaceSpan => {
                 if seen_spans.insert((edit.start_byte, edit.end_byte, &edit.replacement)) {
                     span_edits.push(*edit);
@@ -49,8 +68,19 @@ pub fn apply_file_edits(original: Option<&str>, edits: &[&FileEdit]) -> Result<S
             FileEditKind::EnsureImport => {
                 imports.insert(edit.replacement.trim());
             }
+            FileEditKind::EnsureDependency => {
+                let trimmed = edit.replacement.trim();
+                if !trimmed.is_empty() {
+                    dependencies.insert(trimmed);
+                }
+            }
         }
     }
+
+    let mut content = match create_file {
+        Some(cf) => cf.replacement.clone(),
+        None => original.unwrap_or("").to_owned(),
+    };
 
     // Apply span edits in reverse byte order so earlier offsets stay valid.
     span_edits.sort_by_key(|a| std::cmp::Reverse(a.start_byte));
@@ -100,9 +130,94 @@ pub fn apply_file_edits(original: Option<&str>, edits: &[&FileEdit]) -> Result<S
         }
     }
 
+    ensure_dependencies(&mut content, &dependencies)?;
     ensure_header(&mut content, &headers)?;
     ensure_imports(&mut content, &imports)?;
     Ok(content)
+}
+
+/// End offset of the `[dependencies]` header line, and whether that line lacks a newline.
+pub(super) fn dependencies_header_end(src: &str) -> Option<(usize, bool)> {
+    let mut offset = 0;
+    for line in src.split_inclusive('\n') {
+        let rest = line.trim().strip_prefix("[dependencies]");
+        offset += line.len();
+        if rest.is_some_and(|r| r.trim().is_empty() || r.trim_start().starts_with('#')) {
+            return Some((offset, !line.ends_with('\n')));
+        }
+    }
+    None
+}
+
+/// Insert missing Cargo `[dependencies]` entries deterministically, creating `[dependencies]`
+/// at EOF when absent, and verifying the updated manifest parses as valid TOML.
+fn ensure_dependencies(content: &mut String, dependencies: &BTreeSet<&str>) -> Result<(), String> {
+    if dependencies.is_empty() {
+        return Ok(());
+    }
+    let table: toml::Table = content
+        .parse()
+        .map_err(|e| format!("cannot insert dependencies into invalid TOML: {e}"))?;
+    let existing_deps = table.get("dependencies").and_then(toml::Value::as_table);
+
+    let mut missing = Vec::new();
+    let mut seen_keys = BTreeSet::new();
+    for &entry in dependencies {
+        let parsed_entry: toml::Table = entry
+            .parse()
+            .map_err(|e| format!("invalid Cargo dependency entry `{entry}`: {e}"))?;
+        let mut iter = parsed_entry.iter();
+        let Some((dep_key, dep_val)) = iter.next() else {
+            return Err(format!("empty Cargo dependency entry `{entry}`"));
+        };
+        if iter.next().is_some() {
+            return Err(format!(
+                "Cargo dependency entry `{entry}` must declare exactly one dependency"
+            ));
+        }
+        if !seen_keys.insert(dep_key.clone()) {
+            return Err(format!(
+                "conflicting dependency entries requested for `{dep_key}`"
+            ));
+        }
+        if let Some(existing) = existing_deps.and_then(|d| d.get(dep_key)) {
+            if existing == dep_val {
+                continue;
+            }
+            return Err(format!(
+                "manifest already declares a different `{dep_key}` dependency"
+            ));
+        }
+        missing.push(entry);
+    }
+    if missing.is_empty() {
+        return Ok(());
+    }
+
+    let block = format!("{}\n", missing.join("\n"));
+    let (offset, replacement) = match dependencies_header_end(content) {
+        Some((offset, true)) => (offset, format!("\n{block}")),
+        Some((offset, false)) => (offset, block),
+        None if table.contains_key("dependencies") => {
+            return Err(
+                "manifest declares dependencies without a `[dependencies]` header".to_owned(),
+            );
+        }
+        None => {
+            let sep = if content.is_empty() || content.ends_with("\n\n") {
+                ""
+            } else if content.ends_with('\n') {
+                "\n"
+            } else {
+                "\n\n"
+            };
+            (content.len(), format!("{sep}[dependencies]\n{block}"))
+        }
+    };
+    content.insert_str(offset, &replacement);
+    toml::from_str::<toml::Table>(content)
+        .map_err(|e| format!("updating `[dependencies]` broke manifest TOML: {e}"))?;
+    Ok(())
 }
 
 /// Byte length of an optional leading UTF-8 BOM (`\u{feff}`).
@@ -578,7 +693,8 @@ impl UseFilter {
                     if prefix.iter().all(String::is_empty) {
                         (join_use_path(prefix, &orig), true)
                     } else {
-                        let rel = first_nonempty_segment(prefix, None).is_some_and(is_relative_head);
+                        let rel =
+                            first_nonempty_segment(prefix, None).is_some_and(is_relative_head);
                         (prefix.join("::"), rel)
                     }
                 } else {
