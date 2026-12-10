@@ -37,6 +37,8 @@ use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
+use vein_core::algo_equiv::find_algorithmic_equivalences;
+use vein_core::arch_seams::{ArchAuditConfig, VendorDriftStatus, run_arch_audit};
 use vein_core::cairn::{emit_cairn_proposals, emit_unit_graph_cairn_proposals};
 use vein_core::config::VeinFileConfig;
 use vein_core::extract::{
@@ -54,6 +56,9 @@ use vein_core::octet_api::{
     OctetSeamCheckConfig, OctetSeamDiagnostic, check_sources_against_fleet_index,
 };
 use vein_core::ratchet::{BaselineSnapshot, diff_against_baseline};
+use vein_core::schema_drift::{
+    SchemaAlignment, SchemaDriftConfig, detect_cross_language_schema_drift,
+};
 use vein_core::unit_graph::{UnitGraph, plan_shared_lib_bundles};
 use vein_core::workspace::WorkspaceGraph;
 use vein_core::{Analyzer, CrossRepoPolicy, SourceLanguage, SourceRole, TestPolicy};
@@ -1275,6 +1280,313 @@ fn run_emit_nickel_contracts(cli: &CliArgs, out_dir: &Path) -> Result<(), String
     Ok(())
 }
 
+fn run_check_schema_drift(cli: &CliArgs) -> Result<(), String> {
+    if cli.format == OutputFormat::Sarif {
+        return Err("--sarif cannot be combined with --check-schema-drift".to_owned());
+    }
+    let file_cfg = load_file_config(cli)?;
+    let mut excludes = file_cfg.exclude.clone();
+    excludes.extend(cli.excludes.iter().cloned());
+    let walk_opts = WalkOptions {
+        include_tests: cli.include_tests,
+        excludes,
+    };
+    let langs = BTreeSet::from([
+        SourceLanguage::Rust,
+        SourceLanguage::Nickel,
+        SourceLanguage::TypeScript,
+    ]);
+    let repos = resolve_repo_names(&cli.repos)?;
+    let mut sources = Vec::new();
+    for (repo_name, repo_dir) in &repos {
+        let files = walk_source_files(repo_dir, &walk_opts, &langs)?;
+        for (file, lang) in files {
+            sources.push((lang, repo_name.clone(), file.rel_path, file.source));
+        }
+    }
+    let report = detect_cross_language_schema_drift(&sources, &SchemaDriftConfig::default());
+    let mut out = std::io::stdout().lock();
+    match cli.format {
+        OutputFormat::Sarif => {
+            return Err("--sarif cannot be combined with --check-schema-drift".to_owned());
+        }
+        OutputFormat::Json => {
+            let payload = serde_json::json!({
+                "mode": "schema-drift",
+                "report": report,
+            });
+            serde_json::to_writer_pretty(&mut out, &payload)
+                .map_err(|e| format!("failed to write JSON output: {e}"))?;
+            writeln!(out).map_err(|e| format!("failed to write output: {e}"))?;
+        }
+        OutputFormat::Human => {
+            writeln!(
+                out,
+                "schema-drift: {} schema(s) extracted, {} cross-language group(s) ({} aligned, {} drifted)",
+                report.schemas_extracted,
+                report.cross_language_groups,
+                report.aligned_groups,
+                report.drifted_groups
+            )
+            .map_err(|e| format!("failed to write output: {e}"))?;
+            for group in &report.groups {
+                if group.alignment != SchemaAlignment::Drifted {
+                    continue;
+                }
+                writeln!(
+                    out,
+                    "  DRIFT {} (canonical: {:?} {}/{}:{})",
+                    group.schema_name,
+                    group.canonical_source.language,
+                    group.canonical_source.repo,
+                    group.canonical_source.path,
+                    group.canonical_source.line
+                )
+                .map_err(|e| format!("failed to write output: {e}"))?;
+                for var in &group.variants {
+                    if var.missing_fields.is_empty()
+                        && var.extra_fields.is_empty()
+                        && var.type_mismatches.is_empty()
+                    {
+                        continue;
+                    }
+                    writeln!(
+                        out,
+                        "    vs {:?} {}/{}:{} — missing=[{}] extra=[{}] mismatches={}",
+                        var.language,
+                        var.repo,
+                        var.path,
+                        var.line,
+                        var.missing_fields.join(", "),
+                        var.extra_fields.join(", "),
+                        var.type_mismatches.len()
+                    )
+                    .map_err(|e| format!("failed to write output: {e}"))?;
+                }
+            }
+        }
+    }
+    out.flush()
+        .map_err(|e| format!("failed to flush output: {e}"))?;
+    if cli.fail_on_schema_drift && report.drifted_groups > 0 {
+        return Err(format!(
+            "found {} cross-language drifted schema group(s)",
+            report.drifted_groups
+        ));
+    }
+    Ok(())
+}
+
+fn run_audit_arch(cli: &CliArgs) -> Result<(), String> {
+    if cli.format == OutputFormat::Sarif {
+        return Err("--sarif cannot be combined with --audit-arch".to_owned());
+    }
+    let file_cfg = load_file_config(cli)?;
+    let mut excludes = file_cfg.exclude.clone();
+    excludes.extend(cli.excludes.iter().cloned());
+    let walk_opts = WalkOptions {
+        include_tests: cli.include_tests,
+        excludes: excludes.clone(),
+    };
+    let rust_only = BTreeSet::from([SourceLanguage::Rust]);
+    let repos = resolve_repo_names(&cli.repos)?;
+    let mut sources: BTreeMap<SourceKey, String> = BTreeMap::new();
+    let mut repo_roots = BTreeMap::new();
+    let mut owned_repo_roots = BTreeMap::new();
+    for (repo_name, repo_dir) in repos {
+        let files = walk_source_files(repo_dir, &walk_opts, &rust_only)?;
+        for (file, _) in files {
+            sources.insert((repo_name.clone(), file.rel_path), file.source);
+        }
+        let canonical = fs::canonicalize(repo_dir).unwrap_or_else(|_| repo_dir.clone());
+        owned_repo_roots.insert(repo_name.clone(), canonical.to_string_lossy().into_owned());
+        repo_roots.insert(repo_name, repo_dir.clone());
+    }
+
+    let unit_graph = if cli.deps != DepsMode::None {
+        let repo_pairs: Vec<(String, PathBuf)> = repo_roots
+            .iter()
+            .map(|(n, d)| (n.clone(), d.clone()))
+            .collect();
+        let resolved = deps::resolve_dependencies(
+            &repo_pairs,
+            &DepResolveOptions {
+                mode: cli.deps,
+                offline: cli.offline,
+                require_locked: false,
+                owned_orgs: cli.owned_orgs.clone(),
+                languages: BTreeSet::from([SourceLanguage::Rust]),
+            },
+        )?;
+        Some(build_unit_graph(
+            &resolved.cargo_metadata_json,
+            &resolved.unit2nix_plans,
+            &owned_repo_roots,
+            &repo_roots,
+            &excludes,
+        )?)
+    } else {
+        None
+    };
+
+    let report = run_arch_audit(&sources, unit_graph.as_ref(), &ArchAuditConfig::default());
+    let mut out = std::io::stdout().lock();
+    match cli.format {
+        OutputFormat::Sarif => {
+            return Err("--sarif cannot be combined with --audit-arch".to_owned());
+        }
+        OutputFormat::Json => {
+            let payload = serde_json::json!({
+                "mode": "audit-arch",
+                "report": report,
+            });
+            serde_json::to_writer_pretty(&mut out, &payload)
+                .map_err(|e| format!("failed to write JSON output: {e}"))?;
+            writeln!(out).map_err(|e| format!("failed to write output: {e}"))?;
+        }
+        OutputFormat::Human => {
+            let diverged = report
+                .vendor_drifts
+                .iter()
+                .filter(|d| d.status == VendorDriftStatus::Diverged)
+                .count();
+            writeln!(
+                out,
+                "arch-audit: {} fat dep edge(s), {} FCIS pure-core candidate(s), {} vendor subtree(s) ({} diverged)",
+                report.fat_dep_edges.len(),
+                report.pure_core_candidates.len(),
+                report.vendor_drifts.len(),
+                diverged
+            )
+            .map_err(|e| format!("failed to write output: {e}"))?;
+            for edge in report.fat_dep_edges.iter().take(15) {
+                writeln!(
+                    out,
+                    "  [fat-edge] {}/{} -> {} ({} transitive deps, uses {} symbol(s): {})",
+                    edge.consumer_repo,
+                    edge.consumer_crate,
+                    edge.heavy_dep_crate,
+                    edge.heavy_dep_transitive_count,
+                    edge.used_symbols.len(),
+                    edge.used_symbols.join(", ")
+                )
+                .map_err(|e| format!("failed to write output: {e}"))?;
+            }
+            for cand in report.pure_core_candidates.iter().take(15) {
+                writeln!(
+                    out,
+                    "  [pure-core] {}/{} -> {} ({} pure file(s), {} fn(s), {} LOC vs {} I/O file(s))",
+                    cand.repo,
+                    cand.crate_dir,
+                    cand.suggested_core_crate,
+                    cand.pure_file_count,
+                    cand.pure_fn_count,
+                    cand.pure_lines,
+                    cand.io_file_count
+                )
+                .map_err(|e| format!("failed to write output: {e}"))?;
+            }
+            for drift in report
+                .vendor_drifts
+                .iter()
+                .filter(|d| d.status == VendorDriftStatus::Diverged)
+                .take(15)
+            {
+                writeln!(
+                    out,
+                    "  [vendor-drift] {}/{} vs {} ({:.0}% drift: {} modified, {} vendor-only, {} upstream-only)",
+                    drift.consumer_repo,
+                    drift.vendor_prefix,
+                    drift.reference_repo,
+                    drift.drift_ratio * 100.0,
+                    drift.modified_files.len(),
+                    drift.vendor_only_files.len(),
+                    drift.upstream_only_files.len()
+                )
+                .map_err(|e| format!("failed to write output: {e}"))?;
+            }
+        }
+    }
+    out.flush()
+        .map_err(|e| format!("failed to flush output: {e}"))?;
+    Ok(())
+}
+
+fn run_find_algo_equiv(cli: &CliArgs) -> Result<(), String> {
+    if cli.format == OutputFormat::Sarif {
+        return Err("--sarif cannot be combined with --find-algo-equiv".to_owned());
+    }
+    let file_cfg = load_file_config(cli)?;
+    let mut excludes = file_cfg.exclude.clone();
+    excludes.extend(cli.excludes.iter().cloned());
+    let walk_opts = WalkOptions {
+        include_tests: cli.include_tests,
+        excludes,
+    };
+    let rust_only = BTreeSet::from([SourceLanguage::Rust]);
+    let repos = resolve_repo_names(&cli.repos)?;
+    let mut sources = Vec::new();
+    for (repo_name, repo_dir) in &repos {
+        let files = walk_source_files(repo_dir, &walk_opts, &rust_only)?;
+        for (file, _) in files {
+            sources.push((repo_name.clone(), file.rel_path, file.source));
+        }
+    }
+    let min_nodes = cli.min_tokens.unwrap_or(5);
+    let matches = find_algorithmic_equivalences(&sources, min_nodes);
+    let non_syntactic = matches.iter().filter(|m| !m.syntactic_match).count();
+    let mut out = std::io::stdout().lock();
+    match cli.format {
+        OutputFormat::Sarif => {
+            return Err("--sarif cannot be combined with --find-algo-equiv".to_owned());
+        }
+        OutputFormat::Json => {
+            let payload = serde_json::json!({
+                "mode": "algo-equiv",
+                "match_count": matches.len(),
+                "non_syntactic_count": non_syntactic,
+                "matches": matches,
+            });
+            serde_json::to_writer_pretty(&mut out, &payload)
+                .map_err(|e| format!("failed to write JSON output: {e}"))?;
+            writeln!(out).map_err(|e| format!("failed to write output: {e}"))?;
+        }
+        OutputFormat::Human => {
+            writeln!(
+                out,
+                "algo-equiv: {} algorithmic equivalence(s) ({} non-syntactic AST rewrites)",
+                matches.len(),
+                non_syntactic
+            )
+            .map_err(|e| format!("failed to write output: {e}"))?;
+            for m in matches.iter().take(25) {
+                let tag = if m.syntactic_match {
+                    "syntactic"
+                } else {
+                    "egraph-rewrite"
+                };
+                writeln!(
+                    out,
+                    "  [{tag}] {}/{}:{} {} ≡ {}/{}:{} {} (proof_test={})",
+                    m.left_repo,
+                    m.left_path,
+                    m.left_line,
+                    m.left_symbol,
+                    m.right_repo,
+                    m.right_path,
+                    m.right_line,
+                    m.right_symbol,
+                    m.proof_test.is_some()
+                )
+                .map_err(|e| format!("failed to write output: {e}"))?;
+            }
+        }
+    }
+    out.flush()
+        .map_err(|e| format!("failed to flush output: {e}"))?;
+    Ok(())
+}
+
 fn run(cli: &CliArgs) -> Result<(), String> {
     if let Some(edits_path) = &cli.apply_edits {
         return run_apply_edits(cli, edits_path);
@@ -1287,6 +1599,15 @@ fn run(cli: &CliArgs) -> Result<(), String> {
     }
     if let Some(out_dir) = &cli.emit_nickel_contracts {
         return run_emit_nickel_contracts(cli, out_dir);
+    }
+    if cli.check_schema_drift {
+        return run_check_schema_drift(cli);
+    }
+    if cli.audit_arch {
+        return run_audit_arch(cli);
+    }
+    if cli.find_algo_equiv {
+        return run_find_algo_equiv(cli);
     }
     if cli.format == OutputFormat::Sarif && cli.extract_mode != ExtractMode::Off {
         return Err("--sarif cannot be combined with --extract/--apply".to_owned());

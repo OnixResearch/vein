@@ -703,6 +703,103 @@ impl Verifier for AutoEnvVerifier {
     }
 }
 
+/// Temporarily append a synthesized differential proof test module to `target_rel_path`,
+/// execute `cargo test --lib <test_mod_name>` using [`detect_repo_verify_env`], and
+/// **unconditionally** restore the exact original file bytes before returning.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn verify_with_differential_proof(
+    working_dir: &Path,
+    target_rel_path: &str,
+    diff_test_code: &str,
+    test_mod_name: &str,
+) -> Result<(), String> {
+    if test_mod_name.is_empty()
+        || !test_mod_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return Err(format!(
+            "refusing invalid differential proof test module name `{test_mod_name}`"
+        ));
+    }
+
+    let abs_path = safe_destination(working_dir, target_rel_path)?;
+    let original_bytes = fs::read(&abs_path).map_err(|e| {
+        format!(
+            "failed to snapshot {} before differential proof verification: {e}",
+            abs_path.display()
+        )
+    })?;
+
+    let mut augmented = original_bytes.clone();
+    augmented.extend_from_slice(b"\n\n");
+    augmented.extend_from_slice(diff_test_code.as_bytes());
+    augmented.push(b'\n');
+
+    let write_res = fs::write(&abs_path, &augmented).map_err(|e| {
+        format!(
+            "failed to write temporary differential proof test to {}: {e}",
+            abs_path.display()
+        )
+    });
+
+    let test_res = match write_res {
+        Err(err) => Err(err),
+        Ok(()) => {
+            let env = detect_repo_verify_env(working_dir);
+            let cargo_bin = env
+                .env_vars
+                .get("PATH")
+                .and_then(|path_var| find_executable_in_path("cargo", path_var))
+                .unwrap_or_else(|| PathBuf::from("cargo"));
+            let mut cmd = Command::new(&cargo_bin);
+            cmd.args(["test", "--lib", test_mod_name])
+                .current_dir(working_dir);
+            if env.has_rust_toolchain {
+                for key in RUST_TOOLCHAIN_OVERRIDE_KEYS {
+                    cmd.env_remove(key);
+                }
+            }
+            cmd.envs(&env.env_vars);
+            match cmd.output() {
+                Err(e) => Err(format!(
+                    "failed to spawn `{} test --lib {test_mod_name}`: {e}",
+                    cargo_bin.display()
+                )),
+                Ok(output) if output.status.success() => Ok(()),
+                Ok(output) => {
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    let stdout = String::from_utf8_lossy(&output.stdout);
+                    let detail = if !stdout.trim().is_empty() {
+                        stdout.lines().take(12).collect::<Vec<_>>().join("\n")
+                    } else {
+                        stderr.lines().take(12).collect::<Vec<_>>().join("\n")
+                    };
+                    Err(format!(
+                        "differential proof `{test_mod_name}` failed with {}:\n{detail}",
+                        output.status
+                    ))
+                }
+            }
+        }
+    };
+
+    // Unconditionally restore exact original bytes before returning.
+    let restore_res = fs::write(&abs_path, &original_bytes).map_err(|e| {
+        format!(
+            "failed to restore original bytes of {} after differential proof run: {e}",
+            abs_path.display()
+        )
+    });
+
+    match (test_res, restore_res) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(test_err), Ok(())) => Err(test_err),
+        (Ok(()), Err(restore_err)) => Err(restore_err),
+        (Err(test_err), Err(restore_err)) => Err(format!("{test_err}\n{restore_err}")),
+    }
+}
+
 /// Filesystem context shared by every action.
 pub struct ApplyCtx<'a> {
     pub repo_roots: &'a BTreeMap<String, PathBuf>,
@@ -2692,5 +2789,96 @@ EOF
             fs::read_to_string(repo.0.join("src/lib.rs")).unwrap(),
             "ok000;\nslot1;\nslot2;\nslot3;\n"
         );
+    }
+
+    #[test]
+    fn verify_with_differential_proof_passes_equivalent_fails_buggy_and_restores_bytes() {
+        let repo = TempDir::new("diff-proof-verify");
+        fs::write(
+            repo.0.join("Cargo.toml"),
+            "[package]\nname = \"diff_proof_demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+
+        // 1. Equivalent delegated rewrite passes and restores exact original bytes.
+        let good_src = concat!(
+            "pub fn canonical_is_lower_hex(s: &str) -> bool {\n",
+            "    s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))\n",
+            "}\n\n",
+            "pub fn delegated_is_lower_hex(s: &str) -> bool {\n",
+            "    canonical_is_lower_hex(s)\n",
+            "}\n",
+        );
+        fs::write(repo.0.join("src/lib.rs"), good_src).unwrap();
+
+        // Synthesize a real proof test via `vein_core::algo_equiv::find_algorithmic_equivalences`.
+        let algo_sources = vec![
+            (
+                "repo-a".to_owned(),
+                "src/a.rs".to_owned(),
+                "pub fn delegated_is_lower_hex(s: &str) -> bool {\n    s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))\n}\n".to_owned(),
+            ),
+            (
+                "repo-b".to_owned(),
+                "src/b.rs".to_owned(),
+                concat!(
+                    "pub fn orig_is_lower_hex(s: &str) -> bool {\n",
+                    "    for b in s.bytes() {\n",
+                    "        if !(b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {\n",
+                    "            return false;\n",
+                    "        }\n",
+                    "    }\n",
+                    "    true\n",
+                    "}\n",
+                )
+                .to_owned(),
+            ),
+        ];
+        let eq_matches = vein_core::algo_equiv::find_algorithmic_equivalences(&algo_sources, 3);
+        let eq = eq_matches
+            .iter()
+            .find(|m| m.left_symbol == "delegated_is_lower_hex" && !m.syntactic_match)
+            .expect("expected algorithmic equivalence match");
+        let diff_test = eq
+            .proof_test
+            .as_deref()
+            .expect("expected synthesized differential proof test");
+        let test_mod_name = diff_test
+            .split_whitespace()
+            .skip_while(|tok| *tok != "mod")
+            .nth(1)
+            .expect("expected `mod <name>` in synthesized test");
+
+        let pass = verify_with_differential_proof(&repo.0, "src/lib.rs", diff_test, test_mod_name);
+        assert!(pass.is_ok(), "equivalent rewrite must pass proof: {pass:?}");
+        assert_eq!(
+            fs::read(repo.0.join("src/lib.rs")).unwrap(),
+            good_src.as_bytes(),
+            "target file must be byte-identical after passing proof run"
+        );
+
+        // 2. Subtly buggy delegated rewrite (accepts uppercase hex!) fails and STILL restores bytes.
+        let buggy_src = concat!(
+            "pub fn buggy_is_hex(s: &str) -> bool {\n",
+            "    s.bytes().all(|b| b.is_ascii_hexdigit())\n",
+            "}\n\n",
+            "pub fn delegated_is_lower_hex(s: &str) -> bool {\n",
+            "    buggy_is_hex(s)\n",
+            "}\n",
+        );
+        fs::write(repo.0.join("src/lib.rs"), buggy_src).unwrap();
+
+        let fail = verify_with_differential_proof(&repo.0, "src/lib.rs", diff_test, test_mod_name);
+        assert!(fail.is_err(), "buggy rewrite must fail differential proof");
+        assert_eq!(
+            fs::read(repo.0.join("src/lib.rs")).unwrap(),
+            buggy_src.as_bytes(),
+            "target file must be byte-identical even after failing proof run"
+        );
+
+        // 3. Path traversal is rejected before touching disk.
+        let traversal =
+            verify_with_differential_proof(&repo.0, "../outside.rs", diff_test, test_mod_name);
+        assert!(traversal.is_err());
     }
 }

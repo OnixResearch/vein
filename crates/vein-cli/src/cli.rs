@@ -476,6 +476,18 @@ struct RawArgs {
     /// Synthesize a cross-repo shared Nickel contract module, per-repo edits, and manifest under DIR.
     #[arg(long, value_name = "DIR")]
     emit_nickel_contracts: Option<PathBuf>,
+    /// Detect cross-language schema & contract drift across Rust, Nickel, and TypeScript.
+    #[arg(long)]
+    check_schema_drift: bool,
+    /// Exit non-zero when `--check-schema-drift` detects any drifted schema group.
+    #[arg(long, requires = "check_schema_drift")]
+    fail_on_schema_drift: bool,
+    /// Audit architectural coupling: fat dependency edges, FCIS pure-core carving, and vendor drift.
+    #[arg(long)]
+    audit_arch: bool,
+    /// Find algorithmically equivalent Rust functions via bounded e-graph saturation.
+    #[arg(long)]
+    find_algo_equiv: bool,
     /// Repository directories to scan (or single target repo for `--apply-edits`, defaulting to `.`).
     #[arg(value_name = "REPO_DIR", required_unless_present = "apply_edits")]
     repos: Vec<PathBuf>,
@@ -542,6 +554,14 @@ pub struct CliArgs {
     pub fail_on_fleet_seams: bool,
     /// Output directory for cross-repo Nickel contract library extraction (`--emit-nickel-contracts`).
     pub emit_nickel_contracts: Option<PathBuf>,
+    /// Run cross-language Rust/Nickel/TS schema drift detection (`--check-schema-drift`).
+    pub check_schema_drift: bool,
+    /// Exit non-zero when `--check-schema-drift` reports drifted groups (`--fail-on-schema-drift`).
+    pub fail_on_schema_drift: bool,
+    /// Run architectural audit (`--audit-arch`: fat dep edges, pure-core carving, vendor drift).
+    pub audit_arch: bool,
+    /// Run bounded e-graph algorithmic equivalence detection (`--find-algo-equiv`).
+    pub find_algo_equiv: bool,
 }
 
 impl CliArgs {
@@ -716,6 +736,10 @@ impl From<RawArgs> for CliArgs {
             fleet_index: raw.fleet_index,
             fail_on_fleet_seams: raw.fail_on_fleet_seams,
             emit_nickel_contracts: raw.emit_nickel_contracts,
+            check_schema_drift: raw.check_schema_drift,
+            fail_on_schema_drift: raw.fail_on_schema_drift,
+            audit_arch: raw.audit_arch,
+            find_algo_equiv: raw.find_algo_equiv,
         }
     }
 }

@@ -126,13 +126,15 @@ let scan_and_sarif = 1 in
 let refresh_fleet_index = 2 in
 let ratchet_gate = 3 in
 let tier1_auto_apply = 4 in
-let emit_cairn = 5 in
-let emit_mneme = 6 in
+let schema_drift_audit = 5 in
+let arch_audit = 6 in
+let emit_cairn = 7 in
+let emit_mneme = 8 in
 (
   {
     meta = {
       name = "fleet-seam-audit",
-      description = "Nightly fleet seam-eradication factory: incremental SARIF scan, warm fleet leaf index refresh, baseline ratchet gate, gated Kiln-claimed Tier 1 auto-apply with --verify-auto, Tier 2 Cairn proposals, and Mneme workspace command.",
+      description = "Closed-loop nightly fleet architecture factory: incremental SARIF scan, warm fleet leaf index refresh, baseline ratchet gate, gated Kiln-claimed Tier 1 auto-apply with --verify-auto, cross-language Rust/Nickel/TS schema drift audit, architectural coupling/vendor-drift audit, Tier 2 Cairn proposals, and Mneme workspace command.",
       created = "2026-12-07T00:00:00Z",
       modified = "2026-12-10T00:00:00Z",
     },
@@ -141,6 +143,8 @@ let emit_mneme = 6 in
       shell_node refresh_fleet_index "refresh-fleet-index",
       shell_node ratchet_gate "ratchet-gate",
       shell_node tier1_auto_apply "tier1-auto-apply",
+      shell_node schema_drift_audit "schema-drift-audit",
+      shell_node arch_audit "arch-audit",
       shell_node emit_cairn "emit-cairn",
       shell_node emit_mneme "emit-mneme",
     ],
@@ -148,7 +152,9 @@ let emit_mneme = 6 in
       chain scan_and_sarif refresh_fleet_index,
       chain refresh_fleet_index ratchet_gate,
       chain ratchet_gate tier1_auto_apply,
-      chain tier1_auto_apply emit_cairn,
+      chain tier1_auto_apply schema_drift_audit,
+      chain schema_drift_audit arch_audit,
+      chain arch_audit emit_cairn,
       chain emit_cairn emit_mneme,
     ],
     configs = [
@@ -304,7 +310,33 @@ let emit_mneme = 6 in
         done
         printf 'tier1=applied:%s deferred:%s\n' "$APPLIED_COUNT" "$DEFERRED_COUNT"
       "%,
-      # 5. Emit Tier 2 Cairn proposals for remaining structural seams.
+      # 5. Cross-language schema & contract drift audit (Rust / Nickel / TypeScript).
+      shell_config schema_drift_audit 1800 m%"
+        set -eu
+        set -f
+        set -- ${VEIN_REPOS:-}
+        if [ "$#" -eq 0 ]; then
+          printf 'schema-drift-audit: VEIN_REPOS is empty\n' >&2
+          exit 1
+        fi
+        mkdir -p "$VEIN_OUT"
+        "$VEIN_BIN" --json --check-schema-drift "$@" > "$VEIN_OUT/schema-drift.json"
+        printf 'schema_drift=%s\n' "$VEIN_OUT/schema-drift.json"
+      "%,
+      # 6. Architectural coupling audit: fat dep edges, FCIS pure-core carving, vendor drift.
+      shell_config arch_audit 1800 m%"
+        set -eu
+        set -f
+        set -- ${VEIN_REPOS:-}
+        if [ "$#" -eq 0 ]; then
+          printf 'arch-audit: VEIN_REPOS is empty\n' >&2
+          exit 1
+        fi
+        mkdir -p "$VEIN_OUT"
+        "$VEIN_BIN" --json --audit-arch --deps direct --offline "$@" > "$VEIN_OUT/arch-audit.json"
+        printf 'arch_audit=%s\n' "$VEIN_OUT/arch-audit.json"
+      "%,
+      # 7. Emit Tier 2 Cairn proposals for remaining structural seams.
       shell_config emit_cairn 1800 m%"
         set -eu
         set -f
