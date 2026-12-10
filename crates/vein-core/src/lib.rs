@@ -13,6 +13,7 @@ pub mod cluster;
 pub mod config;
 pub mod diff_explain;
 pub mod extract;
+pub mod extract_dag;
 pub mod index;
 pub mod intern;
 pub mod lang;
