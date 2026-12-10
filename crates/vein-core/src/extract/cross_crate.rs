@@ -9,19 +9,25 @@
 //! only `std`/`core`/`alloc` imports, and only prelude names otherwise. Anything not
 //! provably safe becomes a manual plan.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use quote::ToTokens;
 use syn::punctuated::Punctuated;
 use syn::visit::Visit;
 
+use super::anti_unify::AntiUnification;
 use super::cluster_plan::{CallStyle, GroupMode, GroupTarget, HelperVis};
-use super::edits::{FlattenedUse, apply_file_edits, collect_needed_uses, dependencies_header_end};
+use super::edits::{
+    FlattenedUse, FlattenedUseKind, apply_file_edits, collect_needed_uses, dependencies_header_end,
+    line_col_to_byte_offset,
+};
 use super::equivalence::free_identifiers;
 use super::planner::{FnSite, Planner, split_crate_src_prefix};
 use super::resolve::{BodyNeeds, FileImportEnv};
 use super::{
     CreateSharedCratePolicy, CrossCrateExtraction, ExtractionActionKind, FileEdit, FileEditKind,
+    SourceKey,
 };
 use crate::index::CodeUnitRef;
 use crate::macro_ast::{FormatMacroArg, ParsedMacroBody, parse_known_macro};
@@ -34,8 +40,8 @@ const DEFAULT_MODULE: &str = "vein_shared";
 /// Crates every target crate can name without a `Cargo.toml` dependency.
 const STD_ROOTS: &[&str] = &["std", "core", "alloc"];
 
-/// Unimported names guaranteed to resolve identically in every (`std`) crate: primitive
-/// types and the Rust 2021 prelude.
+/// Unimported names guaranteed to resolve identically in every (`std`, Rust 2021+) crate:
+/// primitive types and the Rust 2021 prelude.
 const PRELUDE_NAMES: &[&str] = &[
     "bool",
     "char",
@@ -95,8 +101,134 @@ const PRELUDE_NAMES: &[&str] = &[
     "drop",
 ];
 
+/// Unimported names available in the `#![no_std]` (`core`) prelude (excluding `alloc`
+/// types `Vec`, `String`, `Box`, `ToString`, `ToOwned`).
+const CORE_PRELUDE_NAMES: &[&str] = &[
+    "bool",
+    "char",
+    "str",
+    "u8",
+    "u16",
+    "u32",
+    "u64",
+    "u128",
+    "usize",
+    "i8",
+    "i16",
+    "i32",
+    "i64",
+    "i128",
+    "isize",
+    "f32",
+    "f64",
+    "Option",
+    "Some",
+    "None",
+    "Result",
+    "Ok",
+    "Err",
+    "Copy",
+    "Clone",
+    "Default",
+    "Drop",
+    "Eq",
+    "PartialEq",
+    "Ord",
+    "PartialOrd",
+    "Fn",
+    "FnMut",
+    "FnOnce",
+    "Iterator",
+    "IntoIterator",
+    "DoubleEndedIterator",
+    "ExactSizeIterator",
+    "Extend",
+    "FromIterator",
+    "AsRef",
+    "AsMut",
+    "From",
+    "Into",
+    "TryFrom",
+    "TryInto",
+    "Send",
+    "Sync",
+    "Sized",
+    "Unpin",
+    "drop",
+];
+
+/// Prelude names introduced in Rust 2021 (not in the Rust 2018 prelude).
+const EDITION_2021_PRELUDE_NAMES: &[&str] = &["TryFrom", "TryInto", "FromIterator"];
+
+/// `std` prelude names that require `alloc` and are NOT in the `#![no_std]` prelude.
+const ALLOC_PRELUDE_NAMES: &[&str] = &["Vec", "String", "Box", "ToString", "ToOwned"];
+
+/// `std::` modules safely re-exported identically by `core::` (explicitly excluding `ffi`,
+/// whose `OsStr`/`OsString`/`CString` do not exist in `core::ffi`, and `error` for MSRV).
+const CORE_REEXPORTED_STD_MODULES: &[&str] = &[
+    "array",
+    "ascii",
+    "cell",
+    "char",
+    "cmp",
+    "convert",
+    "default",
+    "fmt",
+    "hash",
+    "hint",
+    "iter",
+    "marker",
+    "mem",
+    "num",
+    "ops",
+    "option",
+    "pin",
+    "primitive",
+    "ptr",
+    "result",
+    "slice",
+    "str",
+    "task",
+];
+
+/// Pure macros available directly in `core` without `std` or `alloc`.
+const CORE_SAFE_MACROS: &[&str] = &[
+    "write",
+    "writeln",
+    "assert",
+    "assert_eq",
+    "assert_ne",
+    "debug_assert",
+    "debug_assert_eq",
+    "debug_assert_ne",
+    "matches",
+    "todo",
+    "unimplemented",
+    "unreachable",
+    "panic",
+];
+
+/// Slice/`str` inherent methods that live in `alloc` and are unavailable in `#![no_std]`
+/// without `extern crate alloc;`.
+const ALLOC_ONLY_SLICE_STR_METHODS: &[&str] = &[
+    "sort",
+    "sort_by",
+    "sort_by_key",
+    "sort_by_cached_key",
+    "replace",
+    "replacen",
+    "repeat",
+    "to_vec",
+    "to_lowercase",
+    "to_uppercase",
+    "to_ascii_lowercase",
+    "to_ascii_uppercase",
+    "join",
+    "concat",
+];
+
 /// Extern-crate names a workspace crate can never be referred to by.
-const RESERVED_CRATE_IDENTS: &[&str] = &[
+pub(super) const RESERVED_CRATE_IDENTS: &[&str] = &[
     "std",
     "core",
     "alloc",
@@ -106,6 +238,38 @@ const RESERVED_CRATE_IDENTS: &[&str] = &[
     "self",
     "super",
 ];
+
+/// Standard-library environment of a cross-crate extraction target crate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TargetStdEnv {
+    /// Normal `std` crate (no `#![no_std]` or `#![cfg_attr(..., no_std)]`).
+    Std { edition_year: u32 },
+    /// `#![no_std]` or `#![cfg_attr(..., no_std)]` crate.
+    /// `has_alloc` is `true` iff `src/lib.rs` unconditionally declares `extern crate alloc;`.
+    NoStd { has_alloc: bool, edition_year: u32 },
+}
+
+/// Inputs for validating crate-independence and `#![no_std]` compatibility of a helper.
+pub(super) struct CrateCheckCtx<'a> {
+    pub(super) src: &'a str,
+    pub(super) func: &'a syn::ItemFn,
+    pub(super) uses: &'a [FlattenedUse],
+    pub(super) free_idents: &'a BTreeSet<String>,
+    pub(super) env: &'a FileImportEnv,
+    pub(super) allowed_external_roots: &'a BTreeSet<String>,
+    pub(super) std_env: TargetStdEnv,
+}
+
+/// Result of validating crate-independence and `#![no_std]` compatibility.
+#[derive(Debug, Default)]
+pub(super) struct CrateIndependenceResult {
+    /// Non-overlapping `(start_byte, end_byte, replacement)` edits inside the canonical
+    /// function's source (AST-verified `std` -> `core` path root rewrites).
+    pub(super) fn_span_rewrites: Vec<(usize, usize, String)>,
+    /// `FlattenedUse` items with `std::` rewritten to `core::` (and `env_key` normalized)
+    /// when targeting `#![no_std]`.
+    pub(super) rewritten_uses: Vec<FlattenedUse>,
+}
 
 /// Outcome of attempting to auto-extract a cross-crate pair.
 pub(super) enum CrossCrateOutcome {
@@ -189,6 +353,13 @@ enum SemverBucket {
     ZeroZeroPatch(u64),
 }
 
+/// Prepared cross-crate extraction target plus optional newly synthesized crate metadata.
+enum PreparedCrossCrate {
+    Ready(Box<GroupTarget>, Option<Box<PlannedSharedCrate>>),
+    Disabled,
+    Rejected(String),
+}
+
 impl Planner<'_> {
     /// Extract the exact cross-crate pair `canonical`/`duplicate` into an existing shared
     /// crate or (when [`CreateSharedCratePolicy::Enabled`]) a newly synthesized crate.
@@ -197,8 +368,61 @@ impl Planner<'_> {
         canonical: &CodeUnitRef,
         duplicate: &CodeUnitRef,
     ) -> CrossCrateOutcome {
+        let (group_target, new_crate) = match self.prepare_cross_crate_pair(canonical, duplicate) {
+            PreparedCrossCrate::Ready(target, new_crate) => (target, new_crate),
+            PreparedCrossCrate::Disabled => return CrossCrateOutcome::Disabled,
+            PreparedCrossCrate::Rejected(e) => return CrossCrateOutcome::Rejected(e),
+        };
+        match self.extract_group(
+            &[canonical.clone(), duplicate.clone()],
+            &group_target,
+            GroupMode::Pair,
+        ) {
+            Ok(()) => {
+                if let Some(planned) = new_crate {
+                    self.created_crates
+                        .entry((canonical.repo.clone(), planned.crate_name.clone()))
+                        .or_insert(*planned);
+                }
+                CrossCrateOutcome::Planned
+            }
+            Err(e) => CrossCrateOutcome::Rejected(e),
+        }
+    }
+
+    /// Extract a literal-parameterized cross-crate pair `canon`/`dup` into an existing
+    /// shared crate or (when [`CreateSharedCratePolicy::Enabled`]) a newly synthesized crate.
+    pub(super) fn plan_cross_crate_parameterized_pair(
+        &mut self,
+        canon: &FnSite<'_>,
+        dup: &FnSite<'_>,
+        au: &AntiUnification,
+    ) -> CrossCrateOutcome {
+        let (group_target, new_crate) = match self.prepare_cross_crate_pair(canon.unit, dup.unit) {
+            PreparedCrossCrate::Ready(target, new_crate) => (target, new_crate),
+            PreparedCrossCrate::Disabled => return CrossCrateOutcome::Disabled,
+            PreparedCrossCrate::Rejected(e) => return CrossCrateOutcome::Rejected(e),
+        };
+        match self.extract_parameterized_to_target(canon, dup, au, &group_target) {
+            Ok(()) => {
+                if let Some(planned) = new_crate {
+                    self.created_crates
+                        .entry((canon.unit.repo.clone(), planned.crate_name.clone()))
+                        .or_insert(*planned);
+                }
+                CrossCrateOutcome::Planned
+            }
+            Err(e) => CrossCrateOutcome::Rejected(e),
+        }
+    }
+
+    fn prepare_cross_crate_pair(
+        &self,
+        canonical: &CodeUnitRef,
+        duplicate: &CodeUnitRef,
+    ) -> PreparedCrossCrate {
         let Some(graph) = self.workspace else {
-            return CrossCrateOutcome::Rejected(
+            return PreparedCrossCrate::Rejected(
                 "cross-crate extraction needs the workspace manifests".to_owned(),
             );
         };
@@ -207,7 +431,7 @@ impl Planner<'_> {
             match graph.recommend_shared_crate(repo, &canonical.path, &duplicate.path) {
                 Some(rec) => rec,
                 None => {
-                    return CrossCrateOutcome::Rejected(
+                    return PreparedCrossCrate::Rejected(
                         "the workspace graph does not map both files to two distinct crates"
                             .to_owned(),
                     );
@@ -243,9 +467,9 @@ impl Planner<'_> {
                 target_root,
             } => {
                 if self.config.cross_crate != CrossCrateExtraction::Enabled {
-                    return CrossCrateOutcome::Disabled;
+                    return PreparedCrossCrate::Disabled;
                 }
-                match self.plan_existing_target_pair(
+                match self.prepare_existing_target_pair(
                     graph,
                     canonical,
                     duplicate,
@@ -253,8 +477,8 @@ impl Planner<'_> {
                     target_root,
                     BTreeSet::new(),
                 ) {
-                    Ok(()) => CrossCrateOutcome::Planned,
-                    Err(e) => CrossCrateOutcome::Rejected(e),
+                    Ok(target) => PreparedCrossCrate::Ready(Box::new(target), None),
+                    Err(e) => PreparedCrossCrate::Rejected(e),
                 }
             }
             SharedCrateRecommendation::SafeDependencyAddition {
@@ -263,9 +487,9 @@ impl Planner<'_> {
                 crates_needing_dep,
             } => {
                 if self.config.cross_crate != CrossCrateExtraction::Enabled {
-                    return CrossCrateOutcome::Disabled;
+                    return PreparedCrossCrate::Disabled;
                 }
-                match self.plan_existing_target_pair(
+                match self.prepare_existing_target_pair(
                     graph,
                     canonical,
                     duplicate,
@@ -273,8 +497,8 @@ impl Planner<'_> {
                     target_root,
                     crates_needing_dep.into_iter().collect(),
                 ) {
-                    Ok(()) => CrossCrateOutcome::Planned,
-                    Err(e) => CrossCrateOutcome::Rejected(e),
+                    Ok(target) => PreparedCrossCrate::Ready(Box::new(target), None),
+                    Err(e) => PreparedCrossCrate::Rejected(e),
                 }
             }
             SharedCrateRecommendation::NewSharedCrateNeeded {
@@ -282,19 +506,21 @@ impl Planner<'_> {
                 reason,
             } => {
                 if self.config.create_shared_crate == CreateSharedCratePolicy::Enabled {
-                    match self.plan_new_shared_crate_pair(
+                    match self.prepare_new_shared_crate_pair(
                         graph,
                         canonical,
                         duplicate,
                         &suggested_name,
                     ) {
-                        Ok(()) => CrossCrateOutcome::Planned,
-                        Err(e) => CrossCrateOutcome::Rejected(e),
+                        Ok((target, planned)) => {
+                            PreparedCrossCrate::Ready(Box::new(target), Some(Box::new(planned)))
+                        }
+                        Err(e) => PreparedCrossCrate::Rejected(e),
                     }
                 } else if self.config.cross_crate != CrossCrateExtraction::Enabled {
-                    CrossCrateOutcome::Disabled
+                    PreparedCrossCrate::Disabled
                 } else {
-                    CrossCrateOutcome::Rejected(format!(
+                    PreparedCrossCrate::Rejected(format!(
                         "{reason}; create a shared crate such as `{suggested_name}` first"
                     ))
                 }
@@ -378,21 +604,23 @@ impl Planner<'_> {
         Ok((verified, external_roots))
     }
 
-    /// Extract the cross-crate pair into an existing workspace library crate.
-    fn plan_existing_target_pair(
-        &mut self,
+    /// Prepare extraction into an existing workspace library crate.
+    fn prepare_existing_target_pair(
+        &self,
         graph: &WorkspaceGraph,
         canonical: &CodeUnitRef,
         duplicate: &CodeUnitRef,
         target_crate: String,
         target_root: String,
         mut needing: BTreeSet<String>,
-    ) -> Result<(), String> {
+    ) -> Result<GroupTarget, String> {
         let repo = canonical.repo.as_str();
         let target = graph
             .get(repo, &target_crate)
             .ok_or_else(|| format!("crate `{target_crate}` is missing from the workspace graph"))?;
         self.check_target_is_rust_lib(target)?;
+        let target_edition_str = self.resolved_edition_2018_plus(target)?;
+        let target_edition_year: u32 = target_edition_str.parse().unwrap_or(2018);
         let lib_path = format!("{target_root}src/lib.rs");
         let lib_src = self
             .sources
@@ -404,11 +632,7 @@ impl Planner<'_> {
             })?;
         let lib_file =
             syn::parse_file(lib_src).map_err(|e| format!("`{lib_path}` does not parse: {e}"))?;
-        if is_no_std_crate(&lib_file) {
-            return Err(format!(
-                "target crate `{target_crate}` is `#![no_std]` (or conditionally `no_std`); extract manually"
-            ));
-        }
+        let std_env = detect_target_std_env(&lib_file, target_edition_year);
         let target_ident = self.lib_ident(target)?;
 
         let (verified_ext_deps, allowed_external_roots) =
@@ -475,7 +699,7 @@ impl Planner<'_> {
         }
 
         let module = self.cross_crate_module();
-        let group_target = GroupTarget {
+        Ok(GroupTarget {
             repo: repo.to_owned(),
             crate_prefix: target_root.clone(),
             path: format!("{target_root}src/{module}.rs"),
@@ -485,26 +709,21 @@ impl Planner<'_> {
                 target_prefix: target_root,
                 dep_idents,
                 allowed_external_roots,
+                std_env,
             },
             kind: ExtractionActionKind::CrossCrateExtract,
             extra_edits,
-        };
-        self.extract_group(
-            &[canonical.clone(), duplicate.clone()],
-            &group_target,
-            GroupMode::Pair,
-        )
+        })
     }
 
-    /// Scaffold a new workspace shared library crate under `crates/<name>/` and extract
-    /// `canonical`/`duplicate` into it.
-    fn plan_new_shared_crate_pair(
-        &mut self,
+    /// Prepare scaffolding a new workspace shared library crate under `crates/<name>/`.
+    fn prepare_new_shared_crate_pair(
+        &self,
         graph: &WorkspaceGraph,
         canonical: &CodeUnitRef,
         duplicate: &CodeUnitRef,
         suggested_name: &str,
-    ) -> Result<(), String> {
+    ) -> Result<(GroupTarget, PlannedSharedCrate), String> {
         let repo = canonical.repo.as_str();
         let root_manifest_src = self
             .manifests
@@ -585,6 +804,16 @@ impl Planner<'_> {
             consumer_crates.push(krate);
         }
 
+        let ws_pkg = workspace_table
+            .get("package")
+            .and_then(toml::Value::as_table);
+        let new_crate_edition_year: u32 = ws_pkg
+            .and_then(|p| p.get("edition"))
+            .and_then(toml::Value::as_str)
+            .or(fallback_edition.as_deref())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(2021);
+
         let planned = if let Some(existing) = self
             .created_crates
             .get(&(repo.to_owned(), crate_name.clone()))
@@ -603,9 +832,6 @@ impl Planner<'_> {
                 ));
             }
 
-            let ws_pkg = workspace_table
-                .get("package")
-                .and_then(toml::Value::as_table);
             let version_line = if ws_pkg.is_some_and(|p| p.contains_key("version")) {
                 "version.workspace = true".to_owned()
             } else {
@@ -702,19 +928,14 @@ impl Planner<'_> {
                 target_prefix: planned.target_root.clone(),
                 dep_idents,
                 allowed_external_roots,
+                std_env: TargetStdEnv::Std {
+                    edition_year: new_crate_edition_year,
+                },
             },
             kind: ExtractionActionKind::NewSharedCrateExtract,
             extra_edits,
         };
-        self.extract_group(
-            &[canonical.clone(), duplicate.clone()],
-            &group_target,
-            GroupMode::Pair,
-        )?;
-        self.created_crates
-            .entry((repo.to_owned(), planned.crate_name.clone()))
-            .or_insert(planned);
-        Ok(())
+        Ok((group_target, planned))
     }
 
     /// Module name for cross-crate helpers: the file stem of `extract_to` when it is a
@@ -801,41 +1022,17 @@ impl Planner<'_> {
     /// Resolve a crate's Rust edition (explicit or inherited via `edition.workspace = true`),
     /// verifying it is >= 2018.
     fn resolved_edition_2018_plus(&self, krate: &WorkspaceCrate) -> Result<String, String> {
-        let manifest = self.parsed_manifest(krate)?;
-        let edition = match manifest.get("package").and_then(|p| p.get("edition")) {
-            Some(toml::Value::String(s)) => Some(s.clone()),
-            Some(toml::Value::Table(t))
-                if t.get("workspace").and_then(toml::Value::as_bool) == Some(true) =>
-            {
-                self.workspace_package_edition(&krate.repo, &krate.root_prefix)?
-            }
-            Some(_) => {
-                return Err(format!(
-                    "`{}` has an unrecognized `package.edition` entry",
-                    krate.manifest_path
-                ));
-            }
-            None => None,
-        };
-        let Some(edition) = edition else {
-            return Err(format!(
-                "`{}` does not specify `package.edition` >= 2018 (defaults to Rust 2015, where `::crate_name::...` is crate-relative)",
-                krate.manifest_path
-            ));
-        };
-        let year: u32 = edition.parse().map_err(|_| {
-            format!(
-                "`{}` has unrecognized Rust edition `{edition}`",
-                krate.manifest_path
-            )
-        })?;
-        if year < 2018 {
-            return Err(format!(
-                "`{}` uses Rust edition `{edition}` (< 2018), where `::crate_name::...` is crate-relative",
-                krate.manifest_path
-            ));
-        }
-        Ok(edition)
+        let text = self
+            .manifests
+            .get(&(krate.repo.clone(), krate.manifest_path.clone()))
+            .ok_or_else(|| format!("`{}` was not provided", krate.manifest_path))?;
+        check_edition_2018_for_manifest(
+            self.manifests,
+            &krate.repo,
+            &krate.root_prefix,
+            &krate.manifest_path,
+            text,
+        )
     }
 
     /// Find the nearest enclosing workspace manifest `(root_prefix, parsed_workspace_table)`.
@@ -844,48 +1041,7 @@ impl Planner<'_> {
         repo: &str,
         root_prefix: &str,
     ) -> Result<Option<(String, toml::Table)>, String> {
-        let mut dir = root_prefix.trim_end_matches('/');
-        loop {
-            let path = if dir.is_empty() {
-                "Cargo.toml".to_owned()
-            } else {
-                format!("{dir}/Cargo.toml")
-            };
-            if let Some(text) = self.manifests.get(&(repo.to_owned(), path.clone())) {
-                let table: toml::Table = text
-                    .parse()
-                    .map_err(|e| format!("`{path}` is not valid TOML: {e}"))?;
-                if let Some(workspace) = table.get("workspace").and_then(toml::Value::as_table) {
-                    let ws_prefix = if dir.is_empty() {
-                        String::new()
-                    } else {
-                        format!("{dir}/")
-                    };
-                    return Ok(Some((ws_prefix, workspace.clone())));
-                }
-            }
-            if dir.is_empty() {
-                break;
-            }
-            dir = dir.rsplit_once('/').map_or("", |(parent, _)| parent);
-        }
-        Ok(None)
-    }
-
-    /// Resolve `[workspace.package].edition` from the nearest enclosing workspace manifest.
-    fn workspace_package_edition(
-        &self,
-        repo: &str,
-        root_prefix: &str,
-    ) -> Result<Option<String>, String> {
-        Ok(self
-            .enclosing_workspace_table(repo, root_prefix)?
-            .and_then(|(_, ws)| {
-                ws.get("package")
-                    .and_then(|p| p.get("edition"))
-                    .and_then(toml::Value::as_str)
-                    .map(str::to_owned)
-            }))
+        find_enclosing_workspace_table(self.manifests, repo, root_prefix)
     }
 
     /// Resolve an unconditional normal `[dependencies]` entry in `krate` matching
@@ -1282,6 +1438,108 @@ impl Planner<'_> {
     }
 }
 
+/// Find the nearest enclosing workspace manifest `(root_prefix, parsed_workspace_table)`.
+fn find_enclosing_workspace_table(
+    manifests: &BTreeMap<SourceKey, String>,
+    repo: &str,
+    root_prefix: &str,
+) -> Result<Option<(String, toml::Table)>, String> {
+    let mut dir = root_prefix.trim_end_matches('/');
+    loop {
+        let path = if dir.is_empty() {
+            "Cargo.toml".to_owned()
+        } else {
+            format!("{dir}/Cargo.toml")
+        };
+        if let Some(text) = manifests.get(&(repo.to_owned(), path.clone())) {
+            let table: toml::Table = text
+                .parse()
+                .map_err(|e| format!("`{path}` is not valid TOML: {e}"))?;
+            if let Some(workspace) = table.get("workspace").and_then(toml::Value::as_table) {
+                let ws_prefix = if dir.is_empty() {
+                    String::new()
+                } else {
+                    format!("{dir}/")
+                };
+                return Ok(Some((ws_prefix, workspace.clone())));
+            }
+        }
+        if dir.is_empty() {
+            break;
+        }
+        dir = dir.rsplit_once('/').map_or("", |(parent, _)| parent);
+    }
+    Ok(None)
+}
+
+/// Resolve a crate's Rust edition from `manifest_src` (explicit or inherited via
+/// `edition.workspace = true`), verifying it is >= 2018.
+pub(super) fn check_edition_2018_for_manifest(
+    manifests: &BTreeMap<SourceKey, String>,
+    repo: &str,
+    root_prefix: &str,
+    manifest_path: &str,
+    manifest_src: &str,
+) -> Result<String, String> {
+    let manifest: toml::Table = manifest_src
+        .parse()
+        .map_err(|e| format!("`{manifest_path}` is not valid TOML: {e}"))?;
+    let edition = match manifest.get("package").and_then(|p| p.get("edition")) {
+        Some(toml::Value::String(s)) => Some(s.clone()),
+        Some(toml::Value::Table(t))
+            if t.get("workspace").and_then(toml::Value::as_bool) == Some(true) =>
+        {
+            find_enclosing_workspace_table(manifests, repo, root_prefix)?.and_then(|(_, ws)| {
+                ws.get("package")
+                    .and_then(|p| p.get("edition"))
+                    .and_then(toml::Value::as_str)
+                    .map(str::to_owned)
+            })
+        }
+        Some(_) => {
+            return Err(format!(
+                "`{manifest_path}` has an unrecognized `package.edition` entry"
+            ));
+        }
+        None => None,
+    };
+    let Some(edition) = edition else {
+        return Err(format!(
+            "`{manifest_path}` does not specify `package.edition` >= 2018 (defaults to Rust 2015, where `::crate_name::...` is crate-relative)"
+        ));
+    };
+    let year: u32 = edition
+        .parse()
+        .map_err(|_| format!("`{manifest_path}` has unrecognized Rust edition `{edition}`"))?;
+    if year < 2018 {
+        return Err(format!(
+            "`{manifest_path}` uses Rust edition `{edition}` (< 2018), where `::crate_name::...` is crate-relative"
+        ));
+    }
+    Ok(edition)
+}
+
+/// Detect whether a target crate's `src/lib.rs` is standard (`Std`) or `#![no_std]` /
+/// `#![cfg_attr(..., no_std)]` (and whether it unconditionally declares `extern crate alloc;`).
+fn detect_target_std_env(lib_file: &syn::File, edition_year: u32) -> TargetStdEnv {
+    if !is_no_std_crate(lib_file) {
+        return TargetStdEnv::Std { edition_year };
+    }
+    let has_alloc = lib_file.items.iter().any(|item| {
+        matches!(
+            item,
+            syn::Item::ExternCrate(ec)
+                if ec.ident == "alloc"
+                    && ec.rename.is_none()
+                    && !ec.attrs.iter().any(is_cfg_attr)
+        )
+    });
+    TargetStdEnv::NoStd {
+        has_alloc,
+        edition_year,
+    }
+}
+
 /// Whether `file` declares `#![no_std]` or `#![cfg_attr(..., no_std)]` (including nested
 /// `cfg_attr`).
 fn is_no_std_crate(file: &syn::File) -> bool {
@@ -1373,7 +1631,7 @@ fn fn_contains_unsafe(func: &syn::ItemFn) -> bool {
     finder.found
 }
 
-fn is_cfg_attr(attr: &syn::Attribute) -> bool {
+pub(super) fn is_cfg_attr(attr: &syn::Attribute) -> bool {
     attr.path()
         .segments
         .last()
@@ -1676,27 +1934,593 @@ fn collect_referenced_external_crates(
     Ok(external_roots)
 }
 
-/// Prove the helper source `func` (with its `uses` and free names) means the same in the
-/// target crate: no paths into its own crate, no `#[cfg]`/`#[cfg_attr]` gates, imports and
-/// external crate references limited to `std`/`core`/`alloc` plus `allowed_external_roots`,
-/// and every other unimported free name in the prelude.
-pub(super) fn check_crate_independent(
-    func: &syn::ItemFn,
-    uses: &[FlattenedUse],
-    free_idents: &BTreeSet<String>,
+/// Normalize `std::<core_mod>::...` import/trait keys in `env` to `core::<core_mod>::...`
+/// when targeting a `#![no_std]` crate so `TargetModuleState` deduplication composes cleanly
+/// across extractions using `std::` and `core::`.
+pub(super) fn normalize_env_for_std_env(
     env: &FileImportEnv,
-    allowed_external_roots: &BTreeSet<String>,
-) -> Result<(), String> {
-    let name = &func.sig.ident;
-    let referenced = collect_referenced_external_crates(func, uses, free_idents, env)?;
+    std_env: TargetStdEnv,
+) -> Cow<'_, FileImportEnv> {
+    let TargetStdEnv::NoStd { .. } = std_env else {
+        return Cow::Borrowed(env);
+    };
+    let mut out = env.clone();
+    for keys in out.imports.values_mut() {
+        *keys = keys.iter().map(|k| rewrite_std_env_key(k)).collect();
+    }
+    out.trait_candidates = out
+        .trait_candidates
+        .iter()
+        .map(|k| rewrite_std_env_key(k))
+        .collect();
+    out.globs = out.globs.iter().map(|k| rewrite_std_env_key(k)).collect();
+    Cow::Owned(out)
+}
+
+fn rewrite_std_env_key(key: &str) -> String {
+    let trimmed = key.trim_start();
+    if trimmed.starts_with('#') {
+        return key.to_owned();
+    }
+    let (leading, body) = match trimmed.strip_prefix("::") {
+        Some(rest) => ("::", rest),
+        None => ("", trimmed),
+    };
+    if let Some(after_std) = body.strip_prefix("std::") {
+        let second = after_std
+            .split("::")
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .next()
+            .unwrap_or("");
+        if CORE_REEXPORTED_STD_MODULES.contains(&second) {
+            return format!("{leading}core::{after_std}");
+        }
+    }
+    key.to_owned()
+}
+
+/// Prove the helper source `ctx.func` (with its `uses` and free names) means the same in
+/// the target crate: no paths into its own crate, no `#[cfg]`/`#[cfg_attr]` gates, imports
+/// and external crate references limited to `std`/`core`/`alloc` plus
+/// `ctx.allowed_external_roots`, every other unimported free name in the target edition's
+/// prelude, and full `#![no_std]` safety + AST-verified `std::` -> `core::` rewrites when
+/// targeting a `#![no_std]` crate.
+pub(super) fn check_crate_independent(
+    ctx: &CrateCheckCtx<'_>,
+) -> Result<CrateIndependenceResult, String> {
+    let name = &ctx.func.sig.ident;
+    let referenced =
+        collect_referenced_external_crates(ctx.func, ctx.uses, ctx.free_idents, ctx.env)?;
     for root in referenced {
-        if !allowed_external_roots.contains(&root) {
+        if !ctx.allowed_external_roots.contains(&root) {
             return Err(format!(
                 "`{name}` references external crate `::{root}::...`, which is not verified across the shared crate"
             ));
         }
     }
-    Ok(())
+
+    match ctx.std_env {
+        TargetStdEnv::Std { edition_year } => {
+            if edition_year < 2021 {
+                for ident in ctx.free_idents {
+                    if !ctx.env.imports.contains_key(ident)
+                        && EDITION_2021_PRELUDE_NAMES.contains(&ident.as_str())
+                    {
+                        return Err(format!(
+                            "`{name}` uses `{ident}`, which is not in the Rust {edition_year} prelude of the target crate"
+                        ));
+                    }
+                }
+            }
+            Ok(CrateIndependenceResult {
+                fn_span_rewrites: Vec::new(),
+                rewritten_uses: ctx.uses.to_vec(),
+            })
+        }
+        TargetStdEnv::NoStd {
+            has_alloc,
+            edition_year,
+        } => validate_and_rewrite_no_std(ctx, has_alloc, edition_year),
+    }
+}
+
+/// Extract `(head, second, third)` path segments from a single-leaf `syn::UseTree`.
+fn extract_use_leading_segments(
+    tree: &syn::UseTree,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let mut segs = Vec::new();
+    let mut cur = tree;
+    while segs.len() < 3 {
+        match cur {
+            syn::UseTree::Path(p) => {
+                segs.push(p.ident.to_string());
+                cur = &p.tree;
+            }
+            syn::UseTree::Name(n) => {
+                segs.push(n.ident.to_string());
+                break;
+            }
+            syn::UseTree::Rename(r) => {
+                segs.push(r.ident.to_string());
+                break;
+            }
+            syn::UseTree::Glob(_) | syn::UseTree::Group(_) => break,
+        }
+    }
+    (
+        segs.first().cloned(),
+        segs.get(1).cloned(),
+        segs.get(2).cloned(),
+    )
+}
+
+fn is_core_reexported_std_path(second: &str, third: Option<&str>) -> bool {
+    if !CORE_REEXPORTED_STD_MODULES.contains(&second) {
+        return false;
+    }
+    // `std::fmt::format` returns `alloc::string::String` and does not exist in `core::fmt`.
+    if second == "fmt" && third == Some("format") {
+        return false;
+    }
+    true
+}
+
+/// Rewrite the root `std` ident of a parsed `syn::ItemUse` statement to `core` using its
+/// exact AST token span (never raw string `.replace`).
+fn rewrite_std_use_leaf(
+    leaf: &FlattenedUse,
+    item_use: &syn::ItemUse,
+) -> Result<FlattenedUse, String> {
+    let syn::UseTree::Path(ref p) = item_use.tree else {
+        return Err(format!(
+            "cannot rewrite non-path `std` import `{}` for `#![no_std]`",
+            leaf.statement.trim()
+        ));
+    };
+    let start = line_col_to_byte_offset(&leaf.statement, p.ident.span().start())
+        .ok_or_else(|| "unable to map `std` import start offset".to_owned())?;
+    let end = line_col_to_byte_offset(&leaf.statement, p.ident.span().end())
+        .ok_or_else(|| "unable to map `std` import end offset".to_owned())?;
+    if leaf.statement.get(start..end) != Some("std") {
+        return Err(format!(
+            "unexpected span while rewriting `{}` for `#![no_std]`",
+            leaf.statement.trim()
+        ));
+    }
+    let mut statement = leaf.statement.clone();
+    statement.replace_range(start..end, "core");
+    syn::parse_str::<syn::ItemUse>(&statement).map_err(|e| {
+        format!(
+            "rewritten `#![no_std]` import `{}` does not parse: {e}",
+            statement.trim()
+        )
+    })?;
+    Ok(FlattenedUse {
+        binding: leaf.binding.clone(),
+        env_key: rewrite_std_env_key(&leaf.env_key),
+        kind: leaf.kind,
+        statement,
+    })
+}
+
+fn has_alloc_import_for(env: &FileImportEnv, name: &str, expected_suffix: &str) -> bool {
+    env.imports.get(name).is_some_and(|keys| {
+        keys.iter().any(|k| {
+            let trimmed = k.trim_start().strip_prefix("::").unwrap_or(k.trim_start());
+            trimmed.starts_with("alloc::") && trimmed.ends_with(expected_suffix)
+        })
+    })
+}
+
+fn validate_and_rewrite_no_std(
+    ctx: &CrateCheckCtx<'_>,
+    has_alloc: bool,
+    edition_year: u32,
+) -> Result<CrateIndependenceResult, String> {
+    let name = &ctx.func.sig.ident;
+
+    // 1. Validate unimported free identifiers against the `#![no_std]` prelude.
+    for ident in ctx.free_idents {
+        if ctx.env.imports.contains_key(ident) {
+            continue;
+        }
+        if ident == "core" || ident == "std" {
+            continue;
+        }
+        if ident == "alloc" {
+            if !has_alloc {
+                return Err(format!(
+                    "`{name}` references `alloc::...`, but `#![no_std]` target crate does not unconditionally declare `extern crate alloc;`"
+                ));
+            }
+            continue;
+        }
+        if ALLOC_PRELUDE_NAMES.contains(&ident.as_str()) {
+            return Err(format!(
+                "`{name}` uses `{ident}`, which is not in the `#![no_std]` prelude (requires `std` or an explicit `alloc::` import)"
+            ));
+        }
+        if edition_year < 2021 && EDITION_2021_PRELUDE_NAMES.contains(&ident.as_str()) {
+            return Err(format!(
+                "`{name}` uses `{ident}`, which is not in the Rust {edition_year} `#![no_std]` prelude"
+            ));
+        }
+        if CORE_PRELUDE_NAMES.contains(&ident.as_str())
+            || ctx.allowed_external_roots.contains(ident)
+        {
+            continue;
+        }
+        return Err(format!(
+            "`{name}` uses `{ident}`, which is not available in a `#![no_std]` target crate"
+        ));
+    }
+
+    // 2. Validate and rewrite `use` statements.
+    let mut rewritten_uses = Vec::with_capacity(ctx.uses.len());
+    for leaf in ctx.uses {
+        let item_use: syn::ItemUse = syn::parse_str(&leaf.statement).map_err(|_| {
+            format!(
+                "`{name}` needs `{}`, which could not be validated for `#![no_std]`",
+                leaf.statement.trim()
+            )
+        })?;
+        let (head, second, third) = extract_use_leading_segments(&item_use.tree);
+        match head.as_deref() {
+            Some("core") => rewritten_uses.push(leaf.clone()),
+            Some("alloc") => {
+                if !has_alloc {
+                    return Err(format!(
+                        "`{name}` imports `{}`, but `#![no_std]` target crate does not unconditionally declare `extern crate alloc;`",
+                        leaf.statement.trim()
+                    ));
+                }
+                rewritten_uses.push(leaf.clone());
+            }
+            Some("std") => {
+                if leaf.kind == FlattenedUseKind::Glob {
+                    return Err(format!(
+                        "`{name}` uses `std::` glob import `{}`, which is rejected for `#![no_std]` target crates",
+                        leaf.statement.trim()
+                    ));
+                }
+                let Some(second_seg) = second.as_deref() else {
+                    return Err(format!(
+                        "`{name}` imports `{}`, which is unavailable in `#![no_std]`",
+                        leaf.statement.trim()
+                    ));
+                };
+                if !is_core_reexported_std_path(second_seg, third.as_deref()) {
+                    return Err(format!(
+                        "`{name}` imports `std::{second_seg}` (`{}`), which is unavailable in `#![no_std]`",
+                        leaf.statement.trim()
+                    ));
+                }
+                rewritten_uses.push(rewrite_std_use_leaf(leaf, &item_use)?);
+            }
+            _ => rewritten_uses.push(leaf.clone()),
+        }
+    }
+
+    // 3. AST-walk signature, attributes, body, and known macro arguments for inline `std::`,
+    //    `alloc::`, macros, and alloc-only slice/str methods.
+    struct NoStdAstScan<'a> {
+        src: &'a str,
+        fn_name: &'a str,
+        has_alloc: bool,
+        env: &'a FileImportEnv,
+        span_rewrites: BTreeMap<(usize, usize), String>,
+        error: Option<String>,
+    }
+
+    impl NoStdAstScan<'_> {
+        fn record_std_to_core(&mut self, ident: &syn::Ident) {
+            let start = line_col_to_byte_offset(self.src, ident.span().start());
+            let end = line_col_to_byte_offset(self.src, ident.span().end());
+            match (start, end) {
+                (Some(s), Some(e)) if self.src.get(s..e) == Some("std") => {
+                    self.span_rewrites.insert((s, e), "core".to_owned());
+                }
+                _ => {
+                    self.error.get_or_insert_with(|| {
+                        format!(
+                            "`{}` contains a `std::` path whose byte span could not be rewritten safely for `#![no_std]`",
+                            self.fn_name
+                        )
+                    });
+                }
+            }
+        }
+
+        fn visit_qpath(&mut self, qself: Option<&syn::QSelf>, path: &syn::Path) {
+            if self.error.is_some() {
+                return;
+            }
+            if let Some(q) = qself {
+                self.visit_qself(q);
+                if q.position == 0 {
+                    for seg in &path.segments {
+                        self.visit_path_arguments(&seg.arguments);
+                    }
+                    return;
+                }
+            }
+            self.visit_path(path);
+        }
+
+        fn visit_parsed_macro(&mut self, body: &ParsedMacroBody) {
+            match body {
+                ParsedMacroBody::VecRepeat { elem, len } => {
+                    self.visit_expr(elem);
+                    self.visit_expr(len);
+                }
+                ParsedMacroBody::ExprList(exprs) => {
+                    for expr in exprs {
+                        self.visit_expr(expr);
+                    }
+                }
+                ParsedMacroBody::Matches { expr, pat, guard } => {
+                    self.visit_expr(expr);
+                    self.visit_pat(pat);
+                    if let Some(g) = guard {
+                        self.visit_expr(g);
+                    }
+                }
+                ParsedMacroBody::FormatCall { args, .. } => {
+                    for arg in args {
+                        match arg {
+                            FormatMacroArg::Positional(expr)
+                            | FormatMacroArg::Named { value: expr, .. } => {
+                                self.visit_expr(expr);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    impl<'ast> Visit<'ast> for NoStdAstScan<'_> {
+        fn visit_path(&mut self, node: &'ast syn::Path) {
+            if self.error.is_some() {
+                return;
+            }
+            if let Some(first) = node.segments.first() {
+                let head = first.ident.to_string();
+                if head == "alloc" && !self.has_alloc {
+                    self.error = Some(format!(
+                        "`{}` references `alloc::...`, but `#![no_std]` target crate does not unconditionally declare `extern crate alloc;`",
+                        self.fn_name
+                    ));
+                    return;
+                }
+                if head == "std" {
+                    let second = node.segments.get(1).map(|s| s.ident.to_string());
+                    let third = node.segments.get(2).map(|s| s.ident.to_string());
+                    match second.as_deref() {
+                        Some(sec) if is_core_reexported_std_path(sec, third.as_deref()) => {
+                            self.record_std_to_core(&first.ident);
+                        }
+                        Some(sec) => {
+                            self.error = Some(format!(
+                                "`{}` references `std::{sec}`, which is unavailable in `#![no_std]`",
+                                self.fn_name
+                            ));
+                            return;
+                        }
+                        None => {
+                            self.error = Some(format!(
+                                "`{}` references bare `std`, which is unavailable in `#![no_std]`",
+                                self.fn_name
+                            ));
+                            return;
+                        }
+                    }
+                }
+            }
+            syn::visit::visit_path(self, node);
+        }
+
+        fn visit_expr_path(&mut self, node: &'ast syn::ExprPath) {
+            for attr in &node.attrs {
+                self.visit_attribute(attr);
+            }
+            self.visit_qpath(node.qself.as_ref(), &node.path);
+        }
+
+        fn visit_type_path(&mut self, node: &'ast syn::TypePath) {
+            self.visit_qpath(node.qself.as_ref(), &node.path);
+        }
+
+        fn visit_expr_struct(&mut self, node: &'ast syn::ExprStruct) {
+            for attr in &node.attrs {
+                self.visit_attribute(attr);
+            }
+            self.visit_qpath(node.qself.as_ref(), &node.path);
+            for field in &node.fields {
+                self.visit_field_value(field);
+            }
+            if let Some(rest) = &node.rest {
+                self.visit_expr(rest);
+            }
+        }
+
+        fn visit_pat_struct(&mut self, node: &'ast syn::PatStruct) {
+            for attr in &node.attrs {
+                self.visit_attribute(attr);
+            }
+            self.visit_qpath(node.qself.as_ref(), &node.path);
+            for field in &node.fields {
+                self.visit_field_pat(field);
+            }
+            if let Some(rest) = &node.rest {
+                self.visit_pat_rest(rest);
+            }
+        }
+
+        fn visit_pat_tuple_struct(&mut self, node: &'ast syn::PatTupleStruct) {
+            for attr in &node.attrs {
+                self.visit_attribute(attr);
+            }
+            self.visit_qpath(node.qself.as_ref(), &node.path);
+            for elem in &node.elems {
+                self.visit_pat(elem);
+            }
+        }
+
+        fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+            if self.error.is_some() {
+                return;
+            }
+            let method = node.method.to_string();
+            if method == "to_owned" {
+                if !(self.has_alloc && has_alloc_import_for(self.env, "ToOwned", "ToOwned")) {
+                    self.error = Some(format!(
+                        "`{}` calls `.to_owned()`, which requires `ToOwned` (not in `#![no_std]` prelude)",
+                        self.fn_name
+                    ));
+                    return;
+                }
+            } else if method == "to_string" {
+                if !(self.has_alloc && has_alloc_import_for(self.env, "ToString", "ToString")) {
+                    self.error = Some(format!(
+                        "`{}` calls `.to_string()`, which requires `ToString` (not in `#![no_std]` prelude)",
+                        self.fn_name
+                    ));
+                    return;
+                }
+            } else if !self.has_alloc && ALLOC_ONLY_SLICE_STR_METHODS.contains(&method.as_str()) {
+                self.error = Some(format!(
+                    "`{}` calls `.{method}()`, which is an `alloc`-only slice/str method unavailable in `#![no_std]` without `extern crate alloc;`",
+                    self.fn_name
+                ));
+                return;
+            }
+            syn::visit::visit_expr_method_call(self, node);
+        }
+
+        fn visit_macro(&mut self, node: &'ast syn::Macro) {
+            if self.error.is_some() {
+                return;
+            }
+            let segs: Vec<String> = node
+                .path
+                .segments
+                .iter()
+                .map(|s| s.ident.to_string())
+                .collect();
+            let seg_refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+            match seg_refs.as_slice() {
+                [macro_name] if node.path.leading_colon.is_none() => {
+                    if matches!(*macro_name, "print" | "println" | "eprint" | "eprintln") {
+                        self.error = Some(format!(
+                            "`{}` uses `std`-only macro `{macro_name}!`, which is unavailable in `#![no_std]`",
+                            self.fn_name
+                        ));
+                        return;
+                    }
+                    if matches!(*macro_name, "vec" | "format") {
+                        let explicitly_imported = self.has_alloc
+                            && has_alloc_import_for(self.env, macro_name, macro_name);
+                        if !explicitly_imported {
+                            self.error = Some(format!(
+                                "`{}` uses unqualified `{macro_name}!`, which is not in the `#![no_std]` prelude (use `alloc::{macro_name}!` or `use alloc::{macro_name};`)",
+                                self.fn_name
+                            ));
+                            return;
+                        }
+                    } else if !CORE_SAFE_MACROS.contains(macro_name) {
+                        self.error = Some(format!(
+                            "`{}` uses macro `{macro_name}!`, which is not proven `#![no_std]`-safe",
+                            self.fn_name
+                        ));
+                        return;
+                    }
+                }
+                ["core", macro_name] if CORE_SAFE_MACROS.contains(macro_name) => {}
+                ["alloc", macro_name] if matches!(*macro_name, "vec" | "format") => {
+                    if !self.has_alloc {
+                        self.error = Some(format!(
+                            "`{}` uses `alloc::{macro_name}!`, but `#![no_std]` target crate does not unconditionally declare `extern crate alloc;`",
+                            self.fn_name
+                        ));
+                        return;
+                    }
+                }
+                ["std", macro_name] if CORE_SAFE_MACROS.contains(macro_name) => {
+                    if let Some(first) = node.path.segments.first() {
+                        self.record_std_to_core(&first.ident);
+                    }
+                }
+                _ => {
+                    self.error = Some(format!(
+                        "`{}` uses macro `{}!`, which is unavailable in `#![no_std]`",
+                        self.fn_name,
+                        segs.join("::")
+                    ));
+                    return;
+                }
+            }
+            match parse_known_macro(node) {
+                Some(Ok(body)) => self.visit_parsed_macro(&body),
+                Some(Err(e)) => {
+                    self.error = Some(format!(
+                        "`{}` macro could not be validated for `#![no_std]`: {e}",
+                        self.fn_name
+                    ));
+                }
+                None => {
+                    // Pure core macros like `assert!`/`write!` whose tokens are not parsed by
+                    // `parse_known_macro`: conservatively reject if `std` or `alloc` appears
+                    // in their raw token stream (when `!has_alloc` for `alloc`).
+                    if token_stream_contains_ident(node.tokens.clone(), "std") {
+                        self.error = Some(format!(
+                            "`{}` references `std` inside macro `{}!`, which cannot be safely rewritten for `#![no_std]`",
+                            self.fn_name,
+                            segs.join("::")
+                        ));
+                    } else if !self.has_alloc
+                        && token_stream_contains_ident(node.tokens.clone(), "alloc")
+                    {
+                        self.error = Some(format!(
+                            "`{}` references `alloc` inside macro `{}!`, but `#![no_std]` target crate has no unconditional `extern crate alloc;`",
+                            self.fn_name,
+                            segs.join("::")
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    let name_str = name.to_string();
+    let mut scan = NoStdAstScan {
+        src: ctx.src,
+        fn_name: &name_str,
+        has_alloc,
+        env: ctx.env,
+        span_rewrites: BTreeMap::new(),
+        error: None,
+    };
+    for attr in &ctx.func.attrs {
+        scan.visit_attribute(attr);
+    }
+    scan.visit_signature(&ctx.func.sig);
+    scan.visit_block(&ctx.func.block);
+    if let Some(err) = scan.error {
+        return Err(err);
+    }
+
+    let fn_span_rewrites: Vec<(usize, usize, String)> = scan
+        .span_rewrites
+        .into_iter()
+        .map(|((s, e), repl)| (s, e, repl))
+        .collect();
+    Ok(CrateIndependenceResult {
+        fn_span_rewrites,
+        rewritten_uses,
+    })
 }
 
 fn extract_toml_features(spec: &toml::Value) -> BTreeSet<String> {
@@ -3485,6 +4309,354 @@ ws-on = { workspace = true, default-features = false }
                 && !rendered_toml
                     .contains("ws-on = { workspace = true, default-features = false }"),
             "member cannot disable workspace default-features = true:\n{rendered_toml}"
+        );
+    }
+
+    #[test]
+    fn no_std_target_accepts_core_only_and_rewrites_std_to_core_safely() {
+        let core_fn = |name: &str, a: &str, b: &str| {
+            format!(
+                "use std::cmp::Ordering;\n\npub fn {name}({a}: usize, {b}: usize) -> usize {{\n    // std::cmp comment stays untouched\n    let _tag = \"std::cmp::min\";\n    let small = std::cmp::min({a}, {b});\n    match {a}.cmp(&{b}) {{\n        Ordering::Less => small.wrapping_add(1),\n        Ordering::Equal => small,\n        Ordering::Greater => small.wrapping_add(2),\n    }}\n}}\n"
+            )
+        };
+        let second_fn = |name: &str, x: &str, y: &str| {
+            format!(
+                "use core::cmp::Ordering;\n\npub fn {name}({x}: u64, {y}: u64) -> u64 {{\n    let mut out = {x};\n    if {x}.cmp(&{y}) == Ordering::Greater {{\n        out = {y};\n    }}\n    out.wrapping_mul(3)\n}}\n"
+            )
+        };
+
+        for lib_header in [
+            "#![no_std]\npub mod stats;\n",
+            "#![cfg_attr(not(feature = \"std\"), no_std)]\npub mod stats;\n",
+        ] {
+            let fx = Fixture::new(
+                &[
+                    ("crates/core/src/lib.rs", lib_header.to_owned()),
+                    (
+                        "crates/core/src/stats.rs",
+                        format!(
+                            "{}\n{}",
+                            core_fn("cmp_a", "x", "y"),
+                            second_fn("pick_a", "m", "n")
+                        ),
+                    ),
+                    ("crates/app/src/lib.rs", "pub mod report;\n".to_owned()),
+                    (
+                        "crates/app/src/report.rs",
+                        format!(
+                            "{}\n{}",
+                            core_fn("cmp_b", "p", "q"),
+                            second_fn("pick_b", "u", "v")
+                        ),
+                    ),
+                ],
+                &[
+                    ("Cargo.toml", ROOT_TOML),
+                    ("crates/core/Cargo.toml", CORE_TOML),
+                    ("crates/app/Cargo.toml", APP_TOML),
+                ],
+            );
+            let plan = fx.plan(CrossCrateExtraction::Enabled);
+            assert_eq!(plan.actions.len(), 2, "manual: {:#?}", plan.manual_plans);
+            let shared = fx.render(&plan, "crates/core/src/vein_shared.rs");
+            syn::parse_file(&shared).unwrap();
+            assert!(
+                shared.contains("use core::cmp::Ordering;"),
+                "expected `std::cmp::Ordering` rewritten to `core::cmp::Ordering`:\n{shared}"
+            );
+            assert!(
+                shared.contains("core::cmp::min("),
+                "expected inline `std::cmp::min` rewritten to `core::cmp::min`:\n{shared}"
+            );
+            assert!(
+                shared.contains("\"std::cmp::min\""),
+                "string literal must not be corrupted by std->core rewrite:\n{shared}"
+            );
+            assert!(
+                !shared.contains("use std::"),
+                "no `use std::` should remain in `#![no_std]` target:\n{shared}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_std_target_rejects_std_only_paths_alloc_prelude_macros_and_methods() {
+        let cases: &[(&str, &str, &str)] = &[
+            (
+                "std::path::PathBuf",
+                "#![no_std]\npub mod stats;\n",
+                "use std::path::PathBuf;\npub fn FN_NAME(p: PathBuf) -> usize {\n    let mut n = 0usize;\n    for c in p.components() {\n        let _ = c;\n        n += 1;\n    }\n    n\n}\n",
+            ),
+            (
+                "std::ffi::OsStr",
+                "#![no_std]\npub mod stats;\n",
+                "use std::ffi::OsStr;\npub fn FN_NAME(s: &OsStr) -> usize {\n    let bytes = s.as_encoded_bytes();\n    let mut acc = 0usize;\n    for b in bytes {\n        acc = acc.wrapping_add(*b as usize);\n    }\n    acc\n}\n",
+            ),
+            (
+                "std::fmt::format",
+                "#![no_std]\npub mod stats;\n",
+                "pub fn FN_NAME(args: core::fmt::Arguments<'_>, bonus: usize) -> usize {\n    let rendered = std::fmt::format(args);\n    let mut acc = rendered.len();\n    acc = acc.wrapping_add(bonus).wrapping_mul(3);\n    acc\n}\n",
+            ),
+            (
+                "unimported Vec without alloc",
+                "#![no_std]\npub mod stats;\n",
+                "pub fn FN_NAME(xs: &[u8]) -> Vec<u8> {\n    let mut out = Vec::new();\n    for b in xs {\n        out.push(*b);\n    }\n    out\n}\n",
+            ),
+            (
+                "alloc::vec::Vec without extern crate alloc",
+                "#![no_std]\npub mod stats;\n",
+                "use alloc::vec::Vec;\npub fn FN_NAME(xs: &[u8]) -> Vec<u8> {\n    let mut out = Vec::new();\n    for b in xs {\n        out.push(*b);\n    }\n    out\n}\n",
+            ),
+            (
+                "conditional #[cfg(feature = \"alloc\")] extern crate alloc",
+                "#![no_std]\n#[cfg(feature = \"alloc\")]\nextern crate alloc;\npub mod stats;\n",
+                "use alloc::vec::Vec;\npub fn FN_NAME(xs: &[u8]) -> Vec<u8> {\n    let mut out = Vec::new();\n    for b in xs {\n        out.push(*b);\n    }\n    out\n}\n",
+            ),
+            (
+                "println! macro in no_std",
+                "#![no_std]\nextern crate alloc;\npub mod stats;\n",
+                "pub fn FN_NAME(xs: &[u8]) -> usize {\n    let mut acc = 0usize;\n    for b in xs {\n        acc = acc.wrapping_add(*b as usize);\n    }\n    println!(\"{acc}\");\n    acc\n}\n",
+            ),
+            (
+                "alloc-only slice::to_vec without extern crate alloc",
+                "#![no_std]\npub mod stats;\n",
+                "pub fn FN_NAME(xs: &[u8]) -> usize {\n    let copy = xs.to_vec();\n    let mut acc = 0usize;\n    for b in &copy {\n        acc = acc.wrapping_add(*b as usize);\n    }\n    acc\n}\n",
+            ),
+            (
+                "unimported .to_string() even with extern crate alloc",
+                "#![no_std]\nextern crate alloc;\npub mod stats;\n",
+                "pub fn FN_NAME(x: usize) -> usize {\n    let s = x.to_string();\n    let mut acc = s.len();\n    acc = acc.wrapping_add(x);\n    acc\n}\n",
+            ),
+        ];
+
+        for (label, lib_rs, template) in cases {
+            let fx = Fixture::new(
+                &[
+                    ("crates/core/src/lib.rs", (*lib_rs).to_owned()),
+                    (
+                        "crates/core/src/stats.rs",
+                        template.replace("FN_NAME", "func_a"),
+                    ),
+                    ("crates/app/src/lib.rs", "pub mod report;\n".to_owned()),
+                    (
+                        "crates/app/src/report.rs",
+                        template.replace("FN_NAME", "func_b"),
+                    ),
+                ],
+                &[
+                    ("Cargo.toml", ROOT_TOML),
+                    ("crates/core/Cargo.toml", CORE_TOML),
+                    ("crates/app/Cargo.toml", APP_TOML),
+                ],
+            );
+            let plan = fx.plan(CrossCrateExtraction::Enabled);
+            assert!(
+                plan.actions.is_empty(),
+                "case `{label}` unexpectedly extracted into `#![no_std]`: {:#?}",
+                plan.actions
+            );
+            assert_eq!(plan.manual_plans.len(), 1, "case `{label}`");
+            assert!(
+                format!("{:?}", plan.manual_plans[0].reason).contains("no_std"),
+                "case `{label}` expected no_std reason, got: {:?}",
+                plan.manual_plans[0].reason
+            );
+        }
+    }
+
+    #[test]
+    fn no_std_target_with_unconditional_extern_crate_alloc_allows_alloc_vec() {
+        let alloc_fn = |name: &str, xs: &str| {
+            format!(
+                "use alloc::vec::Vec;\n\npub fn {name}({xs}: &[u8]) -> Vec<u8> {{\n    let mut out = alloc::vec![0u8; {xs}.len()];\n    for (i, b) in {xs}.iter().enumerate() {{\n        out[i] = b.wrapping_add(1);\n    }}\n    out\n}}\n"
+            )
+        };
+        let fx = Fixture::new(
+            &[
+                (
+                    "crates/core/src/lib.rs",
+                    "#![no_std]\nextern crate alloc;\npub mod stats;\n".to_owned(),
+                ),
+                ("crates/core/src/stats.rs", alloc_fn("copy_a", "input")),
+                ("crates/app/src/lib.rs", "pub mod report;\n".to_owned()),
+                ("crates/app/src/report.rs", alloc_fn("copy_b", "bytes")),
+            ],
+            &[
+                ("Cargo.toml", ROOT_TOML),
+                ("crates/core/Cargo.toml", CORE_TOML),
+                ("crates/app/Cargo.toml", APP_TOML),
+            ],
+        );
+        let plan = fx.plan(CrossCrateExtraction::Enabled);
+        assert_eq!(plan.actions.len(), 1, "manual: {:#?}", plan.manual_plans);
+        let shared = fx.render(&plan, "crates/core/src/vein_shared.rs");
+        syn::parse_file(&shared).unwrap();
+        assert!(shared.contains("use alloc::vec::Vec;"));
+        assert!(shared.contains("alloc::vec!["));
+    }
+
+    #[test]
+    fn cross_crate_parameterize_existing_no_std_target_with_semantic_inference() {
+        let make_fn = |name: &str, xs: &str, limit: &str| {
+            format!(
+                "pub fn {name}({xs}: &[u8]) -> usize {{\n    let mut acc: usize = 0;\n    for b in {xs} {{\n        acc = acc.wrapping_mul({limit}).wrapping_add(*b as usize);\n    }}\n    std::cmp::min(acc, 1024usize)\n}}\n"
+            )
+        };
+        let fx = Fixture::new(
+            &[
+                (
+                    "crates/core/src/lib.rs",
+                    "#![no_std]\npub mod stats;\n".to_owned(),
+                ),
+                (
+                    "crates/core/src/stats.rs",
+                    make_fn("clamp_a", "bytes", "64"),
+                ),
+                ("crates/app/src/lib.rs", "pub mod report;\n".to_owned()),
+                ("crates/app/src/report.rs", make_fn("clamp_b", "raw", "40")),
+            ],
+            &[
+                ("Cargo.toml", ROOT_TOML),
+                ("crates/core/Cargo.toml", CORE_TOML),
+                ("crates/app/Cargo.toml", APP_TOML),
+            ],
+        );
+        let mut analyzer = Analyzer::new(AnalysisConfig {
+            min_fn_tokens: 15,
+            min_shared_shingles: 4,
+            cross_repo: CrossRepoPolicy::IncludeSameRepo,
+            ..Default::default()
+        });
+        for ((repo, path), src) in &fx.sources {
+            analyzer.ingest_source(repo, path, src);
+        }
+        let plan = plan_extractions_with_workspace(
+            &analyzer.finish(),
+            &fx.sources,
+            &fx.manifests,
+            &ExtractConfig {
+                cross_crate: CrossCrateExtraction::Enabled,
+                auto_parameterize: super::super::AutoParameterize::Enabled { max_params: 2 },
+                semantic_inference: super::super::SemanticInferencePolicy::Enabled,
+                ..ExtractConfig::default()
+            },
+        );
+        assert_eq!(plan.actions.len(), 1, "manual: {:#?}", plan.manual_plans);
+        assert_eq!(
+            plan.actions[0].kind,
+            ExtractionActionKind::CrossCrateExtract
+        );
+
+        let shared = fx.render(&plan, "crates/core/src/vein_shared.rs");
+        syn::parse_file(&shared).unwrap();
+        assert!(
+            shared.contains("pub fn clamp_b_shared(")
+                && shared.contains("param_0: usize")
+                && shared.contains("core::cmp::min("),
+            "unexpected shared helper:\n{shared}"
+        );
+        let core_stats = fx.render(&plan, "crates/core/src/stats.rs");
+        let app_report = fx.render(&plan, "crates/app/src/report.rs");
+        syn::parse_file(&core_stats).unwrap();
+        syn::parse_file(&app_report).unwrap();
+        assert!(
+            core_stats.contains("crate::vein_shared::clamp_b_shared(bytes, 64)"),
+            "unexpected core delegate:\n{core_stats}"
+        );
+        assert!(
+            app_report.contains("::demo_core::vein_shared::clamp_b_shared(raw, 40)"),
+            "unexpected app delegate:\n{app_report}"
+        );
+    }
+
+    #[test]
+    fn cross_crate_parameterize_with_create_shared_crate_scaffolds_new_crate() {
+        let make_fn = |name: &str, xs: &str, tag: &str, limit: &str| {
+            format!(
+                "pub fn {name}({xs}: &[u8]) -> usize {{\n    let mut acc: usize = {tag}.len();\n    for b in {xs} {{\n        acc = acc.wrapping_mul({limit}).wrapping_add(*b as usize);\n    }}\n    acc\n}}\n"
+            )
+        };
+        let bin_toml = |name: &str| {
+            format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[[bin]]\nname = \"{name}\"\npath = \"src/main.rs\"\n"
+            )
+        };
+        let bin_a_toml = bin_toml("bin-a");
+        let bin_b_toml = bin_toml("bin-b");
+        let fx = Fixture::new(
+            &[
+                (
+                    "crates/bin-a/src/main.rs",
+                    format!(
+                        "{}\nfn main() {{}}\n",
+                        make_fn("score_a", "xs", "\"alpha\"", "64")
+                    ),
+                ),
+                (
+                    "crates/bin-b/src/main.rs",
+                    format!(
+                        "{}\nfn main() {{}}\n",
+                        make_fn("score_b", "ys", "\"beta\"", "40")
+                    ),
+                ),
+            ],
+            &[
+                ("Cargo.toml", ROOT_TOML),
+                ("crates/bin-a/Cargo.toml", &bin_a_toml),
+                ("crates/bin-b/Cargo.toml", &bin_b_toml),
+            ],
+        );
+        let mut analyzer = Analyzer::new(AnalysisConfig {
+            min_fn_tokens: 15,
+            min_shared_shingles: 4,
+            cross_repo: CrossRepoPolicy::IncludeSameRepo,
+            ..Default::default()
+        });
+        for ((repo, path), src) in &fx.sources {
+            analyzer.ingest_source(repo, path, src);
+        }
+        let plan = plan_extractions_with_workspace(
+            &analyzer.finish(),
+            &fx.sources,
+            &fx.manifests,
+            &ExtractConfig {
+                cross_crate: CrossCrateExtraction::Enabled,
+                create_shared_crate: CreateSharedCratePolicy::Enabled,
+                auto_parameterize: super::super::AutoParameterize::Enabled { max_params: 3 },
+                semantic_inference: super::super::SemanticInferencePolicy::Enabled,
+                ..ExtractConfig::default()
+            },
+        );
+        assert_eq!(plan.actions.len(), 1, "manual: {:#?}", plan.manual_plans);
+        assert_eq!(
+            plan.actions[0].kind,
+            ExtractionActionKind::NewSharedCrateExtract
+        );
+
+        let shared = fx.render(&plan, "crates/demo-shared/src/vein_shared.rs");
+        let lib_rs = fx.render(&plan, "crates/demo-shared/src/lib.rs");
+        let new_cargo = fx.render(&plan, "crates/demo-shared/Cargo.toml");
+        let bin_a_rs = fx.render(&plan, "crates/bin-a/src/main.rs");
+        let bin_b_rs = fx.render(&plan, "crates/bin-b/src/main.rs");
+        syn::parse_file(&shared).unwrap();
+        syn::parse_file(&lib_rs).unwrap();
+        toml::from_str::<toml::Value>(&new_cargo).unwrap();
+        syn::parse_file(&bin_a_rs).unwrap();
+        syn::parse_file(&bin_b_rs).unwrap();
+
+        assert!(
+            shared.contains("pub fn score_a_shared(")
+                && shared.contains("param_0: &'static str")
+                && shared.contains("param_1: usize"),
+            "unexpected shared helper:\n{shared}"
+        );
+        assert!(
+            bin_a_rs.contains("::demo_shared::vein_shared::score_a_shared(xs, \"alpha\", 64)"),
+            "unexpected bin-a delegate:\n{bin_a_rs}"
+        );
+        assert!(
+            bin_b_rs.contains("::demo_shared::vein_shared::score_a_shared(ys, \"beta\", 40)"),
+            "unexpected bin-b delegate:\n{bin_b_rs}"
         );
     }
 }

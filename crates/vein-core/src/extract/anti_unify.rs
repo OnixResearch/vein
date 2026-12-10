@@ -733,13 +733,28 @@ pub(super) fn render_helper(
     au: &AntiUnification,
     indent: &str,
 ) -> Result<String, String> {
+    render_helper_with_vis(src, func, "", name, au, indent, &[])
+}
+
+/// Render a parameterized helper with explicit visibility (`""`, `"pub(crate)"`, or `"pub"`)
+/// and optional non-overlapping extra byte-span rewrites (such as `std` -> `core` for
+/// `#![no_std]` cross-crate targets).
+pub(super) fn render_helper_with_vis(
+    src: &str,
+    func: &syn::ItemFn,
+    vis: &str,
+    name: &str,
+    au: &AntiUnification,
+    indent: &str,
+    extra_edits: &[(usize, usize, String)],
+) -> Result<String, String> {
     let extra = au
         .holes
         .iter()
         .map(|h| format!("{}: {}", h.name, h.ty))
         .collect::<Vec<_>>()
         .join(", ");
-    let mut site_edits = Vec::with_capacity(au.left_sites.len());
+    let mut site_edits = Vec::with_capacity(au.left_sites.len() + extra_edits.len());
     for &(start, end, idx) in &au.left_sites {
         let hole = au
             .holes
@@ -747,10 +762,12 @@ pub(super) fn render_helper(
             .ok_or_else(|| "hole index out of range".to_owned())?;
         site_edits.push((start, end, hole.name.clone()));
     }
+    site_edits.extend(extra_edits.iter().cloned());
     render_rewritten_fn(
         src,
         func,
         &HelperShape {
+            vis,
             name,
             generics: "",
             params: &extra,
@@ -760,9 +777,11 @@ pub(super) fn render_helper(
     )
 }
 
-/// Name, extra generic parameters, extra value parameters, and item indentation of a
-/// synthesized private helper.
+/// Visibility, name, extra generic parameters, extra value parameters, and item indentation
+/// of a synthesized helper.
 struct HelperShape<'a> {
+    /// Leading visibility keyword (`""` for private, `"pub(crate)"`, or `"pub"`).
+    vis: &'a str,
     name: &'a str,
     /// Generic parameters appended to the function's list (empty for none).
     generics: &'a str,
@@ -861,7 +880,11 @@ fn render_rewritten_fn(
             attrs.push_str(shape.indent);
         }
     }
-    Ok(format!("{attrs}{text}"))
+    if shape.vis.is_empty() {
+        Ok(format!("{attrs}{text}"))
+    } else {
+        Ok(format!("{attrs}{} {text}", shape.vis))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1800,6 +1823,7 @@ pub fn anti_unify_with_closures(
         src,
         left,
         &HelperShape {
+            vis: "",
             name: &name,
             generics: &generic_list,
             params: &param_list,

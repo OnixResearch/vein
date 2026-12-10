@@ -469,13 +469,27 @@ pub(super) fn fn_item_start_byte(
 
 /// Slice the exact original source of `func` (including its copyable outer attributes and
 /// doc comments) with its visibility replaced by `vis` (`pub(crate)` or `pub`).
-///
-/// Only attributes on [`COPYABLE_FN_ATTRS`] are carried over; linkage, `unsafe(..)`,
-/// `deprecated`, and unknown (procedural) attributes are dropped.
+#[cfg(test)]
 pub(super) fn extract_fn_source_with_vis(
     src: &str,
     func: &syn::ItemFn,
     vis: &str,
+) -> Result<String, String> {
+    extract_fn_source_with_vis_and_rewrites(src, func, vis, &[])
+}
+
+/// Slice the exact original source of `func` (including its copyable outer attributes and
+/// doc comments) with its visibility replaced by `vis` (`pub(crate)` or `pub`) and
+/// optional non-overlapping byte-span `rewrites` (addressed in `src`) applied inside the
+/// signature/body.
+///
+/// Only attributes on [`COPYABLE_FN_ATTRS`] are carried over; linkage, `unsafe(..)`,
+/// `deprecated`, and unknown (procedural) attributes are dropped.
+pub(super) fn extract_fn_source_with_vis_and_rewrites(
+    src: &str,
+    func: &syn::ItemFn,
+    vis: &str,
+    rewrites: &[(usize, usize, String)],
 ) -> Result<String, String> {
     let sig_start = span_start_byte(src, first_sig_token_span(&func.sig), "function signature")?;
     let head_start = match &func.vis {
@@ -503,9 +517,25 @@ pub(super) fn extract_fn_source_with_vis(
         }
     }
     let (_, block_end) = block_byte_span(src, &func.block)?;
-    let rest = src
+    let mut rest = src
         .get(sig_start..block_end)
-        .ok_or_else(|| "function signature span is inconsistent".to_owned())?;
+        .ok_or_else(|| "function signature span is inconsistent".to_owned())?
+        .to_owned();
+    if !rewrites.is_empty() {
+        let mut sorted: Vec<(usize, usize, &str)> = rewrites
+            .iter()
+            .map(|(s, e, r)| (*s, *e, r.as_str()))
+            .collect();
+        sorted.sort_by_key(|&(start, end, _)| std::cmp::Reverse((start, end)));
+        let mut prev_start = block_end;
+        for (start, end, replacement) in sorted {
+            if start < sig_start || end > prev_start || start > end {
+                return Err("helper rewrite spans overlap or leave the function".to_owned());
+            }
+            rest.replace_range(start - sig_start..end - sig_start, replacement);
+            prev_start = start;
+        }
+    }
     Ok(format!("{attrs}{vis} {rest}"))
 }
 
