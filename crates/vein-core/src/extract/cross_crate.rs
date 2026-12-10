@@ -191,6 +191,11 @@ const CORE_REEXPORTED_STD_MODULES: &[&str] = &[
     "task",
 ];
 
+/// `std::` modules that exist in `core::` but also expose `std`/`alloc`-only items;
+/// bare module imports (`use std::<mod>;`) and `std`/`alloc`-only items in these modules
+/// must not be rewritten to `core::`.
+const MIXED_CORE_STD_MODULES: &[&str] = &["fmt", "hash", "slice", "str", "task"];
+
 /// Pure macros available directly in `core` without `std` or `alloc`.
 const CORE_SAFE_MACROS: &[&str] = &[
     "write",
@@ -225,6 +230,45 @@ const ALLOC_ONLY_SLICE_STR_METHODS: &[&str] = &[
     "to_ascii_uppercase",
     "join",
     "concat",
+];
+
+/// `f32`/`f64` math methods that exist only in `std` and are unavailable in `#![no_std]`
+/// even when `extern crate alloc;` is present.
+const STD_ONLY_FLOAT_METHODS: &[&str] = &[
+    "sqrt",
+    "cbrt",
+    "floor",
+    "ceil",
+    "round",
+    "round_ties_even",
+    "trunc",
+    "fract",
+    "powi",
+    "powf",
+    "exp",
+    "exp2",
+    "exp_m1",
+    "ln",
+    "ln_1p",
+    "log",
+    "log2",
+    "log10",
+    "sin",
+    "cos",
+    "tan",
+    "sin_cos",
+    "asin",
+    "acos",
+    "atan",
+    "atan2",
+    "sinh",
+    "cosh",
+    "tanh",
+    "asinh",
+    "acosh",
+    "atanh",
+    "hypot",
+    "mul_add",
 ];
 
 /// Extern-crate names a workspace crate can never be referred to by.
@@ -1967,14 +2011,11 @@ fn rewrite_std_env_key(key: &str) -> String {
         None => ("", trimmed),
     };
     if let Some(after_std) = body.strip_prefix("std::") {
-        let second = after_std
-            .split("::")
-            .next()
-            .unwrap_or("")
-            .split_whitespace()
-            .next()
-            .unwrap_or("");
-        if CORE_REEXPORTED_STD_MODULES.contains(&second) {
+        let path_part = after_std.split_whitespace().next().unwrap_or("");
+        let mut segs = path_part.split("::");
+        let second = segs.next().unwrap_or("");
+        let third = segs.next().filter(|s| !s.is_empty() && *s != "*");
+        if is_core_reexported_std_path(second, third) {
             return format!("{leading}core::{after_std}");
         }
     }
@@ -2060,9 +2101,22 @@ fn is_core_reexported_std_path(second: &str, third: Option<&str>) -> bool {
     if !CORE_REEXPORTED_STD_MODULES.contains(&second) {
         return false;
     }
-    // `std::fmt::format` returns `alloc::string::String` and does not exist in `core::fmt`.
-    if second == "fmt" && third == Some("format") {
-        return false;
+    if MIXED_CORE_STD_MODULES.contains(&second) {
+        let Some(item) = third else {
+            return false;
+        };
+        if item == "self"
+            || matches!(
+                (second, item),
+                ("fmt", "format")
+                    | ("hash", "DefaultHasher" | "RandomState" | "SipHasher")
+                    | ("task", "Wake")
+                    | ("slice", "Join" | "Concat")
+                    | ("str", "from_boxed_utf8_unchecked")
+            )
+        {
+            return false;
+        }
     }
     true
 }
@@ -2105,12 +2159,23 @@ fn rewrite_std_use_leaf(
     })
 }
 
-fn has_alloc_import_for(env: &FileImportEnv, name: &str, expected_suffix: &str) -> bool {
+fn canonical_alloc_import_path(key: &str) -> Option<&str> {
+    let trimmed = key.trim();
+    if trimmed.starts_with('#') {
+        return None;
+    }
+    let no_leading = trimmed.strip_prefix("::").unwrap_or(trimmed);
+    let path = no_leading
+        .split_once(" as ")
+        .map_or(no_leading, |(p, _)| p)
+        .trim();
+    Some(path)
+}
+
+fn has_alloc_import_for(env: &FileImportEnv, name: &str, expected_path: &str) -> bool {
     env.imports.get(name).is_some_and(|keys| {
-        keys.iter().any(|k| {
-            let trimmed = k.trim_start().strip_prefix("::").unwrap_or(k.trim_start());
-            trimmed.starts_with("alloc::") && trimmed.ends_with(expected_suffix)
-        })
+        keys.iter()
+            .any(|k| canonical_alloc_import_path(k) == Some(expected_path))
     })
 }
 
@@ -2374,8 +2439,17 @@ fn validate_and_rewrite_no_std(
                 return;
             }
             let method = node.method.to_string();
+            if STD_ONLY_FLOAT_METHODS.contains(&method.as_str()) {
+                self.error = Some(format!(
+                    "`{}` calls `.{method}()`, which is a `std`-only float math method unavailable in `#![no_std]`",
+                    self.fn_name
+                ));
+                return;
+            }
             if method == "to_owned" {
-                if !(self.has_alloc && has_alloc_import_for(self.env, "ToOwned", "ToOwned")) {
+                if !(self.has_alloc
+                    && has_alloc_import_for(self.env, "ToOwned", "alloc::borrow::ToOwned"))
+                {
                     self.error = Some(format!(
                         "`{}` calls `.to_owned()`, which requires `ToOwned` (not in `#![no_std]` prelude)",
                         self.fn_name
@@ -2383,7 +2457,9 @@ fn validate_and_rewrite_no_std(
                     return;
                 }
             } else if method == "to_string" {
-                if !(self.has_alloc && has_alloc_import_for(self.env, "ToString", "ToString")) {
+                if !(self.has_alloc
+                    && has_alloc_import_for(self.env, "ToString", "alloc::string::ToString"))
+                {
                     self.error = Some(format!(
                         "`{}` calls `.to_string()`, which requires `ToString` (not in `#![no_std]` prelude)",
                         self.fn_name
@@ -2421,8 +2497,13 @@ fn validate_and_rewrite_no_std(
                         return;
                     }
                     if matches!(*macro_name, "vec" | "format") {
+                        let expected_path = if *macro_name == "vec" {
+                            "alloc::vec"
+                        } else {
+                            "alloc::format"
+                        };
                         let explicitly_imported = self.has_alloc
-                            && has_alloc_import_for(self.env, macro_name, macro_name);
+                            && has_alloc_import_for(self.env, macro_name, expected_path);
                         if !explicitly_imported {
                             self.error = Some(format!(
                                 "`{}` uses unqualified `{macro_name}!`, which is not in the `#![no_std]` prelude (use `alloc::{macro_name}!` or `use alloc::{macro_name};`)",
@@ -4657,6 +4738,242 @@ ws-on = { workspace = true, default-features = false }
         assert!(
             bin_b_rs.contains("::demo_shared::vein_shared::score_a_shared(ys, \"beta\", 40)"),
             "unexpected bin-b delegate:\n{bin_b_rs}"
+        );
+    }
+
+    #[test]
+    fn no_std_target_rejects_std_hash_default_hasher() {
+        let template = "\
+use std::hash::{DefaultHasher, Hasher};
+pub fn FN_NAME(xs: &[u8], seed: u64) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    hasher.write_u64(seed);
+    for b in xs {
+        hasher.write_u8(*b);
+    }
+    hasher.finish()
+}
+";
+        let fx = Fixture::new(
+            &[
+                (
+                    "crates/core/src/lib.rs",
+                    "#![no_std]\npub mod stats;\n".to_owned(),
+                ),
+                (
+                    "crates/core/src/stats.rs",
+                    template.replace("FN_NAME", "hash_a"),
+                ),
+                ("crates/app/src/lib.rs", "pub mod report;\n".to_owned()),
+                (
+                    "crates/app/src/report.rs",
+                    template.replace("FN_NAME", "hash_b"),
+                ),
+            ],
+            &[
+                ("Cargo.toml", ROOT_TOML),
+                ("crates/core/Cargo.toml", CORE_TOML),
+                ("crates/app/Cargo.toml", APP_TOML),
+            ],
+        );
+        let plan = fx.plan(CrossCrateExtraction::Enabled);
+        assert!(
+            plan.actions.is_empty(),
+            "unexpected actions: {:#?}",
+            plan.actions
+        );
+        assert_eq!(plan.manual_plans.len(), 1);
+        assert!(
+            format!("{:?}", plan.manual_plans[0].reason).contains("no_std"),
+            "expected no_std rejection, got: {:?}",
+            plan.manual_plans[0].reason
+        );
+    }
+
+    #[test]
+    fn no_std_target_rejects_bare_std_fmt_import_with_fmt_format() {
+        let template = "\
+use std::fmt;
+pub fn FN_NAME(args: core::fmt::Arguments<'_>, bonus: usize) -> usize {
+    let rendered = fmt::format(args);
+    let mut acc = rendered.len();
+    acc = acc.wrapping_add(bonus).wrapping_mul(3);
+    acc
+}
+";
+        let fx = Fixture::new(
+            &[
+                (
+                    "crates/core/src/lib.rs",
+                    "#![no_std]\npub mod stats;\n".to_owned(),
+                ),
+                (
+                    "crates/core/src/stats.rs",
+                    template.replace("FN_NAME", "fmt_a"),
+                ),
+                ("crates/app/src/lib.rs", "pub mod report;\n".to_owned()),
+                (
+                    "crates/app/src/report.rs",
+                    template.replace("FN_NAME", "fmt_b"),
+                ),
+            ],
+            &[
+                ("Cargo.toml", ROOT_TOML),
+                ("crates/core/Cargo.toml", CORE_TOML),
+                ("crates/app/Cargo.toml", APP_TOML),
+            ],
+        );
+        let plan = fx.plan(CrossCrateExtraction::Enabled);
+        assert!(
+            plan.actions.is_empty(),
+            "unexpected actions: {:#?}",
+            plan.actions
+        );
+        assert_eq!(plan.manual_plans.len(), 1);
+        assert!(
+            format!("{:?}", plan.manual_plans[0].reason).contains("no_std"),
+            "expected no_std rejection, got: {:?}",
+            plan.manual_plans[0].reason
+        );
+    }
+
+    #[test]
+    fn no_std_target_rejects_alloc_fmt_format_for_unqualified_format_macro() {
+        let template = "\
+use alloc::fmt::format;
+pub fn FN_NAME(x: usize, y: usize) -> usize {
+    let rendered = format!(\"{x}:{y}\");
+    let mut acc = rendered.len();
+    acc = acc.wrapping_add(x).wrapping_add(y);
+    acc
+}
+";
+        let fx = Fixture::new(
+            &[
+                (
+                    "crates/core/src/lib.rs",
+                    "#![no_std]\nextern crate alloc;\npub mod stats;\n".to_owned(),
+                ),
+                (
+                    "crates/core/src/stats.rs",
+                    template.replace("FN_NAME", "render_a"),
+                ),
+                ("crates/app/src/lib.rs", "pub mod report;\n".to_owned()),
+                (
+                    "crates/app/src/report.rs",
+                    template.replace("FN_NAME", "render_b"),
+                ),
+            ],
+            &[
+                ("Cargo.toml", ROOT_TOML),
+                ("crates/core/Cargo.toml", CORE_TOML),
+                ("crates/app/Cargo.toml", APP_TOML),
+            ],
+        );
+        let plan = fx.plan(CrossCrateExtraction::Enabled);
+        assert!(
+            plan.actions.is_empty(),
+            "unexpected actions: {:#?}",
+            plan.actions
+        );
+        assert_eq!(plan.manual_plans.len(), 1);
+        assert!(
+            format!("{:?}", plan.manual_plans[0].reason).contains("no_std"),
+            "expected no_std rejection, got: {:?}",
+            plan.manual_plans[0].reason
+        );
+    }
+
+    #[test]
+    fn no_std_target_rejects_std_only_float_sqrt_even_with_alloc() {
+        let template = "\
+pub fn FN_NAME(x: f64, y: f64) -> f64 {
+    let sum = x * x + y * y;
+    let norm = sum.sqrt();
+    if norm > 1.0 { norm + 1.0 } else { norm }
+}
+";
+        let fx = Fixture::new(
+            &[
+                (
+                    "crates/core/src/lib.rs",
+                    "#![no_std]\nextern crate alloc;\npub mod stats;\n".to_owned(),
+                ),
+                (
+                    "crates/core/src/stats.rs",
+                    template.replace("FN_NAME", "norm_a"),
+                ),
+                ("crates/app/src/lib.rs", "pub mod report;\n".to_owned()),
+                (
+                    "crates/app/src/report.rs",
+                    template.replace("FN_NAME", "norm_b"),
+                ),
+            ],
+            &[
+                ("Cargo.toml", ROOT_TOML),
+                ("crates/core/Cargo.toml", CORE_TOML),
+                ("crates/app/Cargo.toml", APP_TOML),
+            ],
+        );
+        let plan = fx.plan(CrossCrateExtraction::Enabled);
+        assert!(
+            plan.actions.is_empty(),
+            "unexpected actions: {:#?}",
+            plan.actions
+        );
+        assert_eq!(plan.manual_plans.len(), 1);
+        assert!(
+            format!("{:?}", plan.manual_plans[0].reason).contains("no_std"),
+            "expected no_std rejection, got: {:?}",
+            plan.manual_plans[0].reason
+        );
+    }
+
+    #[test]
+    fn rewrite_std_env_key_respects_mixed_modules_and_std_only_items() {
+        // Bare imports of the 5 mixed modules must not rewrite to `core::`.
+        for m in ["fmt", "hash", "slice", "str", "task"] {
+            let bare = format!("std::{m}");
+            assert_eq!(rewrite_std_env_key(&bare), bare);
+            let aliased = format!("std::{m} as my_mod");
+            assert_eq!(rewrite_std_env_key(&aliased), aliased);
+            let glob = format!("std::{m}::*");
+            assert_eq!(rewrite_std_env_key(&glob), glob);
+        }
+        // Known std/alloc-only items inside mixed modules must not rewrite to `core::`.
+        for blocked in [
+            "std::fmt::format",
+            "std::hash::DefaultHasher",
+            "std::hash::RandomState",
+            "std::hash::SipHasher",
+            "std::task::Wake",
+            "std::slice::Join",
+            "std::slice::Concat",
+            "std::str::from_boxed_utf8_unchecked",
+            "::std::hash::DefaultHasher as H",
+        ] {
+            assert_eq!(rewrite_std_env_key(blocked), blocked);
+        }
+        // Core-reexported items inside mixed modules still rewrite cleanly.
+        assert_eq!(
+            rewrite_std_env_key("std::fmt::Display"),
+            "core::fmt::Display"
+        );
+        assert_eq!(
+            rewrite_std_env_key("::std::hash::Hasher as _"),
+            "::core::hash::Hasher as _"
+        );
+        assert_eq!(
+            rewrite_std_env_key("std::task::Context"),
+            "core::task::Context"
+        );
+        assert_eq!(
+            rewrite_std_env_key("std::slice::from_ref"),
+            "core::slice::from_ref"
+        );
+        assert_eq!(
+            rewrite_std_env_key("std::str::from_utf8"),
+            "core::str::from_utf8"
         );
     }
 }

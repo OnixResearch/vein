@@ -912,9 +912,44 @@ fn check_dep_delegation_equivalence(
     check_body_portable(fp_site, dep_site)?;
     check_body_portable(dep_site, fp_site)?;
 
+    for (label, env) in [("first-party", &fp_site.env), ("dependency", &dep_site.env)] {
+        if let Some(glob) = env
+            .globs
+            .iter()
+            .find(|g| canonical_stdlib_import_key(g).is_none())
+        {
+            return Err(format!(
+                "{label} file contains non-stdlib glob import `use {glob};`, which may resolve differently across crates"
+            ));
+        }
+    }
+
     let mut free_idents = free_identifiers(fp_site.func, &fp_site.env.pattern_env());
     free_idents.extend(free_identifiers(dep_site.func, &dep_site.env.pattern_env()));
     let needs = BodyNeeds::for_fn(&free_idents, fp_site.func);
+    if needs.uses_methods {
+        for (label, env) in [("first-party", &fp_site.env), ("dependency", &dep_site.env)] {
+            if let Some(trait_cand) = env
+                .trait_candidates
+                .iter()
+                .find(|t| canonical_stdlib_import_key(t).is_none())
+            {
+                return Err(format!(
+                    "{label} file imports non-stdlib trait candidate `use {trait_cand};`, which may dispatch methods differently across crates"
+                ));
+            }
+        }
+        let mut called_methods = crate::semantic::call_profile(fp_site.func).method_names;
+        called_methods.extend(crate::semantic::call_profile(dep_site.func).method_names);
+        for (label, env) in [("first-party", &fp_site.env), ("dependency", &dep_site.env)] {
+            if let Some(method) = called_methods.intersection(&env.local_trait_methods).next() {
+                return Err(format!(
+                    "method `{method}` may dispatch to a local trait method declared in the {label} file"
+                ));
+            }
+        }
+    }
+
     let fp_norm_env = normalize_stdlib_env(&fp_site.env);
     let dep_norm_env = normalize_stdlib_env(&dep_site.env);
     check_cross_file_resolution(
@@ -1854,5 +1889,133 @@ mod tests {
         )
         .unwrap();
         syn::parse_file(&rewritten).unwrap();
+    }
+
+    #[test]
+    fn rejects_matching_non_stdlib_glob_imports_across_crates() {
+        let dep_repo = "dep:cargo:hashlib@1.2.3";
+        let fp_src = format!(
+            "use crate::prelude::*;\n{}",
+            hash_fn("", "pub ", "local_hash", "bytes")
+        );
+        let dep_src = format!(
+            "use crate::prelude::*;\n{}",
+            hash_fn("", "pub ", "hash_slice", "data")
+        );
+        let manifest = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nhashlib = \"1.2.3\"\n";
+        let ug = build_unit_graph_json("app", "hashlib", "1.2.3", None, true);
+
+        let (plan, _) = run_dep_plan(&DepPlanInput {
+            fp_files: &[("src/lib.rs", &fp_src)],
+            fp_manifest: Some(manifest),
+            dep_repo,
+            dep_role: SourceRole::DirectDependency,
+            dep_pkg: "hashlib",
+            dep_files: &[("src/lib.rs", &dep_src)],
+            ug: &ug,
+            policy: DepDelegationPolicy::Enabled,
+        });
+        assert!(plan.actions.is_empty(), "{:#?}", plan.actions);
+        assert_eq!(plan.manual_plans.len(), 1);
+        match &plan.manual_plans[0].reason {
+            ManualPlanReason::ReplaceWithDependency { detail, .. } => {
+                assert!(
+                    detail.contains("non-stdlib glob"),
+                    "expected non-stdlib glob rejection detail, got: {detail}"
+                );
+            }
+            other => panic!("unexpected reason: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_matching_non_stdlib_trait_candidates_when_methods_called() {
+        let dep_repo = "dep:cargo:hashlib@1.2.3";
+        let fp_src = format!(
+            "use crate::Ext;\n{}",
+            hash_fn("", "pub ", "local_hash", "bytes")
+        );
+        let dep_src = format!(
+            "use crate::Ext;\n{}",
+            hash_fn("", "pub ", "hash_slice", "data")
+        );
+        let manifest = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nhashlib = \"1.2.3\"\n";
+        let ug = build_unit_graph_json("app", "hashlib", "1.2.3", None, true);
+
+        let (plan, _) = run_dep_plan(&DepPlanInput {
+            fp_files: &[("src/lib.rs", &fp_src)],
+            fp_manifest: Some(manifest),
+            dep_repo,
+            dep_role: SourceRole::DirectDependency,
+            dep_pkg: "hashlib",
+            dep_files: &[("src/lib.rs", &dep_src)],
+            ug: &ug,
+            policy: DepDelegationPolicy::Enabled,
+        });
+        assert!(plan.actions.is_empty(), "{:#?}", plan.actions);
+        assert_eq!(plan.manual_plans.len(), 1);
+        match &plan.manual_plans[0].reason {
+            ManualPlanReason::ReplaceWithDependency { detail, .. } => {
+                assert!(
+                    detail.contains("non-stdlib trait candidate"),
+                    "expected non-stdlib trait candidate rejection detail, got: {detail}"
+                );
+            }
+            other => panic!("unexpected reason: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_asymmetric_local_trait_methods_with_equal_trait_candidates() {
+        let dep_repo = "dep:cargo:hashlib@1.2.3";
+        let manifest = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nhashlib = \"1.2.3\"\n";
+        let ug = build_unit_graph_json("app", "hashlib", "1.2.3", None, true);
+        let len_fn = |name: &str, param: &str| {
+            format!(
+                "pub fn {name}({param}: &[u8]) -> usize {{\n    let mut acc = {param}.len();\n    for b in {param} {{\n        acc = acc.wrapping_add(*b as usize);\n    }}\n    acc\n}}\n"
+            )
+        };
+        let local_trait = "trait Ext {\n    fn len(&self) -> usize;\n}\n";
+
+        let cases = [
+            (
+                "local trait in first-party only",
+                format!("{local_trait}{}", len_fn("local_len", "bytes")),
+                len_fn("dep_len", "data"),
+            ),
+            (
+                "local trait in dependency only",
+                len_fn("local_len", "bytes"),
+                format!("{local_trait}{}", len_fn("dep_len", "data")),
+            ),
+        ];
+
+        for (label, fp_src, dep_src) in &cases {
+            let (plan, _) = run_dep_plan(&DepPlanInput {
+                fp_files: &[("src/lib.rs", fp_src)],
+                fp_manifest: Some(manifest),
+                dep_repo,
+                dep_role: SourceRole::DirectDependency,
+                dep_pkg: "hashlib",
+                dep_files: &[("src/lib.rs", dep_src)],
+                ug: &ug,
+                policy: DepDelegationPolicy::Enabled,
+            });
+            assert!(
+                plan.actions.is_empty(),
+                "case `{label}` unexpectedly delegated: {:#?}",
+                plan.actions
+            );
+            assert_eq!(plan.manual_plans.len(), 1, "case `{label}`");
+            match &plan.manual_plans[0].reason {
+                ManualPlanReason::ReplaceWithDependency { detail, .. } => {
+                    assert!(
+                        detail.contains("local trait method"),
+                        "case `{label}` expected local trait method rejection, got: {detail}"
+                    );
+                }
+                other => panic!("case `{label}` unexpected reason: {other:?}"),
+            }
+        }
     }
 }
