@@ -947,3 +947,113 @@ fn clear_cache_removes_both_main_cache_and_dep_cache_dir_entries() {
         "vein/deps/ should be emptied by --clear-cache, found {dep_files_after:?}"
     );
 }
+
+#[test]
+fn deps_owned_and_extract_nickel_never_mutate_discovered_external_deps() {
+    let root = TempRoot::new("owned-and-nickel-ro");
+    let cache_home = root.0.join("cache");
+    let target_dir = root.0.join("target");
+
+    let ext_dep = root.0.join("ext-lib");
+    let app = root.0.join("app-only");
+
+    // Put duplicated Rust AND duplicated Nickel files inside the external local path dep.
+    let ncl_body = "\
+let shared_policy = {
+  max_retries = 5,
+  backoff_ms = 250,
+  timeout_secs = 30,
+  jitter_pct = 15,
+  strict_mode = true,
+  tags = [\"alpha\", \"beta\", \"gamma\", \"delta\"],
+} in
+{ policy = shared_policy }
+";
+    create_lib_crate(
+        &ext_dep,
+        "ext-lib",
+        "",
+        &format!(
+            "{PUB_DIGEST_FN}\n{}\n",
+            PUB_DIGEST_FN.replace("pub fn shared_digest", "pub fn shared_digest_copy")
+        ),
+    );
+    write_file(&ext_dep.join("policies/a.ncl"), ncl_body);
+    write_file(&ext_dep.join("policies/b.ncl"), ncl_body);
+
+    create_lib_crate(
+        &app,
+        "app-only",
+        &format!("ext-lib = {{ path = \"{}\" }}\n", ext_dep.display()),
+        PUB_DIGEST_FN,
+    );
+    write_file(&app.join("policies/app_a.ncl"), ncl_body);
+    write_file(&app.join("policies/app_b.ncl"), ncl_body);
+
+    let ext_rs_before = fs::read_to_string(ext_dep.join("src/lib.rs")).unwrap();
+    let ext_ncl_a_before = fs::read_to_string(ext_dep.join("policies/a.ncl")).unwrap();
+    let ext_ncl_b_before = fs::read_to_string(ext_dep.join("policies/b.ncl")).unwrap();
+
+    // (1) `--deps owned --extract --apply --include-same-repo ./app` must NOT mutate `ext-lib`.
+    let out_rust = run_vein(
+        &cache_home,
+        &target_dir,
+        &[
+            "--deps",
+            "owned",
+            "--offline",
+            "--include-same-repo",
+            "--extract",
+            "--apply",
+            "--json",
+            "--min-tokens",
+            "20",
+            app.to_str().unwrap(),
+        ],
+    );
+    assert!(out_rust.status.success(), "stderr: {}", stderr(&out_rust));
+    assert_eq!(
+        fs::read_to_string(ext_dep.join("src/lib.rs")).unwrap(),
+        ext_rs_before,
+        "external local path dep discovered via --deps owned must stay byte-for-byte untouched"
+    );
+
+    // (2) `--deps owned --extract-nickel policies/shared.ncl --apply --include-same-repo ./app`
+    // may extract inside `app-only`, but MUST NOT touch `ext-lib` or create `ext-lib/policies/shared.ncl`.
+    let out_ncl = run_vein(
+        &cache_home,
+        &target_dir,
+        &[
+            "--deps",
+            "owned",
+            "--offline",
+            "--include-same-repo",
+            "--extract-nickel",
+            "policies/shared.ncl",
+            "--apply",
+            "--json",
+            "--min-tokens",
+            "10",
+            app.to_str().unwrap(),
+        ],
+    );
+    assert!(out_ncl.status.success(), "stderr: {}", stderr(&out_ncl));
+    assert_eq!(
+        fs::read_to_string(ext_dep.join("policies/a.ncl")).unwrap(),
+        ext_ncl_a_before,
+        "--extract-nickel must never edit read-only dep .ncl files"
+    );
+    assert_eq!(
+        fs::read_to_string(ext_dep.join("policies/b.ncl")).unwrap(),
+        ext_ncl_b_before,
+        "--extract-nickel must never edit read-only dep .ncl files"
+    );
+    assert!(
+        !ext_dep.join("policies/shared.ncl").exists(),
+        "--extract-nickel must never create shared.ncl inside a read-only dep"
+    );
+    assert!(
+        app.join("policies/shared.ncl").is_file(),
+        "writable first-party repo should still get its extracted shared.ncl"
+    );
+}

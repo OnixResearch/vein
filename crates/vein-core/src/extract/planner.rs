@@ -1836,10 +1836,14 @@ pub(super) fn find_crate_root_file<'a>(
 }
 
 /// Extract `(package_name, version)` from a dependency repo identifier such as
-/// `dep:cargo:serde@1.0.200` or `dep:nix:nixpkgs`.
+/// `dep:cargo:serde@1.0.200`, `dep:cargo:serde@1.0.200:1a2b3c4d`, or `dep:nix:nixpkgs@abcdef12`.
 fn parse_dep_repo_id(repo: &str) -> (Option<String>, Option<String>) {
+    fn strip_suffixes(s: &str) -> &str {
+        let s = s.split('#').next().unwrap_or(s);
+        s.split(':').next().unwrap_or(s)
+    }
     if let Some(rest) = repo.strip_prefix("dep:cargo:") {
-        let rest = rest.split('#').next().unwrap_or(rest);
+        let rest = strip_suffixes(rest);
         if let Some((pkg, ver)) = rest.split_once('@') {
             return (
                 (!pkg.is_empty()).then(|| pkg.to_owned()),
@@ -1849,7 +1853,13 @@ fn parse_dep_repo_id(repo: &str) -> (Option<String>, Option<String>) {
         return ((!rest.is_empty()).then(|| rest.to_owned()), None);
     }
     if let Some(rest) = repo.strip_prefix("dep:nix:") {
-        let rest = rest.split('#').next().unwrap_or(rest);
+        let rest = strip_suffixes(rest);
+        if let Some((pkg, rev)) = rest.split_once('@') {
+            return (
+                (!pkg.is_empty()).then(|| pkg.to_owned()),
+                (!rev.is_empty()).then(|| rev.to_owned()),
+            );
+        }
         return ((!rest.is_empty()).then(|| rest.to_owned()), None);
     }
     (None, None)

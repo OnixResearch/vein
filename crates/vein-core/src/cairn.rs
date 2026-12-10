@@ -694,14 +694,13 @@ fn type_proposal(
 }
 
 fn dep_package_label(repo: &str) -> String {
-    if let Some(rest) = repo.strip_prefix("dep:cargo:") {
+    if let Some(rest) = repo
+        .strip_prefix("dep:cargo:")
+        .or_else(|| repo.strip_prefix("dep:nix:"))
+    {
         let rest = rest.split('#').next().unwrap_or(rest);
+        let rest = rest.split(':').next().unwrap_or(rest);
         let pkg = rest.split('@').next().unwrap_or(rest);
-        if !pkg.is_empty() {
-            return pkg.to_owned();
-        }
-    } else if let Some(rest) = repo.strip_prefix("dep:nix:") {
-        let pkg = rest.split('#').next().unwrap_or(rest);
         if !pkg.is_empty() {
             return pkg.to_owned();
         }

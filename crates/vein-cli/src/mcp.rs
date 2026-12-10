@@ -496,8 +496,10 @@ impl McpServer {
                         continue;
                     }
                     // Lazily read ONLY matching dependency files from disk; never retain
-                    // raw dependency source strings in memory.
-                    let abs_path = dep.root_dir.join(rel);
+                    // raw dependency source strings in memory. Reject symlinks/escapes.
+                    let Some(abs_path) = crate::safe_dep_read_path(&dep.root_dir, rel) else {
+                        continue;
+                    };
                     let text = match fs::read_to_string(&abs_path) {
                         Ok(text) => text,
                         Err(e) => {

@@ -1085,7 +1085,9 @@ fn ingest_cargo_metadata_entry(
     let mut direct_from_ws: BTreeSet<&str> = BTreeSet::new();
     for ws_id in &ws_members {
         if let Some(rnode) = resolve_by_id.get(ws_id) {
-            for dep in normal_unconditional_resolve_deps(rnode, pkg_by_id.get(ws_id).copied()) {
+            for dep in
+                normal_unconditional_resolve_deps(rnode, pkg_by_id.get(ws_id).copied(), &pkg_by_id)
+            {
                 direct_from_ws.insert(dep.pkg_id);
             }
         } else if let Some(pkg) = pkg_by_id.get(ws_id) {
@@ -1128,7 +1130,7 @@ fn ingest_cargo_metadata_entry(
 
         let mut direct_deps = Vec::new();
         if let Some(rnode) = resolve_by_id.get(pkg.id.as_str()) {
-            for resolved_dep in normal_unconditional_resolve_deps(rnode, Some(pkg)) {
+            for resolved_dep in normal_unconditional_resolve_deps(rnode, Some(pkg), &pkg_by_id) {
                 let Some(target_info) = mapped.get(resolved_dep.pkg_id) else {
                     continue;
                 };
@@ -1222,6 +1224,7 @@ struct NormalResolveDep<'a> {
 fn normal_unconditional_resolve_deps<'a>(
     rnode: &'a CargoResolveNode,
     pkg: Option<&'a CargoPackage>,
+    pkg_by_id: &BTreeMap<&'a str, &'a CargoPackage>,
 ) -> Vec<NormalResolveDep<'a>> {
     if !rnode.deps.is_empty() {
         return rnode
@@ -1243,20 +1246,25 @@ fn normal_unconditional_resolve_deps<'a>(
             .collect();
     }
     // Fallback for minimal resolve nodes carrying only `dependencies: Vec<String>`.
-    let allowed_normal_names: Option<BTreeSet<&str>> = pkg.map(|p| {
-        p.dependencies
-            .iter()
-            .filter(|d| d.kind.is_none() && d.target.is_none())
-            .map(|d| d.name.as_str())
-            .collect()
-    });
+    // Bypass filtering ONLY when the manifest declares no `dependencies` metadata at all;
+    // when manifest deps are present, require an exact package-name match against normal
+    // unconditional deps so dev-only/build-only deps never leak into the graph.
+    let allowed_normal_names: Option<BTreeSet<&str>> =
+        pkg.filter(|p| !p.dependencies.is_empty()).map(|p| {
+            p.dependencies
+                .iter()
+                .filter(|d| d.kind.is_none() && d.target.is_none())
+                .map(|d| d.name.as_str())
+                .collect()
+        });
     rnode
         .dependencies
         .iter()
         .filter(|dep_id| {
             allowed_normal_names.as_ref().is_none_or(|names| {
-                // If the manifest lists deps, keep only those not exclusively dev/build/target-gated.
-                names.is_empty() || names.iter().any(|name| dep_id.contains(name))
+                pkg_by_id
+                    .get(dep_id.as_str())
+                    .is_some_and(|target| names.contains(target.name.as_str()))
             })
         })
         .map(|dep_id| NormalResolveDep {
@@ -1411,11 +1419,14 @@ fn ingest_unit2nix_plan(
             SourceRole::TransitiveDependency
         };
         let is_proc_macro = krate.proc_macro;
-        let has_lib_target = krate.lib_path.is_some()
-            || krate
+        let has_lib_target = if krate.lib_crate_types.is_empty() {
+            krate.lib_path.is_some()
+        } else {
+            krate
                 .lib_crate_types
                 .iter()
-                .any(|k| matches!(k.as_str(), "lib" | "rlib"));
+                .any(|k| matches!(k.as_str(), "lib" | "rlib"))
+        };
         let is_library = !is_proc_macro && has_lib_target;
 
         let mut direct_deps = Vec::new();
@@ -1509,16 +1520,40 @@ fn map_unit2nix_crate(
 
     match &krate.source {
         Some(Unit2NixSource::Local { path }) => {
-            let (manifest_path, root_prefix) = normalize_local(path);
-            MappedNixCrate {
-                id: UnitId {
-                    repo: repo_name.to_owned(),
-                    unit: krate.crate_name.clone(),
-                },
-                manifest_path,
-                root_prefix,
-                is_owned: true,
-                is_git: false,
+            let cleaned = path.replace('\\', "/");
+            let is_absolute = cleaned.starts_with('/')
+                || (cleaned.len() >= 2
+                    && cleaned.as_bytes()[0].is_ascii_alphabetic()
+                    && cleaned.as_bytes()[1] == b':');
+            let escapes_root = cleaned.split('/').any(|seg| seg == "..");
+            if is_absolute || escapes_root {
+                let dep_repo = if krate.version.is_empty() {
+                    format!("dep:cargo:{}", krate.crate_name)
+                } else {
+                    format!("dep:cargo:{}@{}", krate.crate_name, krate.version)
+                };
+                MappedNixCrate {
+                    id: UnitId {
+                        repo: dep_repo,
+                        unit: krate.crate_name.clone(),
+                    },
+                    manifest_path: "Cargo.toml".to_owned(),
+                    root_prefix: String::new(),
+                    is_owned: false,
+                    is_git: false,
+                }
+            } else {
+                let (manifest_path, root_prefix) = normalize_local(path);
+                MappedNixCrate {
+                    id: UnitId {
+                        repo: repo_name.to_owned(),
+                        unit: krate.crate_name.clone(),
+                    },
+                    manifest_path,
+                    root_prefix,
+                    is_owned: true,
+                    is_git: false,
+                }
             }
         }
         Some(Unit2NixSource::Git { url, sub_dir, .. }) => {
@@ -2979,5 +3014,170 @@ pub fn pure_fold_b(values: &[u64], seed: u64) -> u64 {
         );
         assert_eq!(ws_bundles[0].type_cluster_hashes, vec!["deadbeef"]);
         let _ = CrossRepoPolicy::IncludeSameRepo;
+    }
+
+    #[test]
+    fn unit2nix_classifies_cdylib_as_non_lib_and_out_of_tree_local_as_external_dep() {
+        let plan_json = r#"{
+            "version": 2,
+            "workspaceMembers": {
+                "app": "path+file:///ws/app#app@0.1.0",
+                "ffi": "path+file:///ws/ffi#ffi@0.1.0"
+            },
+            "crates": {
+                "path+file:///ws/app#app@0.1.0": {
+                    "crateName": "app",
+                    "version": "0.1.0",
+                    "source": { "type": "local", "path": "app" },
+                    "dependencies": [
+                        { "packageId": "path+file:///external/ext-abs#ext-abs@0.2.0", "externCrateName": "ext_abs" },
+                        { "packageId": "path+file:///sibling/ext-rel#ext-rel@0.3.0", "externCrateName": "ext_rel" }
+                    ],
+                    "libPath": "src/lib.rs",
+                    "libCrateTypes": ["rlib"]
+                },
+                "path+file:///ws/ffi#ffi@0.1.0": {
+                    "crateName": "ffi",
+                    "version": "0.1.0",
+                    "source": { "type": "local", "path": "ffi" },
+                    "dependencies": [],
+                    "libPath": "src/lib.rs",
+                    "libCrateTypes": ["cdylib", "staticlib"]
+                },
+                "path+file:///external/ext-abs#ext-abs@0.2.0": {
+                    "crateName": "ext-abs",
+                    "version": "0.2.0",
+                    "source": { "type": "local", "path": "/external/ext-abs" },
+                    "dependencies": [],
+                    "libPath": "src/lib.rs",
+                    "libCrateTypes": ["lib"]
+                },
+                "path+file:///sibling/ext-rel#ext-rel@0.3.0": {
+                    "crateName": "ext-rel",
+                    "version": "0.3.0",
+                    "source": { "type": "local", "path": "../sibling/ext-rel" },
+                    "dependencies": [],
+                    "libPath": "src/lib.rs",
+                    "libCrateTypes": ["lib"]
+                }
+            }
+        }"#;
+
+        let graph = UnitGraph::from_unit2nix_build_plan_json(&[("myrepo", plan_json)]).unwrap();
+        let app = graph.get(&uid("myrepo", "app")).expect("app");
+        assert!(app.is_library);
+        let ffi = graph.get(&uid("myrepo", "ffi")).expect("ffi");
+        assert!(
+            !ffi.is_library,
+            "cdylib/staticlib-only crate must not be classified as a Rust library"
+        );
+        assert!(
+            graph.get(&uid("myrepo", "ext-abs")).is_none(),
+            "absolute out-of-tree local path must not be owned by myrepo"
+        );
+        assert!(
+            graph.get(&uid("myrepo", "ext-rel")).is_none(),
+            "..-escaping out-of-tree local path must not be owned by myrepo"
+        );
+        let ext_abs = graph
+            .get(&uid("dep:cargo:ext-abs@0.2.0", "ext-abs"))
+            .expect("ext-abs external dep");
+        assert_eq!(ext_abs.role, SourceRole::DirectDependency);
+        assert!(ext_abs.root_prefix.is_empty());
+        let ext_rel = graph
+            .get(&uid("dep:cargo:ext-rel@0.3.0", "ext-rel"))
+            .expect("ext-rel external dep");
+        assert_eq!(ext_rel.role, SourceRole::DirectDependency);
+        assert!(ext_rel.root_prefix.is_empty());
+    }
+
+    #[test]
+    fn cargo_resolve_fallback_excludes_dev_only_deps_and_avoids_substring_matches() {
+        let meta_json = r#"{
+            "workspace_root": "/ws",
+            "workspace_members": ["app 0.1.0 (path+file:///ws/app)", "helper 0.1.0 (path+file:///ws/helper)"],
+            "packages": [
+                {
+                    "id": "app 0.1.0 (path+file:///ws/app)",
+                    "name": "app",
+                    "version": "0.1.0",
+                    "source": null,
+                    "manifest_path": "/ws/app/Cargo.toml",
+                    "targets": [{"kind": ["lib"], "name": "app"}],
+                    "dependencies": [
+                        {"name": "log", "req": "^0.4", "kind": null, "target": null},
+                        {"name": "dialog", "req": "^0.1", "kind": "dev", "target": null}
+                    ]
+                },
+                {
+                    "id": "helper 0.1.0 (path+file:///ws/helper)",
+                    "name": "helper",
+                    "version": "0.1.0",
+                    "source": null,
+                    "manifest_path": "/ws/helper/Cargo.toml",
+                    "targets": [{"kind": ["lib"], "name": "helper"}],
+                    "dependencies": [
+                        {"name": "app", "req": "*", "kind": "dev", "target": null}
+                    ]
+                },
+                {
+                    "id": "log 0.4.22 (registry+https://github.com/rust-lang/crates.io-index)",
+                    "name": "log",
+                    "version": "0.4.22",
+                    "source": "registry+https://github.com/rust-lang/crates.io-index",
+                    "manifest_path": "/cargo/log-0.4.22/Cargo.toml",
+                    "targets": [{"kind": ["lib"], "name": "log"}],
+                    "dependencies": []
+                },
+                {
+                    "id": "dialog 0.1.0 (registry+https://github.com/rust-lang/crates.io-index)",
+                    "name": "dialog",
+                    "version": "0.1.0",
+                    "source": "registry+https://github.com/rust-lang/crates.io-index",
+                    "manifest_path": "/cargo/dialog-0.1.0/Cargo.toml",
+                    "targets": [{"kind": ["lib"], "name": "dialog"}],
+                    "dependencies": []
+                }
+            ],
+            "resolve": {
+                "nodes": [
+                    {
+                        "id": "app 0.1.0 (path+file:///ws/app)",
+                        "dependencies": [
+                            "log 0.4.22 (registry+https://github.com/rust-lang/crates.io-index)",
+                            "dialog 0.1.0 (registry+https://github.com/rust-lang/crates.io-index)"
+                        ],
+                        "deps": [],
+                        "features": []
+                    },
+                    {
+                        "id": "helper 0.1.0 (path+file:///ws/helper)",
+                        "dependencies": ["app 0.1.0 (path+file:///ws/app)"],
+                        "deps": [],
+                        "features": []
+                    }
+                ]
+            }
+        }"#;
+
+        let graph =
+            UnitGraph::from_cargo_metadata_json(&[("ws", meta_json)], &BTreeMap::new()).unwrap();
+        let app = graph.get(&uid("ws", "app")).expect("app");
+        let app_targets: Vec<&str> = app
+            .direct_deps
+            .iter()
+            .map(|e| e.target.unit.as_str())
+            .collect();
+        assert_eq!(
+            app_targets,
+            vec!["log"],
+            "dev dep `dialog` must not match normal dep `log` by substring"
+        );
+        let helper = graph.get(&uid("ws", "helper")).expect("helper");
+        assert!(
+            helper.direct_deps.is_empty(),
+            "crate with only dev-dependencies must not leak dev-dep edges in resolve fallback: {:?}",
+            helper.direct_deps
+        );
     }
 }

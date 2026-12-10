@@ -281,25 +281,17 @@ fn scan(cli: &CliArgs, file_cfg: &VeinFileConfig) -> Result<Scan, String> {
 
                 if dep.depth == DepDepth::OwnedFirstParty {
                     cache.ingest_files(&mut analyzer, &dep.repo_id, &files);
-                    let is_local_writable =
-                        dep.ecosystem == DepEcosystem::Cargo && dep.cache_key.contains(":path-");
                     if dep.ecosystem == DepEcosystem::Cargo {
                         owned_repo_roots.insert(
                             dep.repo_id.clone(),
                             dep.root_dir.to_string_lossy().into_owned(),
                         );
                     }
-                    if is_local_writable {
-                        if capture_sources {
-                            for (file, _) in files {
-                                sources.insert((dep.repo_id.clone(), file.rel_path), file.source);
-                            }
-                        }
-                        repo_roots.insert(dep.repo_id, dep.root_dir);
-                    } else {
-                        read_only_repos.insert(dep.repo_id.clone());
-                        dep_roots.insert(dep.repo_id, dep.root_dir);
-                    }
+                    // Keep `repo_roots` strictly restricted to CLI-specified `<REPO_DIR>...`:
+                    // `--deps owned` / `--owned-org` discovered repos participate in analysis
+                    // and `UnitGraph` as owned first-party units, but stay read-only to `--apply`.
+                    read_only_repos.insert(dep.repo_id.clone());
+                    dep_roots.insert(dep.repo_id, dep.root_dir);
                 } else {
                     scanned_dep_cache = true;
                     let stats = dep_cache.load_or_extract_package(
@@ -489,7 +481,7 @@ fn label_non_rust_manual_plans(plan: &mut ExtractionPlan) {
 }
 
 /// Resolve a read-only dependency file path safely (relative, no `..`, no symlinks).
-fn safe_dep_read_path(root: &Path, rel: &str) -> Option<PathBuf> {
+pub(crate) fn safe_dep_read_path(root: &Path, rel: &str) -> Option<PathBuf> {
     let mut abs = root.to_path_buf();
     let mut has_normal = false;
     for comp in Path::new(rel).components() {
@@ -650,11 +642,14 @@ fn build_extract_config(cli: &CliArgs, read_only_repos: BTreeSet<String>) -> Ext
     }
 }
 
-/// Plan `--extract-nickel` over the scanned `.ncl` sources and merge it into `plan`,
+/// Plan `--extract-nickel` over writable scanned `.ncl` sources and merge it into `plan`,
 /// adding those sources to `original_sources` so the runner checks and restores them.
+/// Read-only dependency repos are strictly excluded.
 fn plan_nickel(
     cli: &CliArgs,
     non_rust_sources: &BTreeMap<SourceKey, String>,
+    repo_roots: &BTreeMap<String, PathBuf>,
+    read_only_repos: &BTreeSet<String>,
     original_sources: &mut BTreeMap<SourceKey, String>,
     plan: &mut ExtractionPlan,
 ) {
@@ -663,7 +658,11 @@ fn plan_nickel(
     };
     let ncl_sources: BTreeMap<SourceKey, String> = non_rust_sources
         .iter()
-        .filter(|((_, path), _)| SourceLanguage::from_path(path) == Some(SourceLanguage::Nickel))
+        .filter(|((repo, path), _)| {
+            SourceLanguage::from_path(path) == Some(SourceLanguage::Nickel)
+                && repo_roots.contains_key(repo)
+                && !read_only_repos.contains(repo)
+        })
         .map(|(key, text)| (key.clone(), text.clone()))
         .collect();
     let config = NickelExtractConfig {
@@ -883,7 +882,14 @@ fn run(cli: &CliArgs) -> Result<(), String> {
         },
     };
     label_non_rust_manual_plans(&mut plan);
-    plan_nickel(cli, &non_rust_sources, &mut original_sources, &mut plan);
+    plan_nickel(
+        cli,
+        &non_rust_sources,
+        &repo_roots,
+        &extract_cfg.read_only_repos,
+        &mut original_sources,
+        &mut plan,
+    );
     check_nickel_verify(cli, &plan, &repo_roots)?;
     let ctx = ApplyCtx {
         repo_roots: &repo_roots,

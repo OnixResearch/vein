@@ -156,6 +156,7 @@ struct ResolvedManifestDep {
     extern_ident: String,
     package: String,
     from_workspace: bool,
+    workspace_default_features: bool,
     features: BTreeSet<String>,
     default_features: bool,
     source_kind: ManifestDepSource,
@@ -168,6 +169,7 @@ struct VerifiedExternalDep {
     extern_ident: String,
     package: String,
     from_workspace: bool,
+    workspace_default_features: bool,
     features: BTreeSet<String>,
     default_features: bool,
     source_kind: ManifestDepSource,
@@ -949,7 +951,10 @@ impl Planner<'_> {
                 .or_else(|| ws_spec.get("default_features"))
                 .and_then(toml::Value::as_bool)
                 .unwrap_or(true);
-            let default_features = local_default_features.unwrap_or(ws_default);
+            // In Cargo, a workspace member cannot disable `default-features = true` set on
+            // `[workspace.dependencies]`, while `default-features = true` on the member
+            // re-enables defaults when the workspace set `default-features = false`.
+            let default_features = ws_default || local_default_features.unwrap_or(false);
             let package = ws_spec
                 .get("package")
                 .and_then(toml::Value::as_str)
@@ -962,6 +967,7 @@ impl Planner<'_> {
                 extern_ident: extern_ident.to_owned(),
                 package,
                 from_workspace: true,
+                workspace_default_features: ws_default,
                 features,
                 default_features,
                 source_kind,
@@ -980,6 +986,7 @@ impl Planner<'_> {
             extern_ident: extern_ident.to_owned(),
             package,
             from_workspace: false,
+            workspace_default_features: false,
             features: local_features,
             default_features: local_default_features.unwrap_or(true),
             source_kind,
@@ -1060,12 +1067,16 @@ impl Planner<'_> {
             features.extend(dep_b.features);
             let default_features = dep_a.default_features || dep_b.default_features;
             let from_workspace = dep_a.from_workspace && dep_b.from_workspace;
+            let workspace_default_features = from_workspace
+                && dep_a.workspace_default_features
+                && dep_b.workspace_default_features;
 
             verified.push(VerifiedExternalDep {
                 dep_key: dep_a.dep_key,
                 extern_ident: ident.clone(),
                 package: dep_a.package,
                 from_workspace,
+                workspace_default_features,
                 features,
                 default_features,
                 source_kind: merged_source,
@@ -1966,7 +1977,11 @@ fn render_dependency_entry(
             }
         }
     }
-    if !dep.default_features {
+    if dep.from_workspace {
+        if dep.default_features && !dep.workspace_default_features {
+            fields.push("default-features = true".to_owned());
+        }
+    } else if !dep.default_features {
         fields.push("default-features = false".to_owned());
     }
     if !dep.features.is_empty() {
@@ -3388,6 +3403,104 @@ mod tests {
             format!("{:?}", plan.manual_plans[0].reason).contains("already exists"),
             "{:?}",
             plan.manual_plans[0].reason
+        );
+    }
+
+    #[test]
+    fn workspace_dependency_default_features_override_is_preserved() {
+        let root_toml = "\
+[workspace]
+members = [\"crates/*\"]
+
+[workspace.dependencies]
+myext = { version = \"1.2\", default-features = false }
+ws-on = { version = \"1.0\", default-features = true }
+";
+        let bin_a_toml = "\
+[package]
+name = \"bin-a\"
+version = \"0.1.0\"
+edition = \"2021\"
+
+[[bin]]
+name = \"bin-a\"
+path = \"src/main.rs\"
+
+[dependencies]
+myext = { workspace = true, default-features = true }
+ws-on = { workspace = true, default-features = false }
+";
+        let bin_b_toml = "\
+[package]
+name = \"bin-b\"
+version = \"0.1.0\"
+edition = \"2021\"
+
+[[bin]]
+name = \"bin-b\"
+path = \"src/main.rs\"
+
+[dependencies]
+myext = { workspace = true, default-features = true }
+ws-on = { workspace = true, default-features = false }
+";
+        let fn_src = |name: &str, arg: &str| {
+            format!(
+                "pub fn {name}({arg}: &[u8]) -> usize {{\n\
+                    let a = ::myext::count({arg});\n\
+                    let b = ::ws_on::measure({arg});\n\
+                    let c = a.wrapping_add(b);\n\
+                    if c > 10 {{ c.wrapping_mul(3) }} else {{ c.wrapping_add(7) }}\n\
+                }}\n"
+            )
+        };
+        let fx = Fixture::new(
+            &[
+                (
+                    "crates/bin-a/src/main.rs",
+                    format!("{}\nfn main() {{}}\n", fn_src("calc_a", "xs")),
+                ),
+                (
+                    "crates/bin-b/src/main.rs",
+                    format!("{}\nfn main() {{}}\n", fn_src("calc_b", "ys")),
+                ),
+            ],
+            &[
+                ("Cargo.toml", root_toml),
+                ("crates/bin-a/Cargo.toml", bin_a_toml),
+                ("crates/bin-b/Cargo.toml", bin_b_toml),
+            ],
+        );
+        let mut analyzer = Analyzer::new(AnalysisConfig {
+            min_fn_tokens: 15,
+            min_shared_shingles: 4,
+            cross_repo: CrossRepoPolicy::IncludeSameRepo,
+            ..Default::default()
+        });
+        for ((repo, path), src) in &fx.sources {
+            analyzer.ingest_source(repo, path, src);
+        }
+        let plan = plan_extractions_with_workspace(
+            &analyzer.finish(),
+            &fx.sources,
+            &fx.manifests,
+            &ExtractConfig {
+                cross_crate: CrossCrateExtraction::Enabled,
+                create_shared_crate: CreateSharedCratePolicy::Enabled,
+                ..ExtractConfig::default()
+            },
+        );
+        assert_eq!(plan.actions.len(), 1, "manual: {:#?}", plan.manual_plans);
+        let rendered_toml = fx.render(&plan, "crates/demo-shared/Cargo.toml");
+        assert!(
+            rendered_toml.contains("myext = { workspace = true, default-features = true }"),
+            "expected workspace default-features = true override to be preserved:\n{rendered_toml}"
+        );
+        assert!(
+            rendered_toml.contains("ws-on = { workspace = true }")
+                && !rendered_toml
+                    .contains("ws-on = { workspace = true, default-features = false }"),
+            "member cannot disable workspace default-features = true:\n{rendered_toml}"
         );
     }
 }
