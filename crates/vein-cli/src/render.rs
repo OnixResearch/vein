@@ -11,6 +11,7 @@ use vein_core::cairn::CairnProposal;
 use vein_core::cluster::SeamCategory;
 use vein_core::diff_explain::{DivergenceKind, explain_divergence};
 use vein_core::extract::{ExtractionActionKind, ExtractionPlan, ManualPlanReason, SourceKey};
+use vein_core::extract_dag::ExtractDagPlan;
 use vein_core::index::AnalysisReport;
 use vein_core::ratchet::{BaselineSnapshot, RatchetDiff};
 use vein_core::unit_graph::{
@@ -229,6 +230,75 @@ pub fn emit_cairn_dir(dir: &Path, proposals: &[CairnProposal]) -> Result<(), Str
         reject_symlink_path(&change_dir)?;
         write_atomic_no_symlink(&change_dir.join("proposal.md"), &p.proposal_markdown)?;
         write_atomic_no_symlink(&change_dir.join("tasks.md"), &p.tasks_markdown)?;
+    }
+    Ok(())
+}
+
+/// Strictly validate that an extract-DAG relative file path consists ONLY of
+/// `Component::Normal` segments (rejecting empty paths, `.`, `..`, leading/trailing `/`,
+/// empty segments, backslashes, NUL bytes, and prefixes).
+fn validate_extract_dag_rel_path(rel: &str) -> Result<PathBuf, String> {
+    if rel.is_empty()
+        || rel.contains('\0')
+        || rel.contains('\\')
+        || rel.starts_with('/')
+        || rel.ends_with('/')
+    {
+        return Err(format!("unsafe extract DAG output path `{rel}`"));
+    }
+    let mut out = PathBuf::new();
+    let mut segment_count = 0usize;
+    for seg in rel.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(format!("unsafe extract DAG output path `{rel}`"));
+        }
+        let mut comps = Path::new(seg).components();
+        match (comps.next(), comps.next()) {
+            (Some(Component::Normal(part)), None) => {
+                out.push(part);
+                segment_count += 1;
+            }
+            _ => return Err(format!("unsafe extract DAG output path `{rel}`")),
+        }
+    }
+    let mut normal_count = 0usize;
+    for comp in Path::new(rel).components() {
+        match comp {
+            Component::Normal(_) => normal_count += 1,
+            _ => return Err(format!("unsafe extract DAG output path `{rel}`")),
+        }
+    }
+    if segment_count == 0 || normal_count != segment_count {
+        return Err(format!("unsafe extract DAG output path `{rel}`"));
+    }
+    Ok(out)
+}
+
+/// Write synthesized shared-library crates, consumer patches, `manifest.json`, and
+/// `extract-plan.ncl` under `dir`, refusing path traversal and symlinked paths.
+pub fn emit_extract_dag_dir(dir: &Path, plan: &ExtractDagPlan) -> Result<(), String> {
+    // Validate every relative path key before creating directories or writing any file.
+    let validated: Vec<(PathBuf, &str)> = plan
+        .files
+        .iter()
+        .map(|(rel, content)| {
+            let clean = validate_extract_dag_rel_path(rel)?;
+            Ok((clean, content.as_str()))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+
+    reject_symlink_path(dir)?;
+    fs::create_dir_all(dir).map_err(|e| {
+        format!(
+            "failed to create extract DAG output dir {}: {e}",
+            dir.display()
+        )
+    })?;
+    reject_symlink_path(dir)?;
+
+    for (rel, content) in validated {
+        let target = dir.join(&rel);
+        write_atomic_no_symlink(&target, content)?;
     }
     Ok(())
 }
@@ -703,6 +773,19 @@ pub fn human_extraction(
                 action.summary
             )
             .map_err(io_err)?;
+            if action.kind == ExtractionActionKind::DelegateToDependency {
+                let dep_pkg = action
+                    .canonical
+                    .package_name
+                    .as_deref()
+                    .unwrap_or(&action.canonical.repo);
+                writeln!(
+                    out,
+                    "    [delegate-to-dep] dependency `{dep_pkg}` ({}) left read-only",
+                    action.canonical.repo
+                )
+                .map_err(io_err)?;
+            }
             match &outcome.status {
                 ActionStatus::DryRun => writeln!(out, "{}", action.preview_diff).map_err(io_err)?,
                 ActionStatus::RolledBack(err) | ActionStatus::Failed(err) => {
@@ -799,4 +882,200 @@ pub fn human_extraction(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use vein_core::extract::ExtractionAction;
+    use vein_core::index::CodeUnitRef;
+    use vein_core::{SourceRole, UnitKind};
+
+    static RENDER_TEST_NONCE: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let seq = RENDER_TEST_NONCE.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "vein-render-{label}-{}-{nanos}-{seq}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn emit_extract_dag_dir_writes_nested_files_atomically() {
+        let tmp = TempDir::new("dag-ok");
+        let out_dir = tmp.0.join("dag-out");
+        let plan = ExtractDagPlan {
+            bundles: Vec::new(),
+            files: BTreeMap::from([
+                (
+                    "extract-plan.ncl".to_owned(),
+                    "{ name = \"ok\" }\n".to_owned(),
+                ),
+                ("manifest.json".to_owned(), "{}\n".to_owned()),
+                (
+                    "libs/shared-util/Cargo.toml".to_owned(),
+                    "[package]\nname = \"shared-util\"\n".to_owned(),
+                ),
+                (
+                    "libs/shared-util/src/lib.rs".to_owned(),
+                    "pub fn f() -> u32 { 1 }\n".to_owned(),
+                ),
+            ]),
+        };
+
+        emit_extract_dag_dir(&out_dir, &plan).expect("valid DAG plan must write cleanly");
+        for (rel, expected) in &plan.files {
+            let actual = fs::read_to_string(out_dir.join(rel)).unwrap();
+            assert_eq!(&actual, expected);
+        }
+    }
+
+    #[test]
+    fn emit_extract_dag_dir_rejects_traversal_and_unsafe_keys_without_partial_writes() {
+        for bad_key in [
+            "",
+            ".",
+            "./manifest.json",
+            "libs/./a.rs",
+            "../escape.txt",
+            "libs/../../escape.txt",
+            "/etc/passwd",
+            "libs//a.rs",
+            "libs/",
+            "libs\\a.rs",
+            "a\0b.rs",
+        ] {
+            let tmp = TempDir::new("dag-bad-key");
+            let out_dir = tmp.0.join("out");
+            let plan = ExtractDagPlan {
+                bundles: Vec::new(),
+                files: BTreeMap::from([
+                    ("extract-plan.ncl".to_owned(), "ok".to_owned()),
+                    (bad_key.to_owned(), "bad".to_owned()),
+                ]),
+            };
+            let err = emit_extract_dag_dir(&out_dir, &plan)
+                .expect_err(&format!("unsafe key {bad_key:?} must be rejected"));
+            assert!(
+                err.contains("unsafe extract DAG output path"),
+                "unexpected error for {bad_key:?}: {err}"
+            );
+            assert!(
+                !out_dir.exists(),
+                "output dir must not be created when key {bad_key:?} is rejected"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn emit_extract_dag_dir_refuses_symlinked_target_dir_and_subdir() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new("dag-symlink");
+        let real_dir = tmp.0.join("real");
+        fs::create_dir_all(&real_dir).unwrap();
+        let linked_dir = tmp.0.join("linked-out");
+        symlink(&real_dir, &linked_dir).unwrap();
+
+        let plan = ExtractDagPlan {
+            bundles: Vec::new(),
+            files: BTreeMap::from([("manifest.json".to_owned(), "{}\n".to_owned())]),
+        };
+        let err = emit_extract_dag_dir(&linked_dir, &plan)
+            .expect_err("symlinked target directory must be refused");
+        assert!(err.contains("symlink"), "{err}");
+        assert!(!real_dir.join("manifest.json").exists());
+
+        // Also refuse a symlinked intermediate directory inside an otherwise normal root.
+        let root_dir = tmp.0.join("normal-out");
+        fs::create_dir_all(&root_dir).unwrap();
+        symlink(&real_dir, root_dir.join("libs")).unwrap();
+        let nested_plan = ExtractDagPlan {
+            bundles: Vec::new(),
+            files: BTreeMap::from([(
+                "libs/shared/Cargo.toml".to_owned(),
+                "[package]\n".to_owned(),
+            )]),
+        };
+        let err = emit_extract_dag_dir(&root_dir, &nested_plan)
+            .expect_err("symlinked intermediate directory must be refused");
+        assert!(err.contains("symlink"), "{err}");
+        assert!(!real_dir.join("shared").exists());
+    }
+
+    #[test]
+    fn human_extraction_renders_delegate_to_dependency_action() {
+        let make_unit = |repo: &str, role: SourceRole, pkg: Option<&str>| CodeUnitRef {
+            repo: repo.to_owned(),
+            path: "src/lib.rs".to_owned(),
+            kind: UnitKind::Function,
+            symbol: "helper".to_owned(),
+            start_line: 1,
+            end_line: 5,
+            line_count: 5,
+            token_count: 25,
+            blake3: String::new(),
+            strict_blake3: String::new(),
+            literal_blake3: String::new(),
+            is_test: false,
+            role,
+            visibility: Default::default(),
+            package_name: pkg.map(str::to_owned),
+        };
+        let plan = ExtractionPlan {
+            actions: vec![ExtractionAction {
+                id: "extract-1".to_owned(),
+                kind: ExtractionActionKind::DelegateToDependency,
+                canonical: make_unit(
+                    "dep:cargo:dep-util@0.1.0",
+                    SourceRole::DirectDependency,
+                    Some("dep-util"),
+                ),
+                duplicate: make_unit("app", SourceRole::FirstParty, None),
+                edits: Vec::new(),
+                summary: "Delegate app/src/lib.rs::helper -> ::dep_util::helper".to_owned(),
+                preview_diff: "--- a/src/lib.rs\n+++ b/src/lib.rs\n".to_owned(),
+            }],
+            manual_plans: Vec::new(),
+        };
+        let outcomes = vec![ActionOutcome {
+            id: "extract-1".to_owned(),
+            summary: plan.actions[0].summary.clone(),
+            status: ActionStatus::AppliedVerified,
+        }];
+        let mut buf = Vec::new();
+        human_extraction(&mut buf, &plan, &outcomes, ExtractMode::Apply).unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        assert!(
+            text.contains(
+                "[APPLIED+VERIFIED] extract-1: Delegate app/src/lib.rs::helper -> ::dep_util::helper"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "[delegate-to-dep] dependency `dep-util` (dep:cargo:dep-util@0.1.0) left read-only"
+            ),
+            "{text}"
+        );
+    }
 }

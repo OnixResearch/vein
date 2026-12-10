@@ -8,11 +8,12 @@
 //!        [--extract-nickel REL_PATH]
 //!        [--parameterize | --parameterize-closures] [--max-params N] [--semantic]
 //!        [--extract-methods | --extract-traits] [--extract-blocks] [--inline-private]
-//!        [--inline-cross-file] [--cross-crate] [--create-shared-crate] [--blocks]
-//!        [--explain-diffs] [--min-jaccard F] [--min-containment F] [--max-matches N]
-//!        [--min-tokens N] [--include-tests] [--exclude GLOB]... [--jobs N] [--no-cache]
-//!        [--cache-stats] [--clear-cache] [--config PATH] [--save-baseline PATH]
+//!        [--inline-cross-file] [--cross-crate] [--create-shared-crate] [--delegate-deps]
+//!        [--blocks] [--explain-diffs] [--min-jaccard F] [--min-containment F]
+//!        [--max-matches N] [--min-tokens N] [--include-tests] [--exclude GLOB]... [--jobs N]
+//!        [--no-cache] [--cache-stats] [--clear-cache] [--config PATH] [--save-baseline PATH]
 //!        [--baseline PATH] [--emit-cairn DIR [--max-cairn-proposals N]]
+//!        [--emit-extract-dag DIR [--max-extract-bundles N]]
 //!        [--emit-mneme PATH --base-rev HEX --scope CLASS:LOCAL --idempotency-key KEY]
 //!        <REPO_DIR>...
 //!   vein mcp      (read-only MCP stdio server; scan a directory named `mcp` as `./mcp`)
@@ -39,11 +40,12 @@ use vein_core::cairn::{emit_cairn_proposals, emit_unit_graph_cairn_proposals};
 use vein_core::config::VeinFileConfig;
 use vein_core::extract::{
     AutoParameterize, BlockExtractionPolicy, CreateSharedCratePolicy, CrossCrateExtraction,
-    DEFAULT_NICKEL_MIN_TOKENS, ExtractConfig, ExtractionActionKind, ExtractionPlan,
-    ManualPlanReason, MethodExtraction, NickelExtractConfig, PrivateInlinePolicy,
+    DEFAULT_NICKEL_MIN_TOKENS, DepDelegationPolicy, ExtractConfig, ExtractionActionKind,
+    ExtractionPlan, ManualPlanReason, MethodExtraction, NickelExtractConfig, PrivateInlinePolicy,
     SemanticInferencePolicy, SourceKey, plan_extractions_with_unit_graph, plan_nickel_extractions,
     validate_nickel_target,
 };
+use vein_core::extract_dag::{ExtractDagConfig, build_extract_dag};
 use vein_core::index::{AnalysisConfig, AnalysisReport, BlockDetectionPolicy};
 use vein_core::ratchet::{BaselineSnapshot, diff_against_baseline};
 use vein_core::unit_graph::{UnitGraph, plan_shared_lib_bundles};
@@ -53,8 +55,8 @@ use vein_core::{Analyzer, CrossRepoPolicy, SourceLanguage, SourceRole, TestPolic
 use crate::cache::{CacheKey, CacheStats, DepCache, ScanCache};
 use crate::cli::{
     BlockDetection, BlockExtractionMode, CacheOptions, CliArgs, CreateSharedCrateMode,
-    CrossCrateMode, DiffExplanation, ExtractMode, MethodExtractionMode, OutputFormat,
-    ParameterizeMode, PrivateInlineMode, RustExtraction, SemanticMode, VerifyMode,
+    CrossCrateMode, DepDelegationMode, DiffExplanation, ExtractMode, MethodExtractionMode,
+    OutputFormat, ParameterizeMode, PrivateInlineMode, RustExtraction, SemanticMode, VerifyMode,
 };
 use crate::deps::{DepDepth, DepEcosystem, DepResolveOptions, DepsMode};
 use crate::render::{CratePlacements, LanguageCounts};
@@ -179,6 +181,7 @@ fn scan(cli: &CliArgs, file_cfg: &VeinFileConfig) -> Result<Scan, String> {
     let capture_sources = cli.extract_mode != ExtractMode::Off
         || cli.features.explain_diffs == DiffExplanation::Hunks
         || cli.plan_shared_libs
+        || cli.emit_extract_dag.is_some()
         || (cli.emit_cairn.is_some() && cli.deps != DepsMode::None);
 
     let repos = resolve_repo_names(&cli.repos)?;
@@ -218,7 +221,11 @@ fn scan(cli: &CliArgs, file_cfg: &VeinFileConfig) -> Result<Scan, String> {
     };
     let mut scanned_dep_cache = false;
 
-    if cli.deps != DepsMode::None || cli.plan_shared_libs {
+    if cli.deps != DepsMode::None
+        || cli.plan_shared_libs
+        || cli.emit_extract_dag.is_some()
+        || cli.features.delegate_deps == DepDelegationMode::Enabled
+    {
         let repo_pairs: Vec<(String, PathBuf)> = repo_roots
             .iter()
             .map(|(name, dir)| (name.clone(), dir.clone()))
@@ -507,30 +514,79 @@ pub(crate) fn safe_dep_read_path(root: &Path, rel: &str) -> Option<PathBuf> {
         .then_some(abs)
 }
 
+/// Compute `<crate_prefix>src/lib.rs` and every ancestor/leaf module file
+/// (`<crate_prefix>src/<a>.rs` and `<crate_prefix>src/<a>/mod.rs`) along a dependency Rust
+/// file path so `dep_delegate::resolve_pub_dep_fn_path` can verify every `pub mod` /
+/// `pub use` link (and catch ambiguous `a.rs` + `a/mod.rs` pairs).
+fn dep_module_chain_paths(rel_path: &str) -> Vec<String> {
+    if SourceLanguage::from_path(rel_path) != Some(SourceLanguage::Rust) {
+        return Vec::new();
+    }
+    let (crate_prefix, rel_under_src) = if let Some(rest) = rel_path.strip_prefix("src/") {
+        ("", rest)
+    } else if let Some(idx) = rel_path.find("/src/") {
+        (&rel_path[..=idx], &rel_path[idx + 5..])
+    } else {
+        return Vec::new();
+    };
+
+    let mut paths = Vec::new();
+    paths.push(format!("{crate_prefix}src/lib.rs"));
+
+    if rel_under_src == "lib.rs" {
+        return paths;
+    }
+    let Some(no_ext) = rel_under_src.strip_suffix(".rs") else {
+        return paths;
+    };
+    let mut segments: Vec<&str> = no_ext.split('/').filter(|s| !s.is_empty()).collect();
+    if segments.last().copied() == Some("mod") {
+        segments.pop();
+    }
+    let mut joined = String::new();
+    for seg in segments {
+        if !joined.is_empty() {
+            joined.push('/');
+        }
+        joined.push_str(seg);
+        paths.push(format!("{crate_prefix}src/{joined}.rs"));
+        paths.push(format!("{crate_prefix}src/{joined}/mod.rs"));
+    }
+    paths
+}
+
 /// Lazily read source files for read-only dependencies ONLY when they appear in a winning
-/// match or seam cluster of `report`. Never inserts into `repo_roots`.
+/// match or seam cluster of `report`. When `include_module_chains` is true, also lazily
+/// load `<crate_prefix>src/lib.rs` and ancestor module files via [`safe_dep_read_path`] so
+/// `--delegate-deps` can prove public reachability. Never inserts into `repo_roots`.
 fn load_matched_dep_sources(
     report: &AnalysisReport,
     dep_roots: &BTreeMap<String, PathBuf>,
     sources: &mut BTreeMap<SourceKey, String>,
+    include_module_chains: bool,
 ) {
     if dep_roots.is_empty() {
         return;
     }
     let mut needed: BTreeSet<SourceKey> = BTreeSet::new();
+    let mut record = |repo: &str, path: &str| {
+        if !dep_roots.contains_key(repo) {
+            return;
+        }
+        needed.insert((repo.to_owned(), path.to_owned()));
+        if include_module_chains {
+            for chain_path in dep_module_chain_paths(path) {
+                needed.insert((repo.to_owned(), chain_path));
+            }
+        }
+    };
     for m in &report.matches {
-        if dep_roots.contains_key(&m.left.repo) {
-            needed.insert((m.left.repo.clone(), m.left.path.clone()));
-        }
-        if dep_roots.contains_key(&m.right.repo) {
-            needed.insert((m.right.repo.clone(), m.right.path.clone()));
-        }
+        record(&m.left.repo, &m.left.path);
+        record(&m.right.repo, &m.right.path);
     }
     for cluster in &report.clusters {
         for member in &cluster.members {
-            if dep_roots.contains_key(&member.repo) {
-                needed.insert((member.repo.clone(), member.path.clone()));
-            }
+            record(&member.repo, &member.path);
         }
     }
     for key in needed {
@@ -629,6 +685,10 @@ fn build_extract_config(cli: &CliArgs, read_only_repos: BTreeSet<String>) -> Ext
         SemanticMode::Off => SemanticInferencePolicy::Disabled,
         SemanticMode::LocalInference => SemanticInferencePolicy::Enabled,
     };
+    let delegate_to_deps = match cli.features.delegate_deps {
+        DepDelegationMode::Off => DepDelegationPolicy::Disabled,
+        DepDelegationMode::Enabled => DepDelegationPolicy::Enabled,
+    };
     ExtractConfig {
         extract_to: cli.extract_to.clone(),
         auto_parameterize,
@@ -639,7 +699,7 @@ fn build_extract_config(cli: &CliArgs, read_only_repos: BTreeSet<String>) -> Ext
         semantic_inference,
         read_only_repos,
         create_shared_crate,
-        delegate_to_deps: vein_core::extract::DepDelegationPolicy::Disabled,
+        delegate_to_deps,
     }
 }
 
@@ -743,7 +803,9 @@ fn run(cli: &CliArgs) -> Result<(), String> {
 
     let need_unit_graph = cli.deps != DepsMode::None
         || cli.plan_shared_libs
+        || cli.emit_extract_dag.is_some()
         || cli.features.cross_crate == CrossCrateMode::Enabled
+        || cli.features.delegate_deps == DepDelegationMode::Enabled
         || cli.emit_cairn.is_some();
     let unit_graph = if need_unit_graph {
         Some(build_unit_graph(
@@ -758,7 +820,9 @@ fn run(cli: &CliArgs) -> Result<(), String> {
     };
 
     let shared_lib_bundles = if let Some(ug) = unit_graph.as_ref()
-        && (cli.plan_shared_libs || (cli.emit_cairn.is_some() && cli.deps != DepsMode::None))
+        && (cli.plan_shared_libs
+            || cli.emit_extract_dag.is_some()
+            || (cli.emit_cairn.is_some() && cli.deps != DepsMode::None))
     {
         Some(plan_shared_lib_bundles(&report, &sources, ug))
     } else {
@@ -792,6 +856,28 @@ fn run(cli: &CliArgs) -> Result<(), String> {
         };
         render::emit_cairn_dir(cairn_dir, &proposals)?;
     }
+    if let Some(dag_dir) = &cli.emit_extract_dag
+        && let Some(ug) = unit_graph.as_ref()
+    {
+        let bundles = shared_lib_bundles.as_deref().unwrap_or(&[]);
+        let repo_root_strings: BTreeMap<String, String> = repo_roots
+            .iter()
+            .map(|(name, dir)| {
+                let resolved = owned_repo_roots
+                    .get(name)
+                    .cloned()
+                    .unwrap_or_else(|| dir.to_string_lossy().into_owned());
+                (name.clone(), resolved)
+            })
+            .collect();
+        let dag_cfg = ExtractDagConfig {
+            max_bundles: cli.max_extract_bundles,
+            ..Default::default()
+        };
+        let dag_plan =
+            build_extract_dag(&report, &sources, ug, bundles, &repo_root_strings, &dag_cfg);
+        render::emit_extract_dag_dir(dag_dir, &dag_plan)?;
+    }
 
     let ratchet = if let Some(baseline_path) = &cli.baseline {
         let text = fs::read_to_string(baseline_path)
@@ -805,7 +891,12 @@ fn run(cli: &CliArgs) -> Result<(), String> {
 
     if cli.features.explain_diffs == DiffExplanation::Hunks || cli.extract_mode != ExtractMode::Off
     {
-        load_matched_dep_sources(&report, &dep_roots, &mut sources);
+        load_matched_dep_sources(
+            &report,
+            &dep_roots,
+            &mut sources,
+            cli.features.delegate_deps == DepDelegationMode::Enabled,
+        );
     }
 
     let mut out = std::io::stdout().lock();
@@ -856,6 +947,7 @@ fn run(cli: &CliArgs) -> Result<(), String> {
         .partition(|((_, path), _)| is_non_rust_source(path));
     if extract_cfg.cross_crate == CrossCrateExtraction::Enabled
         || extract_cfg.create_shared_crate == CreateSharedCratePolicy::Enabled
+        || extract_cfg.delegate_to_deps == DepDelegationPolicy::Enabled
     {
         let walk_opts = WalkOptions {
             include_tests: false,
@@ -943,4 +1035,38 @@ fn run(cli: &CliArgs) -> Result<(), String> {
         return Err(format!("baseline ratchet failed: {}", diff.summary));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dep_module_chain_paths_includes_lib_and_every_ancestor_variant() {
+        assert_eq!(dep_module_chain_paths("src/lib.rs"), vec!["src/lib.rs"]);
+        assert_eq!(
+            dep_module_chain_paths("src/a/b/c.rs"),
+            vec![
+                "src/lib.rs",
+                "src/a.rs",
+                "src/a/mod.rs",
+                "src/a/b.rs",
+                "src/a/b/mod.rs",
+                "src/a/b/c.rs",
+                "src/a/b/c/mod.rs",
+            ]
+        );
+        assert_eq!(
+            dep_module_chain_paths("crates/foo/src/a/b/mod.rs"),
+            vec![
+                "crates/foo/src/lib.rs",
+                "crates/foo/src/a.rs",
+                "crates/foo/src/a/mod.rs",
+                "crates/foo/src/a/b.rs",
+                "crates/foo/src/a/b/mod.rs",
+            ]
+        );
+        assert!(dep_module_chain_paths("scripts/helper.py").is_empty());
+        assert!(dep_module_chain_paths("build.rs").is_empty());
+    }
 }

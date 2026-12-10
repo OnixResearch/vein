@@ -112,6 +112,14 @@ pub enum CreateSharedCrateMode {
     Enabled,
 }
 
+/// Mechanically delegating first-party duplicates to already-direct dependencies
+/// (`--delegate-deps`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DepDelegationMode {
+    Off,
+    Enabled,
+}
+
 /// Sub-function AST block clone detection (`--blocks`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlockDetection {
@@ -134,6 +142,7 @@ pub struct FeatureRequests {
     pub inline_private: PrivateInlineMode,
     pub cross_crate: CrossCrateMode,
     pub create_shared_crate: CreateSharedCrateMode,
+    pub delegate_deps: DepDelegationMode,
     pub blocks: BlockDetection,
     pub block_extraction: BlockExtractionMode,
     pub semantic: SemanticMode,
@@ -171,6 +180,9 @@ impl FeatureRequests {
         }
         if self.create_shared_crate == CreateSharedCrateMode::Enabled {
             flags.push("--create-shared-crate".to_owned());
+        }
+        if self.delegate_deps == DepDelegationMode::Enabled {
+            flags.push("--delegate-deps".to_owned());
         }
         if self.blocks == BlockDetection::SubFunctionBlocks {
             flags.push("--blocks".to_owned());
@@ -346,6 +358,10 @@ struct RawArgs {
     /// Allow `--cross-crate` to scaffold a new workspace shared library crate (implies `--cross-crate`).
     #[arg(long)]
     create_shared_crate: bool,
+    /// Rewrite first-party duplicates of exported functions in already-direct dependencies
+    /// to delegate to `::<crate>::...` when `--extract`/`--apply` is active.
+    #[arg(long)]
+    delegate_deps: bool,
     /// Resolve and scan repository dependencies: none, direct, transitive, or owned.
     #[arg(
         long,
@@ -426,6 +442,18 @@ struct RawArgs {
         value_parser = clap::value_parser!(u16).range(1..)
     )]
     max_cairn_proposals: u16,
+    /// Synthesize compilable shared library crates, per-consumer patches, and a typed
+    /// Lattice Nickel workflow (`extract-plan.ncl`) under DIR.
+    #[arg(long, value_name = "DIR")]
+    emit_extract_dag: Option<PathBuf>,
+    /// Maximum shared-library bundles emitted by `--emit-extract-dag`.
+    #[arg(
+        long,
+        value_name = "N",
+        default_value_t = 5,
+        value_parser = clap::value_parser!(u16).range(1..)
+    )]
+    max_extract_bundles: u16,
     /// Repository directories to scan.
     #[arg(value_name = "REPO_DIR", required = true)]
     repos: Vec<PathBuf>,
@@ -464,6 +492,10 @@ pub struct CliArgs {
     pub baseline: Option<PathBuf>,
     pub emit_cairn: Option<PathBuf>,
     pub max_cairn_proposals: usize,
+    /// Output directory for synthesized shared-lib crates, patches, and `extract-plan.ncl`.
+    pub emit_extract_dag: Option<PathBuf>,
+    /// Maximum shared-library bundles emitted by `--emit-extract-dag`.
+    pub max_extract_bundles: usize,
     /// Source languages scanned (`--lang`; default Rust only).
     pub languages: BTreeSet<SourceLanguage>,
     /// Which dependencies to resolve and index (`--deps`).
@@ -592,6 +624,11 @@ impl From<RawArgs> for CliArgs {
                 } else {
                     CreateSharedCrateMode::Off
                 },
+                delegate_deps: if raw.delegate_deps {
+                    DepDelegationMode::Enabled
+                } else {
+                    DepDelegationMode::Off
+                },
                 blocks: if raw.blocks || raw.extract_blocks {
                     BlockDetection::SubFunctionBlocks
                 } else {
@@ -627,6 +664,8 @@ impl From<RawArgs> for CliArgs {
             baseline: raw.baseline,
             emit_cairn: raw.emit_cairn,
             max_cairn_proposals: usize::from(raw.max_cairn_proposals),
+            emit_extract_dag: raw.emit_extract_dag,
+            max_extract_bundles: usize::from(raw.max_extract_bundles),
             languages,
             deps: raw.deps,
             dep_scope: raw.dep_scope,
@@ -876,6 +915,7 @@ mod tests {
                 inline_private: PrivateInlineMode::InlineSingleFilePrivate,
                 cross_crate: CrossCrateMode::Off,
                 create_shared_crate: CreateSharedCrateMode::Off,
+                delegate_deps: DepDelegationMode::Off,
                 blocks: BlockDetection::SubFunctionBlocks,
                 block_extraction: BlockExtractionMode::Off,
                 semantic: SemanticMode::Off,
@@ -1089,5 +1129,45 @@ mod tests {
         // Invalid values for `--deps` and `--dep-scope` are rejected.
         assert!(parse_args_from(["--deps", "bogus", "/tmp/a"].map(str::to_owned)).is_err());
         assert!(parse_args_from(["--dep-scope", "bogus", "/tmp/a"].map(str::to_owned)).is_err());
+    }
+
+    #[test]
+    fn wave9_delegate_deps_and_extract_dag_flags_parse() {
+        let defaults = parse(&["/tmp/repo-a"]);
+        assert_eq!(defaults.features.delegate_deps, DepDelegationMode::Off);
+        assert!(defaults.emit_extract_dag.is_none());
+        assert_eq!(defaults.max_extract_bundles, 5);
+        assert_eq!(defaults.extract_mode, ExtractMode::Off);
+
+        let delegated = parse(&[
+            "--deps",
+            "direct",
+            "--extract",
+            "--delegate-deps",
+            "/tmp/repo-a",
+        ]);
+        assert_eq!(delegated.extract_mode, ExtractMode::DryRun);
+        assert_eq!(delegated.features.delegate_deps, DepDelegationMode::Enabled);
+        assert_eq!(delegated.features.requested_flags(), ["--delegate-deps"]);
+
+        let dag = parse(&[
+            "--emit-extract-dag",
+            "/tmp/out-dag",
+            "--max-extract-bundles",
+            "3",
+            "/tmp/repo-a",
+            "/tmp/repo-b",
+        ]);
+        assert_eq!(dag.emit_extract_dag, Some(PathBuf::from("/tmp/out-dag")));
+        assert_eq!(dag.max_extract_bundles, 3);
+        assert_eq!(dag.extract_mode, ExtractMode::Off);
+
+        // `--max-extract-bundles` must be >= 1.
+        assert!(
+            parse_args_from(["--max-extract-bundles", "0", "/tmp/a"].map(str::to_owned)).is_err()
+        );
+        assert!(
+            parse_args_from(["--max-extract-bundles", "abc", "/tmp/a"].map(str::to_owned)).is_err()
+        );
     }
 }
