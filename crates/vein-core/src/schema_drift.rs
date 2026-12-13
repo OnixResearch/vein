@@ -1,10 +1,10 @@
 //! Pure, zero-I/O cross-language schema and contract drift detector.
 //!
 //! Extracts language-neutral record/object schemas from Rust (`struct`), Nickel
-//! (record contracts), and TypeScript (`interface` / object `type` aliases),
-//! normalizes field and schema names across naming conventions (`snake_case`,
-//! `camelCase`, `kebab-case`, `PascalCase`), and reports cross-language alignment
-//! or field/type/optionality drift against a deterministic canonical reference.
+//! (record contracts), TypeScript (`interface` / object `type` aliases), and Lean
+//! (`structure`), normalizes field and schema names across naming conventions
+//! (`snake_case`, `camelCase`, `kebab-case`, `PascalCase`), and reports cross-language
+//! alignment or field/type/optionality drift against a deterministic canonical reference.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -46,9 +46,34 @@ pub struct SchemaField {
     pub optional: bool,
 }
 
-/// One extracted record/object schema from a single source file.
+/// Whether a schema describes a record/struct (`Record`) or a sum-type/ADT (`Enum`).
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum SchemaKind {
+    #[default]
+    Record,
+    Enum,
+    /// Cross-language Verus `spec fn` <-> Lean `def`/`abbrev` specification signature.
+    SpecFn,
+}
+
+/// One extracted record/object or sum-type/enum schema from a single source file.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub struct ExtractedSchema {
+    #[serde(default)]
+    pub kind: SchemaKind,
     pub name: String,
     pub canonical_name: String,
     pub language: SourceLanguage,
@@ -127,6 +152,8 @@ pub enum SchemaAlignment {
 /// One grouped schema compared across languages/sites.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SchemaDriftGroup {
+    #[serde(default)]
+    pub kind: SchemaKind,
     pub schema_name: String,
     pub alignment: SchemaAlignment,
     pub languages: Vec<SourceLanguage>,
@@ -204,6 +231,7 @@ pub fn extract_schemas(
         SourceLanguage::Rust => extract_rust_schemas(repo, path, source),
         SourceLanguage::Nickel => extract_nickel_schemas(repo, path, source),
         SourceLanguage::TypeScript => extract_typescript_schemas(repo, path, source),
+        SourceLanguage::Lean => extract_lean_schemas(repo, path, source),
         SourceLanguage::Nix | SourceLanguage::Python => Vec::new(),
     }
 }
@@ -223,6 +251,14 @@ pub fn detect_cross_language_schema_drift(
             }
         }
     }
+    // Only include Lean `SpecFn` schemas when at least one Verus `spec fn` exists in the
+    // scanned corpus so non-Verus Rust <-> Lean repos keep exact struct/enum counts.
+    let has_verus_spec_fn = extracted
+        .iter()
+        .any(|s| s.kind == SchemaKind::SpecFn && s.language == SourceLanguage::Rust);
+    if !has_verus_spec_fn {
+        extracted.retain(|s| s.kind != SchemaKind::SpecFn);
+    }
 
     // Sort deterministically before grouping so output is completely order-independent.
     extracted.sort_by(|a, b| {
@@ -239,16 +275,16 @@ pub fn detect_cross_language_schema_drift(
     });
 
     let schemas_extracted = extracted.len();
-    let mut by_name: BTreeMap<String, Vec<ExtractedSchema>> = BTreeMap::new();
+    let mut by_name: BTreeMap<(SchemaKind, String), Vec<ExtractedSchema>> = BTreeMap::new();
     for schema in extracted {
         by_name
-            .entry(schema.canonical_name.clone())
+            .entry((schema.kind, schema.canonical_name.clone()))
             .or_default()
             .push(schema);
     }
 
     let mut groups: Vec<(usize, SchemaDriftGroup)> = Vec::new();
-    for (_canonical_name, mut members) in by_name {
+    for ((kind, _canonical_name), mut members) in by_name {
         let distinct_langs: BTreeSet<SourceLanguage> = members.iter().map(|m| m.language).collect();
         if config.require_multi_language {
             if distinct_langs.len() < 2 {
@@ -297,6 +333,7 @@ pub fn detect_cross_language_schema_drift(
         };
 
         let group = SchemaDriftGroup {
+            kind,
             schema_name: canonical.name.clone(),
             alignment,
             languages: distinct_langs.into_iter().collect(),
@@ -346,8 +383,9 @@ fn canonical_lang_priority(lang: SourceLanguage) -> u8 {
         SourceLanguage::Nickel => 0,
         SourceLanguage::Rust => 1,
         SourceLanguage::TypeScript => 2,
-        SourceLanguage::Nix => 3,
-        SourceLanguage::Python => 4,
+        SourceLanguage::Lean => 3,
+        SourceLanguage::Nix => 4,
+        SourceLanguage::Python => 5,
     }
 }
 
@@ -512,6 +550,7 @@ impl SerdeRenameRule {
 struct FieldSerdeAttrs {
     skip: bool,
     rename: Option<String>,
+    has_default: bool,
 }
 
 fn parse_container_rename_all(attrs: &[syn::Attribute]) -> Option<SerdeRenameRule> {
@@ -555,6 +594,13 @@ fn parse_field_serde_attrs(attrs: &[syn::Attribute]) -> FieldSerdeAttrs {
                 }
                 return Ok(());
             }
+            if meta.path.is_ident("default") {
+                out.has_default = true;
+                if meta.input.peek(syn::Token![=]) {
+                    consume_unknown_meta(&meta)?;
+                }
+                return Ok(());
+            }
             consume_unknown_meta(&meta)?;
             Ok(())
         });
@@ -585,7 +631,131 @@ fn extract_rust_schemas(repo: &str, path: &str, source: &str) -> Vec<ExtractedSc
         schemas: Vec::new(),
     };
     visitor.visit_file(&file);
+    let (v_structs, v_enums, v_specs) = crate::lang::verus::extract_verus_schemas_from_syn(&file);
+    for vs in v_structs {
+        let mut fields = BTreeMap::new();
+        for (fname, ty_toks) in vs.fields {
+            let canonical_name = canonical_field_name(&fname);
+            let mapped = map_verus_type_tokens(&ty_toks);
+            let (field_type, optional) = match mapped {
+                CanonicalFieldType::Option(inner) => (*inner, true),
+                other => (other, false),
+            };
+            fields.insert(
+                canonical_name.clone(),
+                SchemaField {
+                    raw_name: fname,
+                    canonical_name,
+                    field_type,
+                    optional,
+                },
+            );
+        }
+        if !fields.is_empty() {
+            visitor.schemas.push(ExtractedSchema {
+                kind: SchemaKind::Record,
+                canonical_name: canonical_schema_name(&vs.name),
+                name: vs.name,
+                language: SourceLanguage::Rust,
+                repo: repo.to_owned(),
+                path: path.to_owned(),
+                line: vs.line,
+                fields,
+            });
+        }
+    }
+    for ve in v_enums {
+        let mut fields = BTreeMap::new();
+        for (vname, payload_toks) in ve.variants {
+            let canonical_name = canonical_field_name(&vname);
+            let payloads: Vec<CanonicalFieldType> = payload_toks
+                .iter()
+                .map(|toks| map_verus_type_tokens(toks))
+                .collect();
+            let field_type = canonical_variant_payload(payloads);
+            fields.insert(
+                canonical_name.clone(),
+                SchemaField {
+                    raw_name: vname,
+                    canonical_name,
+                    field_type,
+                    optional: false,
+                },
+            );
+        }
+        if !fields.is_empty() {
+            visitor.schemas.push(ExtractedSchema {
+                kind: SchemaKind::Enum,
+                canonical_name: canonical_schema_name(&ve.name),
+                name: ve.name,
+                language: SourceLanguage::Rust,
+                repo: repo.to_owned(),
+                path: path.to_owned(),
+                line: ve.line,
+                fields,
+            });
+        }
+    }
+    for vspec in v_specs {
+        let mut fields = BTreeMap::new();
+        for (idx, (_, ty_toks)) in vspec.params.into_iter().enumerate() {
+            let key = format!("param_{idx}");
+            let mapped = map_verus_type_tokens(&ty_toks);
+            let (field_type, optional) = match mapped {
+                CanonicalFieldType::Option(inner) => (*inner, true),
+                other => (other, false),
+            };
+            fields.insert(
+                key.clone(),
+                SchemaField {
+                    raw_name: key.clone(),
+                    canonical_name: key,
+                    field_type,
+                    optional,
+                },
+            );
+        }
+        let ret_mapped = map_verus_type_tokens(&vspec.return_type);
+        let (ret_ty, ret_opt) = match ret_mapped {
+            CanonicalFieldType::Option(inner) => (*inner, true),
+            other => (other, false),
+        };
+        fields.insert(
+            "return".to_owned(),
+            SchemaField {
+                raw_name: "return".to_owned(),
+                canonical_name: "return".to_owned(),
+                field_type: ret_ty,
+                optional: ret_opt,
+            },
+        );
+        visitor.schemas.push(ExtractedSchema {
+            kind: SchemaKind::SpecFn,
+            canonical_name: canonical_schema_name(&vspec.name),
+            name: vspec.name,
+            language: SourceLanguage::Rust,
+            repo: repo.to_owned(),
+            path: path.to_owned(),
+            line: vspec.line,
+            fields,
+        });
+    }
     visitor.schemas
+}
+
+fn map_verus_type_tokens(toks: &[String]) -> CanonicalFieldType {
+    let joined = toks.join(" ");
+    let trimmed = joined.trim();
+    if trimmed.is_empty() {
+        return CanonicalFieldType::Any;
+    }
+    if let Ok(ty) = syn::parse_str::<syn::Type>(trimmed) {
+        return map_rust_type(&ty);
+    }
+    match trimmed {
+        "int" | "nat" => CanonicalFieldType::Int,
+        _ => CanonicalFieldType::Any,
+    }
 }
 
 struct RustSchemaVisitor<'a> {
@@ -650,7 +820,7 @@ impl<'ast> Visit<'ast> for RustSchemaVisitor<'_> {
             };
             let canonical_name = canonical_field_name(&raw_name);
             let mapped = map_rust_type(&field.ty);
-            let (field_type, optional) = match mapped {
+            let (field_type, is_opt) = match mapped {
                 CanonicalFieldType::Option(inner) => (*inner, true),
                 other => (other, false),
             };
@@ -660,7 +830,7 @@ impl<'ast> Visit<'ast> for RustSchemaVisitor<'_> {
                     raw_name,
                     canonical_name,
                     field_type,
-                    optional,
+                    optional: is_opt || serde_attrs.has_default,
                 },
             );
         }
@@ -668,6 +838,7 @@ impl<'ast> Visit<'ast> for RustSchemaVisitor<'_> {
         let name = node.ident.to_string();
         let canonical_name = canonical_schema_name(&name);
         self.schemas.push(ExtractedSchema {
+            kind: SchemaKind::Record,
             name,
             canonical_name,
             language: SourceLanguage::Rust,
@@ -676,6 +847,94 @@ impl<'ast> Visit<'ast> for RustSchemaVisitor<'_> {
             line: node.ident.span().start().line,
             fields,
         });
+    }
+
+    fn visit_item_enum(&mut self, node: &'ast syn::ItemEnum) {
+        if self.in_test_cfg > 0 || has_test_attr(&node.attrs) {
+            return;
+        }
+        let rename_all = parse_container_rename_all(&node.attrs);
+        let mut fields = BTreeMap::new();
+        for variant in &node.variants {
+            let serde_attrs = parse_field_serde_attrs(&variant.attrs);
+            if serde_attrs.skip {
+                continue;
+            }
+            let ident_str = variant.ident.to_string();
+            let raw_name = if let Some(renamed) = serde_attrs.rename {
+                renamed
+            } else if let Some(rule) = rename_all {
+                rule.apply(&ident_str)
+            } else {
+                ident_str
+            };
+            let canonical_name = canonical_field_name(&raw_name);
+            let payload_types: Vec<CanonicalFieldType> = match &variant.fields {
+                syn::Fields::Unit => Vec::new(),
+                syn::Fields::Unnamed(u) => u
+                    .unnamed
+                    .iter()
+                    .map(|f| map_rust_type(&f.ty))
+                    .collect(),
+                syn::Fields::Named(n) => n
+                    .named
+                    .iter()
+                    .filter(|f| !parse_field_serde_attrs(&f.attrs).skip)
+                    .map(|f| map_rust_type(&f.ty))
+                    .collect(),
+            };
+            let field_type = canonical_variant_payload(payload_types);
+            fields.insert(
+                canonical_name.clone(),
+                SchemaField {
+                    raw_name,
+                    canonical_name,
+                    field_type,
+                    optional: false,
+                },
+            );
+        }
+        if !fields.is_empty() {
+            let name = node.ident.to_string();
+            let canonical_name = canonical_schema_name(&name);
+            self.schemas.push(ExtractedSchema {
+                kind: SchemaKind::Enum,
+                name,
+                canonical_name,
+                language: SourceLanguage::Rust,
+                repo: self.repo.to_owned(),
+                path: self.path.to_owned(),
+                line: node.ident.span().start().line,
+                fields,
+            });
+        }
+    }
+}
+
+fn canonical_variant_payload(mut payloads: Vec<CanonicalFieldType>) -> CanonicalFieldType {
+    match payloads.len() {
+        0 => CanonicalFieldType::Record,
+        1 => payloads.remove(0),
+        _ => {
+            let sig: Vec<String> = payloads.iter().map(format_canonical_type).collect();
+            CanonicalFieldType::Named(format!("Payload({})", sig.join(",")))
+        }
+    }
+}
+
+fn format_canonical_type(ty: &CanonicalFieldType) -> String {
+    match ty {
+        CanonicalFieldType::String => "String".to_owned(),
+        CanonicalFieldType::Bool => "Bool".to_owned(),
+        CanonicalFieldType::Int => "Int".to_owned(),
+        CanonicalFieldType::Float => "Float".to_owned(),
+        CanonicalFieldType::Number => "Number".to_owned(),
+        CanonicalFieldType::Array(inner) => format!("Array<{}>", format_canonical_type(inner)),
+        CanonicalFieldType::Option(inner) => format!("Option<{}>", format_canonical_type(inner)),
+        CanonicalFieldType::Map(val) => format!("Map<{}>", format_canonical_type(val)),
+        CanonicalFieldType::Record => "Unit".to_owned(),
+        CanonicalFieldType::Named(n) => n.clone(),
+        CanonicalFieldType::Any => "Any".to_owned(),
     }
 }
 
@@ -693,6 +952,18 @@ fn map_rust_type(ty: &syn::Type) -> CanonicalFieldType {
         syn::Type::Array(a) => CanonicalFieldType::Array(Box::new(map_rust_type(&a.elem))),
         syn::Type::Paren(p) => map_rust_type(&p.elem),
         syn::Type::Group(g) => map_rust_type(&g.elem),
+        syn::Type::Tuple(t) => {
+            if t.elems.is_empty() {
+                CanonicalFieldType::Record
+            } else {
+                let parts: Vec<String> = t
+                    .elems
+                    .iter()
+                    .map(|e| format_canonical_type(&map_rust_type(e)))
+                    .collect();
+                CanonicalFieldType::Named(format!("Tuple({})", parts.join(",")))
+            }
+        }
         syn::Type::Path(tp) => map_rust_type_path(tp),
         _ => CanonicalFieldType::Any,
     }
@@ -709,7 +980,7 @@ fn map_rust_type_path(tp: &syn::TypePath) -> CanonicalFieldType {
         "String" | "str" | "PathBuf" | "OsString" | "char" => CanonicalFieldType::String,
         "bool" => CanonicalFieldType::Bool,
         "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "i8" | "i16" | "i32" | "i64" | "i128"
-        | "isize" => CanonicalFieldType::Int,
+        | "isize" | "int" | "nat" => CanonicalFieldType::Int,
         "f32" | "f64" => CanonicalFieldType::Float,
         "Option" => {
             let inner = generic_types
@@ -717,7 +988,7 @@ fn map_rust_type_path(tp: &syn::TypePath) -> CanonicalFieldType {
                 .map_or(CanonicalFieldType::Any, |t| map_rust_type(t));
             CanonicalFieldType::Option(Box::new(inner))
         }
-        "Vec" | "VecDeque" | "BTreeSet" | "HashSet" => {
+        "Vec" | "VecDeque" | "BTreeSet" | "HashSet" | "Seq" | "Set" | "Multiset" => {
             let inner = generic_types
                 .first()
                 .map_or(CanonicalFieldType::Any, |t| map_rust_type(t));
@@ -1003,6 +1274,7 @@ fn extract_nickel_schemas(repo: &str, path: &str, source: &str) -> Vec<Extracted
                     let body = &toks[k + 2..close];
                     if let Some(fields) = parse_nickel_contract_fields(body) {
                         schemas.push(ExtractedSchema {
+                            kind: SchemaKind::Record,
                             name: name_tok.text.clone(),
                             canonical_name: canonical_schema_name(&name_tok.text),
                             language: SourceLanguage::Nickel,
@@ -1031,6 +1303,7 @@ fn extract_nickel_schemas(repo: &str, path: &str, source: &str) -> Vec<Extracted
             let body = &toks[i + 3..close];
             if let Some(fields) = parse_nickel_contract_fields(body) {
                 schemas.push(ExtractedSchema {
+                    kind: SchemaKind::Record,
                     name: tok.text.clone(),
                     canonical_name: canonical_schema_name(&tok.text),
                     language: SourceLanguage::Nickel,
@@ -1500,6 +1773,7 @@ fn extract_typescript_schemas(repo: &str, path: &str, source: &str) -> Vec<Extra
             {
                 let fields = parse_ts_object_fields(&toks[k + 1..close]);
                 schemas.push(ExtractedSchema {
+                    kind: SchemaKind::Record,
                     name: name_tok.text.clone(),
                     canonical_name: canonical_schema_name(&name_tok.text),
                     language: SourceLanguage::TypeScript,
@@ -1533,6 +1807,7 @@ fn extract_typescript_schemas(repo: &str, path: &str, source: &str) -> Vec<Extra
             {
                 let fields = parse_ts_object_fields(&toks[k + 2..close]);
                 schemas.push(ExtractedSchema {
+                    kind: SchemaKind::Record,
                     name: name_tok.text.clone(),
                     canonical_name: canonical_schema_name(&name_tok.text),
                     language: SourceLanguage::TypeScript,
@@ -1827,6 +2102,295 @@ fn split_ts_top_level(toks: &[TsTok], sep: TsTokKind) -> Vec<&[TsTok]> {
     }
     parts.push(&toks[start..]);
     parts
+}
+
+// ---------------------------------------------------------------------------
+// Lean Schema Extractor (reuses `lang::lean`)
+// ---------------------------------------------------------------------------
+
+fn strip_lean_guillemets(raw: &str) -> &str {
+    raw.strip_prefix('«')
+        .and_then(|s| s.strip_suffix('»'))
+        .unwrap_or(raw)
+}
+
+fn extract_lean_schemas(repo: &str, path: &str, source: &str) -> Vec<ExtractedSchema> {
+    let mut schemas = Vec::new();
+    for rec in crate::lang::lean::extract_lean_struct_records(source) {
+        let mut fields = BTreeMap::new();
+        for f in rec.fields {
+            let (field_type, is_opt) = map_lean_type(&f.type_tokens);
+            let canonical_name = canonical_field_name(strip_lean_guillemets(&f.name));
+            fields.insert(
+                canonical_name.clone(),
+                SchemaField {
+                    raw_name: f.name,
+                    canonical_name,
+                    field_type,
+                    optional: is_opt || f.has_default,
+                },
+            );
+        }
+        if !fields.is_empty() {
+            let clean_name = strip_lean_guillemets(&rec.name);
+            schemas.push(ExtractedSchema {
+                kind: SchemaKind::Record,
+                canonical_name: canonical_schema_name(clean_name),
+                name: rec.name,
+                language: SourceLanguage::Lean,
+                repo: repo.to_owned(),
+                path: path.to_owned(),
+                line: rec.line,
+                fields,
+            });
+        }
+    }
+    for ind in crate::lang::lean::extract_lean_inductive_records(source) {
+        let mut fields = BTreeMap::new();
+        for ctor in ind.ctors {
+            let canonical_name = canonical_field_name(strip_lean_guillemets(&ctor.name));
+            let payloads: Vec<CanonicalFieldType> = ctor
+                .payloads
+                .iter()
+                .map(|toks| {
+                    let (ty, is_opt) = map_lean_type(toks);
+                    if is_opt {
+                        CanonicalFieldType::Option(Box::new(ty))
+                    } else {
+                        ty
+                    }
+                })
+                .collect();
+            let field_type = canonical_variant_payload(payloads);
+            fields.insert(
+                canonical_name.clone(),
+                SchemaField {
+                    raw_name: ctor.name,
+                    canonical_name,
+                    field_type,
+                    optional: false,
+                },
+            );
+        }
+        if !fields.is_empty() {
+            let clean_name = strip_lean_guillemets(&ind.name);
+            schemas.push(ExtractedSchema {
+                kind: SchemaKind::Enum,
+                canonical_name: canonical_schema_name(clean_name),
+                name: ind.name,
+                language: SourceLanguage::Lean,
+                repo: repo.to_owned(),
+                path: path.to_owned(),
+                line: ind.line,
+                fields,
+            });
+        }
+    }
+    for lfn in crate::lang::lean::extract_lean_fn_records(source) {
+        let mut fields = BTreeMap::new();
+        for (idx, ty_toks) in lfn.param_types.into_iter().enumerate() {
+            let key = format!("param_{idx}");
+            let (field_type, optional) = map_lean_type(&ty_toks);
+            fields.insert(
+                key.clone(),
+                SchemaField {
+                    raw_name: key.clone(),
+                    canonical_name: key,
+                    field_type,
+                    optional,
+                },
+            );
+        }
+        let (ret_ty, ret_opt) = map_lean_type(&lfn.return_type);
+        fields.insert(
+            "return".to_owned(),
+            SchemaField {
+                raw_name: "return".to_owned(),
+                canonical_name: "return".to_owned(),
+                field_type: ret_ty,
+                optional: ret_opt,
+            },
+        );
+        let clean_name = strip_lean_guillemets(&lfn.name);
+        schemas.push(ExtractedSchema {
+            kind: SchemaKind::SpecFn,
+            canonical_name: canonical_schema_name(clean_name),
+            name: lfn.name,
+            language: SourceLanguage::Lean,
+            repo: repo.to_owned(),
+            path: path.to_owned(),
+            line: lfn.line,
+            fields,
+        });
+    }
+    schemas
+}
+
+fn map_lean_type(tokens: &[String]) -> (CanonicalFieldType, bool) {
+    let trimmed = strip_outer_parens(tokens);
+    if trimmed.is_empty() {
+        return (CanonicalFieldType::Any, false);
+    }
+    // Lean product/tuple type `A × B` (possibly chained `A × B × C`).
+    let prod_parts = split_lean_top_level(trimmed, "×");
+    if prod_parts.len() >= 2 {
+        let elems: Vec<String> = prod_parts
+            .into_iter()
+            .map(|seg| {
+                let (ty, is_opt) = map_lean_type(seg);
+                let full = if is_opt {
+                    CanonicalFieldType::Option(Box::new(ty))
+                } else {
+                    ty
+                };
+                format_canonical_type(&full)
+            })
+            .collect();
+        return (
+            CanonicalFieldType::Named(format!("Tuple({})", elems.join(","))),
+            false,
+        );
+    }
+    let Some(head) = trimmed.first().map(String::as_str) else {
+        return (CanonicalFieldType::Any, false);
+    };
+    // Dotted head like `Std.HashMap` or `Lean.Json`: take the last segment before args.
+    let (head_leaf, arg_start) = lean_head_segment(trimmed);
+    let args = &trimmed[arg_start..];
+    match head_leaf {
+        "String" | "Char" | "Substring" => (CanonicalFieldType::String, false),
+        "Bool" | "Prop" => (CanonicalFieldType::Bool, false),
+        "Nat" | "Int" | "UInt8" | "UInt16" | "UInt32" | "UInt64" | "USize" | "Int8" | "Int16"
+        | "Int32" | "Int64" | "ISize" | "Fin" => (CanonicalFieldType::Int, false),
+        "Float" | "Float32" => (CanonicalFieldType::Float, false),
+        "Unit" | "PUnit" => (CanonicalFieldType::Record, false),
+        "Prod" => {
+            let (a, b) = split_first_lean_type_arg(args);
+            let (ta, oa) = map_lean_type(a);
+            let (tb, ob) = map_lean_type(b);
+            let fa = if oa {
+                CanonicalFieldType::Option(Box::new(ta))
+            } else {
+                ta
+            };
+            let fb = if ob {
+                CanonicalFieldType::Option(Box::new(tb))
+            } else {
+                tb
+            };
+            (
+                CanonicalFieldType::Named(format!(
+                    "Tuple({},{})",
+                    format_canonical_type(&fa),
+                    format_canonical_type(&fb)
+                )),
+                false,
+            )
+        }
+        "Option" => {
+            let (inner, _) = map_lean_type(args);
+            (inner, true)
+        }
+        "Array" | "List" | "ByteArray" | "HashSet" | "RBSet" | "Finset" | "Seq" | "Set"
+        | "Multiset" => {
+            let (inner, _) = if head_leaf == "ByteArray" {
+                (CanonicalFieldType::Int, false)
+            } else {
+                map_lean_type(args)
+            };
+            (CanonicalFieldType::Array(Box::new(inner)), false)
+        }
+        "HashMap" | "RBMap" | "TreeMap" | "DHashMap" | "Map" => {
+            let val_tokens = second_lean_type_arg(args);
+            let (val, _) = map_lean_type(val_tokens);
+            (CanonicalFieldType::Map(Box::new(val)), false)
+        }
+        "Json" => (CanonicalFieldType::Any, false),
+        _ if head.chars().next().is_some_and(char::is_alphabetic) => {
+            (CanonicalFieldType::Named(to_pascal_case(head_leaf)), false)
+        }
+        _ => (CanonicalFieldType::Any, false),
+    }
+}
+
+fn strip_outer_parens(mut tokens: &[String]) -> &[String] {
+    while tokens.len() >= 2 && tokens[0] == "(" && tokens[tokens.len() - 1] == ")" {
+        let mut depth = 0usize;
+        let mut wraps_all = true;
+        for (i, t) in tokens.iter().enumerate() {
+            if t == "(" {
+                depth += 1;
+            } else if t == ")" {
+                depth = depth.saturating_sub(1);
+                if depth == 0 && i + 1 < tokens.len() {
+                    wraps_all = false;
+                    break;
+                }
+            }
+        }
+        if wraps_all {
+            tokens = &tokens[1..tokens.len() - 1];
+        } else {
+            break;
+        }
+    }
+    tokens
+}
+
+fn lean_head_segment(tokens: &[String]) -> (&str, usize) {
+    let mut idx = 0usize;
+    while idx + 2 < tokens.len() && tokens[idx + 1] == "." {
+        idx += 2;
+    }
+    (tokens[idx].as_str(), (idx + 1).min(tokens.len()))
+}
+
+fn split_lean_top_level<'a>(tokens: &'a [String], sep: &str) -> Vec<&'a [String]> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0usize;
+    for (i, t) in tokens.iter().enumerate() {
+        if matches!(t.as_str(), "(" | "[" | "{") {
+            depth += 1;
+        } else if matches!(t.as_str(), ")" | "]" | "}") {
+            depth = depth.saturating_sub(1);
+        } else if depth == 0 && t == sep {
+            parts.push(&tokens[start..i]);
+            start = i + 1;
+        }
+    }
+    parts.push(&tokens[start..]);
+    parts
+}
+
+fn split_first_lean_type_arg(args: &[String]) -> (&[String], &[String]) {
+    if args.is_empty() {
+        return (args, args);
+    }
+    let first_end = if args[0] == "(" {
+        let mut depth = 0usize;
+        let mut end = args.len();
+        for (i, t) in args.iter().enumerate() {
+            if t == "(" {
+                depth += 1;
+            } else if t == ")" {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    end = i + 1;
+                    break;
+                }
+            }
+        }
+        end
+    } else {
+        let (_, next) = lean_head_segment(args);
+        next
+    };
+    (&args[..first_end], args.get(first_end..).unwrap_or_default())
+}
+
+fn second_lean_type_arg(args: &[String]) -> &[String] {
+    split_first_lean_type_arg(args).1
 }
 
 // ---------------------------------------------------------------------------
@@ -2243,5 +2807,235 @@ mod tests {
         assert_eq!(canonical_field_name("httpURL"), "http_url");
         assert_eq!(canonical_field_name("HTTPUrl"), "http_url");
         assert_eq!(canonical_field_name("r#type"), "type");
+    }
+
+    #[test]
+    fn rust_and_lean_structures_align_and_detect_drift() {
+        let rust_src = r#"
+            pub struct FunctionId {
+                pub crate_name: String,
+                pub modules: Vec<String>,
+                pub namespace: String,
+                pub version: Option<u32>,
+            }
+        "#;
+        let lean_aligned = "\
+namespace Vermilion.Ir
+structure FunctionId where
+  crateName : String
+  modules : Array String
+  «namespace» : String
+  version : Option Nat
+  deriving Repr, BEq
+end Vermilion.Ir
+";
+        let aligned = detect_cross_language_schema_drift(
+            &[
+                (
+                    SourceLanguage::Rust,
+                    "vermilion".to_owned(),
+                    "src/model.rs".to_owned(),
+                    rust_src.to_owned(),
+                ),
+                (
+                    SourceLanguage::Lean,
+                    "vermilion".to_owned(),
+                    "lean/Vermilion/Ir/Ast.lean".to_owned(),
+                    lean_aligned.to_owned(),
+                ),
+            ],
+            &SchemaDriftConfig::default(),
+        );
+        assert_eq!(aligned.schemas_extracted, 2);
+        assert_eq!(aligned.aligned_groups, 1);
+        assert_eq!(aligned.drifted_groups, 0);
+
+        let lean_drifted = "\
+structure FunctionId where
+  crateName : String
+  modules : Array String
+  «namespace» : Nat
+";
+        let drifted = detect_cross_language_schema_drift(
+            &[
+                (
+                    SourceLanguage::Rust,
+                    "vermilion".to_owned(),
+                    "src/model.rs".to_owned(),
+                    rust_src.to_owned(),
+                ),
+                (
+                    SourceLanguage::Lean,
+                    "vermilion".to_owned(),
+                    "lean/Vermilion/Ir/Ast.lean".to_owned(),
+                    lean_drifted.to_owned(),
+                ),
+            ],
+            &SchemaDriftConfig::default(),
+        );
+        assert_eq!(drifted.drifted_groups, 1);
+        let variant = &drifted.groups[0].variants[0];
+        assert_eq!(variant.language, SourceLanguage::Lean);
+        assert_eq!(variant.missing_fields, vec!["version".to_owned()]);
+        assert_eq!(variant.type_mismatches.len(), 1);
+        assert_eq!(variant.type_mismatches[0].field, "namespace");
+    }
+
+    #[test]
+    fn rust_enum_and_lean_inductive_align_and_detect_adt_drift() {
+        let rust_src = r#"
+            pub enum Ty {
+                Int,
+                Prop,
+                Seq(Box<Ty>),
+                Map { key: Box<Ty>, value: Box<Ty> },
+            }
+        "#;
+        let lean_aligned = "\
+inductive Ty where
+  | int
+  | prop
+  | seq (elem : Ty)
+  | map (key value : Ty)
+  deriving Repr, BEq
+";
+        let aligned = detect_cross_language_schema_drift(
+            &[
+                (
+                    SourceLanguage::Rust,
+                    "vermilion".to_owned(),
+                    "src/model.rs".to_owned(),
+                    rust_src.to_owned(),
+                ),
+                (
+                    SourceLanguage::Lean,
+                    "vermilion".to_owned(),
+                    "lean/Vermilion/Ir/Ast.lean".to_owned(),
+                    lean_aligned.to_owned(),
+                ),
+            ],
+            &SchemaDriftConfig::default(),
+        );
+        assert_eq!(aligned.aligned_groups, 1);
+        assert_eq!(aligned.drifted_groups, 0);
+        assert_eq!(aligned.groups[0].kind, SchemaKind::Enum);
+
+        let lean_drifted = "\
+inductive Ty where
+  | int
+  | prop
+  | seq (elem : String)
+  | extraCtor
+";
+        let drifted = detect_cross_language_schema_drift(
+            &[
+                (
+                    SourceLanguage::Rust,
+                    "vermilion".to_owned(),
+                    "src/model.rs".to_owned(),
+                    rust_src.to_owned(),
+                ),
+                (
+                    SourceLanguage::Lean,
+                    "vermilion".to_owned(),
+                    "lean/Vermilion/Ir/Ast.lean".to_owned(),
+                    lean_drifted.to_owned(),
+                ),
+            ],
+            &SchemaDriftConfig::default(),
+        );
+        assert_eq!(drifted.drifted_groups, 1);
+        let v = &drifted.groups[0].variants[0];
+        assert_eq!(v.missing_fields, vec!["map".to_owned()]);
+        assert_eq!(v.extra_fields, vec!["extra_ctor".to_owned()]);
+        assert_eq!(v.type_mismatches.len(), 1);
+        assert_eq!(v.type_mismatches[0].field, "seq");
+    }
+
+    #[test]
+    fn rust_serde_default_and_tuples_align_with_lean_defaults_and_products() {
+        let rust_src = r#"
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct ObligationRecord {
+    pub name: String,
+    #[serde(default)]
+    pub lean_file: String,
+    pub bindings: Vec<(String, Ty)>,
+}
+"#;
+        let lean_src = r#"
+structure ObligationRecord where
+  name : String
+  leanFile : String := ""
+  bindings : Array (String × Ty)
+"#;
+        let report = detect_cross_language_schema_drift(
+            &[
+                (
+                    SourceLanguage::Rust,
+                    "vermilion".to_owned(),
+                    "src/project.rs".to_owned(),
+                    rust_src.to_owned(),
+                ),
+                (
+                    SourceLanguage::Lean,
+                    "vermilion".to_owned(),
+                    "lean/Render.lean".to_owned(),
+                    lean_src.to_owned(),
+                ),
+            ],
+            &SchemaDriftConfig::default(),
+        );
+        assert_eq!(report.aligned_groups, 1, "{report:?}");
+        assert_eq!(report.drifted_groups, 0, "{report:?}");
+    }
+
+    #[test]
+    fn verus_spec_fn_aligns_with_lean_model_and_detects_arity_or_type_drift() {
+        let verus_src = r#"
+verus! {
+    pub open spec fn proportion_entries_spec(cap: nat, pct: nat) -> nat {
+        (cap * pct) / 100
+    }
+
+    pub open spec fn check_bounds_spec(cap: nat, pct: nat) -> bool {
+        pct <= 100 && cap >= 0
+    }
+}
+"#;
+        let lean_src = r#"
+def proportionEntriesSpec (capacity : Nat) (proportion : Nat) : Nat :=
+  (capacity * proportion) / 100
+
+def checkBoundsSpec (capacity : Nat) (label : String) : Bool :=
+  capacity == 0 && label == ""
+"#;
+        let report = detect_cross_language_schema_drift(
+            &[
+                (
+                    SourceLanguage::Rust,
+                    "bounded-cache".to_owned(),
+                    "verification/bounds_proofs.rs".to_owned(),
+                    verus_src.to_owned(),
+                ),
+                (
+                    SourceLanguage::Lean,
+                    "bounded-cache".to_owned(),
+                    "lean/BoundsModel.lean".to_owned(),
+                    lean_src.to_owned(),
+                ),
+            ],
+            &SchemaDriftConfig::default(),
+        );
+        assert_eq!(report.cross_language_groups, 2, "{report:?}");
+        assert_eq!(report.aligned_groups, 1, "{report:?}");
+        assert_eq!(report.drifted_groups, 1, "{report:?}");
+        let drifted = report
+            .groups
+            .iter()
+            .find(|g| g.alignment == SchemaAlignment::Drifted)
+            .expect("drifted spec fn");
+        assert_eq!(drifted.kind, SchemaKind::SpecFn);
+        assert_eq!(drifted.variants[0].type_mismatches[0].field, "param_1");
     }
 }

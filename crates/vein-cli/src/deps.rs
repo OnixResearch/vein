@@ -46,6 +46,7 @@ pub fn parse_deps_mode(raw: &str) -> Result<DepsMode, String> {
 pub enum DepEcosystem {
     Cargo,
     Nix,
+    Lake,
 }
 
 /// Dependency depth relative to first-party repositories.
@@ -984,6 +985,11 @@ enum DedupKey {
         /// Canonical store path (or NAR-keyed identity via `cache_key` / `root_dir`).
         identity: String,
     },
+    Lake {
+        package_name: String,
+        version: Option<String>,
+        root_dir: PathBuf,
+    },
 }
 
 fn dedup_key_for(dep: &ResolvedDep) -> DedupKey {
@@ -995,6 +1001,11 @@ fn dedup_key_for(dep: &ResolvedDep) -> DedupKey {
         },
         DepEcosystem::Nix => DedupKey::Nix {
             identity: dep.root_dir.to_string_lossy().into_owned(),
+        },
+        DepEcosystem::Lake => DedupKey::Lake {
+            package_name: dep.package_name.clone(),
+            version: dep.version.clone(),
+            root_dir: dep.root_dir.clone(),
         },
     }
 }
@@ -1011,6 +1022,10 @@ fn base_repo_id(dep: &ResolvedDep) -> String {
         DepEcosystem::Nix => match &dep.version {
             Some(ver) if !ver.is_empty() => format!("dep:nix:{}@{ver}", dep.package_name),
             _ => format!("dep:nix:{}", dep.package_name),
+        },
+        DepEcosystem::Lake => match &dep.version {
+            Some(ver) if !ver.is_empty() => format!("dep:lake:{}@{ver}", dep.package_name),
+            _ => format!("dep:lake:{}", dep.package_name),
         },
     }
 }
@@ -1398,6 +1413,23 @@ pub fn resolve_dependencies(
                 );
             }
         }
+
+        if opts.languages.contains(&SourceLanguage::Lean) {
+            let lake_manifest = repo_dir.join("lake-manifest.json");
+            if fs::symlink_metadata(&lake_manifest)
+                .is_ok_and(|m| m.file_type().is_file() && !m.file_type().is_symlink())
+            {
+                let ctx = LakeResolveCtx {
+                    repo_name,
+                    repo_dir,
+                    manifest_path: &lake_manifest,
+                    first_party_roots: &first_party_roots,
+                    home_dir: home_dir.as_deref(),
+                    opts,
+                };
+                resolve_lake_manifest_for_repo(&ctx, &mut collected, &mut result.warnings);
+            }
+        }
     }
 
     result.deps = merge_resolved_deps(collected, &first_party_names);
@@ -1439,6 +1471,203 @@ fn filter_and_push_cargo_deps(
         if include_for_mode(opts.mode, dep.depth) {
             collected.push(dep);
         }
+    }
+}
+
+fn is_safe_rel_subpath(rel: &str) -> bool {
+    !rel.is_empty()
+        && Path::new(rel)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+}
+
+fn validate_lake_dep_root(dep_root: &Path, home_dir: Option<&Path>) -> Result<PathBuf, String> {
+    let dir_meta = fs::symlink_metadata(dep_root)
+        .map_err(|e| format!("Lake dep root {} is not accessible: {e}", dep_root.display()))?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+        return Err(format!(
+            "refusing non-directory or symlinked Lake dependency root {}",
+            dep_root.display()
+        ));
+    }
+    let canonical = fs::canonicalize(dep_root)
+        .map_err(|e| format!("failed to canonicalize {}: {e}", dep_root.display()))?;
+    if canonical.parent().is_none() {
+        return Err(format!(
+            "refusing filesystem root as Lake dependency directory {}",
+            canonical.display()
+        ));
+    }
+    if home_dir.is_some_and(|home| canonical == home) {
+        return Err(format!(
+            "refusing $HOME as Lake dependency directory {}",
+            canonical.display()
+        ));
+    }
+    Ok(canonical)
+}
+
+/// Pure parser for Lean 4 `lake-manifest.json` dependency entries.
+pub fn parse_lake_manifest_deps(
+    manifest_json: &str,
+    repo_name: &str,
+    repo_dir: &Path,
+    opts: &DepResolveOptions,
+) -> Result<Vec<ResolvedDep>, String> {
+    let doc: Value = serde_json::from_str(manifest_json)
+        .map_err(|e| format!("invalid lake-manifest.json: {e}"))?;
+    let packages_dir = doc
+        .get("packagesDir")
+        .and_then(Value::as_str)
+        .unwrap_or(".lake/packages");
+    if !is_safe_rel_subpath(packages_dir) {
+        return Err(format!(
+            "unsafe packagesDir `{packages_dir}` in lake-manifest.json"
+        ));
+    }
+    let Some(packages) = doc.get("packages").and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for pkg in packages {
+        let Some(name) = pkg.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        if !is_safe_rel_subpath(name) {
+            continue;
+        }
+        let pkg_type = pkg.get("type").and_then(Value::as_str).unwrap_or("git");
+        let inherited = pkg
+            .get("inherited")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let url = pkg.get("url").and_then(Value::as_str);
+        let scope = pkg
+            .get("scope")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        let rev = pkg
+            .get("rev")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        let input_rev = pkg
+            .get("inputRev")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        let sub_dir = pkg
+            .get("subDir")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+
+        let is_owned = !opts.owned_orgs.is_empty()
+            && (url.is_some_and(|u| url_matches_owned_org(u, &opts.owned_orgs))
+                || scope.is_some_and(|sc| {
+                    opts.owned_orgs
+                        .iter()
+                        .any(|org| org.eq_ignore_ascii_case(sc))
+                }));
+        let depth = if is_owned {
+            DepDepth::OwnedFirstParty
+        } else if inherited {
+            DepDepth::Transitive
+        } else {
+            DepDepth::Direct
+        };
+        if !include_for_mode(opts.mode, depth) {
+            continue;
+        }
+
+        let mut root_dir = if pkg_type == "path" {
+            let Some(dir) = pkg.get("dir").and_then(Value::as_str) else {
+                continue;
+            };
+            repo_dir.join(dir)
+        } else {
+            repo_dir.join(packages_dir).join(name)
+        };
+        if let Some(sub) = sub_dir {
+            if !is_safe_rel_subpath(sub) {
+                continue;
+            }
+            root_dir = root_dir.join(sub);
+        }
+
+        let version = rev
+            .map(|r| r.chars().take(12).collect::<String>())
+            .or_else(|| input_rev.map(str::to_owned));
+        let cache_key = format!(
+            "lake:{name}@{}:{}",
+            version.as_deref().unwrap_or("local"),
+            short_hash(&[
+                (b"lake-pkg", name.as_bytes()),
+                (b"rev", rev.unwrap_or("").as_bytes()),
+                (b"dir", root_dir.to_string_lossy().as_bytes()),
+            ])
+        );
+        out.push(ResolvedDep {
+            repo_id: String::new(),
+            package_name: name.to_owned(),
+            version,
+            ecosystem: DepEcosystem::Lake,
+            depth,
+            root_dir,
+            cache_key,
+            used_by: BTreeSet::from([repo_name.to_owned()]),
+        });
+    }
+    Ok(out)
+}
+
+struct LakeResolveCtx<'a> {
+    repo_name: &'a str,
+    repo_dir: &'a Path,
+    manifest_path: &'a Path,
+    first_party_roots: &'a [PathBuf],
+    home_dir: Option<&'a Path>,
+    opts: &'a DepResolveOptions,
+}
+
+fn resolve_lake_manifest_for_repo(
+    ctx: &LakeResolveCtx<'_>,
+    collected: &mut Vec<ResolvedDep>,
+    warnings: &mut Vec<String>,
+) {
+    let text = match fs::read_to_string(ctx.manifest_path) {
+        Ok(text) => text,
+        Err(e) => {
+            warnings.push(format!(
+                "{}: failed to read lake-manifest.json: {e}",
+                ctx.repo_name
+            ));
+            return;
+        }
+    };
+    let candidates = match parse_lake_manifest_deps(&text, ctx.repo_name, ctx.repo_dir, ctx.opts) {
+        Ok(deps) => deps,
+        Err(e) => {
+            warnings.push(format!("{}: {e}", ctx.repo_name));
+            return;
+        }
+    };
+    for mut dep in candidates {
+        let canonical = match validate_lake_dep_root(&dep.root_dir, ctx.home_dir) {
+            Ok(path) => path,
+            Err(reason) => {
+                warnings.push(format!(
+                    "{}: skipped Lake dep `{}`: {reason}",
+                    ctx.repo_name, dep.package_name
+                ));
+                continue;
+            }
+        };
+        let in_lake_pkg_cache = canonical
+            .components()
+            .any(|c| matches!(c.as_os_str().to_str(), Some(".lake" | "lake-packages")));
+        if !in_lake_pkg_cache && is_under_any_root(&canonical, ctx.first_party_roots) {
+            continue;
+        }
+        dep.root_dir = canonical;
+        collected.push(dep);
     }
 }
 
@@ -2381,5 +2610,98 @@ mod tests {
         assert_eq!(resolved.deps[0].package_name, "stealth_lib");
         assert_eq!(resolved.deps[0].depth, DepDepth::OwnedFirstParty);
         assert_eq!(resolved.deps[0].repo_id, "stealth_lib");
+    }
+
+    #[test]
+    fn resolve_dependencies_parses_lake_manifest_direct_transitive_and_owned() {
+        let dir = TempDir::new("lake-manifest-deps");
+        let app = dir.0.join("vermilion_demo");
+        let pkg_smt = app.join(".lake/packages/smt");
+        let pkg_aesop = app.join(".lake/packages/aesop");
+        let pkg_owned = app.join(".lake/packages/onix_vstd");
+        for p in [&pkg_smt, &pkg_aesop, &pkg_owned] {
+            fs::create_dir_all(p).unwrap();
+            fs::write(p.join("Lib.lean"), "def helper (x : Nat) : Nat := x + 1\n").unwrap();
+        }
+        fs::write(
+            app.join("lake-manifest.json"),
+            serde_json::json!({
+                "version": "1.1.0",
+                "packagesDir": ".lake/packages",
+                "packages": [
+                    {
+                        "type": "git",
+                        "name": "smt",
+                        "url": "https://github.com/ufmg-smite/lean-smt",
+                        "rev": "abcdef1234567890",
+                        "inherited": false
+                    },
+                    {
+                        "type": "git",
+                        "name": "aesop",
+                        "url": "https://github.com/leanprover-community/aesop",
+                        "rev": "1122334455667788",
+                        "inherited": true
+                    },
+                    {
+                        "type": "git",
+                        "name": "onix_vstd",
+                        "url": "https://github.com/OnixResearch/onix-vstd",
+                        "rev": "9988776655443322",
+                        "inherited": false
+                    }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let direct = resolve_dependencies(
+            &[("vermilion_demo".to_owned(), app.clone())],
+            &DepResolveOptions {
+                mode: DepsMode::Direct,
+                offline: true,
+                require_locked: false,
+                owned_orgs: vec!["OnixResearch".to_owned()],
+                languages: BTreeSet::from([SourceLanguage::Lean]),
+            },
+        )
+        .unwrap();
+        assert_eq!(direct.deps.len(), 2, "{:?}", direct.deps);
+        let smt = direct
+            .deps
+            .iter()
+            .find(|d| d.package_name == "smt")
+            .expect("direct lake dep smt");
+        assert_eq!(smt.ecosystem, DepEcosystem::Lake);
+        assert_eq!(smt.depth, DepDepth::Direct);
+        assert!(smt.repo_id.starts_with("dep:lake:smt@abcdef123456"));
+
+        let owned = direct
+            .deps
+            .iter()
+            .find(|d| d.package_name == "onix_vstd")
+            .expect("owned lake dep promoted");
+        assert_eq!(owned.depth, DepDepth::OwnedFirstParty);
+        assert_eq!(owned.repo_id, "onix_vstd");
+
+        let all = resolve_dependencies(
+            &[("vermilion_demo".to_owned(), app)],
+            &DepResolveOptions {
+                mode: DepsMode::Transitive,
+                offline: true,
+                require_locked: false,
+                owned_orgs: vec![],
+                languages: BTreeSet::from([SourceLanguage::Lean]),
+            },
+        )
+        .unwrap();
+        assert_eq!(all.deps.len(), 3, "{:?}", all.deps);
+        let aesop = all
+            .deps
+            .iter()
+            .find(|d| d.package_name == "aesop")
+            .expect("transitive lake dep aesop");
+        assert_eq!(aesop.depth, DepDepth::Transitive);
     }
 }

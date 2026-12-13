@@ -43,15 +43,17 @@ use vein_core::cairn::{emit_cairn_proposals, emit_unit_graph_cairn_proposals};
 use vein_core::config::VeinFileConfig;
 use vein_core::extract::{
     AutoParameterize, BlockExtractionPolicy, CreateSharedCratePolicy, CrossCrateExtraction,
-    DEFAULT_NICKEL_MIN_TOKENS, DepDelegationPolicy, ExtractConfig, ExtractionActionKind,
-    ExtractionPlan, FileEdit, ManualPlanReason, MethodExtraction, NickelExtractConfig,
-    PrivateInlinePolicy, SemanticInferencePolicy, SourceKey, apply_file_edits,
-    plan_cross_repo_nickel_extraction, plan_extractions_with_unit_graph, plan_nickel_extractions,
-    render_unified_diff, validate_nickel_target,
+    DEFAULT_LEAN_MIN_TOKENS, DEFAULT_NICKEL_MIN_TOKENS, DepDelegationPolicy, ExtractConfig,
+    ExtractionActionKind, ExtractionPlan, FileEdit, LeanExtractConfig, ManualPlanReason,
+    MethodExtraction, NickelExtractConfig, PrivateInlinePolicy, SemanticInferencePolicy,
+    SourceKey, apply_file_edits, plan_cross_repo_nickel_extraction,
+    plan_extractions_with_unit_graph, plan_lean_extractions, plan_nickel_extractions,
+    render_unified_diff, validate_lean_target, validate_nickel_target,
 };
 use vein_core::extract_dag::{ExtractDagConfig, build_extract_dag};
 use vein_core::fleet_index::{FleetLeafIndex, LeafCrateInput, parse_lib_target};
 use vein_core::index::{AnalysisConfig, AnalysisReport, BlockDetectionPolicy};
+use vein_core::lang::lean_elab::LEAN_ELAB_DUMPER_SCRIPT;
 use vein_core::octet_api::{
     OctetSeamCheckConfig, OctetSeamDiagnostic, check_sources_against_fleet_index,
 };
@@ -330,6 +332,29 @@ fn scan(cli: &CliArgs, file_cfg: &VeinFileConfig) -> Result<Scan, String> {
                 }
             }
         }
+    }
+
+    for json_path in &cli.lean_elab_json {
+        let raw = fs::read_to_string(json_path).map_err(|e| {
+            format!(
+                "failed to read elaborated Lean JSON {}: {e}",
+                json_path.display()
+            )
+        })?;
+        let repo_label = json_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("lean-elab");
+        let count = analyzer
+            .ingest_elaborated_lean_json(repo_label, &raw)
+            .map_err(|e| {
+                format!(
+                    "invalid elaborated Lean JSON {}: {e}",
+                    json_path.display()
+                )
+            })?;
+        *language_counts.entry(SourceLanguage::Lean).or_default() += count;
     }
 
     let (stats, save_error) = cache.finish();
@@ -750,6 +775,71 @@ fn plan_nickel(
     original_sources.extend(ncl_sources);
 }
 
+/// Plan `--extract-lean` over writable scanned `.lean` sources and merge it into `plan`,
+/// adding those sources to `original_sources` so the runner checks and restores them.
+/// Read-only dependency repos are strictly excluded.
+fn plan_lean(
+    cli: &CliArgs,
+    non_rust_sources: &BTreeMap<SourceKey, String>,
+    repo_roots: &BTreeMap<String, PathBuf>,
+    read_only_repos: &BTreeSet<String>,
+    original_sources: &mut BTreeMap<SourceKey, String>,
+    plan: &mut ExtractionPlan,
+) {
+    let Some(target) = &cli.extract_lean else {
+        return;
+    };
+    let lean_sources: BTreeMap<SourceKey, String> = non_rust_sources
+        .iter()
+        .filter(|((repo, path), _)| {
+            SourceLanguage::from_path(path) == Some(SourceLanguage::Lean)
+                && repo_roots.contains_key(repo)
+                && !read_only_repos.contains(repo)
+        })
+        .map(|(key, text)| (key.clone(), text.clone()))
+        .collect();
+    let config = LeanExtractConfig {
+        target_module: target.clone(),
+        import_module: None,
+        min_tokens: cli.min_tokens.unwrap_or(DEFAULT_LEAN_MIN_TOKENS),
+    };
+    let lean_plan = plan_lean_extractions(&lean_sources, &config);
+    plan.actions.extend(lean_plan.actions);
+    plan.manual_plans.extend(lean_plan.manual_plans);
+    original_sources.extend(lean_sources);
+}
+
+/// `--verify` runs `cargo check`, which cannot verify Lean-only repositories without a
+/// `Cargo.toml`: refuse it before writing edits and guide the user to `--verify-lake` or
+/// `--verify-auto`.
+fn check_lean_verify(
+    cli: &CliArgs,
+    plan: &ExtractionPlan,
+    repo_roots: &BTreeMap<String, PathBuf>,
+) -> Result<(), String> {
+    if cli.extract_mode != ExtractMode::Apply || cli.verify_mode != VerifyMode::CargoCheck {
+        return Ok(());
+    }
+    let without_cargo: BTreeSet<&str> = plan
+        .actions
+        .iter()
+        .filter(|a| a.kind == ExtractionActionKind::LeanSharedExtract)
+        .flat_map(|a| a.edits.iter().map(|e| e.repo.as_str()))
+        .filter(|repo| {
+            repo_roots
+                .get(*repo)
+                .is_none_or(|root| !root.join("Cargo.toml").is_file())
+        })
+        .collect();
+    if without_cargo.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "--verify runs `cargo check --all-targets`, but Lean extractions target repositories without a Cargo.toml ({}); pass `--verify-lake`, `--verify-auto`, or `--verify-cmd 'lake build'` instead",
+        without_cargo.into_iter().collect::<Vec<_>>().join(", ")
+    ))
+}
+
 /// `--verify` / `--verify-auto` run `cargo check`, which cannot check Nickel: refuse them
 /// before anything is written when a Nickel extraction targets a repository without a `Cargo.toml`.
 fn check_nickel_verify(
@@ -919,7 +1009,7 @@ fn run_build_fleet_index(cli: &CliArgs, out_path: &Path) -> Result<(), String> {
         include_tests: false,
         excludes,
     };
-    let rust_only = BTreeSet::from([SourceLanguage::Rust]);
+    let scan_langs = &cli.languages;
     let repos = resolve_repo_names(&cli.repos)?;
 
     let mut manifests = BTreeMap::new();
@@ -929,7 +1019,7 @@ fn run_build_fleet_index(cli: &CliArgs, out_path: &Path) -> Result<(), String> {
         for (rel_path, source) in mfs {
             manifests.insert((repo_name.clone(), rel_path), source);
         }
-        let files = walk_source_files(repo_dir, &walk_opts, &rust_only)?;
+        let files = walk_source_files(repo_dir, &walk_opts, scan_langs)?;
         let entries = repo_files.entry(repo_name.clone()).or_default();
         for (file, _) in files {
             entries.push((file.rel_path, file.source));
@@ -996,10 +1086,11 @@ fn run_build_fleet_index(cli: &CliArgs, out_path: &Path) -> Result<(), String> {
     let lib_crates: Vec<(LeafCrateInput, Option<String>)> = crate_inputs
         .into_values()
         .filter_map(|(input, lib_path, has_manifest)| {
-            let has_lib_root = input
-                .files
-                .iter()
-                .any(|(path, _)| path == &lib_path || (!has_manifest && path == "lib.rs"));
+            let has_lib_root = input.files.iter().any(|(path, _)| {
+                path == &lib_path
+                    || (!has_manifest && path == "lib.rs")
+                    || SourceLanguage::from_path(path) == Some(SourceLanguage::Lean)
+            });
             if !has_lib_root {
                 return None;
             }
@@ -1124,11 +1215,10 @@ fn run_check_fleet_index(cli: &CliArgs, index_path: &Path) -> Result<(), String>
         include_tests: analysis.test_policy != TestPolicy::ExcludeTests,
         excludes,
     };
-    let rust_only = BTreeSet::from([SourceLanguage::Rust]);
     let repos = resolve_repo_names(&cli.repos)?;
     let mut sources = Vec::new();
     for (repo_name, repo_dir) in &repos {
-        let files = walk_source_files(repo_dir, &walk_opts, &rust_only)?;
+        let files = walk_source_files(repo_dir, &walk_opts, &cli.languages)?;
         for (file, _) in files {
             sources.push((repo_name.clone(), file.rel_path, file.source));
         }
@@ -1295,6 +1385,7 @@ fn run_check_schema_drift(cli: &CliArgs) -> Result<(), String> {
         SourceLanguage::Rust,
         SourceLanguage::Nickel,
         SourceLanguage::TypeScript,
+        SourceLanguage::Lean,
     ]);
     let repos = resolve_repo_names(&cli.repos)?;
     let mut sources = Vec::new();
@@ -1587,7 +1678,37 @@ fn run_find_algo_equiv(cli: &CliArgs) -> Result<(), String> {
     Ok(())
 }
 
+fn run_emit_lean_dumper(out_path: &Path) -> Result<(), String> {
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "failed to create parent directory {}: {e}",
+                parent.display()
+            )
+        })?;
+    }
+    fs::write(out_path, LEAN_ELAB_DUMPER_SCRIPT).map_err(|e| {
+        format!(
+            "failed to write Lean elaborated-Expr dumper to {}: {e}",
+            out_path.display()
+        )
+    })?;
+    let mut out = std::io::stdout().lock();
+    writeln!(
+        out,
+        "wrote Lean 4 elaborated-Expr JSON dumper to {}",
+        out_path.display()
+    )
+    .map_err(|e| format!("failed to write output: {e}"))?;
+    Ok(())
+}
+
 fn run(cli: &CliArgs) -> Result<(), String> {
+    if let Some(out_path) = &cli.emit_lean_dumper {
+        return run_emit_lean_dumper(out_path);
+    }
     if let Some(edits_path) = &cli.apply_edits {
         return run_apply_edits(cli, edits_path);
     }
@@ -1614,6 +1735,9 @@ fn run(cli: &CliArgs) -> Result<(), String> {
     }
     if let Some(target) = &cli.extract_nickel {
         validate_nickel_target(target).map_err(|e| format!("--extract-nickel: {e}"))?;
+    }
+    if let Some(target) = &cli.extract_lean {
+        validate_lean_target(target).map_err(|e| format!("--extract-lean: {e}"))?;
     }
     if let Some(jobs) = cli.jobs {
         rayon::ThreadPoolBuilder::new()
@@ -1825,7 +1949,16 @@ fn run(cli: &CliArgs) -> Result<(), String> {
         &mut original_sources,
         &mut plan,
     );
+    plan_lean(
+        cli,
+        &non_rust_sources,
+        &repo_roots,
+        &extract_cfg.read_only_repos,
+        &mut original_sources,
+        &mut plan,
+    );
     check_nickel_verify(cli, &plan, &repo_roots)?;
+    check_lean_verify(cli, &plan, &repo_roots)?;
     let ctx = ApplyCtx {
         repo_roots: &repo_roots,
         original_sources: &original_sources,

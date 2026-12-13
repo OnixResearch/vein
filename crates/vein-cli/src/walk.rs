@@ -10,7 +10,7 @@ use rayon::prelude::*;
 use vein_core::SourceLanguage;
 
 /// Directory names never descended into (in addition to hidden directories).
-const SKIP_DIRS: &[&str] = &["target", "vendor", "node_modules", "result"];
+const SKIP_DIRS: &[&str] = &["target", "vendor", "node_modules", "result", "lake-packages"];
 
 /// Directory names skipped unless `--include-tests` is passed.
 const TEST_DIRS: &[&str] = &["tests", "benches", "examples", "fixtures"];
@@ -321,6 +321,8 @@ mod tests {
             "web/app.ts",
             "web/view.tsx",
             "web/node_modules/dep/index.ts",
+            "lean/Core.lean",
+            "lake-packages/std/Std.lean",
             "README.md",
         ] {
             write(&root.0.join(rel));
@@ -340,6 +342,7 @@ mod tests {
             walk(&SourceLanguage::ALL),
             [
                 ("cfg/policy.ncl".to_owned(), Nickel),
+                ("lean/Core.lean".to_owned(), Lean),
                 ("nix/default.nix".to_owned(), Nix),
                 ("py/tool.py".to_owned(), Python),
                 ("src/lib.rs".to_owned(), Rust),

@@ -83,7 +83,7 @@ const RACY_WINDOW: Duration = Duration::from_secs(2);
 
 /// Directory names never descended into (in addition to hidden directories); kept in
 /// step with `walk.rs` so the index sees exactly the files a scan does.
-const SKIP_DIRS: &[&str] = &["target", "vendor", "node_modules", "result"];
+const SKIP_DIRS: &[&str] = &["target", "vendor", "node_modules", "result", "lake-packages"];
 /// Directory names skipped unless tests are included.
 const TEST_DIRS: &[&str] = &["tests", "benches", "examples", "fixtures"];
 
@@ -380,6 +380,7 @@ impl McpServer {
             args,
             &[
                 "snippet",
+                "language",
                 "repos",
                 "fleet_index",
                 "min_tokens",
@@ -390,6 +391,8 @@ impl McpServer {
             ],
         )?;
         let snippet = str_arg(args, "snippet")?;
+        let language = optional_language_arg(args)?;
+        let languages = BTreeSet::from([language]);
         let fleet_index_source = optional_fleet_index_arg(args, ambient_fleet_index)?;
         let repos = if args.contains_key("repos") {
             repos_arg(args)?
@@ -432,7 +435,13 @@ impl McpServer {
             ..OctetSeamCheckConfig::default()
         };
         let extractor = Analyzer::new(config.analysis.clone());
-        let (candidate, wrap) = virtual_candidate(snippet, &extractor)?;
+        let (candidate, wrap_label, snippet_path) = if language == SourceLanguage::Rust {
+            let (cand, wrap) = virtual_candidate(snippet, &extractor)?;
+            (cand, wrap.as_str(), SNIPPET_PATH.to_owned())
+        } else {
+            let ext = language.extensions().first().copied().unwrap_or("txt");
+            (snippet.to_owned(), "raw", format!("snippet.{ext}"))
+        };
         let width = config.analysis.shingle_width;
 
         let mut fleet_diagnostics = Vec::new();
@@ -444,7 +453,7 @@ impl McpServer {
                     .map_err(FleetIndexLoadError::into_message)?;
                 fleet_diagnostics = check_candidate_against_fleet_index(
                     SNIPPET_REPO,
-                    SNIPPET_PATH,
+                    &snippet_path,
                     &candidate,
                     fleet_index,
                     &config,
@@ -455,7 +464,7 @@ impl McpServer {
                     Ok(fleet_index) => {
                         fleet_diagnostics = check_candidate_against_fleet_index(
                             SNIPPET_REPO,
-                            SNIPPET_PATH,
+                            &snippet_path,
                             &candidate,
                             fleet_index,
                             &config,
@@ -480,16 +489,32 @@ impl McpServer {
             BTreeMap::new();
 
         if !repos.is_empty() {
-            let candidate_digest =
-                SimilarityDigest::of(extractor.extract_source(&candidate).as_ref(), width);
+            let candidate_digest = SimilarityDigest::of(
+                extractor
+                    .extract_source_for_language(language, &candidate)
+                    .as_ref(),
+                width,
+            );
 
-            let views = self.index.refresh_sources(&repos, false)?;
-            let fingerprint = format!("{}:w{width}", extraction_fingerprint(&config.analysis));
+            let views = self
+                .index
+                .refresh_sources_for_languages(&repos, false, &languages)?;
+            let fingerprint = format!(
+                "{}:w{width}:lang-{}",
+                extraction_fingerprint(&config.analysis),
+                language.name()
+            );
             reparsed = self.index.ensure_derived(
                 &views,
                 |derived| &mut derived.similar,
                 &fingerprint,
-                |source| SimilarityDigest::of(extractor.extract_source(source).as_ref(), width),
+                |rel, source| {
+                    let lang = SourceLanguage::from_path(rel).unwrap_or(language);
+                    SimilarityDigest::of(
+                        extractor.extract_source_for_language(lang, source).as_ref(),
+                        width,
+                    )
+                },
             );
             // Only files sharing a shingle or type-shape hash with the snippet can produce a
             // diagnostic, so the rest are left out of the (re-parsing) candidate check.
@@ -514,7 +539,7 @@ impl McpServer {
             hits = files_scanned - reparsed.min(files_scanned);
 
             if deps_mode != DepsMode::None {
-                let resolved_deps = resolve_mcp_deps(&views, deps_mode, offline)?;
+                let resolved_deps = resolve_mcp_deps(&views, deps_mode, offline, &languages)?;
                 deps_scanned = resolved_deps.len();
                 let now = SystemTime::now();
                 let clock = self.index.tick();
@@ -523,6 +548,7 @@ impl McpServer {
                     now,
                     include_tests: false,
                     fingerprint: &fingerprint,
+                    languages: &languages,
                 };
                 for dep in &resolved_deps {
                     let role = source_role_for_dep(dep.depth);
@@ -531,8 +557,12 @@ impl McpServer {
                         dep,
                         &refresh_ctx,
                         |derived| &mut derived.similar,
-                        |source| {
-                            DepSimilarityEntry::of(extractor.extract_source(source).as_ref(), width)
+                        |rel, source| {
+                            let lang = SourceLanguage::from_path(rel).unwrap_or(language);
+                            DepSimilarityEntry::of(
+                                extractor.extract_source_for_language(lang, source).as_ref(),
+                                width,
+                            )
                         },
                     );
                     hits += dep_hits;
@@ -580,8 +610,9 @@ impl McpServer {
                             let public_units = if lazy_hash == file.blake3 {
                                 entry.public_units.clone()
                             } else {
+                                let lang = SourceLanguage::from_path(rel).unwrap_or(language);
                                 DepSimilarityEntry::of(
-                                    extractor.extract_source(&text).as_ref(),
+                                    extractor.extract_source_for_language(lang, &text).as_ref(),
                                     width,
                                 )
                                 .public_units
@@ -605,7 +636,13 @@ impl McpServer {
         let mut diagnostics = if corpus.is_empty() {
             Vec::new()
         } else {
-            check_candidate_against_corpus(SNIPPET_REPO, SNIPPET_PATH, &candidate, &corpus, &config)
+            check_candidate_against_corpus(
+                SNIPPET_REPO,
+                &snippet_path,
+                &candidate,
+                &corpus,
+                &config,
+            )
         };
         if !dep_public_only_repos.is_empty() {
             diagnostics.retain(|diag| {
@@ -632,7 +669,7 @@ impl McpServer {
         diagnostics.truncate(max_results);
         let fleet_index_matches = fleet_count_before_trunc.min(diagnostics.len());
         Ok(json!({
-            "snippet_wrapped_as": wrap.as_str(),
+            "snippet_wrapped_as": wrap_label,
             "files_scanned": files_scanned,
             "deps_scanned": deps_scanned,
             "fleet_index_matches": fleet_index_matches,
@@ -651,6 +688,7 @@ impl McpServer {
             args,
             &[
                 "repos",
+                "languages",
                 "include_same_repo",
                 "include_tests",
                 "max_clusters",
@@ -660,6 +698,7 @@ impl McpServer {
             ],
         )?;
         let repos = repos_arg(args)?;
+        let languages = optional_languages_arg(args)?;
         let include_same_repo = bool_arg(args, "include_same_repo")?;
         let include_tests = bool_arg(args, "include_tests")?;
         let max_clusters = usize_arg(args, "max_clusters", DEFAULT_MAX_CLUSTERS, MAX_CLUSTERS_CAP)?;
@@ -685,12 +724,17 @@ impl McpServer {
         };
         let fingerprint = extraction_fingerprint(&config);
         let mut analyzer = Analyzer::new(config);
-        let views = self.index.refresh_sources(&repos, include_tests)?;
+        let views =
+            self.index
+                .refresh_sources_for_languages(&repos, include_tests, &languages)?;
         let mut reparsed = self.index.ensure_derived(
             &views,
             |derived| &mut derived.scan,
             &fingerprint,
-            |source| analyzer.extract_source(source),
+            |rel, source| {
+                let lang = SourceLanguage::from_path(rel).unwrap_or(SourceLanguage::Rust);
+                analyzer.extract_source_for_language(lang, source)
+            },
         );
         let mut files = 0;
         for view in &views {
@@ -700,12 +744,19 @@ impl McpServer {
                     continue;
                 };
                 files += 1;
+                let lang = SourceLanguage::from_path(rel).unwrap_or(SourceLanguage::Rust);
                 match &file.derived.scan {
                     Some((fp, Some(extraction))) if *fp == fingerprint => {
-                        analyzer.ingest_extraction(&view.name, rel, extraction);
+                        if lang != SourceLanguage::Rust && lang.is_test_path(rel) {
+                            let mut marked = extraction.clone();
+                            vein_core::lang::mark_all_test(&mut marked);
+                            analyzer.ingest_extraction(&view.name, rel, &marked);
+                        } else {
+                            analyzer.ingest_extraction(&view.name, rel, extraction);
+                        }
                     }
                     Some((fp, None)) if *fp == fingerprint => analyzer.record_parse_error(),
-                    _ => analyzer.ingest_source(&view.name, rel, &file.text),
+                    _ => analyzer.ingest_source_for_language(lang, &view.name, rel, &file.text),
                 }
             }
         }
@@ -713,7 +764,7 @@ impl McpServer {
 
         let mut deps_scanned = 0usize;
         if deps_mode != DepsMode::None {
-            let resolved_deps = resolve_mcp_deps(&views, deps_mode, offline)?;
+            let resolved_deps = resolve_mcp_deps(&views, deps_mode, offline, &languages)?;
             deps_scanned = resolved_deps.len();
             let now = SystemTime::now();
             let clock = self.index.tick();
@@ -722,6 +773,7 @@ impl McpServer {
                 now,
                 include_tests,
                 fingerprint: &fingerprint,
+                languages: &languages,
             };
             for dep in &resolved_deps {
                 let role = source_role_for_dep(dep.depth);
@@ -730,7 +782,10 @@ impl McpServer {
                     dep,
                     &refresh_ctx,
                     |derived| &mut derived.scan,
-                    |source| analyzer.extract_source(source),
+                    |rel, source| {
+                        let lang = SourceLanguage::from_path(rel).unwrap_or(SourceLanguage::Rust);
+                        analyzer.extract_source_for_language(lang, source)
+                    },
                 );
                 hits += dep_hits;
                 reparsed += dep_misses;
@@ -742,9 +797,16 @@ impl McpServer {
                     let Some(file) = pkg.files.get(rel) else {
                         continue;
                     };
+                    let lang = SourceLanguage::from_path(rel).unwrap_or(SourceLanguage::Rust);
                     match &file.derived.scan {
                         Some((fp, Some(extraction))) if *fp == fingerprint => {
-                            analyzer.ingest_extraction(&dep.repo_id, rel, extraction);
+                            if lang != SourceLanguage::Rust && lang.is_test_path(rel) {
+                                let mut marked = extraction.clone();
+                                vein_core::lang::mark_all_test(&mut marked);
+                                analyzer.ingest_extraction(&dep.repo_id, rel, &marked);
+                            } else {
+                                analyzer.ingest_extraction(&dep.repo_id, rel, extraction);
+                            }
                         }
                         Some((fp, None)) if *fp == fingerprint => analyzer.record_parse_error(),
                         _ => {}
@@ -850,6 +912,7 @@ fn resolve_mcp_deps(
     views: &[RepoView],
     mode: DepsMode,
     offline: bool,
+    languages: &BTreeSet<SourceLanguage>,
 ) -> Result<Vec<ResolvedDep>, String> {
     let repo_pairs: Vec<(String, PathBuf)> = views
         .iter()
@@ -860,7 +923,7 @@ fn resolve_mcp_deps(
         offline,
         require_locked: true,
         owned_orgs: Vec::new(),
-        languages: BTreeSet::from([SourceLanguage::Rust]),
+        languages: languages.clone(),
     };
     let dep_set = resolve_dependencies(&repo_pairs, &opts)?;
     for warning in &dep_set.warnings {
@@ -1056,6 +1119,7 @@ struct DepRefreshCtx<'a> {
     now: SystemTime,
     include_tests: bool,
     fingerprint: &'a str,
+    languages: &'a BTreeSet<SourceLanguage>,
 }
 
 enum DepRefreshOutcome<T> {
@@ -1090,14 +1154,15 @@ impl DepIndexCache {
         dep: &ResolvedDep,
         ctx: &DepRefreshCtx<'_>,
         slot: fn(&mut DepFileDerived) -> &mut Option<(String, T)>,
-        derive: impl Fn(&str) -> T + Sync,
+        derive: impl Fn(&str, &str) -> T + Sync,
     ) -> (Vec<String>, usize, usize) {
         let skip_nested = dep.ecosystem == DepEcosystem::Cargo;
-        let walked = match walk_paths_with_options(
+        let langs = ctx.languages;
+        let walked = match walk_paths_with_predicate(
             &dep.root_dir,
             ctx.include_tests,
             skip_nested,
-            is_rs_file,
+            |path| matches_languages(path, langs),
         ) {
             Ok(paths) => paths,
             Err(e) => {
@@ -1168,7 +1233,7 @@ impl DepIndexCache {
                 if existing_blake3 == Some(blake3) && slot_current {
                     return Some(DepRefreshOutcome::StampOnly { rel, stamp, racy });
                 }
-                let value = derive(&text);
+                let value = derive(&rel, &text);
                 // `text` is dropped right here: never retained in memory.
                 Some(DepRefreshOutcome::Extracted {
                     rel,
@@ -1383,12 +1448,13 @@ impl McpServerState {
         self.total_misses += misses as u64;
     }
 
-    /// Walk `repos` (in order) and bring their `.rs` entries up to date, deduplicating
-    /// paths that resolve to the same canonical `index_key` (e.g. symlink aliases).
-    fn refresh_sources(
+    /// Walk `repos` (in order) and bring their matching-language entries up to date,
+    /// deduplicating paths that resolve to the same canonical `index_key`.
+    fn refresh_sources_for_languages(
         &mut self,
         repos: &[PathBuf],
         include_tests: bool,
+        languages: &BTreeSet<SourceLanguage>,
     ) -> Result<Vec<RepoView>, String> {
         let now = SystemTime::now();
         let clock = self.tick();
@@ -1399,7 +1465,9 @@ impl McpServerState {
             if !seen_keys.insert(key.clone()) {
                 continue;
             }
-            let walked = walk_paths(dir, include_tests, is_rs_file)?;
+            let walked = walk_paths_with_predicate(dir, include_tests, false, |path| {
+                matches_languages(path, languages)
+            })?;
             let repo = self.repos.entry(key.clone()).or_default();
             repo.last_used = clock;
             let paths = sync_texts(&mut repo.files, dir, walked, now)?;
@@ -1433,9 +1501,9 @@ impl McpServerState {
         views: &[RepoView],
         slot: fn(&mut FileDerived) -> &mut Option<(String, T)>,
         fingerprint: &str,
-        derive: impl Fn(&str) -> T + Sync,
+        derive: impl Fn(&str, &str) -> T + Sync,
     ) -> usize {
-        let mut pending: Vec<&mut CachedRepoFile> = Vec::new();
+        let mut pending: Vec<(&str, &mut CachedRepoFile)> = Vec::new();
         for (key, repo) in &mut self.repos {
             let walked: Vec<&RepoView> = views.iter().filter(|v| v.key == *key).collect();
             if walked.is_empty() {
@@ -1446,13 +1514,13 @@ impl McpServerState {
                     .as_ref()
                     .is_some_and(|(fp, _)| fp == fingerprint);
                 if !current && walked.iter().any(|v| v.paths.binary_search(rel).is_ok()) {
-                    pending.push(file);
+                    pending.push((rel.as_str(), file));
                 }
             }
         }
         let computed = pending.len();
-        pending.into_par_iter().for_each(|file| {
-            let value = derive(&file.text);
+        pending.into_par_iter().for_each(|(rel, file)| {
+            let value = derive(rel, &file.text);
             *slot(&mut file.derived) = Some((fingerprint.to_owned(), value));
         });
         computed
@@ -1604,6 +1672,22 @@ fn sync_texts<D: Default + Send>(
     ))
 }
 
+fn matches_languages(path: &Path, languages: &BTreeSet<SourceLanguage>) -> bool {
+    let lang = if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+        SourceLanguage::Rust
+    } else {
+        let Some(s) = path.to_str() else {
+            return false;
+        };
+        match SourceLanguage::from_path(s) {
+            Some(SourceLanguage::Rust) | None => return false,
+            Some(other) => other,
+        }
+    };
+    languages.contains(&lang)
+}
+
+#[cfg(test)]
 fn is_rs_file(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()) == Some("rs")
 }
@@ -1628,16 +1712,16 @@ fn walk_paths(
     include_tests: bool,
     keep: fn(&Path) -> bool,
 ) -> Result<Vec<(String, PathBuf)>, String> {
-    walk_paths_with_options(root, include_tests, false, keep)
+    walk_paths_with_predicate(root, include_tests, false, keep)
 }
 
 /// Like [`walk_paths`], with optional nested Cargo crate skipping for dependency roots
 /// (sharing [`is_nested_cargo_crate_dir`] with `walk.rs`).
-fn walk_paths_with_options(
+fn walk_paths_with_predicate(
     root: &Path,
     include_tests: bool,
     skip_nested_cargo_crates: bool,
-    keep: fn(&Path) -> bool,
+    keep: impl Fn(&Path) -> bool,
 ) -> Result<Vec<(String, PathBuf)>, String> {
     if !fs::metadata(root).is_ok_and(|meta| meta.is_dir()) {
         return Err(format!(
@@ -1731,7 +1815,11 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "snippet": { "type": "string", "description": "Rust code to check." },
+                    "snippet": { "type": "string", "description": "Source code to check (Rust by default, or `language`)." },
+                    "language": {
+                        "type": "string",
+                        "description": "Source language of the snippet and scanned files: rust (default), lean, nix, nickel, python, or typescript."
+                    },
                     "repos": repos,
                     "fleet_index": {
                         "type": "string",
@@ -1761,6 +1849,11 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "repos": repos,
+                    "languages": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Source languages to scan (default [\"rust\"]); accepts rust, nix, nickel, python, ts, lean, or all."
+                    },
                     "include_same_repo": { "type": "boolean", "description": "Also report clones within one repository (default false)." },
                     "include_tests": { "type": "boolean", "description": "Include test code and test directories (default false)." },
                     "max_clusters": {
@@ -1815,6 +1908,47 @@ fn check_keys(args: &Args, allowed: &[&str]) -> Result<(), String> {
         )),
         None => Ok(()),
     }
+}
+
+fn optional_language_arg(args: &Args) -> Result<SourceLanguage, String> {
+    let Some(val) = args.get("language") else {
+        return Ok(SourceLanguage::Rust);
+    };
+    let Some(raw) = val.as_str() else {
+        return Err("`language` must be a string".to_owned());
+    };
+    SourceLanguage::parse_name(raw).ok_or_else(|| {
+        format!("unknown language `{raw}` (expected rust, nix, nickel, python, ts, or lean)")
+    })
+}
+
+fn optional_languages_arg(args: &Args) -> Result<BTreeSet<SourceLanguage>, String> {
+    let Some(val) = args.get("languages") else {
+        return Ok(BTreeSet::from([SourceLanguage::Rust]));
+    };
+    let Some(arr) = val.as_array() else {
+        return Err("`languages` must be an array of language names".to_owned());
+    };
+    if arr.is_empty() {
+        return Err("`languages` must contain at least one language".to_owned());
+    }
+    let mut out = BTreeSet::new();
+    for item in arr {
+        let Some(raw) = item.as_str() else {
+            return Err("every element of `languages` must be a string".to_owned());
+        };
+        if raw.trim().eq_ignore_ascii_case("all") {
+            out.extend(SourceLanguage::ALL);
+        } else {
+            let lang = SourceLanguage::parse_name(raw).ok_or_else(|| {
+                format!(
+                    "unknown language `{raw}` (expected rust, nix, nickel, python, ts, lean, or all)"
+                )
+            })?;
+            out.insert(lang);
+        }
+    }
+    Ok(out)
 }
 
 fn str_arg<'a>(args: &'a Args, key: &str) -> Result<&'a str, String> {
@@ -3271,6 +3405,64 @@ mod tests {
         assert!(
             reloaded.crates.is_empty(),
             "clock step-back must trigger reload via `cached.racy || racy`"
+        );
+    }
+
+    #[test]
+    fn mcp_find_similar_and_scan_summary_support_lean_language() {
+        let dir = TempDir::new("mcp-lean");
+        let repo_a = dir.0.join("lean-a");
+        let repo_b = dir.0.join("lean-b");
+        fs::create_dir_all(repo_a.join("lean")).unwrap();
+        fs::create_dir_all(repo_b.join("lean")).unwrap();
+
+        let lean_fn_a = concat!(
+            "def scoreAlpha (xs : List Int) (bias : Int) (limit : Int) : Int :=\n",
+            "  let acc := xs.foldl (fun s x => if x > limit then s + x * 2 else s - 1) bias\n",
+            "  let clamped := if acc > limit then limit else acc\n",
+            "  if clamped > 0 then clamped + 1 else bias\n",
+        );
+        let lean_fn_b = concat!(
+            "def scoreBeta (entries : List Int) (offset : Int) (cap : Int) : Int :=\n",
+            "  let total := entries.foldl (fun t y => if y > cap then t + y * 2 else t - 1) offset\n",
+            "  let bounded := if total > cap then cap else total\n",
+            "  if bounded > 0 then bounded + 1 else offset\n",
+        );
+        fs::write(repo_a.join("lean/Alpha.lean"), lean_fn_a).unwrap();
+        fs::write(repo_b.join("lean/Beta.lean"), lean_fn_b).unwrap();
+
+        let mut server = McpServer::new();
+        let (is_err, find_res) = call_on(
+            &mut server,
+            "vein_find_similar",
+            json!({
+                "snippet": lean_fn_b,
+                "language": "lean",
+                "repos": [repo_a.to_string_lossy().into_owned()],
+                "min_tokens": 10,
+            }),
+        );
+        assert!(!is_err, "vein_find_similar lean failed: {find_res}");
+        assert!(
+            find_res["result_count"].as_u64().unwrap_or(0) >= 1,
+            "expected Lean match from vein_find_similar: {find_res}"
+        );
+
+        let (is_err, summary_res) = call_on(
+            &mut server,
+            "vein_scan_summary",
+            json!({
+                "repos": [
+                    repo_a.to_string_lossy().into_owned(),
+                    repo_b.to_string_lossy().into_owned(),
+                ],
+                "languages": ["lean"],
+            }),
+        );
+        assert!(!is_err, "vein_scan_summary lean failed: {summary_res}");
+        assert!(
+            summary_res["match_count"].as_u64().unwrap_or(0) >= 1,
+            "expected Lean match from vein_scan_summary: {summary_res}"
         );
     }
 }

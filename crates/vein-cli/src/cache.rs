@@ -1095,6 +1095,7 @@ struct LanguageFingerprints {
     nickel: String,
     python: String,
     typescript: String,
+    lean: String,
 }
 
 impl LanguageFingerprints {
@@ -1106,6 +1107,7 @@ impl LanguageFingerprints {
             nickel: of(SourceLanguage::Nickel),
             python: of(SourceLanguage::Python),
             typescript: of(SourceLanguage::TypeScript),
+            lean: of(SourceLanguage::Lean),
         }
     }
 
@@ -1116,6 +1118,7 @@ impl LanguageFingerprints {
             SourceLanguage::Nickel => &self.nickel,
             SourceLanguage::Python => &self.python,
             SourceLanguage::TypeScript => &self.typescript,
+            SourceLanguage::Lean => &self.lean,
         }
     }
 }

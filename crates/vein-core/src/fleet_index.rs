@@ -19,6 +19,7 @@ use syn::visit::Visit;
 
 use crate::index::{AnalysisConfig, ExactMatchKind, TestPolicy};
 use crate::intern::compute_shingles_tokens;
+use crate::lang::SourceLanguage;
 use crate::normalize::{
     ExtractedUnit, FileExtraction, TypeDeclKind, UnitKind, Visibility, extract_syn_file,
     hash_tokens,
@@ -394,7 +395,11 @@ impl FleetLeafIndex {
         unit: &ExtractedUnit,
         config: &AnalysisConfig,
     ) -> Vec<FleetLeafMatch> {
-        if !matches!(unit.kind, UnitKind::Function | UnitKind::Method) {
+        let is_lean_stmt =
+            unit.kind == UnitKind::Block
+                && (unit.symbol_name.ends_with("#statement")
+                    || unit.symbol_name.ends_with("#spec"));
+        if !matches!(unit.kind, UnitKind::Function | UnitKind::Method) && !is_lean_stmt {
             return Vec::new();
         }
         let strict_tokens = strip_leading_visibility_tokens(&unit.strict_tokens);
@@ -605,14 +610,28 @@ pub fn extract_source_for_fleet_query(
     source: &str,
     config: &AnalysisConfig,
 ) -> Option<FileExtraction> {
-    let file = syn::parse_file(source).ok()?;
+    extract_source_for_fleet_query_for_language(SourceLanguage::Rust, source, config)
+}
+
+/// Language-aware variant of [`extract_source_for_fleet_query`].
+pub fn extract_source_for_fleet_query_for_language(
+    lang: SourceLanguage,
+    source: &str,
+    config: &AnalysisConfig,
+) -> Option<FileExtraction> {
     let min_tokens = effective_leaf_min_tokens(config);
-    Some(extract_syn_file(
-        &file,
-        source.lines().count(),
-        min_tokens,
-        usize::MAX,
-    ))
+    match lang {
+        SourceLanguage::Rust => {
+            let file = syn::parse_file(source).ok()?;
+            Some(extract_syn_file(
+                &file,
+                source.lines().count(),
+                min_tokens,
+                usize::MAX,
+            ))
+        }
+        other => crate::lang::extract_source_for_language(other, source, min_tokens, usize::MAX),
+    }
 }
 
 fn effective_leaf_min_tokens(config: &AnalysisConfig) -> usize {
@@ -790,7 +809,14 @@ fn index_single_crate(
     normalized_files.dedup_by(|later, first| later.0 == first.0);
 
     let mut parsed_files: Vec<ParsedCrateFile> = Vec::new();
+    let mut lean_files: Vec<(String, &str)> = Vec::new();
     for (source_path, source) in normalized_files {
+        if SourceLanguage::from_path(&source_path) == Some(SourceLanguage::Lean) {
+            if !SourceLanguage::Lean.is_test_path(&source_path) {
+                lean_files.push((source_path, source));
+            }
+            continue;
+        }
         let Some(mod_segments) =
             library_module_segments_for_root(&source_path, normalized_lib_root.as_deref())
         else {
@@ -960,6 +986,72 @@ fn index_single_crate(
                 canonical_signature: shape.canonical_signature.clone(),
                 shape_hash: shape.shape_blake3.clone(),
                 source_path: pf.source_path.clone(),
+                line: shape.line,
+            });
+        }
+    }
+
+    for (source_path, source) in lean_files {
+        let extracted = crate::lang::lean::extract_lean(source, min_fn_tokens, usize::MAX);
+        for unit in &extracted.units {
+            let is_stmt = unit.kind == UnitKind::Block && unit.symbol_name.ends_with("#statement");
+            if unit.is_test
+                || unit.visibility != Visibility::Public
+                || (!matches!(unit.kind, UnitKind::Function | UnitKind::Method) && !is_stmt)
+            {
+                continue;
+            }
+            if unit.normalized_tokens.len() < min_fn_tokens {
+                continue;
+            }
+            let mut shingles = compute_shingles_tokens(&unit.normalized_tokens, shingle_width);
+            shingles.sort_unstable();
+            shingles.dedup();
+            let fn_name = unit
+                .symbol_name
+                .rsplit("::")
+                .next()
+                .unwrap_or(&unit.symbol_name)
+                .to_owned();
+            let qualified_path = format!("{}::{}", input.crate_name, unit.symbol_name);
+            let param_count = unit
+                .normalized_tokens
+                .iter()
+                .filter_map(|t| t.strip_prefix("$p")?.parse::<usize>().ok())
+                .max()
+                .map_or(0, |m| m + 1);
+            fn_entries.push(FleetLeafEntry {
+                crate_name: input.crate_name.clone(),
+                package_name: input.package_name.clone(),
+                repo: input.repo.clone(),
+                qualified_path,
+                fn_name,
+                signature: format!("lean {} ({source_path})", unit.symbol_name),
+                param_count,
+                source_path: source_path.clone(),
+                start_line: unit.start_line,
+                end_line: unit.end_line,
+                token_count: unit.normalized_tokens.len(),
+                ast_hash: unit.strict_blake3.clone(),
+                literal_blind_hash: unit.literal_blake3.clone(),
+                shingles,
+                unit_kind: unit.kind,
+            });
+        }
+        for shape in &extracted.type_shapes {
+            if shape.is_test || !is_nontrivial_shape(shape) {
+                continue;
+            }
+            type_entries.push(FleetTypeEntry {
+                crate_name: input.crate_name.clone(),
+                package_name: input.package_name.clone(),
+                repo: input.repo.clone(),
+                qualified_path: format!("{}::{}", input.crate_name, shape.name),
+                name: shape.name.clone(),
+                kind: shape.kind,
+                canonical_signature: shape.canonical_signature.clone(),
+                shape_hash: shape.shape_blake3.clone(),
+                source_path: source_path.clone(),
                 line: shape.line,
             });
         }
@@ -2252,6 +2344,73 @@ pub fn hex_nibble(b: u8) -> Option<u8> {
         assert!(
             paths.contains(&"domain_leaf::hex_nibble"),
             "small free function should still be indexed: {paths:?}"
+        );
+    }
+
+    #[test]
+    fn indexes_and_queries_lean_defs_theorem_statements_and_structures() {
+        let leaf = LeafCrateInput {
+            crate_name: "vermilion_vstd".to_owned(),
+            package_name: "vermilion-vstd".to_owned(),
+            repo: "vermilion".to_owned(),
+            files: vec![(
+                "lean/Vstd/Seq.lean".to_owned(),
+                concat!(
+                    "structure SliceView where\n",
+                    "  base : Nat\n",
+                    "  len : Nat\n",
+                    "  cap : Nat\n\n",
+                    "def clampIndex (xs : List Int) (limit : Int) : Int :=\n",
+                    "  let acc := xs.foldl (fun s x => if x > limit then s + limit else s + x) 0\n",
+                    "  if acc > 0 then acc else limit\n\n",
+                    "theorem clamp_nonneg (a b c : Nat) (h1 : a ≤ b) (h2 : b ≤ c) : a + b ≤ b + c + c := by\n",
+                    "  omega\n",
+                )
+                .to_owned(),
+            )],
+        };
+        let cfg = AnalysisConfig {
+            min_fn_tokens: 10,
+            ..AnalysisConfig::default()
+        };
+        let index = FleetLeafIndex::build(&[leaf], &cfg);
+        assert!(
+            index
+                .entries
+                .iter()
+                .any(|e| e.fn_name == "clampIndex" && e.source_path == "lean/Vstd/Seq.lean"),
+            "expected Lean def indexed: {:?}",
+            index.entries
+        );
+        assert!(
+            index
+                .entries
+                .iter()
+                .any(|e| e.fn_name == "clamp_nonneg#statement"),
+            "expected Lean #statement indexed: {:?}",
+            index.entries
+        );
+        assert!(
+            index.type_entries.iter().any(|t| t.name == "SliceView"),
+            "expected Lean structure indexed: {:?}",
+            index.type_entries
+        );
+
+        let candidate = concat!(
+            "def boundIdx (items : List Int) (bound : Int) : Int :=\n",
+            "  let total := items.foldl (fun t y => if y > bound then t + bound else t + y) 0\n",
+            "  if total > 0 then total else bound\n",
+        );
+        let extracted = extract_source_for_fleet_query_for_language(
+            crate::lang::SourceLanguage::Lean,
+            candidate,
+            &cfg,
+        )
+        .expect("lean query extraction");
+        let hits = index.query_extraction("lean/App.lean", &extracted, &cfg);
+        assert!(
+            hits.iter().any(|h| h.best_match.entry.fn_name == "clampIndex"),
+            "expected Lean fleet query match: {hits:?}"
         );
     }
 }

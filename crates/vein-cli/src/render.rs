@@ -824,6 +824,17 @@ pub fn human_extraction(
                 )
                 .map_err(io_err)?;
             }
+            if plan
+                .actions
+                .iter()
+                .any(|a| a.kind == ExtractionActionKind::LeanSharedExtract)
+            {
+                writeln!(
+                    out,
+                    "Tip: kernel-verify Lean rewrites with `--apply --verify-lake` (or `--verify-auto` / `--verify-cmd \"lake build\"`)."
+                )
+                .map_err(io_err)?;
+            }
         }
     }
 

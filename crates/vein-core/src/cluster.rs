@@ -196,8 +196,33 @@ const TRAIT_BOILERPLATE_MARKERS: &[&str] = &[
 /// `std.contract.from_predicate (fun x => std.array.elem x [...])`.
 const NICKEL_WRAPPER_MAX_TOKENS: usize = 25;
 
+/// Largest Lean generated metadata binding (e.g. `*_meta : ObligationMeta`) treated as
+/// boilerplate rather than an earned-abstraction seam.
+const LEAN_META_BOILERPLATE_MAX_TOKENS: usize = 45;
+
+/// Lean 4 boilerplate typeclass instance prefixes.
+const LEAN_BOILERPLATE_INSTANCE_PREFIXES: &[&str] = &[
+    "instance_Repr",
+    "instance_BEq",
+    "instance_ToString",
+    "instance_Inhabited",
+    "instance_DecidableEq",
+    "instance_Hashable",
+];
+
 /// Directory names whose contents are synced or vendored copies of another repo.
 pub const SYNCED_MIRROR_ROOTS: &[&str] = &["cairn-policy", "vendor", ".cairn", "third_party"];
+
+fn is_lean_boilerplate_member(m: &CodeUnitRef) -> bool {
+    if SourceLanguage::from_path(&m.path) != Some(SourceLanguage::Lean) {
+        return false;
+    }
+    let leaf = m.symbol.rsplit("::").next().unwrap_or(&m.symbol);
+    LEAN_BOILERPLATE_INSTANCE_PREFIXES
+        .iter()
+        .any(|prefix| leaf.starts_with(prefix))
+        || (leaf.ends_with("_meta") && m.token_count <= LEAN_META_BOILERPLATE_MAX_TOKENS)
+}
 
 fn is_boilerplate_member(m: &CodeUnitRef) -> bool {
     TRAIT_BOILERPLATE_MARKERS
@@ -205,6 +230,7 @@ fn is_boilerplate_member(m: &CodeUnitRef) -> bool {
         .any(|marker| m.symbol.contains(marker))
         || (SourceLanguage::from_path(&m.path) == Some(SourceLanguage::Nickel)
             && m.token_count <= NICKEL_WRAPPER_MAX_TOKENS)
+        || is_lean_boilerplate_member(m)
 }
 
 /// Returns the synced mirror root directory segment containing `path`, if any.
@@ -1288,5 +1314,28 @@ mod tests {
             DepMatchScope::IncludeDepVsDep,
         );
         assert_eq!(all.len(), 2);
+    }
+
+    #[test]
+    fn classifies_lean_typeclass_instances_and_short_meta_as_boilerplate() {
+        let repr_a = unit("repo-a", "lean/A.lean", "instance_Repr_Foo", 12);
+        let repr_b = unit("repo-b", "lean/B.lean", "instance_Repr_Bar", 12);
+        assert_eq!(
+            classify_seam(&[repr_a, repr_b]),
+            SeamCategory::TraitBoilerplate
+        );
+
+        let mut meta_a = unit("repo-a", "lean/A.lean", "Widget_meta", 3);
+        meta_a.token_count = 30;
+        let mut meta_b = unit("repo-b", "lean/B.lean", "Gadget_meta", 3);
+        meta_b.token_count = 30;
+        assert_eq!(
+            classify_seam(&[meta_a, meta_b]),
+            SeamCategory::TraitBoilerplate
+        );
+
+        let logic_a = unit("repo-a", "lean/A.lean", "verify_step", 25);
+        let logic_b = unit("repo-b", "lean/B.lean", "check_step", 25);
+        assert_eq!(classify_seam(&[logic_a, logic_b]), SeamCategory::Logic);
     }
 }

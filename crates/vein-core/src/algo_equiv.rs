@@ -14,7 +14,7 @@ use std::fmt::Write as _;
 
 use syn::visit::Visit;
 
-use crate::extract::synthesize_differential_test;
+use crate::extract::{synthesize_differential_test, synthesize_vermilion_equiv_harness};
 use crate::macro_ast::{ParsedMacroBody, parse_known_macro};
 use crate::normalize::{PrimitiveConstScope, canonicalize_fn_block, extract_syn_file};
 use crate::scope::ConstScope;
@@ -2027,6 +2027,8 @@ pub struct AlgoEquivalenceMatch {
     pub canonical_ir: String,
     pub syntactic_match: bool,
     pub proof_test: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vermilion_proof: Option<String>,
 }
 
 struct IndexedAlgoFn {
@@ -2180,6 +2182,8 @@ pub fn find_algorithmic_equivalences(
                         let mod_name = format!("vein_algo_proof_{short_hash}");
                         synthesize_differential_test(&right.item_fn, &call_expr, &mod_name)
                     });
+                let vermilion_proof =
+                    synthesize_vermilion_equiv_harness(&left.item_fn, &right.item_fn);
 
                 matches.push(AlgoEquivalenceMatch {
                     left_repo: left.repo.clone(),
@@ -2193,6 +2197,7 @@ pub fn find_algorithmic_equivalences(
                     canonical_ir: left.canonical_ir.clone(),
                     syntactic_match,
                     proof_test,
+                    vermilion_proof,
                 });
             }
         }

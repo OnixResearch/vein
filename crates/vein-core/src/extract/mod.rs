@@ -67,10 +67,12 @@ mod diff;
 mod diff_proof;
 mod edits;
 mod equivalence;
+mod lean;
 mod methods;
 mod nickel;
 mod planner;
 mod resolve;
+mod vermilion_proof;
 
 use std::collections::BTreeSet;
 
@@ -89,6 +91,10 @@ pub use diff::render_unified_diff;
 pub use diff_proof::synthesize_differential_test;
 pub use edits::{apply_file_edits, prune_unused_after_delegation};
 pub(crate) use edits::strip_unused_mut_param_edits;
+pub use lean::{
+    DEFAULT_LEAN_MIN_TOKENS, LEAN_MODULE_HEADER, LeanExtractConfig, lean_module_name_from_path,
+    plan_lean_extractions, validate_lean_target,
+};
 pub use nickel::{
     CrossRepoNickelPlan, DEFAULT_NICKEL_MIN_TOKENS, NICKEL_MODULE_HEADER, NickelExtractConfig,
     plan_cross_repo_nickel_extraction, plan_nickel_extractions, validate_nickel_target,
@@ -96,6 +102,7 @@ pub use nickel::{
 pub use planner::{
     plan_extractions, plan_extractions_with_unit_graph, plan_extractions_with_workspace,
 };
+pub use vermilion_proof::synthesize_vermilion_equiv_harness;
 
 /// Whether literal-only divergent same-file clones are anti-unified into a parameterized
 /// helper.
@@ -294,6 +301,8 @@ pub enum ExtractionActionKind {
     CrossStructTraitExtract,
     /// Duplicated top-level Nickel `let` bindings lifted into one shared `.ncl` module.
     NickelContractExtract,
+    /// Duplicated top-level Lean declarations lifted into one shared `.lean` module.
+    LeanSharedExtract,
     /// First-party function rewritten to delegate to a `pub fn` in a direct dependency.
     DelegateToDependency,
 }

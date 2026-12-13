@@ -1,6 +1,6 @@
 # AGENTS.md — OnixResearch/vein
 
-Cross-repo structural similarity (Rust, Nix, Nickel, Python, TypeScript) and
+Cross-repo structural similarity (Rust, Nix, Nickel, Python, TypeScript, Lean) and
 earned-abstraction seam finder with verified Rust auto-extraction.
 
 ## Cross-Repo Rising-Tide Mandate
@@ -17,7 +17,7 @@ earned-abstraction seam finder with verified Rust auto-extraction.
 ## Architecture (functional core, imperative shell)
 
 - **`crates/vein-core`**: pure, zero-I/O library (importable by `OnixResearch/octet`).
-  Parses Rust with `syn` and Nix/Nickel/Python/TypeScript with total hand-written
+  Parses Rust with `syn` and Nix/Nickel/Python/TypeScript/Lean with total hand-written
   frontends, alpha-normalizes, shingles + BLAKE3-hashes AST units, scores
   Jaccard/containment matches, plans extractions (Rust, plus duplicated top-level Nickel
   `let` bindings via `extract/nickel.rs`), and emits SARIF, ratchet,
@@ -41,9 +41,14 @@ crates/vein-core/src/
   semantic.rs       SemanticOracle: type aliases, inherent/prelude-safe methods, literal typing
   lang/
     mod.rs          SourceLanguage, per-language dispatch, shared lexer/unit-extraction support
+    lean.rs         Lean 4 frontend (statement/proof split, section `variable` telescope,
+                    sub-proof `--blocks`, `structure`+`inductive` schemas, diff lexer)
+    lean_elab.rs    pure elaborated `Lean.Expr` JSON ingestion bridge & dumper metaprogram
     nix_nickel.rs   Nix & Nickel frontend
     python.rs       indentation-aware Python frontend
     typescript.rs   TypeScript/TSX frontend
+    verus.rs        Verus `verus! { ... }` macro-body frontend (`#spec`/`#body` split,
+                    `spec fn`/`proof fn`/`exec fn`, structs/enums & spec-fn schemas)
   blocks.rs         sub-function AST block hashing & redundant inner-block filtering
   diff_explain.rs   deterministic LCS line/token divergence explainer for near-clones
   intern.rs         content-addressed 64-bit shingling + MinHash/LSH band keys
@@ -70,23 +75,26 @@ crates/vein-core/src/
     edits.rs        apply_file_edits, BOM-safe span->byte helpers, canonical single-leaf `use`s
     planner.rs      plan_extractions, canonical root selection, policy dispatch, delegation calls
     diff.rs         render_unified_diff
+    lean.rs         Lean 4 shared-module extractor (`--extract-lean`) + proof tactic-macro plans
     nickel.rs       Nickel lexer + `let`-chain scoping; duplicated top-level bindings ->
                     one shared `.ncl` record module (`--extract-nickel`), Tier 2 otherwise
+    vermilion_proof.rs Verus + Vermilion equivalence proof harness synthesizer for pure Rust fns
 crates/vein-cli/src/
   main.rs           orchestration + `vein mcp` dispatch
   cli.rs            clap parser -> resolved CliArgs (ExtractMode, VerifyMode, OutputFormat,
-                    FeatureRequests, `--lang` set, ...)
+                    FeatureRequests, `--lang` set, `--extract-lean`, `--verify-lake`,
+                    `--verify-vermilion`, `--lean-elab-json`, `--emit-lean-dumper`, ...)
   walk.rs           ignore::WalkBuilder walk (.gitignore, hidden, symlinks, skips) + rayon reads;
                     (SourceFile, SourceLanguage) pairs for `--lang` and `Cargo.toml` manifests
   cache.rs          content-addressed FileExtraction cache keyed by settings + language
                     (compact binary, atomic save)
-  runner.rs         apply with optimistic batch verify + bisection rollback
+  runner.rs         apply with optimistic batch verify (`cargo`, `lake`, auto) + bisection rollback
   render.rs         human / JSON / SARIF / ratchet / Cairn / Mneme output (Result-returning)
-  mcp.rs            read-only JSON-RPC 2.0 stdio MCP server (`vein mcp`)
+  mcp.rs            read-only JSON-RPC 2.0 stdio MCP server (`vein mcp`, multi-language)
 crates/vein-core/tests/  proptest invariants (proptest_invariants.rs)
 crates/vein-cli/tests/   end-to-end binary tests (extract, apply_safety, cache_workspace, same_repo,
-                         wave3, wave4_6, wave7 `--extract-nickel`)
-workflows/               Lattice Nickel workflows (fleet-seam-audit.ncl)
+                         wave3, wave4_6, wave7 `--extract-nickel`, wave13_lean)
+workflows/               Lattice Nickel workflows (fleet-seam-audit.ncl, verify-vermilion-core.ncl)
 ```
 
 ## Commands
@@ -101,6 +109,7 @@ cargo fmt --check            # format only files you own; legacy files are not y
 nix flake check              # builds the `vein` package with Cargo.lock
 cargo run -p vein-cli -- --extract .   # dry-run extraction against this repo
 cargo run -p vein-cli -- --extract-nickel workflows/shared.ncl .   # dry-run Nickel extraction
+cargo run -p vein-cli -- --extract-lean lean/Shared.lean .         # dry-run Lean extraction
 lattice import --check workflows/fleet-seam-audit.ncl   # validate the Lattice DAG
 ```
 

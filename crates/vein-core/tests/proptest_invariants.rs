@@ -163,6 +163,19 @@ proptest! {
     fn generated_rust_never_panics(files in prop::collection::vec(generated_rust_file(), 1..4)) {
         ingest_all_never_panics(&files)?;
     }
+
+    #[test]
+    fn arbitrary_text_never_panics_in_lean_frontend(
+        a in any::<String>(),
+        b in "[a-zA-Z0-9_ \n\t:=/\\-\\|\\(\\)\\{\\}\\[\\]⟨⟩«»'\"@#λ∀∃→←≤≥≠∧∨·]{0,300}",
+    ) {
+        let mut an = Analyzer::new(small_config());
+        an.ingest_source_for_language(vein_core::SourceLanguage::Lean, "r0", "A.lean", &a);
+        an.ingest_source_for_language(vein_core::SourceLanguage::Lean, "r1", "B.lean", &b);
+        let report = an.finish();
+        prop_assert_eq!(report.files_indexed, 2);
+        prop_assert_eq!(report.files_skipped_parse_error, 0);
+    }
 }
 
 // ---------------------------------------------------------------------------

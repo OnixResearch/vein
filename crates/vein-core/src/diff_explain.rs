@@ -12,6 +12,7 @@ use std::str::FromStr;
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
 
 use crate::index::CodeUnitRef;
+use crate::lang::SourceLanguage;
 
 /// Maximum number of hunks kept in a report (the summary still counts all).
 pub const MAX_HUNKS: usize = 12;
@@ -74,8 +75,10 @@ pub fn explain_divergence(
     right_source: &str,
     right: &CodeUnitRef,
 ) -> Option<DivergenceReport> {
-    let left_lines = code_lines(left_source, left.start_line, left.end_line)?;
-    let right_lines = code_lines(right_source, right.start_line, right.end_line)?;
+    let left_lang = SourceLanguage::from_path(&left.path);
+    let right_lang = SourceLanguage::from_path(&right.path);
+    let left_lines = code_lines(left_source, left.start_line, left.end_line, left_lang)?;
+    let right_lines = code_lines(right_source, right.start_line, right.end_line, right_lang)?;
     let (shared_lines, regions) = diff_regions(&left_lines, &right_lines);
 
     let mut hunks = Vec::new();
@@ -105,7 +108,12 @@ struct CodeLine<'a> {
 }
 
 /// Lines `start..=end` (1-based, `end` clamped) that carry at least one token.
-fn code_lines(source: &str, start: usize, end: usize) -> Option<Vec<CodeLine<'_>>> {
+fn code_lines(
+    source: &str,
+    start: usize,
+    end: usize,
+    lang: Option<SourceLanguage>,
+) -> Option<Vec<CodeLine<'_>>> {
     let total = source.lines().count();
     if start == 0 || start > total || end < start {
         return None;
@@ -117,7 +125,7 @@ fn code_lines(source: &str, start: usize, end: usize) -> Option<Vec<CodeLine<'_>
         .skip(start - 1)
         .take(end - start + 1)
         .filter_map(|(idx, raw)| {
-            let tokens = tokenize(raw);
+            let tokens = tokenize_for_language(raw, lang);
             if tokens.is_empty() {
                 return None;
             }
@@ -293,7 +301,29 @@ fn snippet(lines: &[CodeLine<'_>]) -> String {
 }
 
 const CONTROL_FLOW: &[&str] = &[
-    "if", "else", "match", "for", "while", "loop", "return", "break", "continue", "?",
+    "if",
+    "else",
+    "match",
+    "for",
+    "while",
+    "loop",
+    "return",
+    "break",
+    "continue",
+    "?",
+    // Lean 4 control flow & proof tactics
+    "then",
+    "by",
+    "by_cases",
+    "cases",
+    "induction",
+    "rcases",
+    "omega",
+    "simp",
+    "rw",
+    "exact",
+    "apply",
+    "do",
 ];
 
 fn classify(left: &[Tok], right: &[Tok]) -> DivergenceKind {
@@ -397,6 +427,24 @@ impl Tok {
             Tok::Punct(_) => false,
         }
     }
+}
+
+fn tokenize_for_language(line: &str, lang: Option<SourceLanguage>) -> Vec<Tok> {
+    if lang == Some(SourceLanguage::Lean) {
+        return crate::lang::lean::lex_lean_diff_tokens(line)
+            .into_iter()
+            .flat_map(|(is_lit, is_ident, text)| {
+                if is_lit {
+                    vec![Tok::Lit(text)]
+                } else if is_ident {
+                    vec![Tok::Ident(text)]
+                } else {
+                    text.chars().map(Tok::Punct).collect()
+                }
+            })
+            .collect();
+    }
+    tokenize(line)
 }
 
 /// Tokenize one source line with `proc_macro2`, dropping comments and doc
@@ -722,5 +770,31 @@ mod tests {
         let toks = lex_fragment("x: &'a str = \"unterminated");
         assert!(toks.contains(&Tok::Lit("\"unterminated".to_owned())));
         assert!(toks.contains(&Tok::Ident("str".to_owned())));
+    }
+
+    #[test]
+    fn lean_diff_explain_ignores_lean_comments_and_classifies_tactic_diffs() {
+        let left_src = "theorem add_bound (a b : Nat) : a ≤ b → a + 1 ≤ b + 1 := by\n  -- left comment\n  intro h\n  simp [Nat.add_comm]\n  omega\n";
+        let right_src = "theorem sum_bound (x y : Nat) : x ≤ y → x + 1 ≤ y + 1 := by\n  -- different right comment\n  intro h\n  rw [Nat.add_comm]\n  omega\n";
+        let mut l = unit(1, 5);
+        l.path = "lean/A.lean".to_owned();
+        let mut r = unit(1, 5);
+        r.path = "lean/B.lean".to_owned();
+        let report = explain_divergence(left_src, &l, right_src, &r).expect("lean diff report");
+        assert!(
+            report.differing_hunks.iter().any(|h| {
+                h.kind == DivergenceKind::ControlFlowDiff
+                    && h.left_snippet.contains("simp")
+                    && h.right_snippet.contains("rw")
+            }),
+            "expected tactic diff classified as ControlFlowDiff: {report:?}"
+        );
+        assert!(
+            !report
+                .differing_hunks
+                .iter()
+                .any(|h| h.left_snippet.contains("-- left comment")),
+            "Lean line comments should not appear as divergence hunks: {report:?}"
+        );
     }
 }

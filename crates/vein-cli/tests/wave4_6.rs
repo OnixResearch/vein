@@ -219,6 +219,19 @@ const MIXED_NICKEL: &str = r#"{
 }
 "#;
 
+const MIXED_LEAN: &str = r#"namespace Poly
+
+def scoreLeft (items : List Int) (bias : Int) : Int :=
+  let acc := items.foldl (fun s x => if x > 10 then s + x * 2 else s - 1) bias
+  if acc > 0 then acc else bias
+
+def scoreRight (entries : List Int) (offset : Int) : Int :=
+  let total := entries.foldl (λ t y => if y > 10 then t + y * 2 else t - 1) offset
+  if total > 0 then total else offset
+
+end Poly
+"#;
+
 /// Exact clone pairs `(path, left symbol, right symbol)` reported for `doc`.
 fn exact_pairs(report: &Value) -> Vec<(String, String, String)> {
     let mut pairs: Vec<_> = report["matches"]
@@ -249,6 +262,7 @@ fn lang_all_detects_clones_in_every_language_and_extracts_only_rust() {
         ("web/stats.ts", MIXED_TYPESCRIPT),
         ("nix/default.nix", MIXED_NIX),
         ("cfg/policy.ncl", MIXED_NICKEL),
+        ("lean/Poly.lean", MIXED_LEAN),
     ];
     for (rel, text) in files {
         write_file(&repo.join(rel), text);
@@ -268,9 +282,10 @@ fn lang_all_detects_clones_in_every_language_and_extracts_only_rust() {
     );
 
     let all = run_vein_json(&["--lang", "all", "--min-tokens", "15", repo_str]);
-    assert_eq!(all["files_indexed"], 5, "{all}");
+    assert_eq!(all["files_indexed"], 6, "{all}");
     let expected: Vec<(String, String, String)> = [
         ("cfg/policy.ncl", "make_alpha", "make_beta"),
+        ("lean/Poly.lean", "Poly::scoreLeft", "Poly::scoreRight"),
         ("nix/default.nix", "mkServiceA", "mkServiceB"),
         ("py/tools.py", "weigh_items", "weigh_entries"),
         ("src/lib.rs", "score_alpha", "score_beta"),
@@ -280,6 +295,15 @@ fn lang_all_detects_clones_in_every_language_and_extracts_only_rust() {
     .map(|(p, l, r)| ((*p).to_owned(), (*l).to_owned(), (*r).to_owned()))
     .collect();
     assert_eq!(exact_pairs(&all), expected, "{all}");
+
+    // `--lang lean` scans only `.lean` files and prints the language summary.
+    let lean_only = run_vein(&["--lang", "lean", "--min-tokens", "15", repo_str]);
+    assert!(lean_only.status.success());
+    let lean_human = String::from_utf8_lossy(&lean_only.stdout);
+    assert!(
+        lean_human.starts_with("vein: languages: lean=1\nvein: indexed 1 files"),
+        "{lean_human}"
+    );
 
     // A language subset scans only those files, and the human report names them.
     let subset = run_vein(&["--lang", "py,ts", "--min-tokens", "15", repo_str]);
@@ -309,7 +333,7 @@ fn lang_all_detects_clones_in_every_language_and_extracts_only_rust() {
         .filter(|p| p["reason"]["reason"] == "not-auto-extractable")
         .map(|p| p["reason"]["detail"].as_str().unwrap())
         .collect();
-    for lang in ["nickel", "nix", "python", "typescript"] {
+    for lang in ["lean", "nickel", "nix", "python", "typescript"] {
         let detail = format!("{lang} source: automatic extraction supports Rust only");
         assert!(non_rust_details.contains(&detail.as_str()), "{applied}");
     }

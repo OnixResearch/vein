@@ -94,6 +94,18 @@ fn file_pair(m: &CloneMatch) -> FilePair<'_> {
 /// orientation). A `Block` container must be strictly larger on at least one side
 /// so two blocks never suppress each other.
 fn encloses(outer: &CloneMatch, inner: &CloneMatch) -> bool {
+    // A `NearClone` enclosing theorem/fn must not suppress a strictly stronger exact/literal
+    // `#statement`/`#proof` (Lean) or `#spec`/`#body` (Verus) match.
+    let is_split_block = inner.left.symbol.ends_with("#statement")
+        || inner.left.symbol.ends_with("#proof")
+        || inner.left.symbol.ends_with("#spec")
+        || inner.left.symbol.ends_with("#body");
+    if is_split_block
+        && outer.exact_ast_match == crate::index::ExactMatchKind::NearClone
+        && inner.exact_ast_match != crate::index::ExactMatchKind::NearClone
+    {
+        return false;
+    }
     let fits = |a: &CodeUnitRef, b: &CodeUnitRef, c: &CodeUnitRef, d: &CodeUnitRef| {
         contains(a, b)
             && contains(c, d)

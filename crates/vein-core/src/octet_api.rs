@@ -19,13 +19,15 @@ use std::collections::BTreeMap;
 use crate::Analyzer;
 use crate::cluster::canonical_unit_order;
 use crate::fleet_index::{
-    FleetExtractionMatch, FleetLeafIndex, FleetTypeEntry, extract_source_for_fleet_query,
+    FleetExtractionMatch, FleetLeafIndex, FleetTypeEntry,
+    extract_source_for_fleet_query_for_language,
 };
 use crate::index::{
     AnalysisConfig, AnalysisReport, BlockDetectionPolicy, CloneMatch, CodeUnitRef, CrossRepoPolicy,
     ExactMatchKind, TestPolicy, classify_exact,
 };
 use crate::intern::compute_shingles_tokens;
+use crate::lang::SourceLanguage;
 use crate::normalize::{FileExtraction, TypeDeclKind, UnitKind};
 use crate::types::TypeShape;
 
@@ -212,7 +214,9 @@ pub fn check_candidate_against_corpus(
 ) -> Vec<OctetSeamDiagnostic> {
     let cfg = &config.analysis;
     let extractor = Analyzer::new(cfg.clone());
-    let Some(candidate) = extractor.extract_source(candidate_source) else {
+    let candidate_lang = SourceLanguage::from_path(candidate_path).unwrap_or(SourceLanguage::Rust);
+    let Some(candidate) = extractor.extract_source_for_language(candidate_lang, candidate_source)
+    else {
         return Vec::new();
     };
 
@@ -236,7 +240,8 @@ pub fn check_candidate_against_corpus(
     );
     let candidate_shapes = corpus_shapes.len();
     for (repo, path, source) in files {
-        let Some(extracted) = extractor.extract_source(source) else {
+        let lang = SourceLanguage::from_path(path).unwrap_or(SourceLanguage::Rust);
+        let Some(extracted) = extractor.extract_source_for_language(lang, source) else {
             continue;
         };
         push_units(cfg, repo, path, &extracted, &mut pool);
@@ -328,7 +333,10 @@ fn collect_fleet_index_diagnostics(
     code_diags: &mut Vec<(ExactMatchKind, OctetSeamDiagnostic)>,
     type_diags: &mut Vec<OctetSeamDiagnostic>,
 ) {
-    let Some(extracted) = extract_source_for_fleet_query(candidate_source, &config.analysis) else {
+    let lang = SourceLanguage::from_path(candidate_path).unwrap_or(SourceLanguage::Rust);
+    let Some(extracted) =
+        extract_source_for_fleet_query_for_language(lang, candidate_source, &config.analysis)
+    else {
         return;
     };
 

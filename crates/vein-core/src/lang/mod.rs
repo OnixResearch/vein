@@ -1,9 +1,9 @@
 //! Pure, zero-I/O multi-language frontends.
 //!
-//! Rust goes through `syn` ([`crate::normalize`]); Nix, Nickel, Python, and TypeScript
-//! go through small hand-written lexers and structure-aware unit extractors that never
-//! fail: arbitrary (malformed, unterminated, BOM-prefixed, non-ASCII) input always yields
-//! a deterministic [`FileExtraction`].
+//! Rust goes through `syn` ([`crate::normalize`]); Nix, Nickel, Python, TypeScript, and
+//! Lean go through small hand-written lexers and structure-aware unit extractors that
+//! never fail: arbitrary (malformed, unterminated, BOM-prefixed, non-ASCII) input always
+//! yields a deterministic [`FileExtraction`].
 //!
 //! Every frontend produces the same two token streams per unit as the Rust extractor:
 //! *strict* (literals kept as `LIT:<text>`) and *literal-abstracted* (typed holes such as
@@ -12,9 +12,12 @@
 //! attribute keys, and free names (calls, globals, imports) are kept verbatim, and
 //! references to the unit's own name become `$SELF_FN`.
 
+pub mod lean;
+pub mod lean_elab;
 pub mod nix_nickel;
 pub mod python;
 pub mod typescript;
+pub mod verus;
 
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -33,16 +36,18 @@ pub enum SourceLanguage {
     Python,
     #[serde(rename = "typescript")]
     TypeScript,
+    Lean,
 }
 
 impl SourceLanguage {
     /// Every supported language, in declaration order.
-    pub const ALL: [SourceLanguage; 5] = [
+    pub const ALL: [SourceLanguage; 6] = [
         SourceLanguage::Rust,
         SourceLanguage::Nix,
         SourceLanguage::Nickel,
         SourceLanguage::Python,
         SourceLanguage::TypeScript,
+        SourceLanguage::Lean,
     ];
 
     /// Language of `rel_path` by (ASCII case-insensitive) file extension.
@@ -58,7 +63,7 @@ impl SourceLanguage {
     }
 
     /// Parse a user-facing language name (`rust`/`rs`, `nix`, `nickel`/`ncl`,
-    /// `python`/`py`, `typescript`/`ts`/`tsx`), ASCII case-insensitively.
+    /// `python`/`py`, `typescript`/`ts`/`tsx`, `lean`/`lean4`), ASCII case-insensitively.
     pub fn parse_name(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "rust" | "rs" => Some(Self::Rust),
@@ -66,6 +71,7 @@ impl SourceLanguage {
             "nickel" | "ncl" => Some(Self::Nickel),
             "python" | "py" => Some(Self::Python),
             "typescript" | "ts" | "tsx" => Some(Self::TypeScript),
+            "lean" | "lean4" => Some(Self::Lean),
             _ => None,
         }
     }
@@ -78,6 +84,7 @@ impl SourceLanguage {
             Self::Nickel => &["ncl"],
             Self::Python => &["py"],
             Self::TypeScript => &["ts", "tsx", "mts", "cts"],
+            Self::Lean => &["lean"],
         }
     }
 
@@ -89,12 +96,14 @@ impl SourceLanguage {
             Self::Nickel => "nickel",
             Self::Python => "python",
             Self::TypeScript => "typescript",
+            Self::Lean => "lean",
         }
     }
 
     /// Whether `rel_path` is test code by path convention alone: a `tests`/`test`/
-    /// `__tests__` directory component, Python `test_*.py`/`*_test.py`/`conftest.py`, or
-    /// TypeScript `*.test.*`/`*.spec.*`.
+    /// `__tests__` directory component, Python `test_*.py`/`*_test.py`/`conftest.py`,
+    /// TypeScript `*.test.*`/`*.spec.*`, or Lean `Test`/`Tests` directories and
+    /// `Test.lean`/`*Test.lean`/`*Tests.lean`/`test_*.lean`/`*_test.lean` files.
     ///
     /// Rust test code is detected from `#[test]`/`#[cfg(test)]` during extraction, so
     /// [`crate::Analyzer::ingest_source_for_language`] applies this only to other languages.
@@ -109,6 +118,14 @@ impl SourceLanguage {
         match self {
             Self::Python => stem.starts_with("test_") || stem.ends_with("_test") || stem == "conftest",
             Self::TypeScript => stem.ends_with(".test") || stem.ends_with(".spec"),
+            Self::Lean => {
+                parts.iter().any(|p| matches!(*p, "Test" | "Tests"))
+                    || matches!(stem, "Test" | "Tests")
+                    || stem.ends_with("Test")
+                    || stem.ends_with("Tests")
+                    || stem.starts_with("test_")
+                    || stem.ends_with("_test")
+            }
             Self::Rust | Self::Nix | Self::Nickel => false,
         }
     }
@@ -145,6 +162,7 @@ pub fn extract_source_for_language(
         SourceLanguage::TypeScript => {
             Some(typescript::extract_typescript(source, min_fn_tokens, min_file_tokens))
         }
+        SourceLanguage::Lean => Some(lean::extract_lean(source, min_fn_tokens, min_file_tokens)),
     }
 }
 
@@ -358,7 +376,8 @@ pub(crate) fn match_brackets(toks: &[Tok]) -> Vec<Option<usize>> {
             "(" => stack.push((i, ")")),
             "[" => stack.push((i, "]")),
             "{" | "${" | "%{" => stack.push((i, "}")),
-            ")" | "]" | "}" => {
+            "⟨" => stack.push((i, "⟩")),
+            ")" | "]" | "}" | "⟩" => {
                 if stack.last().is_some_and(|(_, close)| *close == t.text) {
                     if let Some((open, _)) = stack.pop() {
                         out[open] = Some(i);
@@ -379,11 +398,11 @@ pub(crate) fn match_brackets(toks: &[Tok]) -> Vec<Option<usize>> {
 }
 
 pub(crate) fn is_opener(t: &Tok) -> bool {
-    t.kind == TokKind::Punct && matches!(t.text.as_str(), "(" | "[" | "{" | "${" | "%{")
+    t.kind == TokKind::Punct && matches!(t.text.as_str(), "(" | "[" | "{" | "${" | "%{" | "⟨")
 }
 
 pub(crate) fn is_closer(t: &Tok) -> bool {
-    t.kind == TokKind::Punct && matches!(t.text.as_str(), ")" | "]" | "}")
+    t.kind == TokKind::Punct && matches!(t.text.as_str(), ")" | "]" | "}" | "⟩")
 }
 
 /// Index just past the group opened at `i`, or `limit` when it is unterminated or
@@ -485,7 +504,7 @@ impl Counters {
 }
 
 /// Both normalized streams of one unit.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct NormStream {
     pub strict: Vec<String>,
     pub literal: Vec<String>,
@@ -627,6 +646,7 @@ mod tests {
         assert_eq!(SourceLanguage::from_path("nix/default.nix"), Some(SourceLanguage::Nix));
         assert_eq!(SourceLanguage::from_path("cfg/policy.ncl"), Some(SourceLanguage::Nickel));
         assert_eq!(SourceLanguage::from_path("pkg/mod.PY"), Some(SourceLanguage::Python));
+        assert_eq!(SourceLanguage::from_path("Lean/Foo.lean"), Some(SourceLanguage::Lean));
         for ext in ["ts", "tsx", "mts", "cts"] {
             assert_eq!(SourceLanguage::from_path(&format!("web/app.{ext}")), Some(SourceLanguage::TypeScript));
         }
@@ -644,6 +664,8 @@ mod tests {
             ("python", SourceLanguage::Python),
             ("tsx", SourceLanguage::TypeScript),
             (" typescript ", SourceLanguage::TypeScript),
+            ("lean", SourceLanguage::Lean),
+            ("LEAN4", SourceLanguage::Lean),
         ] {
             assert_eq!(SourceLanguage::parse_name(name), Some(lang), "{name}");
         }
@@ -667,6 +689,11 @@ mod tests {
         assert!(!SourceLanguage::TypeScript.is_test_path("src/attest.ts"));
         assert!(SourceLanguage::Nix.is_test_path("tests\\vm.nix"));
         assert!(!SourceLanguage::Nix.is_test_path("pkgs/tests.nix"));
+        assert!(SourceLanguage::Lean.is_test_path("tests/Basic.lean"));
+        assert!(SourceLanguage::Lean.is_test_path("Test/Basic.lean"));
+        assert!(SourceLanguage::Lean.is_test_path("Lean/SeqTest.lean"));
+        assert!(SourceLanguage::Lean.is_test_path("Lean/test_seq.lean"));
+        assert!(!SourceLanguage::Lean.is_test_path("Lean/Vermilion/Types.lean"));
     }
 
     #[test]
@@ -711,8 +738,19 @@ mod tests {
             "\\\\\\",
             "/re[/]gex/gi /",
             "x => { y = <div>it's</div> }",
+            "/- outer /- nested unclosed",
+            "s!\"unterminated {a + {b",
+            "«unterminated guillemet",
+            "r###\"unterminated raw",
+            "def f (x : ⦃y : Type⦄) := ⟨x, '",
         ];
-        for lang in [SourceLanguage::Nix, SourceLanguage::Nickel, SourceLanguage::Python, SourceLanguage::TypeScript] {
+        for lang in [
+            SourceLanguage::Nix,
+            SourceLanguage::Nickel,
+            SourceLanguage::Python,
+            SourceLanguage::TypeScript,
+            SourceLanguage::Lean,
+        ] {
             for src in nasty {
                 let a = extract_source_for_language(lang, src, 0, 0);
                 let b = extract_source_for_language(lang, src, 0, 0);

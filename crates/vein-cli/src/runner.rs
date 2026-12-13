@@ -118,6 +118,16 @@ impl Verifier for CommandVerifier<'_> {
                 .current_dir(working_dir)
                 .output()
                 .map_err(|e| format!("failed to spawn `cargo check --all-targets`: {e}"))?,
+            VerifyMode::LakeCheck => Command::new("lake")
+                .arg("build")
+                .current_dir(working_dir)
+                .output()
+                .map_err(|e| format!("failed to spawn `lake build`: {e}"))?,
+            VerifyMode::VermilionCheck => Command::new("vrml")
+                .arg("--help")
+                .current_dir(working_dir)
+                .output()
+                .map_err(|e| format!("failed to spawn `vrml`: {e}"))?,
             VerifyMode::CustomCommand(cmd) => Command::new("sh")
                 .args(["-c", cmd])
                 .current_dir(working_dir)
@@ -374,6 +384,12 @@ fn build_effective_path(
     }
     for dir in env::split_paths(&host.path) {
         push_unique(dir);
+    }
+    if let Some(home) = &host.home {
+        let elan_bin = home.join(".elan").join("bin");
+        if elan_bin.is_dir() {
+            push_unique(elan_bin);
+        }
     }
 
     env::join_paths(&entries)
@@ -665,6 +681,211 @@ impl AutoEnvVerifier {
     }
 }
 
+fn has_lakefile(working_dir: &Path) -> bool {
+    working_dir.join("lakefile.lean").is_file() || working_dir.join("lakefile.toml").is_file()
+}
+
+/// Choose deterministic Lean 4 kernel verification commands for `working_dir` and the
+/// touched relative paths:
+/// - With a Lake project (`lakefile.lean`/`lakefile.toml`): run `lake env lean <file>`
+///   when a single `.lean` file was edited, or `lake build` when multiple `.lean` files
+///   (e.g. a newly created shared module + consumers) or no paths were supplied.
+/// - Without a Lakefile: run `lean <file>` on each touched `.lean` file.
+pub(crate) fn lake_verify_commands(
+    working_dir: &Path,
+    touched_rel_paths: &[String],
+) -> Vec<(&'static str, Vec<String>)> {
+    let lean_paths: Vec<&String> = touched_rel_paths
+        .iter()
+        .filter(|p| p.ends_with(".lean"))
+        .collect();
+    if has_lakefile(working_dir) {
+        if lean_paths.len() == 1 {
+            vec![(
+                "lake",
+                vec!["env".to_owned(), "lean".to_owned(), lean_paths[0].clone()],
+            )]
+        } else {
+            vec![("lake", vec!["build".to_owned()])]
+        }
+    } else if !lean_paths.is_empty() {
+        lean_paths
+            .into_iter()
+            .map(|p| ("lean", vec![p.clone()]))
+            .collect()
+    } else {
+        vec![("lake", vec!["build".to_owned()])]
+    }
+}
+
+fn run_lake_verify_with_env(
+    working_dir: &Path,
+    touched_rel_paths: &[String],
+    env: &RepoVerifyEnv,
+) -> Result<(), String> {
+    let cmds = lake_verify_commands(working_dir, touched_rel_paths);
+    for (bin_name, args) in cmds {
+        let bin_path = env
+            .env_vars
+            .get("PATH")
+            .and_then(|path_var| find_executable_in_path(bin_name, path_var))
+            .unwrap_or_else(|| PathBuf::from(bin_name));
+        let mut cmd = Command::new(&bin_path);
+        cmd.args(&args).current_dir(working_dir);
+        cmd.envs(&env.env_vars);
+        let output = cmd.output().map_err(|e| {
+            format!(
+                "failed to spawn `{} {}`: {e}",
+                bin_path.display(),
+                args.join(" ")
+            )
+        })?;
+        if !output.status.success() {
+            return Err(format_verify_failure(output.status, &output.stderr));
+        }
+    }
+    Ok(())
+}
+
+/// Lean 4 kernel verifier (`--verify-lake`) that caches dev-shell environment detection
+/// per repository root and runs `lake build` / `lake env lean`.
+#[derive(Debug, Default)]
+pub struct LakeVerifier {
+    env_cache: AutoEnvVerifier,
+}
+
+impl LakeVerifier {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl Verifier for LakeVerifier {
+    fn verify(&mut self, working_dir: &Path) -> Result<(), String> {
+        self.verify_touched(working_dir, &[])
+    }
+
+    fn verify_touched(
+        &mut self,
+        working_dir: &Path,
+        touched_rel_paths: &[String],
+    ) -> Result<(), String> {
+        let env = self.env_cache.env_for(working_dir).clone();
+        run_lake_verify_with_env(working_dir, touched_rel_paths, &env)
+    }
+}
+
+/// Build deterministic `vrml run <dir> <file>` invocations for each touched `.rs` file
+/// inside a Vermilion-initialized repository (`<root>/.vermilion/home`).
+pub(crate) fn vermilion_verify_commands(
+    working_dir: &Path,
+    touched_rel_paths: &[String],
+) -> Result<Vec<Vec<String>>, String> {
+    if !working_dir.join(".vermilion").join("home").exists() {
+        return Err(format!(
+            "{} is not initialized as a Vermilion project (missing `.vermilion/home`); run `vrml init {}` first",
+            working_dir.display(),
+            working_dir.display()
+        ));
+    }
+    let rs_paths: Vec<&String> = touched_rel_paths
+        .iter()
+        .filter(|p| p.ends_with(".rs"))
+        .collect();
+    if rs_paths.is_empty() {
+        return Err(
+            "--verify-vermilion requires at least one touched `.rs` Verus source file".to_owned(),
+        );
+    }
+    let mut cmds = Vec::with_capacity(rs_paths.len());
+    for rel in rs_paths {
+        let p = Path::new(rel);
+        let dir = p
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .map(|d| d.to_string_lossy().into_owned())
+            .unwrap_or_else(|| ".".to_owned());
+        let file = p
+            .file_name()
+            .map(|f| f.to_string_lossy().into_owned())
+            .unwrap_or_else(|| rel.clone());
+        cmds.push(vec!["run".to_owned(), dir, file]);
+    }
+    Ok(cmds)
+}
+
+fn resolve_vrml_bin(env: &RepoVerifyEnv) -> PathBuf {
+    if let Some(explicit) = env::var_os("VERMILION_BIN").filter(|v| !v.is_empty()) {
+        return PathBuf::from(explicit);
+    }
+    if let Some(found) = env
+        .env_vars
+        .get("PATH")
+        .and_then(|path_var| find_executable_in_path("vrml", path_var))
+    {
+        return found;
+    }
+    if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
+        let candidate = PathBuf::from(home).join("git/vermilion/scripts/vrml");
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from("vrml")
+}
+
+/// Vermilion (`vrml run`) Verus -> Lean 4 kernel verifier (`--verify-vermilion`).
+#[derive(Debug, Default)]
+pub struct VermilionVerifier {
+    env_cache: AutoEnvVerifier,
+}
+
+impl VermilionVerifier {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl Verifier for VermilionVerifier {
+    fn verify(&mut self, working_dir: &Path) -> Result<(), String> {
+        self.verify_touched(working_dir, &[])
+    }
+
+    fn verify_touched(
+        &mut self,
+        working_dir: &Path,
+        touched_rel_paths: &[String],
+    ) -> Result<(), String> {
+        let env = self.env_cache.env_for(working_dir).clone();
+        let cmds = vermilion_verify_commands(working_dir, touched_rel_paths)?;
+        let vrml_bin = resolve_vrml_bin(&env);
+        let nix_ld = env::var("NIX_LD_LIBRARY_PATH").ok().filter(|s| !s.is_empty());
+        for args in cmds {
+            let mut cmd = Command::new(&vrml_bin);
+            cmd.args(&args).current_dir(working_dir);
+            cmd.envs(&env.env_vars);
+            if let Some(ref ld) = nix_ld {
+                let merged = match env::var("LD_LIBRARY_PATH") {
+                    Ok(cur) if !cur.is_empty() => format!("{cur}:{ld}"),
+                    _ => ld.clone(),
+                };
+                cmd.env("LD_LIBRARY_PATH", merged);
+            }
+            let output = cmd.output().map_err(|e| {
+                format!(
+                    "failed to spawn `{} {}`: {e}",
+                    vrml_bin.display(),
+                    args.join(" ")
+                )
+            })?;
+            if !output.status.success() {
+                return Err(format_verify_failure(output.status, &output.stderr));
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Verifier for AutoEnvVerifier {
     fn verify(&mut self, working_dir: &Path) -> Result<(), String> {
         self.verify_touched(working_dir, &[])
@@ -673,9 +894,14 @@ impl Verifier for AutoEnvVerifier {
     fn verify_touched(
         &mut self,
         working_dir: &Path,
-        _touched_rel_paths: &[String],
+        touched_rel_paths: &[String],
     ) -> Result<(), String> {
         let env = self.env_for(working_dir).clone();
+        let all_lean = !touched_rel_paths.is_empty()
+            && touched_rel_paths.iter().all(|p| p.ends_with(".lean"));
+        if all_lean && has_lakefile(working_dir) {
+            return run_lake_verify_with_env(working_dir, touched_rel_paths, &env);
+        }
         let args = cargo_check_args(working_dir);
 
         let cargo_bin = env
@@ -824,9 +1050,13 @@ pub fn execute_plan(
     }
     let mut command_verifier = CommandVerifier { mode: verify_mode };
     let mut auto_verifier = AutoEnvVerifier::new();
+    let mut lake_verifier = LakeVerifier::new();
+    let mut vermilion_verifier = VermilionVerifier::new();
     let verifier: Option<&mut dyn Verifier> = match verify_mode {
         VerifyMode::Off => None,
         VerifyMode::CargoCheck | VerifyMode::CustomCommand(_) => Some(&mut command_verifier),
+        VerifyMode::LakeCheck => Some(&mut lake_verifier),
+        VerifyMode::VermilionCheck => Some(&mut vermilion_verifier),
         VerifyMode::Auto => Some(&mut auto_verifier),
     };
     apply_actions(&plan.actions, ctx, verifier).0
@@ -931,9 +1161,13 @@ pub fn apply_edits_to_repo(
 ) -> ApplyEditsResult {
     let mut command_verifier = CommandVerifier { mode: verify_mode };
     let mut auto_verifier = AutoEnvVerifier::new();
+    let mut lake_verifier = LakeVerifier::new();
+    let mut vermilion_verifier = VermilionVerifier::new();
     let verifier: Option<&mut dyn Verifier> = match verify_mode {
         VerifyMode::Off => None,
         VerifyMode::CargoCheck | VerifyMode::CustomCommand(_) => Some(&mut command_verifier),
+        VerifyMode::LakeCheck => Some(&mut lake_verifier),
+        VerifyMode::VermilionCheck => Some(&mut vermilion_verifier),
         VerifyMode::Auto => Some(&mut auto_verifier),
     };
     apply_edits_with_verifier(repo_dir, repo_name, edits, verifier)
@@ -2882,5 +3116,68 @@ EOF
         let traversal =
             verify_with_differential_proof(&repo.0, "../outside.rs", diff_test, test_mod_name);
         assert!(traversal.is_err());
+    }
+
+    #[test]
+    fn lake_verify_commands_selects_single_file_lake_env_or_lake_build() {
+        let dir = TempDir::new("lake-verify-cmds");
+        // Without a lakefile: standalone `lean <file>` per touched Lean file.
+        let standalone = lake_verify_commands(
+            &dir.0,
+            &["lean/A.lean".to_owned(), "lean/B.lean".to_owned()],
+        );
+        assert_eq!(
+            standalone,
+            vec![
+                ("lean", vec!["lean/A.lean".to_owned()]),
+                ("lean", vec!["lean/B.lean".to_owned()]),
+            ]
+        );
+
+        // With `lakefile.toml`: single file -> `lake env lean <file>`, multi-file -> `lake build`.
+        fs::write(dir.0.join("lakefile.toml"), "name = \"demo\"\n").unwrap();
+        let single = lake_verify_commands(&dir.0, &["lean/A.lean".to_owned()]);
+        assert_eq!(
+            single,
+            vec![(
+                "lake",
+                vec!["env".to_owned(), "lean".to_owned(), "lean/A.lean".to_owned()]
+            )]
+        );
+        let multi = lake_verify_commands(
+            &dir.0,
+            &[
+                "lean/Shared.lean".to_owned(),
+                "lean/A.lean".to_owned(),
+                "lean/B.lean".to_owned(),
+            ],
+        );
+        assert_eq!(multi, vec![("lake", vec!["build".to_owned()])]);
+    }
+
+    #[test]
+    fn vermilion_verify_commands_requires_init_and_builds_vrml_run_args() {
+        let dir = TempDir::new("vermilion-verify-cmds");
+        let missing = vermilion_verify_commands(&dir.0, &["verification/bounds.rs".to_owned()]);
+        assert!(missing.is_err(), "uninitialized repo must fail closed");
+
+        fs::create_dir_all(dir.0.join(".vermilion")).unwrap();
+        fs::write(dir.0.join(".vermilion/home"), "/fake/vermilion\n").unwrap();
+        let cmds = vermilion_verify_commands(
+            &dir.0,
+            &[
+                "verification/bounds_proofs.rs".to_owned(),
+                "README.md".to_owned(),
+            ],
+        )
+        .expect("vermilion commands");
+        assert_eq!(
+            cmds,
+            vec![vec![
+                "run".to_owned(),
+                "verification".to_owned(),
+                "bounds_proofs.rs".to_owned(),
+            ]]
+        );
     }
 }

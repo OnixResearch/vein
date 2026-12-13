@@ -107,6 +107,10 @@ struct Frame {
 
 impl ItemPathContext {
     /// `name` qualified by the enclosing module/function path.
+    pub(crate) fn prefix(&self) -> String {
+        self.module_path.join("::")
+    }
+
     pub(crate) fn qualify(&self, name: &str) -> String {
         if self.module_path.is_empty() {
             name.to_owned()

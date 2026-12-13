@@ -1753,6 +1753,7 @@ struct FileVisitor {
     fn_depth: usize,
     units: Vec<ExtractedUnit>,
     type_decls: Vec<TypeDecl>,
+    verus_type_shapes: Vec<TypeShape>,
 }
 
 /// Source span and identity of one unit.
@@ -1981,6 +1982,20 @@ impl<'ast> Visit<'ast> for FileVisitor {
             line: node.ident.span().start().line,
         });
     }
+
+    fn visit_item_macro(&mut self, node: &'ast syn::ItemMacro) {
+        if crate::lang::verus::is_verus_macro(node) {
+            let extracted = crate::lang::verus::extract_verus_macro(
+                &node.mac.tokens,
+                &self.ctx.prefix(),
+                self.ctx.is_test(&node.attrs),
+                self.min_fn_tokens,
+            );
+            self.units.extend(extracted.units);
+            self.type_decls.extend(extracted.type_decls);
+            self.verus_type_shapes.extend(extracted.type_shapes);
+        }
+    }
 }
 
 /// Extract function/method units, an optional whole-file unit, domain type
@@ -2003,6 +2018,7 @@ pub fn extract_syn_file(
         fn_depth: 0,
         units: Vec::new(),
         type_decls: Vec::new(),
+        verus_type_shapes: Vec::new(),
     };
     visitor.visit_file(file);
 
@@ -2029,10 +2045,13 @@ pub fn extract_syn_file(
         visitor.units.push(build_unit(site, normalized_file));
     }
 
+    let mut type_shapes = extract_type_shapes(file);
+    type_shapes.extend(visitor.verus_type_shapes);
+
     FileExtraction {
         units: visitor.units,
         type_decls: visitor.type_decls,
-        type_shapes: extract_type_shapes(file),
+        type_shapes,
     }
 }
 

@@ -459,7 +459,9 @@ pub(crate) fn score_index_with_input(input: ScoreInput<'_>) -> AnalysisReport {
 
     ranked.sort_by(match_order);
     let mut matches: Vec<CloneMatch> = ranked.into_iter().map(|(_, m)| m).collect();
-    if matches!(config.block_detection, BlockDetectionPolicy::Enabled { .. }) {
+    if matches!(config.block_detection, BlockDetectionPolicy::Enabled { .. })
+        || matches.iter().any(|m| m.kind == UnitKind::Block)
+    {
         matches = crate::blocks::filter_redundant_block_matches(matches);
     }
     matches.truncate(config.max_matches);
