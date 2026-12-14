@@ -2175,8 +2175,49 @@ fn run_compiler_lab_audit(cert_abs: &Path) -> Result<Option<serde_json::Value>, 
     Ok(serde_json::from_slice(&out.stdout).ok())
 }
 
+fn derive_logical_cert_path(
+    cert_path: &Path,
+    repo_roots: &BTreeMap<String, PathBuf>,
+) -> Option<String> {
+    let normalize_rel = |rel: &Path| -> Option<String> {
+        let mut parts = Vec::new();
+        for comp in rel.components() {
+            match comp {
+                Component::Normal(s) => parts.push(s.to_string_lossy().into_owned()),
+                Component::CurDir => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+            }
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join("/"))
+        }
+    };
+    let cert_canon = fs::canonicalize(cert_path).ok();
+    for root in repo_roots.values() {
+        if let Ok(rel) = cert_path.strip_prefix(root)
+            && let Some(norm) = normalize_rel(rel)
+        {
+            return Some(norm);
+        }
+        if let (Some(c), Ok(r)) = (&cert_canon, fs::canonicalize(root))
+            && let Ok(rel) = c.strip_prefix(&r)
+            && let Some(norm) = normalize_rel(rel)
+        {
+            return Some(norm);
+        }
+    }
+    if cert_path.is_relative() {
+        normalize_rel(cert_path)
+    } else {
+        None
+    }
+}
+
 fn run_kamacite_proof_cert_receipt(
     cert_abs: &Path,
+    cert_logical_path: Option<&str>,
     lean_bin: &Path,
     summary_json: &serde_json::Value,
     receipt_out: &Path,
@@ -2219,9 +2260,13 @@ fn run_kamacite_proof_cert_receipt(
             .map_err(|e| format!("failed to serialize kamacite summary: {e}"))?,
     )
     .map_err(|e| format!("failed to write temp kamacite summary: {e}"))?;
-    let k_out = Command::new(&kamacite)
-        .args(["validate-vein-proof-cert", "--cert"])
-        .arg(cert_abs)
+    let mut cmd = Command::new(&kamacite);
+    cmd.args(["validate-vein-proof-cert", "--cert"])
+        .arg(cert_abs);
+    if let Some(logical) = cert_logical_path {
+        cmd.args(["--cert-logical-path", logical]);
+    }
+    let k_out = cmd
         .arg("--summary")
         .arg(&summary_tmp)
         .args(["--lean-version", &lean_ver, "--out"])
@@ -2632,8 +2677,10 @@ fn run_check_rust_nickel_drift(cli: &CliArgs) -> Result<(), String> {
                     "rust_nickel_verified": proven_equiv,
                     "rust_nickel_drifted": drifted,
                 });
+                let logical_cert = derive_logical_cert_path(cert_out, &walked.repo_roots);
                 kamacite_receipt_path = Some(run_kamacite_proof_cert_receipt(
                     cert_out,
+                    logical_cert.as_deref(),
                     &lean_bin,
                     &summary_json,
                     receipt_out,
@@ -3297,6 +3344,7 @@ fn run_consolidate_algo_equiv(cli: &CliArgs) -> Result<(), String> {
         });
         kamacite_receipt_path = Some(run_kamacite_proof_cert_receipt(
             &cert_abs,
+            Some(cert_rel),
             &lean_bin,
             &summary_json,
             receipt_out,
