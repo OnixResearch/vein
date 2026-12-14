@@ -32,6 +32,21 @@ fn write_json(out: &mut impl Write, text: serde_json::Result<String>) -> Result<
     writeln!(out, "{text}").map_err(io_err)
 }
 
+fn map_json_err(res: serde_json::Result<serde_json::Value>) -> Result<serde_json::Value, String> {
+    res.map_err(|e| format!("failed to serialize JSON output: {e}"))
+}
+
+fn insert_optional_json(
+    payload: &mut serde_json::Map<String, serde_json::Value>,
+    key: &str,
+    value: Option<serde_json::Result<serde_json::Value>>,
+) -> Result<(), String> {
+    if let Some(res) = value {
+        payload.insert(key.to_owned(), map_json_err(res)?);
+    }
+    Ok(())
+}
+
 /// Pretty JSON for a plain scan report, optionally attaching `shared_lib_bundles` when
 /// `--plan-shared-libs` was requested (when `None`, output is byte-for-byte identical to
 /// `AnalysisReport`).
@@ -43,12 +58,9 @@ pub fn report_json(
     let Some(bundles) = shared_lib_bundles else {
         return write_json(out, serde_json::to_string_pretty(report));
     };
-    let mut value = serde_json::to_value(report)
-        .map_err(|e| format!("failed to serialize JSON output: {e}"))?;
-    let bundles_val = serde_json::to_value(bundles)
-        .map_err(|e| format!("failed to serialize JSON output: {e}"))?;
+    let mut value = map_json_err(serde_json::to_value(report))?;
     if let Some(obj) = value.as_object_mut() {
-        obj.insert("shared_lib_bundles".to_owned(), bundles_val);
+        insert_optional_json(obj, "shared_lib_bundles", Some(serde_json::to_value(bundles)))?;
     }
     write_json(out, serde_json::to_string_pretty(&value))
 }
@@ -66,18 +78,14 @@ pub fn ratchet_json(
     diff: &RatchetDiff,
     shared_lib_bundles: Option<&[SharedLibBundle]>,
 ) -> Result<(), String> {
-    let to_value = |v: serde_json::Result<serde_json::Value>| {
-        v.map_err(|e| format!("failed to serialize JSON output: {e}"))
-    };
     let mut payload = serde_json::Map::new();
-    payload.insert("report".to_owned(), to_value(serde_json::to_value(report))?);
-    payload.insert("ratchet".to_owned(), to_value(serde_json::to_value(diff))?);
-    if let Some(bundles) = shared_lib_bundles {
-        payload.insert(
-            "shared_lib_bundles".to_owned(),
-            to_value(serde_json::to_value(bundles))?,
-        );
-    }
+    payload.insert("report".to_owned(), map_json_err(serde_json::to_value(report))?);
+    payload.insert("ratchet".to_owned(), map_json_err(serde_json::to_value(diff))?);
+    insert_optional_json(
+        &mut payload,
+        "shared_lib_bundles",
+        shared_lib_bundles.map(serde_json::to_value),
+    )?;
     write_json(out, serde_json::to_string_pretty(&payload))
 }
 
@@ -313,26 +321,20 @@ pub fn extraction_json(
     ratchet: Option<&RatchetDiff>,
     shared_lib_bundles: Option<&[SharedLibBundle]>,
 ) -> Result<(), String> {
-    let to_value = |v: serde_json::Result<serde_json::Value>| {
-        v.map_err(|e| format!("failed to serialize JSON output: {e}"))
-    };
     let mut payload = serde_json::Map::new();
     payload.insert("mode".to_owned(), mode.as_str().into());
-    payload.insert("report".to_owned(), to_value(serde_json::to_value(report))?);
-    payload.insert("plan".to_owned(), to_value(serde_json::to_value(plan))?);
+    payload.insert("report".to_owned(), map_json_err(serde_json::to_value(report))?);
+    payload.insert("plan".to_owned(), map_json_err(serde_json::to_value(plan))?);
     payload.insert(
         "outcomes".to_owned(),
         outcomes.iter().map(ActionOutcome::to_json).collect(),
     );
-    if let Some(diff) = ratchet {
-        payload.insert("ratchet".to_owned(), to_value(serde_json::to_value(diff))?);
-    }
-    if let Some(bundles) = shared_lib_bundles {
-        payload.insert(
-            "shared_lib_bundles".to_owned(),
-            to_value(serde_json::to_value(bundles))?,
-        );
-    }
+    insert_optional_json(&mut payload, "ratchet", ratchet.map(serde_json::to_value))?;
+    insert_optional_json(
+        &mut payload,
+        "shared_lib_bundles",
+        shared_lib_bundles.map(serde_json::to_value),
+    )?;
     write_json(out, serde_json::to_string_pretty(&payload))
 }
 
@@ -608,6 +610,12 @@ fn join_ext_deps(deps: &[ResolvedExternalDep]) -> String {
         .join(", ")
 }
 
+fn append_labeled_items<T>(out: &mut String, label: &str, items: &[T], join: fn(&[T]) -> String) {
+    if !items.is_empty() {
+        out.push_str(&format!(" ({label}: {})", join(items)));
+    }
+}
+
 /// Human summary of unit-graph [`SharedLibBundle`] plans (`--plan-shared-libs`).
 pub fn human_shared_lib_bundles(
     out: &mut impl Write,
@@ -631,15 +639,8 @@ pub fn human_shared_lib_bundles(
                     .map(|v| format!("@{v}"))
                     .unwrap_or_default();
                 let mut extra = format!("reuse `{}{ver}`", dep.unit);
-                if !already_direct_in.is_empty() {
-                    extra.push_str(&format!(
-                        " (direct in: {})",
-                        join_unit_ids(already_direct_in)
-                    ));
-                }
-                if !needs_dep_in.is_empty() {
-                    extra.push_str(&format!(" (add dep in: {})", join_unit_ids(needs_dep_in)));
-                }
+                append_labeled_items(&mut extra, "direct in", already_direct_in, join_unit_ids);
+                append_labeled_items(&mut extra, "add dep in", needs_dep_in, join_unit_ids);
                 ("REUSE-DEP", extra)
             }
             UnitPlacementRecommendation::ExtractToExistingUnit {
@@ -648,18 +649,13 @@ pub fn human_shared_lib_bundles(
                 external_deps_to_add,
             } => {
                 let mut extra = format!("extract into `{target}`");
-                if !units_needing_dep.is_empty() {
-                    extra.push_str(&format!(
-                        " (add dep in: {})",
-                        join_unit_ids(units_needing_dep)
-                    ));
-                }
-                if !external_deps_to_add.is_empty() {
-                    extra.push_str(&format!(
-                        " (add external deps: {})",
-                        join_ext_deps(external_deps_to_add)
-                    ));
-                }
+                append_labeled_items(&mut extra, "add dep in", units_needing_dep, join_unit_ids);
+                append_labeled_items(
+                    &mut extra,
+                    "add external deps",
+                    external_deps_to_add,
+                    join_ext_deps,
+                );
                 ("EXTRACT-TO-UNIT", extra)
             }
             UnitPlacementRecommendation::SynthesizeNewSharedLib {

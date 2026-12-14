@@ -324,6 +324,111 @@ fn is_under_any_root(candidate: &Path, roots: &[PathBuf]) -> bool {
     roots.iter().any(|root| candidate.starts_with(root))
 }
 
+/// Extract string items from an optional JSON array field into any `FromIterator<String>`.
+fn collect_json_str_array<C: FromIterator<String>>(value: &Value, key: &str) -> C {
+    value
+        .get(key)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str().map(str::to_owned))
+        .collect()
+}
+
+/// Partition reachable non-workspace dependency IDs into `(direct_ids, transitive_ids)`
+/// via breadth-first traversal starting from `workspace_members`.
+fn classify_workspace_dep_ids(
+    workspace_members: &BTreeSet<String>,
+    adj: &BTreeMap<String, Vec<String>>,
+) -> (BTreeSet<String>, BTreeSet<String>) {
+    let mut direct_ids: BTreeSet<String> = BTreeSet::new();
+    for member_id in workspace_members {
+        if let Some(deps) = adj.get(member_id) {
+            for dep_id in deps {
+                if !workspace_members.contains(dep_id) {
+                    direct_ids.insert(dep_id.clone());
+                }
+            }
+        }
+    }
+
+    let mut transitive_ids: BTreeSet<String> = BTreeSet::new();
+    let mut queue: VecDeque<String> = direct_ids.iter().cloned().collect();
+    while let Some(curr) = queue.pop_front() {
+        if let Some(deps) = adj.get(&curr) {
+            for dep_id in deps {
+                if !workspace_members.contains(dep_id)
+                    && !direct_ids.contains(dep_id)
+                    && transitive_ids.insert(dep_id.clone())
+                {
+                    queue.push_back(dep_id.clone());
+                }
+            }
+        }
+    }
+    (direct_ids, transitive_ids)
+}
+
+fn lookup_dep_depth(
+    pkg_id: &str,
+    direct_ids: &BTreeSet<String>,
+    transitive_ids: &BTreeSet<String>,
+) -> Option<DepDepth> {
+    if direct_ids.contains(pkg_id) {
+        Some(DepDepth::Direct)
+    } else if transitive_ids.contains(pkg_id) {
+        Some(DepDepth::Transitive)
+    } else {
+        None
+    }
+}
+
+struct CargoDepSpec<'a> {
+    repo_name: &'a str,
+    name: &'a str,
+    version: &'a str,
+    base_depth: DepDepth,
+    source_kind: CargoSourceKind,
+    root_dir: PathBuf,
+}
+
+fn build_cargo_resolved_dep(
+    spec: CargoDepSpec<'_>,
+    opts: &DepResolveOptions,
+) -> Option<ResolvedDep> {
+    let org_owned = match &spec.source_kind {
+        CargoSourceKind::Git { url, .. } => url_matches_owned_org(url, &opts.owned_orgs),
+        CargoSourceKind::LocalPath => path_matches_owned_org(&spec.root_dir, &opts.owned_orgs),
+        CargoSourceKind::CratesIo | CargoSourceKind::Registry(_) => false,
+    };
+    let promoted_owned = org_owned
+        || (spec.source_kind == CargoSourceKind::LocalPath && opts.mode == DepsMode::Owned);
+    let depth = if promoted_owned {
+        DepDepth::OwnedFirstParty
+    } else {
+        spec.base_depth
+    };
+    if !include_for_mode(opts.mode, depth) {
+        return None;
+    }
+    let cache_key = cargo_cache_key(spec.name, spec.version, &spec.source_kind, &spec.root_dir);
+    let repo_id = if depth == DepDepth::OwnedFirstParty {
+        spec.name.to_owned()
+    } else {
+        format!("dep:cargo:{}@{}", spec.name, spec.version)
+    };
+    Some(ResolvedDep {
+        repo_id,
+        package_name: spec.name.to_owned(),
+        version: Some(spec.version.to_owned()),
+        ecosystem: DepEcosystem::Cargo,
+        depth,
+        root_dir: spec.root_dir,
+        cache_key,
+        used_by: BTreeSet::from([spec.repo_name.to_owned()]),
+    })
+}
+
 /// Extract non-dev dependency package IDs from a `resolve.nodes` entry.
 ///
 /// Prefers `deps` (with `dep_kinds`) when present so `dev`-only dependencies do not pull
@@ -351,14 +456,7 @@ fn resolve_node_dep_ids(node: &Value) -> Vec<String> {
         }
         return out;
     }
-    node.get("dependencies")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default()
+    collect_json_str_array(node, "dependencies")
 }
 
 /// Pure parser for `cargo metadata --format-version 1` JSON.
@@ -382,15 +480,7 @@ pub fn parse_cargo_metadata_deps(
         .and_then(Value::as_array)
         .ok_or_else(|| format!("cargo metadata for `{repo_name}` missing `packages` array"))?;
 
-    let workspace_members: BTreeSet<String> = value
-        .get("workspace_members")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default();
+    let workspace_members: BTreeSet<String> = collect_json_str_array(&value, "workspace_members");
 
     // Build resolve graph (opaque package id -> non-dev dep package ids).
     let mut adj: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -411,31 +501,7 @@ pub fn parse_cargo_metadata_deps(
         }
     }
 
-    let mut direct_ids: BTreeSet<String> = BTreeSet::new();
-    for member in &workspace_members {
-        if let Some(deps) = adj.get(member) {
-            for dep_id in deps {
-                if !workspace_members.contains(dep_id) {
-                    direct_ids.insert(dep_id.clone());
-                }
-            }
-        }
-    }
-
-    let mut transitive_ids: BTreeSet<String> = BTreeSet::new();
-    let mut queue: VecDeque<String> = direct_ids.iter().cloned().collect();
-    while let Some(curr) = queue.pop_front() {
-        if let Some(deps) = adj.get(&curr) {
-            for dep_id in deps {
-                if !workspace_members.contains(dep_id)
-                    && !direct_ids.contains(dep_id)
-                    && transitive_ids.insert(dep_id.clone())
-                {
-                    queue.push_back(dep_id.clone());
-                }
-            }
-        }
-    }
+    let (direct_ids, transitive_ids) = classify_workspace_dep_ids(&workspace_members, &adj);
 
     let mut out = Vec::new();
     for pkg in packages {
@@ -463,14 +529,11 @@ pub fn parse_cargo_metadata_deps(
         }
 
         let base_depth = if has_resolve {
-            if direct_ids.contains(id) {
-                DepDepth::Direct
-            } else if transitive_ids.contains(id) {
-                DepDepth::Transitive
-            } else {
-                // Unreachable from workspace members via normal/build deps (e.g. dev-only).
+            // Unreachable from workspace members via normal/build deps (e.g. dev-only).
+            let Some(depth) = lookup_dep_depth(id, &direct_ids, &transitive_ids) else {
                 continue;
-            }
+            };
+            depth
         } else {
             DepDepth::Direct
         };
@@ -481,39 +544,19 @@ pub fn parse_cargo_metadata_deps(
             Err(_) => continue,
         };
 
-        let org_owned = match &source_kind {
-            CargoSourceKind::Git { url, .. } => url_matches_owned_org(url, &opts.owned_orgs),
-            CargoSourceKind::LocalPath => path_matches_owned_org(root_dir, &opts.owned_orgs),
-            CargoSourceKind::CratesIo | CargoSourceKind::Registry(_) => false,
-        };
-        let promoted_owned = org_owned
-            || (source_kind == CargoSourceKind::LocalPath && opts.mode == DepsMode::Owned);
-        let depth = if promoted_owned {
-            DepDepth::OwnedFirstParty
-        } else {
-            base_depth
-        };
-
-        if !include_for_mode(opts.mode, depth) {
-            continue;
+        if let Some(dep) = build_cargo_resolved_dep(
+            CargoDepSpec {
+                repo_name,
+                name,
+                version,
+                base_depth,
+                source_kind,
+                root_dir: root_dir.to_path_buf(),
+            },
+            opts,
+        ) {
+            out.push(dep);
         }
-
-        let cache_key = cargo_cache_key(name, version, &source_kind, root_dir);
-        let repo_id = if depth == DepDepth::OwnedFirstParty {
-            name.to_owned()
-        } else {
-            format!("dep:cargo:{name}@{version}")
-        };
-        out.push(ResolvedDep {
-            repo_id,
-            package_name: name.to_owned(),
-            version: Some(version.to_owned()),
-            ecosystem: DepEcosystem::Cargo,
-            depth,
-            root_dir: root_dir.to_path_buf(),
-            cache_key,
-            used_by: BTreeSet::from([repo_name.to_owned()]),
-        });
     }
 
     Ok(out)
@@ -585,30 +628,7 @@ pub fn parse_unit2nix_plan_deps(
         adj.insert(pkg_id.clone(), deps);
     }
 
-    let mut direct_ids: BTreeSet<String> = BTreeSet::new();
-    for member_id in &workspace_members {
-        if let Some(deps) = adj.get(member_id) {
-            for dep_id in deps {
-                if !workspace_members.contains(dep_id) {
-                    direct_ids.insert(dep_id.clone());
-                }
-            }
-        }
-    }
-    let mut transitive_ids: BTreeSet<String> = BTreeSet::new();
-    let mut queue: VecDeque<String> = direct_ids.iter().cloned().collect();
-    while let Some(curr) = queue.pop_front() {
-        if let Some(deps) = adj.get(&curr) {
-            for dep_id in deps {
-                if !workspace_members.contains(dep_id)
-                    && !direct_ids.contains(dep_id)
-                    && transitive_ids.insert(dep_id.clone())
-                {
-                    queue.push_back(dep_id.clone());
-                }
-            }
-        }
-    }
+    let (direct_ids, transitive_ids) = classify_workspace_dep_ids(&workspace_members, &adj);
 
     let mut out = Vec::new();
     for (pkg_id, krate) in crates {
@@ -617,11 +637,7 @@ pub fn parse_unit2nix_plan_deps(
         {
             continue;
         }
-        let base_depth = if direct_ids.contains(pkg_id) {
-            DepDepth::Direct
-        } else if transitive_ids.contains(pkg_id) {
-            DepDepth::Transitive
-        } else {
+        let Some(base_depth) = lookup_dep_depth(pkg_id, &direct_ids, &transitive_ids) else {
             continue;
         };
         let Some(name) = krate.get("crateName").and_then(Value::as_str) else {
@@ -697,37 +713,19 @@ pub fn parse_unit2nix_plan_deps(
             _ => continue,
         };
 
-        let org_owned = match &source_kind {
-            CargoSourceKind::Git { url, .. } => url_matches_owned_org(url, &opts.owned_orgs),
-            CargoSourceKind::LocalPath => path_matches_owned_org(&root_dir, &opts.owned_orgs),
-            CargoSourceKind::CratesIo | CargoSourceKind::Registry(_) => false,
-        };
-        let promoted_owned = org_owned
-            || (source_kind == CargoSourceKind::LocalPath && opts.mode == DepsMode::Owned);
-        let depth = if promoted_owned {
-            DepDepth::OwnedFirstParty
-        } else {
-            base_depth
-        };
-        if !include_for_mode(opts.mode, depth) {
-            continue;
+        if let Some(dep) = build_cargo_resolved_dep(
+            CargoDepSpec {
+                repo_name,
+                name,
+                version,
+                base_depth,
+                source_kind,
+                root_dir,
+            },
+            opts,
+        ) {
+            out.push(dep);
         }
-        let cache_key = cargo_cache_key(name, version, &source_kind, &root_dir);
-        let repo_id = if depth == DepDepth::OwnedFirstParty {
-            name.to_owned()
-        } else {
-            format!("dep:cargo:{name}@{version}")
-        };
-        out.push(ResolvedDep {
-            repo_id,
-            package_name: name.to_owned(),
-            version: Some(version.to_owned()),
-            ecosystem: DepEcosystem::Cargo,
-            depth,
-            root_dir,
-            cache_key,
-            used_by: BTreeSet::from([repo_name.to_owned()]),
-        });
     }
 
     Ok(out)
@@ -1014,19 +1012,14 @@ fn base_repo_id(dep: &ResolvedDep) -> String {
     if dep.depth == DepDepth::OwnedFirstParty {
         return dep.package_name.clone();
     }
-    match dep.ecosystem {
-        DepEcosystem::Cargo => match &dep.version {
-            Some(ver) if !ver.is_empty() => format!("dep:cargo:{}@{ver}", dep.package_name),
-            _ => format!("dep:cargo:{}", dep.package_name),
-        },
-        DepEcosystem::Nix => match &dep.version {
-            Some(ver) if !ver.is_empty() => format!("dep:nix:{}@{ver}", dep.package_name),
-            _ => format!("dep:nix:{}", dep.package_name),
-        },
-        DepEcosystem::Lake => match &dep.version {
-            Some(ver) if !ver.is_empty() => format!("dep:lake:{}@{ver}", dep.package_name),
-            _ => format!("dep:lake:{}", dep.package_name),
-        },
+    let eco = match dep.ecosystem {
+        DepEcosystem::Cargo => "cargo",
+        DepEcosystem::Nix => "nix",
+        DepEcosystem::Lake => "lake",
+    };
+    match &dep.version {
+        Some(ver) if !ver.is_empty() => format!("dep:{eco}:{}@{ver}", dep.package_name),
+        _ => format!("dep:{eco}:{}", dep.package_name),
     }
 }
 
@@ -1113,77 +1106,97 @@ fn canonical_home_dir() -> Option<PathBuf> {
         .and_then(|p| fs::canonicalize(p).ok())
 }
 
+enum DepRootBoundary<'a> {
+    NotRootOrHome(Option<&'a Path>),
+    StrictSubdir(&'a Path),
+}
+
+/// Validate a dependency root directory:
+/// - must exist and be a non-symlink regular directory,
+/// - if `required_manifest` is set, `<root>/<manifest>` must exist and be a non-symlink regular file,
+/// - canonical path must satisfy `boundary` (not `/` or `$HOME`, or strictly under a prefix).
+fn validate_dep_root(
+    dep_root: &Path,
+    ecosystem: &str,
+    required_manifest: Option<&str>,
+    boundary: DepRootBoundary<'_>,
+) -> Result<PathBuf, String> {
+    let dir_meta = fs::symlink_metadata(dep_root).map_err(|e| {
+        format!(
+            "{ecosystem} dep root {} is not accessible: {e}",
+            dep_root.display()
+        )
+    })?;
+    if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+        return Err(format!(
+            "refusing non-directory or symlinked {ecosystem} dependency root {}",
+            dep_root.display()
+        ));
+    }
+    if let Some(manifest_name) = required_manifest {
+        let manifest = dep_root.join(manifest_name);
+        let manifest_meta = fs::symlink_metadata(&manifest)
+            .map_err(|e| format!("dep manifest {} is not accessible: {e}", manifest.display()))?;
+        if manifest_meta.file_type().is_symlink() || !manifest_meta.file_type().is_file() {
+            return Err(format!(
+                "refusing non-regular or symlinked {ecosystem} manifest {}",
+                manifest.display()
+            ));
+        }
+    }
+    let canonical = fs::canonicalize(dep_root)
+        .map_err(|e| format!("failed to canonicalize {}: {e}", dep_root.display()))?;
+    match boundary {
+        DepRootBoundary::NotRootOrHome(home_dir) => {
+            if canonical.parent().is_none() {
+                return Err(format!(
+                    "refusing filesystem root as {ecosystem} dependency directory {}",
+                    canonical.display()
+                ));
+            }
+            if home_dir.is_some_and(|home| canonical == home) {
+                return Err(format!(
+                    "refusing $HOME as {ecosystem} dependency directory {}",
+                    canonical.display()
+                ));
+            }
+        }
+        DepRootBoundary::StrictSubdir(prefix) => {
+            if !canonical.starts_with(prefix) || canonical == prefix {
+                return Err(format!(
+                    "refusing {ecosystem} dependency path outside {}: {}",
+                    prefix.display(),
+                    canonical.display()
+                ));
+            }
+        }
+    }
+    Ok(canonical)
+}
+
 /// Validate a Cargo dependency root directory:
 /// - must exist and be a non-symlink regular directory,
 /// - `<root>/Cargo.toml` must exist and be a non-symlink regular file,
 /// - canonical path must not be `/` or `$HOME`.
 fn validate_cargo_dep_root(dep_root: &Path, home_dir: Option<&Path>) -> Result<PathBuf, String> {
-    let dir_meta = fs::symlink_metadata(dep_root)
-        .map_err(|e| format!("dep root {} is not accessible: {e}", dep_root.display()))?;
-    if dir_meta.file_type().is_symlink() {
-        return Err(format!(
-            "refusing symlinked Cargo dependency root {}",
-            dep_root.display()
-        ));
-    }
-    if !dir_meta.file_type().is_dir() {
-        return Err(format!(
-            "Cargo dependency root {} is not a directory",
-            dep_root.display()
-        ));
-    }
-    let manifest = dep_root.join("Cargo.toml");
-    let manifest_meta = fs::symlink_metadata(&manifest)
-        .map_err(|e| format!("dep manifest {} is not accessible: {e}", manifest.display()))?;
-    if manifest_meta.file_type().is_symlink() || !manifest_meta.file_type().is_file() {
-        return Err(format!(
-            "refusing non-regular or symlinked Cargo manifest {}",
-            manifest.display()
-        ));
-    }
-    let canonical = fs::canonicalize(dep_root)
-        .map_err(|e| format!("failed to canonicalize {}: {e}", dep_root.display()))?;
-    if canonical.parent().is_none() {
-        return Err(format!(
-            "refusing filesystem root as Cargo dependency directory {}",
-            canonical.display()
-        ));
-    }
-    if home_dir.is_some_and(|home| canonical == home) {
-        return Err(format!(
-            "refusing $HOME as Cargo dependency directory {}",
-            canonical.display()
-        ));
-    }
-    Ok(canonical)
+    validate_dep_root(
+        dep_root,
+        "Cargo",
+        Some("Cargo.toml"),
+        DepRootBoundary::NotRootOrHome(home_dir),
+    )
 }
 
 /// Validate a Nix dependency root directory:
 /// - must exist and be a non-symlink regular directory,
 /// - canonical path MUST reside under `/nix/store/`.
 fn validate_nix_dep_root(store_path: &Path) -> Result<PathBuf, String> {
-    let meta = fs::symlink_metadata(store_path).map_err(|e| {
-        format!(
-            "Nix store path {} is not accessible: {e}",
-            store_path.display()
-        )
-    })?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-        return Err(format!(
-            "refusing non-directory or symlinked Nix path {}",
-            store_path.display()
-        ));
-    }
-    let canonical = fs::canonicalize(store_path)
-        .map_err(|e| format!("failed to canonicalize {}: {e}", store_path.display()))?;
-    let nix_store = Path::new("/nix/store");
-    if !canonical.starts_with(nix_store) || canonical == nix_store {
-        return Err(format!(
-            "refusing Nix dependency path outside /nix/store: {}",
-            canonical.display()
-        ));
-    }
-    Ok(canonical)
+    validate_dep_root(
+        store_path,
+        "Nix",
+        None,
+        DepRootBoundary::StrictSubdir(Path::new("/nix/store")),
+    )
 }
 
 fn discover_cargo_registry_src_dirs() -> Vec<PathBuf> {
@@ -1224,6 +1237,18 @@ fn read_checked_in_unit2nix_plan(repo_dir: &Path) -> Option<String> {
     is_valid_unit2nix_v2_plan(&text).then_some(text)
 }
 
+fn run_command_stdout(cmd: &mut Command, label: &str) -> Result<String, String> {
+    let output = cmd
+        .output()
+        .map_err(|e| format!("failed to execute {label}: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("{label} failed: {}", stderr.trim()));
+    }
+    String::from_utf8(output.stdout)
+        .map_err(|e| format!("{label} output was not valid UTF-8: {e}"))
+}
+
 fn run_cargo_metadata(
     repo_dir: &Path,
     offline: bool,
@@ -1240,15 +1265,7 @@ fn run_cargo_metadata(
     if offline {
         cmd.arg("--offline");
     }
-    let output = cmd
-        .output()
-        .map_err(|e| format!("failed to execute cargo metadata: {e}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("cargo metadata failed: {}", stderr.trim()));
-    }
-    String::from_utf8(output.stdout)
-        .map_err(|e| format!("cargo metadata output was not valid UTF-8: {e}"))
+    run_command_stdout(&mut cmd, "cargo metadata")
 }
 
 fn run_nix_flake_archive_dry_run(repo_dir: &Path, offline: bool) -> Result<String, String> {
@@ -1264,15 +1281,7 @@ fn run_nix_flake_archive_dry_run(repo_dir: &Path, offline: bool) -> Result<Strin
         cmd.arg("--offline");
     }
     cmd.current_dir(repo_dir);
-    let output = cmd
-        .output()
-        .map_err(|e| format!("failed to execute nix flake archive: {e}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("nix flake archive failed: {}", stderr.trim()));
-    }
-    String::from_utf8(output.stdout)
-        .map_err(|e| format!("nix flake archive output was not valid UTF-8: {e}"))
+    run_command_stdout(&mut cmd, "nix flake archive")
 }
 
 /// Resolve Cargo and Nix flake dependencies across all input first-party repositories.
@@ -1482,29 +1491,12 @@ fn is_safe_rel_subpath(rel: &str) -> bool {
 }
 
 fn validate_lake_dep_root(dep_root: &Path, home_dir: Option<&Path>) -> Result<PathBuf, String> {
-    let dir_meta = fs::symlink_metadata(dep_root)
-        .map_err(|e| format!("Lake dep root {} is not accessible: {e}", dep_root.display()))?;
-    if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
-        return Err(format!(
-            "refusing non-directory or symlinked Lake dependency root {}",
-            dep_root.display()
-        ));
-    }
-    let canonical = fs::canonicalize(dep_root)
-        .map_err(|e| format!("failed to canonicalize {}: {e}", dep_root.display()))?;
-    if canonical.parent().is_none() {
-        return Err(format!(
-            "refusing filesystem root as Lake dependency directory {}",
-            canonical.display()
-        ));
-    }
-    if home_dir.is_some_and(|home| canonical == home) {
-        return Err(format!(
-            "refusing $HOME as Lake dependency directory {}",
-            canonical.display()
-        ));
-    }
-    Ok(canonical)
+    validate_dep_root(
+        dep_root,
+        "Lake",
+        None,
+        DepRootBoundary::NotRootOrHome(home_dir),
+    )
 }
 
 /// Pure parser for Lean 4 `lake-manifest.json` dependency entries.

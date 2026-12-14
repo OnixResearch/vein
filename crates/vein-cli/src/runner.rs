@@ -26,6 +26,7 @@ use vein_core::extract::{
 };
 
 use crate::cli::{ExtractMode, VerifyMode};
+use crate::walk::canonical_or_self;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActionStatus {
@@ -85,18 +86,6 @@ impl ActionOutcome {
 
 /// Runs a verification step in a repository root.
 pub trait Verifier {
-    fn verify(&mut self, working_dir: &Path) -> Result<(), String>;
-
-    /// Verify `working_dir` with optional knowledge of repository-relative paths touched in
-    /// the current batch (used by [`AutoEnvVerifier`] for workspace `--package` scoping).
-    fn verify_touched(
-        &mut self,
-        working_dir: &Path,
-        _touched_rel_paths: &[String],
-    ) -> Result<(), String> {
-        self.verify(working_dir)
-    }
-
     /// Verify `working_dir` with both touched relative paths and the pre-write/post-write
     /// text of touched files (used by [`LakeVerifier`] and [`AutoEnvVerifier`] to enforce
     /// the Lean 4 zero-`sorry`/`admit`/`axiom` soundness guard before running `lake`/`lean`).
@@ -104,10 +93,8 @@ pub trait Verifier {
         &mut self,
         working_dir: &Path,
         touched_rel_paths: &[String],
-        _touched_diffs: &BTreeMap<String, (Option<String>, String)>,
-    ) -> Result<(), String> {
-        self.verify_touched(working_dir, touched_rel_paths)
-    }
+        touched_diffs: &BTreeMap<String, (Option<String>, String)>,
+    ) -> Result<(), String>;
 }
 
 /// Format a non-zero command failure with the first 8 lines of stderr (falling back to
@@ -132,13 +119,42 @@ fn format_verify_failure(status: std::process::ExitStatus, stderr: &[u8]) -> Str
     format_verify_failure_output(status, &[], stderr)
 }
 
+/// Spawn a verification command, returning a formatted failure diagnostic on spawn error or
+/// non-zero exit status.
+fn run_verify_command(
+    cmd: &mut Command,
+    cmd_label: &str,
+    include_stdout_fallback: bool,
+) -> Result<(), String> {
+    let output = cmd
+        .output()
+        .map_err(|e| format!("failed to spawn `{cmd_label}`: {e}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    if include_stdout_fallback {
+        Err(format_verify_failure_output(
+            output.status,
+            &output.stdout,
+            &output.stderr,
+        ))
+    } else {
+        Err(format_verify_failure(output.status, &output.stderr))
+    }
+}
+
 /// Verifier backed by `cargo check --all-targets` or a custom `sh -c` command.
 struct CommandVerifier<'a> {
     mode: &'a VerifyMode,
 }
 
 impl Verifier for CommandVerifier<'_> {
-    fn verify(&mut self, working_dir: &Path) -> Result<(), String> {
+    fn verify_touched_with_diffs(
+        &mut self,
+        working_dir: &Path,
+        _touched_rel_paths: &[String],
+        _touched_diffs: &BTreeMap<String, (Option<String>, String)>,
+    ) -> Result<(), String> {
         let output = match self.mode {
             VerifyMode::Off => return Ok(()),
             VerifyMode::CargoCheck | VerifyMode::Auto => Command::new("cargo")
@@ -367,10 +383,12 @@ fn parse_nix_dev_env_json(bytes: &[u8]) -> Option<(BTreeMap<String, String>, Opt
     Some((exported, nix_path))
 }
 
-fn build_effective_path(
-    has_rust_toolchain: bool,
-    nix_path: Option<&str>,
-    host: &HostEnvSnapshot,
+/// Combine `prefix_dirs`, any existing platform-separated `existing_path` entries, and
+/// `suffix_dirs` into a single deduplicated PATH-style string preserving first-seen order.
+fn prepend_path_dirs(
+    prefix_dirs: impl IntoIterator<Item = PathBuf>,
+    existing_path: Option<&str>,
+    suffix_dirs: impl IntoIterator<Item = PathBuf>,
 ) -> String {
     let mut entries: Vec<PathBuf> = Vec::new();
     let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
@@ -379,50 +397,17 @@ fn build_effective_path(
             entries.push(dir);
         }
     };
-
-    if has_rust_toolchain {
-        if let Some(cargo_home) = &host.cargo_home {
-            let bin = cargo_home.join("bin");
-            if bin.is_dir() {
-                push_unique(bin);
-            }
-        }
-        if let Some(home) = &host.home {
-            let cargo_bin = home.join(".cargo").join("bin");
-            let rustup_toolchains = home.join(".rustup").join("toolchains");
-            if cargo_bin.is_dir() {
-                push_unique(cargo_bin);
-            } else if rustup_toolchains.is_dir() {
-                // Even if `.cargo/bin` wasn't created yet, promote any `.cargo/bin` on PATH.
-                for dir in env::split_paths(&host.path) {
-                    if dir.ends_with(".cargo/bin") {
-                        push_unique(dir);
-                    }
-                }
-            }
-        }
-        for dir in env::split_paths(&host.path) {
-            if dir.ends_with(".cargo/bin") {
-                push_unique(dir);
-            }
-        }
+    for dir in prefix_dirs {
+        push_unique(dir);
     }
-
-    if let Some(np) = nix_path {
-        for dir in env::split_paths(np) {
+    if let Some(existing) = existing_path {
+        for dir in env::split_paths(existing) {
             push_unique(dir);
         }
     }
-    for dir in env::split_paths(&host.path) {
+    for dir in suffix_dirs {
         push_unique(dir);
     }
-    if let Some(home) = &host.home {
-        let elan_bin = home.join(".elan").join("bin");
-        if elan_bin.is_dir() {
-            push_unique(elan_bin);
-        }
-    }
-
     env::join_paths(&entries)
         .map(|os| os.to_string_lossy().into_owned())
         .unwrap_or_else(|_| {
@@ -434,11 +419,48 @@ fn build_effective_path(
         })
 }
 
+fn build_effective_path(
+    has_rust_toolchain: bool,
+    nix_path: Option<&str>,
+    host: &HostEnvSnapshot,
+) -> String {
+    let mut prefix_dirs: Vec<PathBuf> = Vec::new();
+    if has_rust_toolchain {
+        if let Some(cargo_home) = &host.cargo_home {
+            let bin = cargo_home.join("bin");
+            if bin.is_dir() {
+                prefix_dirs.push(bin);
+            }
+        }
+        if let Some(home) = &host.home {
+            let cargo_bin = home.join(".cargo").join("bin");
+            if cargo_bin.is_dir() {
+                prefix_dirs.push(cargo_bin);
+            }
+        }
+        for dir in env::split_paths(&host.path) {
+            if dir.ends_with(".cargo/bin") {
+                prefix_dirs.push(dir);
+            }
+        }
+    }
+    if let Some(np) = nix_path {
+        prefix_dirs.extend(env::split_paths(np));
+    }
+    let suffix_dirs = host
+        .home
+        .as_ref()
+        .map(|home| home.join(".elan").join("bin"))
+        .filter(|elan_bin| elan_bin.is_dir());
+
+    prepend_path_dirs(prefix_dirs, Some(&host.path), suffix_dirs)
+}
+
 fn resolve_verify_target_dir(working_dir: &Path, host: &HostEnvSnapshot) -> PathBuf {
     if let Some(override_dir) = &host.verify_target_dir {
         return override_dir.clone();
     }
-    let canonical = fs::canonicalize(working_dir).unwrap_or_else(|_| working_dir.to_path_buf());
+    let canonical = canonical_or_self(working_dir);
     let hash_hex = blake3::hash(canonical.to_string_lossy().as_bytes()).to_hex();
     let short_hash = &hash_hex[..16];
     let dir_name = format!("vein-verify-{short_hash}");
@@ -698,7 +720,7 @@ impl AutoEnvVerifier {
     }
 
     pub fn env_for(&mut self, working_dir: &Path) -> &RepoVerifyEnv {
-        let key = fs::canonicalize(working_dir).unwrap_or_else(|_| working_dir.to_path_buf());
+        let key = canonical_or_self(working_dir);
         let detect_calls = &mut self.detect_calls;
         self.cache.entry(key).or_insert_with(|| {
             *detect_calls += 1;
@@ -753,22 +775,14 @@ fn resolve_lean_tool_bin(tool_name: &str, env: &RepoVerifyEnv) -> PathBuf {
 fn path_with_tool_parent(env: &RepoVerifyEnv, tool_bin: &Path) -> Option<String> {
     let parent = tool_bin.parent().filter(|p| !p.as_os_str().is_empty())?;
     let existing = env.env_vars.get("PATH").map(String::as_str).unwrap_or("");
-    let mut entries: Vec<PathBuf> = env::split_paths(existing).collect();
-    if entries.iter().any(|p| p == parent) {
+    if env::split_paths(existing).any(|p| p == parent) {
         return None;
     }
-    entries.push(parent.to_path_buf());
-    Some(
-        env::join_paths(&entries)
-            .map(|os| os.to_string_lossy().into_owned())
-            .unwrap_or_else(|_| {
-                entries
-                    .iter()
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .collect::<Vec<_>>()
-                    .join(":")
-            }),
-    )
+    Some(prepend_path_dirs(
+        std::iter::empty(),
+        Some(existing),
+        [parent.to_path_buf()],
+    ))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1224,10 +1238,6 @@ fn resolve_local_lean_module(working_dir: &Path, mod_name: &str) -> Option<Local
     None
 }
 
-fn canonical_or_self(path: &Path) -> PathBuf {
-    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-}
-
 fn collect_local_lean_deps_topo(
     working_dir: &Path,
     lean_paths: &[&String],
@@ -1278,44 +1288,32 @@ fn build_standalone_lean_path(
     olean_dir: Option<&Path>,
     env: &RepoVerifyEnv,
 ) -> String {
-    let mut entries: Vec<PathBuf> = Vec::new();
-    let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut push_unique = |p: PathBuf| {
-        if !p.as_os_str().is_empty() && seen.insert(p.clone()) {
-            entries.push(p);
-        }
-    };
+    let mut prefix_dirs: Vec<PathBuf> = Vec::new();
     if let Some(dir) = olean_dir {
-        push_unique(dir.to_path_buf());
+        prefix_dirs.push(dir.to_path_buf());
     }
     let lean_subdir = working_dir.join("lean");
     if lean_subdir.is_dir() {
-        push_unique(lean_subdir);
+        prefix_dirs.push(lean_subdir);
     }
     let src_subdir = working_dir.join("src");
     if src_subdir.is_dir() {
-        push_unique(src_subdir);
+        prefix_dirs.push(src_subdir);
     }
-    push_unique(working_dir.to_path_buf());
-    if let Some(existing) = env
+    prefix_dirs.push(working_dir.to_path_buf());
+    let existing = env
         .env_vars
         .get("LEAN_PATH")
         .cloned()
-        .or_else(|| env::var("LEAN_PATH").ok())
-    {
-        for dir in env::split_paths(&existing) {
-            push_unique(dir);
-        }
+        .or_else(|| env::var("LEAN_PATH").ok());
+    prepend_path_dirs(prefix_dirs, existing.as_deref(), std::iter::empty())
+}
+
+fn apply_verify_env(cmd: &mut Command, env: &RepoVerifyEnv, extra_path: Option<&str>) {
+    cmd.envs(&env.env_vars);
+    if let Some(p) = extra_path {
+        cmd.env("PATH", p);
     }
-    env::join_paths(&entries)
-        .map(|os| os.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| {
-            entries
-                .iter()
-                .map(|p| p.to_string_lossy().into_owned())
-                .collect::<Vec<_>>()
-                .join(":")
-        })
 }
 
 /// Verify touched `.lean` files in a lightweight repository without `lakefile.lean`/
@@ -1362,27 +1360,16 @@ fn run_standalone_lean_verify(
                 .arg(&olean_out)
                 .arg(&dep.abs_path)
                 .current_dir(working_dir)
-                .envs(&env.env_vars)
                 .env("LEAN_PATH", &lean_path_var);
-            if let Some(ref p) = extra_path {
-                cmd.env("PATH", p);
-            }
-            let output = cmd.output().map_err(|e| {
-                format!(
-                    "failed to spawn `{} -R {} -o {} {}`: {e}",
-                    lean_bin.display(),
-                    dep.root_dir.display(),
-                    olean_out.display(),
-                    dep.abs_path.display()
-                )
-            })?;
-            if !output.status.success() {
-                return Err(format_verify_failure_output(
-                    output.status,
-                    &output.stdout,
-                    &output.stderr,
-                ));
-            }
+            apply_verify_env(&mut cmd, env, extra_path.as_deref());
+            let label = format!(
+                "{} -R {} -o {} {}",
+                lean_bin.display(),
+                dep.root_dir.display(),
+                olean_out.display(),
+                dep.abs_path.display()
+            );
+            run_verify_command(&mut cmd, &label, true)?;
             already_checked.insert(canonical_or_self(&dep.abs_path));
         }
     }
@@ -1395,21 +1382,10 @@ fn run_standalone_lean_verify(
         let mut cmd = Command::new(&lean_bin);
         cmd.arg(rel)
             .current_dir(working_dir)
-            .envs(&env.env_vars)
             .env("LEAN_PATH", &lean_path_var);
-        if let Some(ref p) = extra_path {
-            cmd.env("PATH", p);
-        }
-        let output = cmd
-            .output()
-            .map_err(|e| format!("failed to spawn `{} {rel}`: {e}", lean_bin.display()))?;
-        if !output.status.success() {
-            return Err(format_verify_failure_output(
-                output.status,
-                &output.stdout,
-                &output.stderr,
-            ));
-        }
+        apply_verify_env(&mut cmd, env, extra_path.as_deref());
+        let label = format!("{} {rel}", lean_bin.display());
+        run_verify_command(&mut cmd, &label, true)?;
     }
     Ok(())
 }
@@ -1433,24 +1409,9 @@ fn run_lake_verify_with_env(
         let extra_path = path_with_tool_parent(env, &bin_path);
         let mut cmd = Command::new(&bin_path);
         cmd.args(&args).current_dir(working_dir);
-        cmd.envs(&env.env_vars);
-        if let Some(ref p) = extra_path {
-            cmd.env("PATH", p);
-        }
-        let output = cmd.output().map_err(|e| {
-            format!(
-                "failed to spawn `{} {}`: {e}",
-                bin_path.display(),
-                args.join(" ")
-            )
-        })?;
-        if !output.status.success() {
-            return Err(format_verify_failure_output(
-                output.status,
-                &output.stdout,
-                &output.stderr,
-            ));
-        }
+        apply_verify_env(&mut cmd, env, extra_path.as_deref());
+        let label = format!("{} {}", bin_path.display(), args.join(" "));
+        run_verify_command(&mut cmd, &label, true)?;
     }
     Ok(())
 }
@@ -1471,18 +1432,6 @@ impl LakeVerifier {
 }
 
 impl Verifier for LakeVerifier {
-    fn verify(&mut self, working_dir: &Path) -> Result<(), String> {
-        self.verify_touched_with_diffs(working_dir, &[], &BTreeMap::new())
-    }
-
-    fn verify_touched(
-        &mut self,
-        working_dir: &Path,
-        touched_rel_paths: &[String],
-    ) -> Result<(), String> {
-        self.verify_touched_with_diffs(working_dir, touched_rel_paths, &BTreeMap::new())
-    }
-
     fn verify_touched_with_diffs(
         &mut self,
         working_dir: &Path,
@@ -1567,14 +1516,11 @@ impl VermilionVerifier {
 }
 
 impl Verifier for VermilionVerifier {
-    fn verify(&mut self, working_dir: &Path) -> Result<(), String> {
-        self.verify_touched(working_dir, &[])
-    }
-
-    fn verify_touched(
+    fn verify_touched_with_diffs(
         &mut self,
         working_dir: &Path,
         touched_rel_paths: &[String],
+        _touched_diffs: &BTreeMap<String, (Option<String>, String)>,
     ) -> Result<(), String> {
         let env = self.env_cache.env_for(working_dir).clone();
         let cmds = vermilion_verify_commands(working_dir, touched_rel_paths)?;
@@ -1593,34 +1539,14 @@ impl Verifier for VermilionVerifier {
                 };
                 cmd.env("LD_LIBRARY_PATH", merged);
             }
-            let output = cmd.output().map_err(|e| {
-                format!(
-                    "failed to spawn `{} {}`: {e}",
-                    vrml_bin.display(),
-                    args.join(" ")
-                )
-            })?;
-            if !output.status.success() {
-                return Err(format_verify_failure(output.status, &output.stderr));
-            }
+            let label = format!("{} {}", vrml_bin.display(), args.join(" "));
+            run_verify_command(&mut cmd, &label, false)?;
         }
         Ok(())
     }
 }
 
 impl Verifier for AutoEnvVerifier {
-    fn verify(&mut self, working_dir: &Path) -> Result<(), String> {
-        self.verify_touched_with_diffs(working_dir, &[], &BTreeMap::new())
-    }
-
-    fn verify_touched(
-        &mut self,
-        working_dir: &Path,
-        touched_rel_paths: &[String],
-    ) -> Result<(), String> {
-        self.verify_touched_with_diffs(working_dir, touched_rel_paths, &BTreeMap::new())
-    }
-
     fn verify_touched_with_diffs(
         &mut self,
         working_dir: &Path,
@@ -1649,17 +1575,8 @@ impl Verifier for AutoEnvVerifier {
             }
         }
         cmd.envs(&env.env_vars);
-        let output = cmd.output().map_err(|e| {
-            format!(
-                "failed to spawn `{} {}`: {e}",
-                cargo_bin.display(),
-                args.join(" ")
-            )
-        })?;
-        if output.status.success() {
-            return Ok(());
-        }
-        Err(format_verify_failure(output.status, &output.stderr))
+        let label = format!("{} {}", cargo_bin.display(), args.join(" "));
+        run_verify_command(&mut cmd, &label, false)
     }
 }
 
@@ -1766,6 +1683,21 @@ pub struct ApplyCtx<'a> {
     pub original_sources: &'a BTreeMap<SourceKey, String>,
 }
 
+fn with_verifier<R>(
+    verify_mode: &VerifyMode,
+    f: impl FnOnce(Option<&mut dyn Verifier>) -> R,
+) -> R {
+    match verify_mode {
+        VerifyMode::Off => f(None),
+        VerifyMode::CargoCheck | VerifyMode::CustomCommand(_) => {
+            f(Some(&mut CommandVerifier { mode: verify_mode }))
+        }
+        VerifyMode::LakeCheck => f(Some(&mut LakeVerifier::new())),
+        VerifyMode::VermilionCheck => f(Some(&mut VermilionVerifier::new())),
+        VerifyMode::Auto => f(Some(&mut AutoEnvVerifier::new())),
+    }
+}
+
 /// Execute `plan` according to `mode`, returning one outcome per action in plan order.
 pub fn execute_plan(
     plan: &ExtractionPlan,
@@ -1780,18 +1712,9 @@ pub fn execute_plan(
             .map(|a| outcome(a, ActionStatus::DryRun))
             .collect();
     }
-    let mut command_verifier = CommandVerifier { mode: verify_mode };
-    let mut auto_verifier = AutoEnvVerifier::new();
-    let mut lake_verifier = LakeVerifier::new();
-    let mut vermilion_verifier = VermilionVerifier::new();
-    let verifier: Option<&mut dyn Verifier> = match verify_mode {
-        VerifyMode::Off => None,
-        VerifyMode::CargoCheck | VerifyMode::CustomCommand(_) => Some(&mut command_verifier),
-        VerifyMode::LakeCheck => Some(&mut lake_verifier),
-        VerifyMode::VermilionCheck => Some(&mut vermilion_verifier),
-        VerifyMode::Auto => Some(&mut auto_verifier),
-    };
-    apply_actions(&plan.actions, ctx, verifier).0
+    with_verifier(verify_mode, |verifier| {
+        apply_actions(&plan.actions, ctx, verifier).0
+    })
 }
 
 /// Outcome status of a direct `--apply-edits` invocation.
@@ -1891,18 +1814,9 @@ pub fn apply_edits_to_repo(
     edits: &[FileEdit],
     verify_mode: &VerifyMode,
 ) -> ApplyEditsResult {
-    let mut command_verifier = CommandVerifier { mode: verify_mode };
-    let mut auto_verifier = AutoEnvVerifier::new();
-    let mut lake_verifier = LakeVerifier::new();
-    let mut vermilion_verifier = VermilionVerifier::new();
-    let verifier: Option<&mut dyn Verifier> = match verify_mode {
-        VerifyMode::Off => None,
-        VerifyMode::CargoCheck | VerifyMode::CustomCommand(_) => Some(&mut command_verifier),
-        VerifyMode::LakeCheck => Some(&mut lake_verifier),
-        VerifyMode::VermilionCheck => Some(&mut vermilion_verifier),
-        VerifyMode::Auto => Some(&mut auto_verifier),
-    };
-    apply_edits_with_verifier(repo_dir, repo_name, edits, verifier)
+    with_verifier(verify_mode, |verifier| {
+        apply_edits_with_verifier(repo_dir, repo_name, edits, verifier)
+    })
 }
 
 fn apply_edits_with_verifier(
@@ -2620,7 +2534,12 @@ mod tests {
     }
 
     impl Verifier for MarkerVerifier {
-        fn verify(&mut self, dir: &Path) -> Result<(), String> {
+        fn verify_touched_with_diffs(
+            &mut self,
+            dir: &Path,
+            _touched_rel_paths: &[String],
+            _touched_diffs: &BTreeMap<String, (Option<String>, String)>,
+        ) -> Result<(), String> {
             self.calls += 1;
             let content = fs::read_to_string(dir.join("src/lib.rs")).unwrap();
             if content.contains("BAD") {
@@ -2942,7 +2861,12 @@ mod tests {
     }
 
     impl Verifier for SabotageVerifier {
-        fn verify(&mut self, dir: &Path) -> Result<(), String> {
+        fn verify_touched_with_diffs(
+            &mut self,
+            dir: &Path,
+            _touched_rel_paths: &[String],
+            _touched_diffs: &BTreeMap<String, (Option<String>, String)>,
+        ) -> Result<(), String> {
             self.calls += 1;
             let lib = dir.join("src/lib.rs");
             if self.calls == self.sabotage_on {
@@ -3021,7 +2945,12 @@ mod tests {
     }
 
     impl Verifier for RecordingVerifier {
-        fn verify(&mut self, dir: &Path) -> Result<(), String> {
+        fn verify_touched_with_diffs(
+            &mut self,
+            dir: &Path,
+            _touched_rel_paths: &[String],
+            _touched_diffs: &BTreeMap<String, (Option<String>, String)>,
+        ) -> Result<(), String> {
             self.visited.push(dir.to_path_buf());
             if self.fail_dir.as_deref() == Some(dir) {
                 Err(format!("failed in {}", dir.display()))
@@ -3149,7 +3078,12 @@ mod tests {
     }
 
     impl Verifier for LockMutatingVerifier {
-        fn verify(&mut self, dir: &Path) -> Result<(), String> {
+        fn verify_touched_with_diffs(
+            &mut self,
+            dir: &Path,
+            _touched_rel_paths: &[String],
+            _touched_diffs: &BTreeMap<String, (Option<String>, String)>,
+        ) -> Result<(), String> {
             fs::write(dir.join("Cargo.lock"), &self.lock_content).unwrap();
             if self.should_fail {
                 Err("simulated cargo check failure".to_owned())

@@ -79,7 +79,8 @@ use crate::runner::{
     execute_plan,
 };
 use crate::walk::{
-    WalkOptions, resolve_repo_name, walk_cargo_manifests, walk_dep_source_files, walk_source_files,
+    SourceFile, WalkOptions, bound_utf8_snippet, canonical_or_self, resolve_repo_name,
+    walk_cargo_manifests, walk_dep_source_files, walk_source_files,
 };
 
 fn main() -> ExitCode {
@@ -146,6 +147,105 @@ fn load_file_config(cli: &CliArgs) -> Result<VeinFileConfig, String> {
     VeinFileConfig::parse_toml(&text).map_err(|e| format!("invalid config {}: {e}", path.display()))
 }
 
+fn tally_language_counts(counts: &mut LanguageCounts, files: &[(SourceFile, SourceLanguage)]) {
+    for (_, lang) in files {
+        *counts.entry(*lang).or_default() += 1;
+    }
+}
+
+fn apply_cli_analysis_overrides(cfg: &mut AnalysisConfig, cli: &CliArgs) -> Result<(), String> {
+    if let Some(j) = cli.explicit_min_jaccard {
+        cfg.min_jaccard = j;
+    }
+    if let Some(c) = cli.explicit_min_containment {
+        cfg.min_containment = c;
+    }
+    if let Some(m) = cli.explicit_max_matches {
+        cfg.max_matches = m;
+    }
+    if let Some(min_tokens) = cli.min_tokens {
+        cfg.min_fn_tokens = min_tokens;
+    }
+    validate_unit_interval("--min-jaccard", cfg.min_jaccard)?;
+    validate_unit_interval("--min-containment", cfg.min_containment)?;
+    Ok(())
+}
+
+fn reject_sarif(cli: &CliArgs, flag: &str) -> Result<(), String> {
+    if cli.format == OutputFormat::Sarif {
+        return Err(format!("--sarif cannot be combined with {flag}"));
+    }
+    Ok(())
+}
+
+fn load_walk_options(
+    cli: &CliArgs,
+    include_tests: bool,
+) -> Result<(VeinFileConfig, WalkOptions), String> {
+    let file_cfg = load_file_config(cli)?;
+    let mut excludes = file_cfg.exclude.clone();
+    excludes.extend(cli.excludes.iter().cloned());
+    let walk_opts = WalkOptions {
+        include_tests,
+        excludes,
+    };
+    Ok((file_cfg, walk_opts))
+}
+
+struct WalkedRepos {
+    excludes: Vec<String>,
+    repo_roots: BTreeMap<String, PathBuf>,
+    owned_repo_roots: BTreeMap<String, String>,
+    files: Vec<(SourceLanguage, String, String, String)>,
+}
+
+fn walk_cli_repos(
+    cli: &CliArgs,
+    languages: &BTreeSet<SourceLanguage>,
+) -> Result<WalkedRepos, String> {
+    let (_, walk_opts) = load_walk_options(cli, cli.include_tests)?;
+    let repos = resolve_repo_names(&cli.repos)?;
+    let mut repo_roots = BTreeMap::new();
+    let mut owned_repo_roots = BTreeMap::new();
+    let mut files = Vec::new();
+    for (repo_name, repo_dir) in repos {
+        for (file, lang) in walk_source_files(repo_dir, &walk_opts, languages)? {
+            files.push((lang, repo_name.clone(), file.rel_path, file.source));
+        }
+        let canonical = canonical_or_self(repo_dir);
+        owned_repo_roots.insert(repo_name.clone(), canonical.to_string_lossy().into_owned());
+        repo_roots.insert(repo_name, repo_dir.clone());
+    }
+    Ok(WalkedRepos {
+        excludes: walk_opts.excludes,
+        repo_roots,
+        owned_repo_roots,
+        files,
+    })
+}
+
+fn write_mode_report_json(
+    out: &mut impl Write,
+    mode: &str,
+    report: serde_json::Result<serde_json::Value>,
+) -> Result<(), String> {
+    let report = report.map_err(|e| format!("failed to write JSON output: {e}"))?;
+    let payload = serde_json::json!({
+        "mode": mode,
+        "report": report,
+    });
+    serde_json::to_writer_pretty(&mut *out, &payload)
+        .map_err(|e| format!("failed to write JSON output: {e}"))?;
+    writeln!(out).map_err(|e| format!("failed to write output: {e}"))
+}
+
+pub(crate) fn block_token_threshold(policy: BlockDetectionPolicy) -> Option<usize> {
+    match policy {
+        BlockDetectionPolicy::Disabled => None,
+        BlockDetectionPolicy::Enabled { min_block_tokens } => Some(min_block_tokens),
+    }
+}
+
 fn scan(cli: &CliArgs, file_cfg: &VeinFileConfig) -> Result<Scan, String> {
     let base = AnalysisConfig {
         cross_repo: cli.resolved_cross_repo_policy(),
@@ -162,18 +262,6 @@ fn scan(cli: &CliArgs, file_cfg: &VeinFileConfig) -> Result<Scan, String> {
     if cli.include_tests {
         cfg.test_policy = TestPolicy::IncludeTests;
     }
-    if let Some(j) = cli.explicit_min_jaccard {
-        cfg.min_jaccard = j;
-    }
-    if let Some(c) = cli.explicit_min_containment {
-        cfg.min_containment = c;
-    }
-    if let Some(m) = cli.explicit_max_matches {
-        cfg.max_matches = m;
-    }
-    if let Some(min_tokens) = cli.min_tokens {
-        cfg.min_fn_tokens = min_tokens;
-    }
     if cli.features.blocks == BlockDetection::SubFunctionBlocks {
         let threshold = cli.min_tokens.or(file_cfg.min_block_tokens).unwrap_or(20);
         cfg.block_detection = BlockDetectionPolicy::Enabled {
@@ -182,13 +270,9 @@ fn scan(cli: &CliArgs, file_cfg: &VeinFileConfig) -> Result<Scan, String> {
     }
     cfg.dep_match_scope = cli.dep_scope;
     cfg.dep_public_only = cli.dep_public_only();
-    validate_unit_interval("--min-jaccard", cfg.min_jaccard)?;
-    validate_unit_interval("--min-containment", cfg.min_containment)?;
+    apply_cli_analysis_overrides(&mut cfg, cli)?;
 
-    let min_block_tokens = match cfg.block_detection {
-        BlockDetectionPolicy::Disabled => None,
-        BlockDetectionPolicy::Enabled { min_block_tokens } => Some(min_block_tokens),
-    };
+    let min_block_tokens = block_token_threshold(cfg.block_detection);
     let mut excludes = file_cfg.exclude.clone();
     excludes.extend(cli.excludes.iter().cloned());
     let walk_opts = WalkOptions {
@@ -216,15 +300,13 @@ fn scan(cli: &CliArgs, file_cfg: &VeinFileConfig) -> Result<Scan, String> {
     for (repo_name, repo_dir) in repos {
         let files = walk_source_files(repo_dir, &walk_opts, &cli.languages)?;
         cache.ingest_files(&mut analyzer, &repo_name, &files);
-        for (_, lang) in &files {
-            *language_counts.entry(*lang).or_default() += 1;
-        }
+        tally_language_counts(&mut language_counts, &files);
         if capture_sources {
             for (file, _) in files {
                 sources.insert((repo_name.clone(), file.rel_path), file.source);
             }
         }
-        let canonical = fs::canonicalize(repo_dir).unwrap_or_else(|_| repo_dir.clone());
+        let canonical = canonical_or_self(repo_dir);
         owned_repo_roots.insert(repo_name.clone(), canonical.to_string_lossy().into_owned());
         repo_roots.insert(repo_name, repo_dir.clone());
     }
@@ -299,9 +381,7 @@ fn scan(cli: &CliArgs, file_cfg: &VeinFileConfig) -> Result<Scan, String> {
                     }
                 };
                 analyzer.set_repo_role(&dep.repo_id, role, Some(dep.package_name.clone()));
-                for (_, lang) in &files {
-                    *language_counts.entry(*lang).or_default() += 1;
-                }
+                tally_language_counts(&mut language_counts, &files);
 
                 if dep.depth == DepDepth::OwnedFirstParty {
                     cache.ingest_files(&mut analyzer, &dep.repo_id, &files);
@@ -817,53 +897,28 @@ fn plan_lean(
     original_sources.extend(lean_sources);
 }
 
-/// `--verify` runs `cargo check`, which cannot verify Lean-only repositories without a
-/// `Cargo.toml`: refuse it before writing edits and guide the user to `--verify-lake` or
-/// `--verify-auto`.
-fn check_lean_verify(
-    cli: &CliArgs,
-    plan: &ExtractionPlan,
-    repo_roots: &BTreeMap<String, PathBuf>,
-) -> Result<(), String> {
-    if cli.extract_mode != ExtractMode::Apply || cli.verify_mode != VerifyMode::CargoCheck {
-        return Ok(());
-    }
-    let without_cargo: BTreeSet<&str> = plan
-        .actions
-        .iter()
-        .filter(|a| a.kind == ExtractionActionKind::LeanSharedExtract)
-        .flat_map(|a| a.edits.iter().map(|e| e.repo.as_str()))
-        .filter(|repo| {
-            repo_roots
-                .get(*repo)
-                .is_none_or(|root| !root.join("Cargo.toml").is_file())
-        })
-        .collect();
-    if without_cargo.is_empty() {
-        return Ok(());
-    }
-    Err(format!(
-        "--verify runs `cargo check --all-targets`, but Lean extractions target repositories without a Cargo.toml ({}); pass `--verify-lake`, `--verify-auto`, or `--verify-cmd 'lake build'` instead",
-        without_cargo.into_iter().collect::<Vec<_>>().join(", ")
-    ))
+struct NonCargoVerifyGuard<'a> {
+    action_kind: ExtractionActionKind,
+    reject_auto: bool,
+    language_label: &'a str,
+    guidance: &'a str,
 }
 
-/// `--verify` / `--verify-auto` run `cargo check`, which cannot check Nickel: refuse them
-/// before anything is written when a Nickel extraction targets a repository without a `Cargo.toml`.
-fn check_nickel_verify(
+fn check_non_cargo_verify(
     cli: &CliArgs,
     plan: &ExtractionPlan,
     repo_roots: &BTreeMap<String, PathBuf>,
+    guard: &NonCargoVerifyGuard<'_>,
 ) -> Result<(), String> {
-    if cli.extract_mode != ExtractMode::Apply
-        || !matches!(cli.verify_mode, VerifyMode::CargoCheck | VerifyMode::Auto)
-    {
+    let incompatible_verify = cli.verify_mode == VerifyMode::CargoCheck
+        || (guard.reject_auto && cli.verify_mode == VerifyMode::Auto);
+    if cli.extract_mode != ExtractMode::Apply || !incompatible_verify {
         return Ok(());
     }
     let without_cargo: BTreeSet<&str> = plan
         .actions
         .iter()
-        .filter(|a| a.kind == ExtractionActionKind::NickelContractExtract)
+        .filter(|a| a.kind == guard.action_kind)
         .flat_map(|a| a.edits.iter().map(|e| e.repo.as_str()))
         .filter(|repo| {
             repo_roots
@@ -880,9 +935,39 @@ fn check_nickel_verify(
         "--verify"
     };
     Err(format!(
-        "{flag} runs `cargo check --all-targets`, but Nickel extractions target repositories without a Cargo.toml ({}); pass a Nickel verifier instead, e.g. --verify-cmd 'nickel typecheck <file>.ncl' or --verify-cmd 'lattice import --check <workflow>.ncl'",
-        without_cargo.into_iter().collect::<Vec<_>>().join(", ")
+        "{flag} runs `cargo check --all-targets`, but {} extractions target repositories without a Cargo.toml ({}); {}",
+        guard.language_label,
+        without_cargo.into_iter().collect::<Vec<_>>().join(", "),
+        guard.guidance,
     ))
+}
+
+const NON_CARGO_VERIFY_GUARDS: [NonCargoVerifyGuard<'static>; 2] = [
+    NonCargoVerifyGuard {
+        action_kind: ExtractionActionKind::NickelContractExtract,
+        reject_auto: true,
+        language_label: "Nickel",
+        guidance: "pass a Nickel verifier instead, e.g. --verify-cmd 'nickel typecheck <file>.ncl' or --verify-cmd 'lattice import --check <workflow>.ncl'",
+    },
+    NonCargoVerifyGuard {
+        action_kind: ExtractionActionKind::LeanSharedExtract,
+        reject_auto: false,
+        language_label: "Lean",
+        guidance: "pass `--verify-lake`, `--verify-auto`, or `--verify-cmd 'lake build'` instead",
+    },
+];
+
+/// Refuse Cargo-only verification flags before anything is written when non-Cargo
+/// extractions (Nickel or Lean) target repositories without a `Cargo.toml`.
+fn check_non_cargo_verifiers(
+    cli: &CliArgs,
+    plan: &ExtractionPlan,
+    repo_roots: &BTreeMap<String, PathBuf>,
+) -> Result<(), String> {
+    for guard in &NON_CARGO_VERIFY_GUARDS {
+        check_non_cargo_verify(cli, plan, repo_roots, guard)?;
+    }
+    Ok(())
 }
 
 fn render_apply_edits_human(out: &mut impl Write, result: &ApplyEditsResult) -> Result<(), String> {
@@ -918,9 +1003,7 @@ fn render_apply_edits_human(out: &mut impl Write, result: &ApplyEditsResult) -> 
 }
 
 fn run_apply_edits(cli: &CliArgs, edits_path: &Path) -> Result<(), String> {
-    if cli.format == OutputFormat::Sarif {
-        return Err("--sarif cannot be combined with --apply-edits".to_owned());
-    }
+    reject_sarif(cli, "--apply-edits")?;
     if cli.repos.len() != 1 {
         return Err(format!(
             "--apply-edits accepts a single target repository directory (got {})",
@@ -999,10 +1082,8 @@ fn normalize_crate_rel_path(path: &str) -> String {
 }
 
 fn run_build_fleet_index(cli: &CliArgs, out_path: &Path) -> Result<(), String> {
-    if cli.format == OutputFormat::Sarif {
-        return Err("--sarif cannot be combined with --build-fleet-index".to_owned());
-    }
-    let file_cfg = load_file_config(cli)?;
+    reject_sarif(cli, "--build-fleet-index")?;
+    let (file_cfg, walk_opts) = load_walk_options(cli, false)?;
     let mut cfg = file_cfg.apply_to_analysis_config(AnalysisConfig {
         test_policy: TestPolicy::ExcludeTests,
         ..Default::default()
@@ -1011,12 +1092,6 @@ fn run_build_fleet_index(cli: &CliArgs, out_path: &Path) -> Result<(), String> {
         cfg.min_fn_tokens = min_tokens;
     }
 
-    let mut excludes = file_cfg.exclude.clone();
-    excludes.extend(cli.excludes.iter().cloned());
-    let walk_opts = WalkOptions {
-        include_tests: false,
-        excludes,
-    };
     let scan_langs = &cli.languages;
     let repos = resolve_repo_names(&cli.repos)?;
 
@@ -1165,16 +1240,7 @@ fn run_build_fleet_index(cli: &CliArgs, out_path: &Path) -> Result<(), String> {
                         .map(str::trim)
                         .filter(|v| !v.is_empty())
                 {
-                    let bounded = if val.len() <= MAX_ELAB_SIG_VALUE_BYTES {
-                        val.to_owned()
-                    } else {
-                        const SUFFIX: &str = "\n... [truncated]";
-                        let mut cut = MAX_ELAB_SIG_VALUE_BYTES.saturating_sub(SUFFIX.len());
-                        while cut > 0 && !val.is_char_boundary(cut) {
-                            cut -= 1;
-                        }
-                        format!("{}{SUFFIX}", &val[..cut])
-                    };
+                    let bounded = bound_utf8_snippet(val, MAX_ELAB_SIG_VALUE_BYTES);
                     value_exprs.insert(
                         (
                             decl.path.clone(),
@@ -1394,9 +1460,7 @@ fn render_fleet_diagnostics_human(
 }
 
 fn run_check_fleet_index(cli: &CliArgs, index_path: &Path) -> Result<(), String> {
-    if cli.format == OutputFormat::Sarif {
-        return Err("--sarif cannot be combined with --fleet-index".to_owned());
-    }
+    reject_sarif(cli, "--fleet-index")?;
     let raw = fs::read(index_path)
         .map_err(|e| format!("failed to read fleet index {}: {e}", index_path.display()))?;
     let index = FleetLeafIndex::from_json_bytes(&raw)
@@ -1414,20 +1478,7 @@ fn run_check_fleet_index(cli: &CliArgs, index_path: &Path) -> Result<(), String>
         max_matches: cli.max_matches,
         ..Default::default()
     });
-    if let Some(j) = cli.explicit_min_jaccard {
-        analysis.min_jaccard = j;
-    }
-    if let Some(c) = cli.explicit_min_containment {
-        analysis.min_containment = c;
-    }
-    if let Some(m) = cli.explicit_max_matches {
-        analysis.max_matches = m;
-    }
-    if let Some(min_tokens) = cli.min_tokens {
-        analysis.min_fn_tokens = min_tokens;
-    }
-    validate_unit_interval("--min-jaccard", analysis.min_jaccard)?;
-    validate_unit_interval("--min-containment", analysis.min_containment)?;
+    apply_cli_analysis_overrides(&mut analysis, cli)?;
 
     let mut excludes = file_cfg.exclude.clone();
     excludes.extend(cli.excludes.iter().cloned());
@@ -1484,25 +1535,14 @@ fn run_check_fleet_index(cli: &CliArgs, index_path: &Path) -> Result<(), String>
 }
 
 fn run_emit_nickel_contracts(cli: &CliArgs, out_dir: &Path) -> Result<(), String> {
-    if cli.format == OutputFormat::Sarif {
-        return Err("--sarif cannot be combined with --emit-nickel-contracts".to_owned());
-    }
-    let file_cfg = load_file_config(cli)?;
-    let mut excludes = file_cfg.exclude.clone();
-    excludes.extend(cli.excludes.iter().cloned());
-    let walk_opts = WalkOptions {
-        include_tests: cli.include_tests,
-        excludes,
-    };
+    reject_sarif(cli, "--emit-nickel-contracts")?;
     let nickel_only = BTreeSet::from([SourceLanguage::Nickel]);
-    let repos = resolve_repo_names(&cli.repos)?;
-    let mut sources: BTreeMap<SourceKey, String> = BTreeMap::new();
-    for (repo_name, repo_dir) in &repos {
-        let files = walk_source_files(repo_dir, &walk_opts, &nickel_only)?;
-        for (file, _) in files {
-            sources.insert((repo_name.clone(), file.rel_path), file.source);
-        }
-    }
+    let walked = walk_cli_repos(cli, &nickel_only)?;
+    let sources: BTreeMap<SourceKey, String> = walked
+        .files
+        .into_iter()
+        .map(|(_, repo, path, src)| ((repo, path), src))
+        .collect();
 
     let shared_module_path = "contracts/shared.ncl";
     let plan = plan_cross_repo_nickel_extraction(&sources, shared_module_path, |_repo, _path| {
@@ -1591,44 +1631,22 @@ fn run_emit_nickel_contracts(cli: &CliArgs, out_dir: &Path) -> Result<(), String
 }
 
 fn run_check_schema_drift(cli: &CliArgs) -> Result<(), String> {
-    if cli.format == OutputFormat::Sarif {
-        return Err("--sarif cannot be combined with --check-schema-drift".to_owned());
-    }
-    let file_cfg = load_file_config(cli)?;
-    let mut excludes = file_cfg.exclude.clone();
-    excludes.extend(cli.excludes.iter().cloned());
-    let walk_opts = WalkOptions {
-        include_tests: cli.include_tests,
-        excludes,
-    };
+    reject_sarif(cli, "--check-schema-drift")?;
     let langs = BTreeSet::from([
         SourceLanguage::Rust,
         SourceLanguage::Nickel,
         SourceLanguage::TypeScript,
         SourceLanguage::Lean,
     ]);
-    let repos = resolve_repo_names(&cli.repos)?;
-    let mut sources = Vec::new();
-    for (repo_name, repo_dir) in &repos {
-        let files = walk_source_files(repo_dir, &walk_opts, &langs)?;
-        for (file, lang) in files {
-            sources.push((lang, repo_name.clone(), file.rel_path, file.source));
-        }
-    }
-    let report = detect_cross_language_schema_drift(&sources, &SchemaDriftConfig::default());
+    let walked = walk_cli_repos(cli, &langs)?;
+    let report = detect_cross_language_schema_drift(&walked.files, &SchemaDriftConfig::default());
     let mut out = std::io::stdout().lock();
     match cli.format {
         OutputFormat::Sarif => {
             return Err("--sarif cannot be combined with --check-schema-drift".to_owned());
         }
         OutputFormat::Json => {
-            let payload = serde_json::json!({
-                "mode": "schema-drift",
-                "report": report,
-            });
-            serde_json::to_writer_pretty(&mut out, &payload)
-                .map_err(|e| format!("failed to write JSON output: {e}"))?;
-            writeln!(out).map_err(|e| format!("failed to write output: {e}"))?;
+            write_mode_report_json(&mut out, "schema-drift", serde_json::to_value(&report))?;
         }
         OutputFormat::Human => {
             writeln!(
@@ -1689,30 +1707,17 @@ fn run_check_schema_drift(cli: &CliArgs) -> Result<(), String> {
 }
 
 fn run_audit_arch(cli: &CliArgs) -> Result<(), String> {
-    if cli.format == OutputFormat::Sarif {
-        return Err("--sarif cannot be combined with --audit-arch".to_owned());
-    }
-    let file_cfg = load_file_config(cli)?;
-    let mut excludes = file_cfg.exclude.clone();
-    excludes.extend(cli.excludes.iter().cloned());
-    let walk_opts = WalkOptions {
-        include_tests: cli.include_tests,
-        excludes: excludes.clone(),
-    };
+    reject_sarif(cli, "--audit-arch")?;
     let rust_only = BTreeSet::from([SourceLanguage::Rust]);
-    let repos = resolve_repo_names(&cli.repos)?;
-    let mut sources: BTreeMap<SourceKey, String> = BTreeMap::new();
-    let mut repo_roots = BTreeMap::new();
-    let mut owned_repo_roots = BTreeMap::new();
-    for (repo_name, repo_dir) in repos {
-        let files = walk_source_files(repo_dir, &walk_opts, &rust_only)?;
-        for (file, _) in files {
-            sources.insert((repo_name.clone(), file.rel_path), file.source);
-        }
-        let canonical = fs::canonicalize(repo_dir).unwrap_or_else(|_| repo_dir.clone());
-        owned_repo_roots.insert(repo_name.clone(), canonical.to_string_lossy().into_owned());
-        repo_roots.insert(repo_name, repo_dir.clone());
-    }
+    let walked = walk_cli_repos(cli, &rust_only)?;
+    let sources: BTreeMap<SourceKey, String> = walked
+        .files
+        .into_iter()
+        .map(|(_, repo, path, src)| ((repo, path), src))
+        .collect();
+    let repo_roots = walked.repo_roots;
+    let owned_repo_roots = walked.owned_repo_roots;
+    let excludes = walked.excludes;
 
     let unit_graph = if cli.deps != DepsMode::None {
         let repo_pairs: Vec<(String, PathBuf)> = repo_roots
@@ -1747,13 +1752,7 @@ fn run_audit_arch(cli: &CliArgs) -> Result<(), String> {
             return Err("--sarif cannot be combined with --audit-arch".to_owned());
         }
         OutputFormat::Json => {
-            let payload = serde_json::json!({
-                "mode": "audit-arch",
-                "report": report,
-            });
-            serde_json::to_writer_pretty(&mut out, &payload)
-                .map_err(|e| format!("failed to write JSON output: {e}"))?;
-            writeln!(out).map_err(|e| format!("failed to write output: {e}"))?;
+            write_mode_report_json(&mut out, "audit-arch", serde_json::to_value(&report))?;
         }
         OutputFormat::Human => {
             let diverged = report
@@ -1837,18 +1836,15 @@ fn run_find_algo_equiv(cli: &CliArgs) -> Result<(), String> {
         obj.insert("match_index".to_owned(), serde_json::json!(match_index));
         obj.insert("left_symbol".to_owned(), serde_json::json!(left_symbol));
         obj.insert("right_symbol".to_owned(), serde_json::json!(right_symbol));
-        if let Some(p) = lean_path {
-            obj.insert("lean_path".to_owned(), serde_json::json!(p));
-        }
-        if let Some(p) = verus_path {
-            obj.insert("verus_path".to_owned(), serde_json::json!(p));
-        }
-        if let Some(v) = verified {
-            obj.insert("verified".to_owned(), serde_json::json!(v));
-        }
-        if let Some(e) = error {
-            obj.insert("error".to_owned(), serde_json::json!(e));
-        }
+        let mut insert_opt = |key: &str, val: Option<serde_json::Value>| {
+            if let Some(v) = val {
+                obj.insert(key.to_owned(), v);
+            }
+        };
+        insert_opt("lean_path", lean_path.map(serde_json::Value::String));
+        insert_opt("verus_path", verus_path.map(serde_json::Value::String));
+        insert_opt("verified", verified.map(serde_json::Value::Bool));
+        insert_opt("error", error.map(serde_json::Value::String));
         serde_json::Value::Object(obj)
     }
 
@@ -1893,28 +1889,19 @@ fn run_find_algo_equiv(cli: &CliArgs) -> Result<(), String> {
         }
     }
 
-    if cli.format == OutputFormat::Sarif {
-        return Err("--sarif cannot be combined with --find-algo-equiv".to_owned());
-    }
+    reject_sarif(cli, "--find-algo-equiv")?;
     if cli.verify_mode == VerifyMode::LakeCheck && cli.emit_lean_proofs.is_none() {
-        return Err("--verify-lake with --find-algo-equiv requires --emit-lean-proofs <DIR>".to_owned());
+        return Err(
+            "--verify-lake with --find-algo-equiv requires --emit-lean-proofs <DIR>".to_owned(),
+        );
     }
-    let file_cfg = load_file_config(cli)?;
-    let mut excludes = file_cfg.exclude.clone();
-    excludes.extend(cli.excludes.iter().cloned());
-    let walk_opts = WalkOptions {
-        include_tests: cli.include_tests,
-        excludes,
-    };
     let rust_only = BTreeSet::from([SourceLanguage::Rust]);
-    let repos = resolve_repo_names(&cli.repos)?;
-    let mut sources = Vec::new();
-    for (repo_name, repo_dir) in &repos {
-        let files = walk_source_files(repo_dir, &walk_opts, &rust_only)?;
-        for (file, _) in files {
-            sources.push((repo_name.clone(), file.rel_path, file.source));
-        }
-    }
+    let walked = walk_cli_repos(cli, &rust_only)?;
+    let sources: Vec<(String, String, String)> = walked
+        .files
+        .into_iter()
+        .map(|(_, repo, path, src)| (repo, path, src))
+        .collect();
     let min_nodes = cli.min_tokens.unwrap_or(5);
     let matches = find_algorithmic_equivalences(&sources, min_nodes);
     let non_syntactic = matches.iter().filter(|m| !m.syntactic_match).count();
@@ -2266,6 +2253,35 @@ fn run(cli: &CliArgs) -> Result<(), String> {
         );
     }
 
+    let check_ratchet_passed = |diff: Option<&vein_core::ratchet::RatchetDiff>| -> Result<(), String> {
+        if let Some(diff) = diff
+            && !diff.passed
+        {
+            return Err(format!("baseline ratchet failed: {}", diff.summary));
+        }
+        Ok(())
+    };
+    let render_human_sections = |out: &mut std::io::StdoutLock<'_>,
+                                 diff_sources: &BTreeMap<SourceKey, String>|
+     -> Result<(), String> {
+        print_languages(out)?;
+        render::human_scan(out, &report, cross_repo)?;
+        if cli.features.explain_diffs == DiffExplanation::Hunks {
+            render::human_diff_explanations(out, &report, diff_sources)?;
+        }
+        render::human_workspace_placement(
+            out,
+            &crate_placements(&report, &repo_roots, &excludes)?,
+        )?;
+        if let Some(bundles) = output_bundles {
+            render::human_shared_lib_bundles(out, bundles)?;
+        }
+        if let Some(diff) = &ratchet {
+            render::human_ratchet(out, diff)?;
+        }
+        Ok(())
+    };
+
     let mut out = std::io::stdout().lock();
     if cli.extract_mode == ExtractMode::Off {
         match cli.format {
@@ -2278,31 +2294,12 @@ fn run(cli: &CliArgs) -> Result<(), String> {
                 }
             }
             OutputFormat::Human => {
-                print_languages(&mut out)?;
-                render::human_scan(&mut out, &report, cross_repo)?;
-                if cli.features.explain_diffs == DiffExplanation::Hunks {
-                    render::human_diff_explanations(&mut out, &report, &sources)?;
-                }
-                render::human_workspace_placement(
-                    &mut out,
-                    &crate_placements(&report, &repo_roots, &excludes)?,
-                )?;
-                if let Some(bundles) = output_bundles {
-                    render::human_shared_lib_bundles(&mut out, bundles)?;
-                }
-                if let Some(diff) = &ratchet {
-                    render::human_ratchet(&mut out, diff)?;
-                }
+                render_human_sections(&mut out, &sources)?;
             }
         }
         out.flush()
             .map_err(|e| format!("failed to flush output: {e}"))?;
-        if let Some(diff) = &ratchet
-            && !diff.passed
-        {
-            return Err(format!("baseline ratchet failed: {}", diff.summary));
-        }
-        return Ok(());
+        return check_ratchet_passed(ratchet.as_ref());
     }
 
     let extract_cfg = build_extract_config(cli, read_only_repos);
@@ -2358,8 +2355,7 @@ fn run(cli: &CliArgs) -> Result<(), String> {
         &mut original_sources,
         &mut plan,
     );
-    check_nickel_verify(cli, &plan, &repo_roots)?;
-    check_lean_verify(cli, &plan, &repo_roots)?;
+    check_non_cargo_verifiers(cli, &plan, &repo_roots)?;
     let ctx = ApplyCtx {
         repo_roots: &repo_roots,
         original_sources: &original_sources,
@@ -2382,21 +2378,7 @@ fn run(cli: &CliArgs) -> Result<(), String> {
             output_bundles,
         )?,
         OutputFormat::Human => {
-            print_languages(&mut out)?;
-            render::human_scan(&mut out, &report, cross_repo)?;
-            if cli.features.explain_diffs == DiffExplanation::Hunks {
-                render::human_diff_explanations(&mut out, &report, &explained_sources)?;
-            }
-            render::human_workspace_placement(
-                &mut out,
-                &crate_placements(&report, &repo_roots, &excludes)?,
-            )?;
-            if let Some(bundles) = output_bundles {
-                render::human_shared_lib_bundles(&mut out, bundles)?;
-            }
-            if let Some(diff) = &ratchet {
-                render::human_ratchet(&mut out, diff)?;
-            }
+            render_human_sections(&mut out, &explained_sources)?;
             render::human_extraction(&mut out, &plan, &outcomes, cli.extract_mode)?;
         }
     }
@@ -2405,12 +2387,7 @@ fn run(cli: &CliArgs) -> Result<(), String> {
     if let Some(err) = rollback_failure(&outcomes) {
         return Err(err);
     }
-    if let Some(diff) = &ratchet
-        && !diff.passed
-    {
-        return Err(format!("baseline ratchet failed: {}", diff.summary));
-    }
-    Ok(())
+    check_ratchet_passed(ratchet.as_ref())
 }
 
 #[cfg(test)]

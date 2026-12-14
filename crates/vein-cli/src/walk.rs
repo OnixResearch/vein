@@ -38,6 +38,36 @@ fn should_skip_dir(name: &str, opts: &WalkOptions) -> bool {
         || name.starts_with("result-")
 }
 
+/// Resolve a path to its canonical form when accessible, otherwise returning the path as-is.
+pub(crate) fn canonical_or_self(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Truncate `text` to at most `max_bytes` UTF-8 bytes without splitting a character,
+/// appending `"\n... [truncated]"` when truncation occurs and space permits.
+pub(crate) fn bound_utf8_snippet(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    const SUFFIX: &str = "\n... [truncated]";
+    let (budget, append_suffix) = if max_bytes <= SUFFIX.len() {
+        (max_bytes, false)
+    } else {
+        (max_bytes - SUFFIX.len(), true)
+    };
+    let mut cut = budget;
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    if !append_suffix {
+        return text[..cut].to_owned();
+    }
+    let mut out = String::with_capacity(cut + SUFFIX.len());
+    out.push_str(&text[..cut]);
+    out.push_str(SUFFIX);
+    out
+}
+
 /// Resolve a stable repository name from its directory (canonicalizing `.`).
 pub fn resolve_repo_name(repo_dir: &Path) -> String {
     if let Some(name) = repo_dir.file_name().and_then(|n| n.to_str()) {
@@ -63,7 +93,10 @@ pub fn walk_rs_files(root: &Path, opts: &WalkOptions) -> Result<Vec<SourceFile>,
 ///
 /// Rust keeps the exact, case-sensitive `.rs` match the scanner has always used; other
 /// languages use [`SourceLanguage::from_path`] (case-insensitive extensions).
-fn language_of(path: &Path, languages: &BTreeSet<SourceLanguage>) -> Option<SourceLanguage> {
+pub(crate) fn language_of(
+    path: &Path,
+    languages: &BTreeSet<SourceLanguage>,
+) -> Option<SourceLanguage> {
     let lang = if path.extension().and_then(|e| e.to_str()) == Some("rs") {
         SourceLanguage::Rust
     } else {
@@ -139,40 +172,70 @@ pub fn walk_cargo_manifests(
         .collect())
 }
 
-/// Walk `root`, keep regular files `keep` tags, and read them in parallel into sorted
-/// `(rel_path, contents, tag)` triples.
-fn walk_and_read<T: Send>(
+struct WalkEntries<T> {
+    paths: Vec<(String, PathBuf, T)>,
+    errors: Vec<String>,
+}
+
+/// Walk `root` and collect sorted `(rel_path, abs_path, tag)` entries for regular files
+/// accepted by `keep`, applying `.gitignore`, hidden-entry, symlink, exclude-glob,
+/// directory-skip, and optional nested-Cargo-crate filtering without reading file contents.
+pub(crate) fn walk_filtered_paths<T>(
     root: &Path,
     opts: &WalkOptions,
     skip_nested_cargo_crates: bool,
     keep: impl Fn(&Path) -> Option<T>,
-) -> Result<Vec<(String, String, T)>, String> {
+) -> Result<Vec<(String, PathBuf, T)>, String> {
+    let WalkEntries { paths, mut errors } =
+        walk_entries(root, opts, skip_nested_cargo_crates, keep)?;
+    if !errors.is_empty() {
+        errors.sort();
+        return Err(format!(
+            "failed to scan repository {}:\n  {}",
+            root.display(),
+            errors.join("\n  ")
+        ));
+    }
+    Ok(paths)
+}
+
+/// Core directory walk shared by [`walk_filtered_paths`] and [`walk_and_read`].
+fn walk_entries<T>(
+    root: &Path,
+    opts: &WalkOptions,
+    skip_nested_cargo_crates: bool,
+    keep: impl Fn(&Path) -> Option<T>,
+) -> Result<WalkEntries<T>, String> {
     if !fs::metadata(root).is_ok_and(|meta| meta.is_dir()) {
         return Err(format!(
             "repository path does not exist or is not a directory: {}",
             root.display()
         ));
     }
-    let mut overrides = OverrideBuilder::new(root);
-    for glob in &opts.excludes {
-        overrides
-            .add(&format!("!{glob}"))
-            .map_err(|e| format!("invalid --exclude glob `{glob}`: {e}"))?;
-    }
-    let overrides = overrides
-        .build()
-        .map_err(|e| format!("invalid --exclude globs: {e}"))?;
-
-    let filter_opts = opts.clone();
-    let walker = WalkBuilder::new(root)
+    let mut builder = WalkBuilder::new(root);
+    builder
         .hidden(true)
         .follow_links(false)
         .git_ignore(true)
         .parents(false)
         .git_exclude(true)
         .git_global(false)
-        .require_git(false)
-        .overrides(overrides)
+        .require_git(false);
+    if !opts.excludes.is_empty() {
+        let mut overrides = OverrideBuilder::new(root);
+        for glob in &opts.excludes {
+            overrides
+                .add(&format!("!{glob}"))
+                .map_err(|e| format!("invalid --exclude glob `{glob}`: {e}"))?;
+        }
+        let overrides = overrides
+            .build()
+            .map_err(|e| format!("invalid --exclude globs: {e}"))?;
+        builder.overrides(overrides);
+    }
+
+    let filter_opts = opts.clone();
+    let walker = builder
         .filter_entry(move |entry| {
             let is_dir = entry.file_type().is_some_and(|t| t.is_dir());
             if entry.depth() == 0 || !is_dir {
@@ -214,6 +277,19 @@ fn walk_and_read<T: Send>(
         paths.push((rel, path, tag));
     }
     paths.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(WalkEntries { paths, errors })
+}
+
+/// Walk `root`, keep regular files `keep` tags, and read them in parallel into sorted
+/// `(rel_path, contents, tag)` triples.
+fn walk_and_read<T: Send>(
+    root: &Path,
+    opts: &WalkOptions,
+    skip_nested_cargo_crates: bool,
+    keep: impl Fn(&Path) -> Option<T>,
+) -> Result<Vec<(String, String, T)>, String> {
+    let WalkEntries { paths, mut errors } =
+        walk_entries(root, opts, skip_nested_cargo_crates, keep)?;
 
     let files: Vec<Result<(String, String, T), String>> = paths
         .into_par_iter()

@@ -26,11 +26,10 @@ use std::io::{BufRead, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use ignore::WalkBuilder;
 use rayon::prelude::*;
 use serde_json::{Map, Value, json};
 use vein_core::fleet_index::{DEFAULT_MIN_LEAF_FN_TOKENS, FleetExtractionMatch, FleetLeafIndex};
-use vein_core::index::{AnalysisConfig, BlockDetectionPolicy};
+use vein_core::index::AnalysisConfig;
 use vein_core::intern::compute_shingles_tokens;
 use vein_core::lang::lean_elab::{
     ELAB_LEAN_SCHEMA_VERSION, ElaboratedDeclKind, ElaboratedLeanExport,
@@ -53,7 +52,10 @@ use crate::deps::{
     DepDepth, DepEcosystem, DepResolveOptions, DepsMode, ResolvedDep, parse_deps_mode,
     resolve_dependencies,
 };
-use crate::walk::{is_nested_cargo_crate_dir, resolve_repo_name};
+use crate::walk::{
+    WalkOptions, bound_utf8_snippet, canonical_or_self, language_of, resolve_repo_name,
+    walk_filtered_paths,
+};
 
 /// MCP protocol revision this server implements.
 const PROTOCOL_VERSION: &str = "2024-11-05";
@@ -93,18 +95,6 @@ const MAX_DEP_FILES: usize = 50_000;
 /// A file modified this recently may change again within the same timestamp tick, so
 /// its `(mtime, len)` stamp alone does not prove the contents unchanged.
 const RACY_WINDOW: Duration = Duration::from_secs(2);
-
-/// Directory names never descended into (in addition to hidden directories); kept in
-/// step with `walk.rs` so the index sees exactly the files a scan does.
-const SKIP_DIRS: &[&str] = &[
-    "target",
-    "vendor",
-    "node_modules",
-    "result",
-    "lake-packages",
-];
-/// Directory names skipped unless tests are included.
-const TEST_DIRS: &[&str] = &["tests", "benches", "examples", "fixtures"];
 
 const PARSE_ERROR: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;
@@ -830,10 +820,7 @@ impl McpServer {
             &views,
             |derived| &mut derived.scan,
             &fingerprint,
-            |rel, source| {
-                let lang = SourceLanguage::from_path(rel).unwrap_or(SourceLanguage::Rust);
-                analyzer.extract_source_for_language(lang, source)
-            },
+            |rel, source| extract_source_for_rel(&analyzer, rel, source),
         );
         let mut files = 0;
         for view in &views {
@@ -843,20 +830,14 @@ impl McpServer {
                     continue;
                 };
                 files += 1;
-                let lang = SourceLanguage::from_path(rel).unwrap_or(SourceLanguage::Rust);
-                match &file.derived.scan {
-                    Some((fp, Some(extraction))) if *fp == fingerprint => {
-                        if lang != SourceLanguage::Rust && lang.is_test_path(rel) {
-                            let mut marked = extraction.clone();
-                            vein_core::lang::mark_all_test(&mut marked);
-                            analyzer.ingest_extraction(&view.name, rel, &marked);
-                        } else {
-                            analyzer.ingest_extraction(&view.name, rel, extraction);
-                        }
-                    }
-                    Some((fp, None)) if *fp == fingerprint => analyzer.record_parse_error(),
-                    _ => analyzer.ingest_source_for_language(lang, &view.name, rel, &file.text),
-                }
+                ingest_cached_scan_slot(
+                    &mut analyzer,
+                    &view.name,
+                    rel,
+                    &file.derived.scan,
+                    &fingerprint,
+                    Some(&file.text),
+                );
             }
         }
         let mut hits = files - reparsed.min(files);
@@ -881,10 +862,7 @@ impl McpServer {
                     dep,
                     &refresh_ctx,
                     |derived| &mut derived.scan,
-                    |rel, source| {
-                        let lang = SourceLanguage::from_path(rel).unwrap_or(SourceLanguage::Rust);
-                        analyzer.extract_source_for_language(lang, source)
-                    },
+                    |rel, source| extract_source_for_rel(&analyzer, rel, source),
                 );
                 hits += dep_hits;
                 reparsed += dep_misses;
@@ -896,20 +874,14 @@ impl McpServer {
                     let Some(file) = pkg.files.get(rel) else {
                         continue;
                     };
-                    let lang = SourceLanguage::from_path(rel).unwrap_or(SourceLanguage::Rust);
-                    match &file.derived.scan {
-                        Some((fp, Some(extraction))) if *fp == fingerprint => {
-                            if lang != SourceLanguage::Rust && lang.is_test_path(rel) {
-                                let mut marked = extraction.clone();
-                                vein_core::lang::mark_all_test(&mut marked);
-                                analyzer.ingest_extraction(&dep.repo_id, rel, &marked);
-                            } else {
-                                analyzer.ingest_extraction(&dep.repo_id, rel, extraction);
-                            }
-                        }
-                        Some((fp, None)) if *fp == fingerprint => analyzer.record_parse_error(),
-                        _ => {}
-                    }
+                    ingest_cached_scan_slot(
+                        &mut analyzer,
+                        &dep.repo_id,
+                        rel,
+                        &file.derived.scan,
+                        &fingerprint,
+                        None,
+                    );
                 }
             }
         }
@@ -993,6 +965,43 @@ impl McpServer {
     }
 }
 
+fn extract_source_for_rel(
+    analyzer: &Analyzer,
+    rel: &str,
+    source: &str,
+) -> Option<FileExtraction> {
+    let lang = SourceLanguage::from_path(rel).unwrap_or(SourceLanguage::Rust);
+    analyzer.extract_source_for_language(lang, source)
+}
+
+fn ingest_cached_scan_slot(
+    analyzer: &mut Analyzer,
+    repo_name: &str,
+    rel: &str,
+    slot: &Option<(String, Option<FileExtraction>)>,
+    fingerprint: &str,
+    fallback_text: Option<&str>,
+) {
+    let lang = SourceLanguage::from_path(rel).unwrap_or(SourceLanguage::Rust);
+    match slot {
+        Some((fp, Some(extraction))) if fp == fingerprint => {
+            if lang != SourceLanguage::Rust && lang.is_test_path(rel) {
+                let mut marked = extraction.clone();
+                vein_core::lang::mark_all_test(&mut marked);
+                analyzer.ingest_extraction(repo_name, rel, &marked);
+            } else {
+                analyzer.ingest_extraction(repo_name, rel, extraction);
+            }
+        }
+        Some((fp, None)) if fp == fingerprint => analyzer.record_parse_error(),
+        _ => {
+            if let Some(text) = fallback_text {
+                analyzer.ingest_source_for_language(lang, repo_name, rel, text);
+            }
+        }
+    }
+}
+
 fn source_role_for_dep(depth: DepDepth) -> SourceRole {
     match depth {
         DepDepth::OwnedFirstParty => SourceRole::FirstParty,
@@ -1037,10 +1046,7 @@ fn elapsed_ms(started: Instant) -> f64 {
 
 /// Fingerprint of the settings a [`FileExtraction`] depends on besides the source.
 fn extraction_fingerprint(config: &AnalysisConfig) -> String {
-    let min_block_tokens = match config.block_detection {
-        BlockDetectionPolicy::Disabled => None,
-        BlockDetectionPolicy::Enabled { min_block_tokens } => Some(min_block_tokens),
-    };
+    let min_block_tokens = crate::block_token_threshold(config.block_detection);
     CacheKey::with_blocks(
         config.min_fn_tokens,
         config.min_file_tokens,
@@ -1081,6 +1087,15 @@ enum FleetIndexLoadError {
 }
 
 impl FleetIndexLoadError {
+    fn from_io(action: &str, path: &Path, err: std::io::Error) -> Self {
+        let msg = format!("failed to {action} fleet index {}: {err}", path.display());
+        if err.kind() == ErrorKind::NotFound {
+            Self::NotFound(msg)
+        } else {
+            Self::Other(msg)
+        }
+    }
+
     fn into_message(self) -> String {
         match self {
             Self::NotFound(msg) | Self::Other(msg) => msg,
@@ -1098,22 +1113,10 @@ impl McpServerState {
         path: &Path,
         now: SystemTime,
     ) -> Result<&FleetLeafIndex, FleetIndexLoadError> {
-        let canonical = fs::canonicalize(path).map_err(|e| {
-            let msg = format!("failed to locate fleet index {}: {e}", path.display());
-            if e.kind() == ErrorKind::NotFound {
-                FleetIndexLoadError::NotFound(msg)
-            } else {
-                FleetIndexLoadError::Other(msg)
-            }
-        })?;
-        let meta = fs::metadata(&canonical).map_err(|e| {
-            let msg = format!("failed to stat fleet index {}: {e}", canonical.display());
-            if e.kind() == ErrorKind::NotFound {
-                FleetIndexLoadError::NotFound(msg)
-            } else {
-                FleetIndexLoadError::Other(msg)
-            }
-        })?;
+        let canonical = fs::canonicalize(path)
+            .map_err(|e| FleetIndexLoadError::from_io("locate", path, e))?;
+        let meta = fs::metadata(&canonical)
+            .map_err(|e| FleetIndexLoadError::from_io("stat", &canonical, e))?;
         if !meta.is_file() {
             return Err(FleetIndexLoadError::Other(format!(
                 "fleet index path {} is not a regular file",
@@ -1128,14 +1131,8 @@ impl McpServerState {
             None => true,
         };
         if needs_reload {
-            let bytes = fs::read(&canonical).map_err(|e| {
-                let msg = format!("failed to read fleet index {}: {e}", canonical.display());
-                if e.kind() == ErrorKind::NotFound {
-                    FleetIndexLoadError::NotFound(msg)
-                } else {
-                    FleetIndexLoadError::Other(msg)
-                }
-            })?;
+            let bytes = fs::read(&canonical)
+                .map_err(|e| FleetIndexLoadError::from_io("read", &canonical, e))?;
             let index = FleetLeafIndex::from_json_bytes(&bytes).map_err(|e| {
                 FleetIndexLoadError::Other(format!(
                     "invalid fleet index {}: {e}",
@@ -1546,7 +1543,7 @@ impl McpServerState {
     }
 
     /// Walk `repos` (in order) and bring their matching-language entries up to date,
-    /// deduplicating paths that resolve to the same canonical `index_key`.
+    /// deduplicating paths that resolve to the same canonical path key.
     fn refresh_sources_for_languages(
         &mut self,
         repos: &[PathBuf],
@@ -1558,7 +1555,7 @@ impl McpServerState {
         let mut seen_keys = BTreeSet::new();
         let mut views = Vec::new();
         for (name, dir) in crate::resolve_repo_names(repos)? {
-            let key = index_key(dir);
+            let key = canonical_or_self(dir);
             if !seen_keys.insert(key.clone()) {
                 continue;
             }
@@ -1579,7 +1576,7 @@ impl McpServerState {
         let now = SystemTime::now();
         let clock = self.tick();
         let walked = walk_paths(root, false, is_cargo_manifest)?;
-        let repo = self.repos.entry(index_key(root)).or_default();
+        let repo = self.repos.entry(canonical_or_self(root)).or_default();
         repo.last_used = clock;
         let paths = sync_texts(&mut repo.manifests, root, walked, now)?;
         Ok(paths
@@ -1653,11 +1650,6 @@ impl McpServerState {
         }
         self.dep_cache.enforce_bounds();
     }
-}
-
-/// Index key of a repository directory: its canonical path when resolvable.
-fn index_key(dir: &Path) -> PathBuf {
-    fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())
 }
 
 fn stamp_of(meta: &fs::Metadata, now: SystemTime) -> (FileStamp, bool) {
@@ -1770,18 +1762,7 @@ fn sync_texts<D: Default + Send>(
 }
 
 fn matches_languages(path: &Path, languages: &BTreeSet<SourceLanguage>) -> bool {
-    let lang = if path.extension().and_then(|e| e.to_str()) == Some("rs") {
-        SourceLanguage::Rust
-    } else {
-        let Some(s) = path.to_str() else {
-            return false;
-        };
-        match SourceLanguage::from_path(s) {
-            Some(SourceLanguage::Rust) | None => return false,
-            Some(other) => other,
-        }
-    };
-    languages.contains(&lang)
+    language_of(path, languages).is_some()
 }
 
 #[cfg(test)]
@@ -1791,14 +1772,6 @@ fn is_rs_file(path: &Path) -> bool {
 
 fn is_cargo_manifest(path: &Path) -> bool {
     path.file_name().and_then(|n| n.to_str()) == Some("Cargo.toml")
-}
-
-fn should_skip_dir(name: &str, include_tests: bool) -> bool {
-    SKIP_DIRS.contains(&name)
-        || (!include_tests && TEST_DIRS.contains(&name))
-        || name.starts_with('.')
-        || name.starts_with("vendor")
-        || name.starts_with("result-")
 }
 
 /// Sorted `(rel_path, path)` pairs of the regular files under `root` accepted by `keep`,
@@ -1813,73 +1786,24 @@ fn walk_paths(
 }
 
 /// Like [`walk_paths`], with optional nested Cargo crate skipping for dependency roots
-/// (sharing [`is_nested_cargo_crate_dir`] with `walk.rs`).
+/// (delegating directly to [`walk_filtered_paths`] in `walk.rs`).
 fn walk_paths_with_predicate(
     root: &Path,
     include_tests: bool,
     skip_nested_cargo_crates: bool,
     keep: impl Fn(&Path) -> bool,
 ) -> Result<Vec<(String, PathBuf)>, String> {
-    if !fs::metadata(root).is_ok_and(|meta| meta.is_dir()) {
-        return Err(format!(
-            "repository path does not exist or is not a directory: {}",
-            root.display()
-        ));
-    }
-    let walker = WalkBuilder::new(root)
-        .hidden(true)
-        .follow_links(false)
-        .git_ignore(true)
-        .parents(false)
-        .git_exclude(true)
-        .git_global(false)
-        .require_git(false)
-        .filter_entry(move |entry| {
-            let is_dir = entry.file_type().is_some_and(|t| t.is_dir());
-            if entry.depth() == 0 || !is_dir {
-                return true;
-            }
-            if entry
-                .file_name()
-                .to_str()
-                .is_some_and(|name| should_skip_dir(name, include_tests))
-            {
-                return false;
-            }
-            !(skip_nested_cargo_crates && is_nested_cargo_crate_dir(entry.path(), entry.depth()))
-        })
-        .build();
-    let mut errors = Vec::new();
-    let mut paths = Vec::new();
-    for entry in walker {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(e) => {
-                errors.push(format!("failed to walk {}: {e}", root.display()));
-                continue;
-            }
-        };
-        if !(entry.file_type().is_some_and(|t| t.is_file()) && keep(entry.path())) {
-            continue;
-        }
-        let path = entry.into_path();
-        let rel = path
-            .strip_prefix(root)
-            .unwrap_or(&path)
-            .to_string_lossy()
-            .replace('\\', "/");
-        paths.push((rel, path));
-    }
-    if !errors.is_empty() {
-        errors.sort();
-        return Err(format!(
-            "failed to scan repository {}:\n  {}",
-            root.display(),
-            errors.join("\n  ")
-        ));
-    }
-    paths.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(paths)
+    let opts = WalkOptions {
+        include_tests,
+        excludes: Vec::new(),
+    };
+    let entries = walk_filtered_paths(root, &opts, skip_nested_cargo_crates, |path| {
+        keep(path).then_some(())
+    })?;
+    Ok(entries
+        .into_iter()
+        .map(|(rel, path, ())| (rel, path))
+        .collect())
 }
 
 fn tool_definitions() -> Value {
@@ -2124,22 +2048,36 @@ fn optional_fleet_index_arg(
     Ok(ambient_fleet_index.map(FleetIndexSource::AmbientEnv))
 }
 
-fn repos_arg(args: &Args) -> Result<Vec<PathBuf>, String> {
-    let list = args
-        .get("repos")
-        .and_then(Value::as_array)
-        .ok_or("`repos` must be an array of directory paths")?;
-    if list.is_empty() || list.len() > MAX_REPOS {
-        return Err(format!("`repos` must list 1 to {MAX_REPOS} directories"));
+fn parse_bounded_path_array(
+    value: &Value,
+    arg_name: &str,
+    item_kind: &str,
+    plural_kind: &str,
+    max_items: usize,
+) -> Result<Vec<PathBuf>, String> {
+    let list = value
+        .as_array()
+        .ok_or_else(|| format!("`{arg_name}` must be an array of {item_kind} paths"))?;
+    if list.is_empty() || list.len() > max_items {
+        return Err(format!(
+            "`{arg_name}` must list 1 to {max_items} {plural_kind}"
+        ));
     }
     list.iter()
         .map(|v| {
             v.as_str()
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from)
-                .ok_or_else(|| "`repos` entries must be non-empty strings".to_owned())
+                .ok_or_else(|| format!("`{arg_name}` entries must be non-empty strings"))
         })
         .collect()
+}
+
+fn repos_arg(args: &Args) -> Result<Vec<PathBuf>, String> {
+    let value = args
+        .get("repos")
+        .ok_or_else(|| "`repos` must be an array of directory paths".to_owned())?;
+    parse_bounded_path_array(value, "repos", "directory", "directories", MAX_REPOS)
 }
 
 /// How a snippet became a parsable candidate file.
@@ -2271,22 +2209,13 @@ fn optional_lean_elab_json_arg(args: &Args) -> Result<Vec<PathBuf>, String> {
     if value.is_null() {
         return Ok(Vec::new());
     }
-    let list = value
-        .as_array()
-        .ok_or_else(|| "`lean_elab_json` must be an array of file paths".to_owned())?;
-    if list.is_empty() || list.len() > MAX_LEAN_ELAB_JSON_PATHS {
-        return Err(format!(
-            "`lean_elab_json` must list 1 to {MAX_LEAN_ELAB_JSON_PATHS} files"
-        ));
-    }
-    list.iter()
-        .map(|v| {
-            v.as_str()
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from)
-                .ok_or_else(|| "`lean_elab_json` entries must be non-empty strings".to_owned())
-        })
-        .collect()
+    parse_bounded_path_array(
+        value,
+        "lean_elab_json",
+        "file",
+        "files",
+        MAX_LEAN_ELAB_JSON_PATHS,
+    )
 }
 
 /// One `vein_find_similar` result: an [`OctetSeamDiagnostic`] plus an optional bounded
@@ -2785,6 +2714,34 @@ fn symbol_matches_qualified(counterpart_base: &str, unit_symbol: &str) -> bool {
             .is_some_and(|prefix| prefix.ends_with("::"))
 }
 
+fn slice_matching_decl_body(
+    source: &str,
+    extracted: &FileExtraction,
+    base_symbol: &str,
+    counterpart_start_line: usize,
+) -> Option<String> {
+    let unit = extracted
+        .units
+        .iter()
+        .find(|u| {
+            matches!(u.kind, UnitKind::Function | UnitKind::Method)
+                && u.start_line == counterpart_start_line
+                && symbol_matches_qualified(base_symbol, &u.symbol_name)
+        })
+        .or_else(|| {
+            extracted.units.iter().find(|u| {
+                matches!(u.kind, UnitKind::Function | UnitKind::Method)
+                    && u.start_line == counterpart_start_line
+            })
+        })?;
+    slice_lines_bounded(
+        source,
+        unit.start_line,
+        unit.end_line,
+        MAX_PROOF_TEMPLATE_BYTES,
+    )
+}
+
 /// Slice the full verified declaration/proof body for a matched Lean `#statement` or Verus `#spec`.
 fn extract_source_proof_template(
     source: &str,
@@ -2797,26 +2754,7 @@ fn extract_source_proof_template(
             return None;
         }
         let extracted = vein_core::lang::lean::extract_lean(source, 1, usize::MAX);
-        let decl_unit = extracted
-            .units
-            .iter()
-            .find(|u| {
-                matches!(u.kind, UnitKind::Function | UnitKind::Method)
-                    && u.start_line == counterpart_start_line
-                    && symbol_matches_qualified(base_symbol, &u.symbol_name)
-            })
-            .or_else(|| {
-                extracted.units.iter().find(|u| {
-                    matches!(u.kind, UnitKind::Function | UnitKind::Method)
-                        && u.start_line == counterpart_start_line
-                })
-            })?;
-        return slice_lines_bounded(
-            source,
-            decl_unit.start_line,
-            decl_unit.end_line,
-            MAX_PROOF_TEMPLATE_BYTES,
-        );
+        return slice_matching_decl_body(source, &extracted, base_symbol, counterpart_start_line);
     }
 
     if let Some(base_symbol) = counterpart_symbol.strip_suffix("#spec") {
@@ -2829,26 +2767,7 @@ fn extract_source_proof_template(
             ..AnalysisConfig::default()
         });
         let extracted = min1.extract_source(source)?;
-        let fn_unit = extracted
-            .units
-            .iter()
-            .find(|u| {
-                matches!(u.kind, UnitKind::Function | UnitKind::Method)
-                    && u.start_line == counterpart_start_line
-                    && symbol_matches_qualified(base_symbol, &u.symbol_name)
-            })
-            .or_else(|| {
-                extracted.units.iter().find(|u| {
-                    matches!(u.kind, UnitKind::Function | UnitKind::Method)
-                        && u.start_line == counterpart_start_line
-                })
-            })?;
-        return slice_lines_bounded(
-            source,
-            fn_unit.start_line,
-            fn_unit.end_line,
-            MAX_PROOF_TEMPLATE_BYTES,
-        );
+        return slice_matching_decl_body(source, &extracted, base_symbol, counterpart_start_line);
     }
 
     None
@@ -2882,25 +2801,7 @@ fn bound_proof_template(raw: &str, max_bytes: usize) -> Option<String> {
     if trimmed.is_empty() || max_bytes == 0 {
         return None;
     }
-    if trimmed.len() <= max_bytes {
-        return Some(trimmed.to_owned());
-    }
-    const SUFFIX: &str = "\n... [truncated]";
-    if max_bytes <= SUFFIX.len() {
-        let mut cut = max_bytes;
-        while cut > 0 && !trimmed.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        return Some(trimmed[..cut].to_owned());
-    }
-    let mut cut = max_bytes - SUFFIX.len();
-    while cut > 0 && !trimmed.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    let mut out = String::with_capacity(cut + SUFFIX.len());
-    out.push_str(&trimmed[..cut]);
-    out.push_str(SUFFIX);
-    Some(out)
+    Some(bound_utf8_snippet(trimmed, max_bytes))
 }
 
 #[cfg(test)]
