@@ -26,7 +26,7 @@ use super::edits::{
 use super::equivalence::inline_format_captures;
 use super::lean_proof::{
     LeanSynthesisContext, check_lean_proof_soundness_tokens, extract_lean_sig_key,
-    sanitize_lean_ident, synthesize_lean_equiv_theorem_with_context,
+    sanitize_lean_ident, synthesize_lean_equiv_bundle, synthesize_lean_equiv_theorem_with_context,
 };
 use super::{FileEdit, FileEditKind, SourceKey};
 use crate::algo_equiv::{AlgoEquivalenceMatch, IndexedAlgoFn, index_algo_functions, lower_item_fn};
@@ -37,7 +37,7 @@ use crate::workspace::WorkspaceGraph;
 /// Default name of the synthesized `#![no_std]` zero-dependency shared crate.
 pub const DEFAULT_SHARED_CRATE_NAME: &str = "vein-shared-core";
 
-/// Configuration for [`plan_algo_consolidation`].
+/// Configuration for [`plan_algo_consolidation`] and [`plan_algo_consolidation_against_fleet`].
 #[derive(Debug, Clone)]
 pub struct AlgoConsolidateConfig {
     /// Minimum e-graph IR nodes per function (default `3`).
@@ -58,6 +58,16 @@ pub struct AlgoConsolidateConfig {
     /// specialization or predicate refinement is proven equivalent via `algo_equiv` and
     /// `lean_proof` (default `true`).
     pub factor_shared_crate: bool,
+    /// Emit a persistent Lean 4 equivalence certificate bundle at
+    /// `crates/<shared>/proofs/EquivCerts.lean` when verified members are consolidated
+    /// (default `true`).
+    pub emit_proof_cert: bool,
+    /// Emit `#![no_std]`-compatible `#[cfg(test)] mod witness_tests` assertions in
+    /// `crates/<shared>/src/lib.rs` for drift witnesses or adopted drift classes (default `true`).
+    pub emit_witness_tests: bool,
+    /// Automatically synthesize parameterized `#![no_std]` base helpers for groups of >=2
+    /// non-reused classes differing only by a single integer or `&str` literal (default `true`).
+    pub synthesize_param_bases: bool,
 }
 
 impl Default for AlgoConsolidateConfig {
@@ -70,8 +80,31 @@ impl Default for AlgoConsolidateConfig {
             inline_private: false,
             into_existing_crate: false,
             factor_shared_crate: true,
+            emit_proof_cert: true,
+            emit_witness_tests: true,
+            synthesize_param_bases: true,
         }
     }
+}
+
+/// One source file from an external fleet leaf crate whose exported `pub fn` helpers can be
+/// delegated to directly across repositories.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct FleetLeafSource {
+    pub crate_name: String,
+    pub dep_spec: String,
+    pub rel_path: String,
+    pub source: String,
+}
+
+/// A parameterized `#![no_std]` base helper automatically synthesized to factor a group of
+/// two or more consolidated classes whose canonical ASTs differ by a single literal.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SynthesizedBaseHelper {
+    pub repo: String,
+    pub name: String,
+    pub fn_src: String,
+    pub signature_key: String,
 }
 
 /// One candidate duplicate function in an algorithmic equivalence class, carrying its
@@ -114,7 +147,8 @@ pub struct ConsolidationClass {
     pub members: Vec<ConsolidationMember>,
     pub skipped: Vec<SkippedConsolidationMember>,
     /// True when this class reuses an existing `pub fn` already defined in
-    /// `crates/<shared_crate_name>/src/lib.rs` (via `into_existing_crate`).
+    /// `crates/<shared_crate_name>/src/lib.rs` (via `into_existing_crate`) or an external
+    /// fleet leaf crate (via [`plan_algo_consolidation_against_fleet`]).
     #[serde(default)]
     pub reused_existing: bool,
     /// Name of the sibling helper in the shared crate that `canonical_fn_src` calls when
@@ -125,9 +159,18 @@ pub struct ConsolidationClass {
     /// `factored_from` target is not emitted under partial verification.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unfactored_fn_src: Option<String>,
+    /// External fleet leaf crate name when this class delegates directly to an external
+    /// crate instead of a local shared crate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_crate_name: Option<String>,
+    /// Cargo dependency specification for `external_crate_name` (e.g. `{ path = "..." }` or
+    /// `{ git = "..." }`), or empty string to delegate only when already a direct dependency.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_dep_spec: Option<String>,
 }
 
-/// Output of [`plan_algo_consolidation`] before Lean 4 kernel verification.
+/// Output of [`plan_algo_consolidation`] or [`plan_algo_consolidation_against_fleet`] before
+/// Lean 4 kernel verification.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct AlgoConsolidationPlan {
     pub shared_crate_name: String,
@@ -137,6 +180,12 @@ pub struct AlgoConsolidationPlan {
     pub inline_private: bool,
     #[serde(default)]
     pub into_existing_crate: bool,
+    #[serde(default)]
+    pub emit_proof_cert: bool,
+    #[serde(default)]
+    pub emit_witness_tests: bool,
+    #[serde(default)]
+    pub synthesized_bases: Vec<SynthesizedBaseHelper>,
 }
 
 impl AlgoConsolidationPlan {
@@ -146,10 +195,14 @@ impl AlgoConsolidationPlan {
     pub fn as_bundle_matches(&self) -> Vec<AlgoEquivalenceMatch> {
         let mut out = Vec::new();
         for cls in &self.classes {
+            let left_path = match &cls.external_crate_name {
+                Some(ext) => format!("crates/{ext}/src/lib.rs"),
+                None => format!("crates/{}/src/lib.rs", self.shared_crate_name),
+            };
             for m in &cls.members {
                 out.push(AlgoEquivalenceMatch {
                     left_repo: cls.repo.clone(),
-                    left_path: format!("crates/{}/src/lib.rs", self.shared_crate_name),
+                    left_path: left_path.clone(),
                     left_symbol: cls.canonical_name.clone(),
                     left_line: 1,
                     right_repo: m.repo.clone(),
@@ -168,8 +221,9 @@ impl AlgoConsolidationPlan {
     }
 }
 
-/// Final byte-valid edit bundle produced by [`build_algo_consolidation_edits`] strictly for
-/// Lean-kernel-verified members (plus any explicitly opted-in `--adopt-drift` sites).
+/// Final byte-valid edit bundle produced by [`build_algo_consolidation_edits`] /
+/// [`build_algo_consolidation_edits_with_witnesses`] strictly for Lean-kernel-verified members
+/// (plus any explicitly opted-in `--adopt-drift` sites).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct AlgoConsolidationEdits {
     pub shared_crate_name: String,
@@ -182,6 +236,12 @@ pub struct AlgoConsolidationEdits {
     pub touched_crates: Vec<String>,
     pub edits: Vec<FileEdit>,
     pub unified_diff: String,
+    #[serde(default)]
+    pub proof_cert_path: Option<String>,
+    #[serde(default)]
+    pub emitted_witness_tests: usize,
+    #[serde(default)]
+    pub synthesized_base_helpers: usize,
 }
 
 fn sanitize_crate_name(raw: &str) -> String {
@@ -1365,13 +1425,820 @@ fn try_bool_refinement(
     None
 }
 
+const MAX_PARAM_SYNTH_LITERALS: usize = 12;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParamLitHint {
+    Len,
+    Prefix,
+    Suffix,
+    Generic,
+}
+
+#[derive(Debug, Clone)]
+struct ReplaceableLitSite {
+    occ_idx: usize,
+    lit_src: String,
+    candidate_types: &'static [&'static str],
+    hint: ParamLitHint,
+    byte_span: Option<(usize, usize)>,
+}
+
+fn expr_is_len_call(expr: &syn::Expr) -> bool {
+    matches!(
+        strip_parens_ref(expr),
+        syn::Expr::MethodCall(mc) if mc.method == "len" && mc.args.is_empty()
+    )
+}
+
+fn collect_replaceable_lit_sites_block(
+    fn_src: &str,
+    block: &syn::Block,
+    out: &mut Vec<ReplaceableLitSite>,
+) {
+    for stmt in &block.stmts {
+        if out.len() >= MAX_PARAM_SYNTH_LITERALS {
+            return;
+        }
+        match stmt {
+            syn::Stmt::Local(local) => {
+                if let Some(init) = &local.init {
+                    collect_replaceable_lit_sites_expr(
+                        fn_src,
+                        &init.expr,
+                        ParamLitHint::Generic,
+                        out,
+                    );
+                    if let Some((_, div)) = &init.diverge {
+                        collect_replaceable_lit_sites_expr(fn_src, div, ParamLitHint::Generic, out);
+                    }
+                }
+            }
+            syn::Stmt::Expr(expr, _) => {
+                collect_replaceable_lit_sites_expr(fn_src, expr, ParamLitHint::Generic, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_replaceable_lit_sites_expr(
+    fn_src: &str,
+    expr: &syn::Expr,
+    hint: ParamLitHint,
+    out: &mut Vec<ReplaceableLitSite>,
+) {
+    if out.len() >= MAX_PARAM_SYNTH_LITERALS {
+        return;
+    }
+    match expr {
+        syn::Expr::Lit(el) => {
+            let candidate_types: &'static [&'static str] = match &el.lit {
+                syn::Lit::Int(li) => match li.suffix() {
+                    "" => &["usize", "u32", "u64"],
+                    "usize" => &["usize"],
+                    "u32" => &["u32"],
+                    "u64" => &["u64"],
+                    _ => return,
+                },
+                syn::Lit::Str(_) => &["&str"],
+                _ => return,
+            };
+            let occ_idx = out.len();
+            let lit_src = el.lit.to_token_stream().to_string();
+            let byte_span = token_stream_byte_span(fn_src, el.to_token_stream());
+            out.push(ReplaceableLitSite {
+                occ_idx,
+                lit_src,
+                candidate_types,
+                hint,
+                byte_span,
+            });
+        }
+        syn::Expr::Unary(u) => {
+            if matches!(u.op, syn::UnOp::Neg(_)) && matches!(u.expr.as_ref(), syn::Expr::Lit(_)) {
+                return;
+            }
+            collect_replaceable_lit_sites_expr(fn_src, &u.expr, ParamLitHint::Generic, out);
+        }
+        syn::Expr::Paren(p) => collect_replaceable_lit_sites_expr(fn_src, &p.expr, hint, out),
+        syn::Expr::Group(g) => collect_replaceable_lit_sites_expr(fn_src, &g.expr, hint, out),
+        syn::Expr::Reference(r) => {
+            collect_replaceable_lit_sites_expr(fn_src, &r.expr, hint, out);
+        }
+        syn::Expr::Cast(c) => {
+            collect_replaceable_lit_sites_expr(fn_src, &c.expr, ParamLitHint::Generic, out);
+        }
+        syn::Expr::Try(t) => {
+            collect_replaceable_lit_sites_expr(fn_src, &t.expr, ParamLitHint::Generic, out);
+        }
+        syn::Expr::Field(f) => {
+            collect_replaceable_lit_sites_expr(fn_src, &f.base, ParamLitHint::Generic, out);
+        }
+        syn::Expr::Let(l) => {
+            collect_replaceable_lit_sites_expr(fn_src, &l.expr, ParamLitHint::Generic, out);
+        }
+        syn::Expr::Return(r) => {
+            if let Some(e) = &r.expr {
+                collect_replaceable_lit_sites_expr(fn_src, e, ParamLitHint::Generic, out);
+            }
+        }
+        syn::Expr::Binary(b) => {
+            let left_hint = if expr_is_len_call(&b.right) {
+                ParamLitHint::Len
+            } else {
+                ParamLitHint::Generic
+            };
+            let right_hint = if expr_is_len_call(&b.left) {
+                ParamLitHint::Len
+            } else {
+                ParamLitHint::Generic
+            };
+            collect_replaceable_lit_sites_expr(fn_src, &b.left, left_hint, out);
+            collect_replaceable_lit_sites_expr(fn_src, &b.right, right_hint, out);
+        }
+        syn::Expr::Call(c) => {
+            collect_replaceable_lit_sites_expr(fn_src, &c.func, ParamLitHint::Generic, out);
+            for arg in &c.args {
+                collect_replaceable_lit_sites_expr(fn_src, arg, ParamLitHint::Generic, out);
+            }
+        }
+        syn::Expr::MethodCall(mc) => {
+            collect_replaceable_lit_sites_expr(fn_src, &mc.receiver, ParamLitHint::Generic, out);
+            let arg_hint = if mc.method == "strip_prefix" || mc.method == "starts_with" {
+                ParamLitHint::Prefix
+            } else if mc.method == "strip_suffix" || mc.method == "ends_with" {
+                ParamLitHint::Suffix
+            } else {
+                ParamLitHint::Generic
+            };
+            for arg in &mc.args {
+                collect_replaceable_lit_sites_expr(fn_src, arg, arg_hint, out);
+            }
+        }
+        syn::Expr::Closure(cl) => {
+            collect_replaceable_lit_sites_expr(fn_src, &cl.body, ParamLitHint::Generic, out);
+        }
+        syn::Expr::Block(eb) => collect_replaceable_lit_sites_block(fn_src, &eb.block, out),
+        syn::Expr::If(ei) => {
+            collect_replaceable_lit_sites_expr(fn_src, &ei.cond, ParamLitHint::Generic, out);
+            collect_replaceable_lit_sites_block(fn_src, &ei.then_branch, out);
+            if let Some((_, els)) = &ei.else_branch {
+                collect_replaceable_lit_sites_expr(fn_src, els, ParamLitHint::Generic, out);
+            }
+        }
+        syn::Expr::Match(em) => {
+            collect_replaceable_lit_sites_expr(fn_src, &em.expr, ParamLitHint::Generic, out);
+            for arm in &em.arms {
+                if let Some((_, g)) = &arm.guard {
+                    collect_replaceable_lit_sites_expr(fn_src, g, ParamLitHint::Generic, out);
+                }
+                collect_replaceable_lit_sites_expr(fn_src, &arm.body, ParamLitHint::Generic, out);
+            }
+        }
+        syn::Expr::ForLoop(fl) => {
+            collect_replaceable_lit_sites_expr(fn_src, &fl.expr, ParamLitHint::Generic, out);
+            collect_replaceable_lit_sites_block(fn_src, &fl.body, out);
+        }
+        syn::Expr::Range(r) => {
+            if let Some(s) = &r.start {
+                collect_replaceable_lit_sites_expr(fn_src, s, ParamLitHint::Generic, out);
+            }
+            if let Some(e) = &r.end {
+                collect_replaceable_lit_sites_expr(fn_src, e, ParamLitHint::Generic, out);
+            }
+        }
+        syn::Expr::Tuple(t) => {
+            for elem in &t.elems {
+                collect_replaceable_lit_sites_expr(fn_src, elem, ParamLitHint::Generic, out);
+            }
+        }
+        syn::Expr::Array(a) => {
+            for elem in &a.elems {
+                collect_replaceable_lit_sites_expr(fn_src, elem, ParamLitHint::Generic, out);
+            }
+        }
+        syn::Expr::Index(ix) => {
+            collect_replaceable_lit_sites_expr(fn_src, &ix.expr, ParamLitHint::Generic, out);
+            collect_replaceable_lit_sites_expr(fn_src, &ix.index, ParamLitHint::Generic, out);
+        }
+        _ => {}
+    }
+}
+
+fn replace_nth_replaceable_lit_block(
+    block: &mut syn::Block,
+    target_occ: usize,
+    counter: &mut usize,
+    param_ident: &str,
+) -> bool {
+    for stmt in &mut block.stmts {
+        if *counter > target_occ {
+            return true;
+        }
+        match stmt {
+            syn::Stmt::Local(local) => {
+                if let Some(init) = &mut local.init {
+                    if replace_nth_replaceable_lit_expr(
+                        &mut init.expr,
+                        target_occ,
+                        counter,
+                        param_ident,
+                    ) {
+                        return true;
+                    }
+                    if let Some((_, div)) = &mut init.diverge
+                        && replace_nth_replaceable_lit_expr(div, target_occ, counter, param_ident)
+                    {
+                        return true;
+                    }
+                }
+            }
+            syn::Stmt::Expr(expr, _) => {
+                if replace_nth_replaceable_lit_expr(expr, target_occ, counter, param_ident) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn replace_nth_replaceable_lit_expr(
+    expr: &mut syn::Expr,
+    target_occ: usize,
+    counter: &mut usize,
+    param_ident: &str,
+) -> bool {
+    if *counter > target_occ {
+        return true;
+    }
+    match expr {
+        syn::Expr::Lit(el) => {
+            let replaceable = match &el.lit {
+                syn::Lit::Int(li) => matches!(li.suffix(), "" | "usize" | "u32" | "u64"),
+                syn::Lit::Str(_) => true,
+                _ => false,
+            };
+            if !replaceable {
+                return false;
+            }
+            let cur = *counter;
+            *counter += 1;
+            if cur == target_occ
+                && let Ok(parsed) = syn::parse_str::<syn::Expr>(param_ident)
+            {
+                *expr = parsed;
+                return true;
+            }
+            false
+        }
+        syn::Expr::Unary(u) => {
+            if matches!(u.op, syn::UnOp::Neg(_)) && matches!(u.expr.as_ref(), syn::Expr::Lit(_)) {
+                return false;
+            }
+            replace_nth_replaceable_lit_expr(&mut u.expr, target_occ, counter, param_ident)
+        }
+        syn::Expr::Paren(p) => {
+            replace_nth_replaceable_lit_expr(&mut p.expr, target_occ, counter, param_ident)
+        }
+        syn::Expr::Group(g) => {
+            replace_nth_replaceable_lit_expr(&mut g.expr, target_occ, counter, param_ident)
+        }
+        syn::Expr::Reference(r) => {
+            replace_nth_replaceable_lit_expr(&mut r.expr, target_occ, counter, param_ident)
+        }
+        syn::Expr::Cast(c) => {
+            replace_nth_replaceable_lit_expr(&mut c.expr, target_occ, counter, param_ident)
+        }
+        syn::Expr::Try(t) => {
+            replace_nth_replaceable_lit_expr(&mut t.expr, target_occ, counter, param_ident)
+        }
+        syn::Expr::Field(f) => {
+            replace_nth_replaceable_lit_expr(&mut f.base, target_occ, counter, param_ident)
+        }
+        syn::Expr::Let(l) => {
+            replace_nth_replaceable_lit_expr(&mut l.expr, target_occ, counter, param_ident)
+        }
+        syn::Expr::Return(r) => r
+            .expr
+            .as_deref_mut()
+            .is_some_and(|e| replace_nth_replaceable_lit_expr(e, target_occ, counter, param_ident)),
+        syn::Expr::Binary(b) => {
+            replace_nth_replaceable_lit_expr(&mut b.left, target_occ, counter, param_ident)
+                || replace_nth_replaceable_lit_expr(&mut b.right, target_occ, counter, param_ident)
+        }
+        syn::Expr::Call(c) => {
+            if replace_nth_replaceable_lit_expr(&mut c.func, target_occ, counter, param_ident) {
+                return true;
+            }
+            for arg in &mut c.args {
+                if replace_nth_replaceable_lit_expr(arg, target_occ, counter, param_ident) {
+                    return true;
+                }
+            }
+            false
+        }
+        syn::Expr::MethodCall(mc) => {
+            if replace_nth_replaceable_lit_expr(&mut mc.receiver, target_occ, counter, param_ident)
+            {
+                return true;
+            }
+            for arg in &mut mc.args {
+                if replace_nth_replaceable_lit_expr(arg, target_occ, counter, param_ident) {
+                    return true;
+                }
+            }
+            false
+        }
+        syn::Expr::Closure(cl) => {
+            replace_nth_replaceable_lit_expr(&mut cl.body, target_occ, counter, param_ident)
+        }
+        syn::Expr::Block(eb) => {
+            replace_nth_replaceable_lit_block(&mut eb.block, target_occ, counter, param_ident)
+        }
+        syn::Expr::If(ei) => {
+            replace_nth_replaceable_lit_expr(&mut ei.cond, target_occ, counter, param_ident)
+                || replace_nth_replaceable_lit_block(
+                    &mut ei.then_branch,
+                    target_occ,
+                    counter,
+                    param_ident,
+                )
+                || ei.else_branch.as_mut().is_some_and(|(_, els)| {
+                    replace_nth_replaceable_lit_expr(els, target_occ, counter, param_ident)
+                })
+        }
+        syn::Expr::Match(em) => {
+            if replace_nth_replaceable_lit_expr(&mut em.expr, target_occ, counter, param_ident) {
+                return true;
+            }
+            for arm in &mut em.arms {
+                if let Some((_, g)) = &mut arm.guard
+                    && replace_nth_replaceable_lit_expr(g, target_occ, counter, param_ident)
+                {
+                    return true;
+                }
+                if replace_nth_replaceable_lit_expr(&mut arm.body, target_occ, counter, param_ident)
+                {
+                    return true;
+                }
+            }
+            false
+        }
+        syn::Expr::ForLoop(fl) => {
+            replace_nth_replaceable_lit_expr(&mut fl.expr, target_occ, counter, param_ident)
+                || replace_nth_replaceable_lit_block(&mut fl.body, target_occ, counter, param_ident)
+        }
+        syn::Expr::Range(r) => {
+            r.start.as_deref_mut().is_some_and(|s| {
+                replace_nth_replaceable_lit_expr(s, target_occ, counter, param_ident)
+            }) || r.end.as_deref_mut().is_some_and(|e| {
+                replace_nth_replaceable_lit_expr(e, target_occ, counter, param_ident)
+            })
+        }
+        syn::Expr::Tuple(t) => {
+            for elem in &mut t.elems {
+                if replace_nth_replaceable_lit_expr(elem, target_occ, counter, param_ident) {
+                    return true;
+                }
+            }
+            false
+        }
+        syn::Expr::Array(a) => {
+            for elem in &mut a.elems {
+                if replace_nth_replaceable_lit_expr(elem, target_occ, counter, param_ident) {
+                    return true;
+                }
+            }
+            false
+        }
+        syn::Expr::Index(ix) => {
+            replace_nth_replaceable_lit_expr(&mut ix.expr, target_occ, counter, param_ident)
+                || replace_nth_replaceable_lit_expr(&mut ix.index, target_occ, counter, param_ident)
+        }
+        _ => false,
+    }
+}
+
+fn common_name_stem(names: &[&str]) -> String {
+    let split: Vec<Vec<&str>> = names
+        .iter()
+        .map(|n| n.split('_').filter(|s| !s.is_empty()).collect())
+        .collect();
+    let Some(first) = split.first() else {
+        return "shared".to_owned();
+    };
+    let min_len = split.iter().map(Vec::len).min().unwrap_or(0);
+
+    let mut prefix_len = 0usize;
+    while prefix_len < min_len
+        && split
+            .iter()
+            .all(|parts| parts[prefix_len] == first[prefix_len])
+    {
+        prefix_len += 1;
+    }
+
+    let mut suffix_len = 0usize;
+    while suffix_len + prefix_len < min_len
+        && split
+            .iter()
+            .all(|parts| parts[parts.len() - 1 - suffix_len] == first[first.len() - 1 - suffix_len])
+    {
+        suffix_len += 1;
+    }
+
+    let mut tokens: Vec<&str> = Vec::with_capacity(prefix_len + suffix_len);
+    tokens.extend_from_slice(&first[..prefix_len]);
+    if suffix_len > 0 {
+        tokens.extend_from_slice(&first[first.len() - suffix_len..]);
+    }
+    let stem = tokens.join("_");
+    if stem.is_empty() || matches!(stem.as_str(), "is" | "to" | "as" | "in" | "of") {
+        "shared".to_owned()
+    } else {
+        stem
+    }
+}
+
+fn choose_fresh_param_name(proto_ast: &syn::ItemFn, preferred: &str) -> String {
+    let mut used = BTreeSet::new();
+    if let Some(params) = extract_simple_param_names(proto_ast) {
+        used.extend(params);
+    }
+    collect_stream_idents(proto_ast.block.to_token_stream(), &mut used);
+    if !used.contains(preferred) {
+        return preferred.to_owned();
+    }
+    let mut suffix = 2usize;
+    loop {
+        let cand = format!("{preferred}_{suffix}");
+        if !used.contains(&cand) {
+            return cand;
+        }
+        suffix += 1;
+    }
+}
+
+fn choose_synthesized_base_name(
+    names: &[&str],
+    param_ty: &str,
+    hint: ParamLitHint,
+    used_names: &BTreeSet<String>,
+) -> (String, &'static str) {
+    let stem = common_name_stem(names);
+    let (suffix, preferred_param) = match (param_ty, hint) {
+        ("&str", ParamLitHint::Prefix) => ("_with_prefix", "prefix"),
+        ("&str", ParamLitHint::Suffix) => ("_with_suffix", "suffix"),
+        ("&str", _) => ("_with_str", "expected"),
+        ("usize", _) | (_, ParamLitHint::Len) => ("_with_len", "expected_len"),
+        _ => ("_with_param", "expected"),
+    };
+    let base = format!("{stem}{suffix}");
+    let mut clean = sanitize_lean_ident(&base);
+    if clean.starts_with("v_") && !base.starts_with("v_") {
+        clean = base;
+    }
+    if !used_names.contains(&clean) {
+        return (clean, preferred_param);
+    }
+    let mut idx = 2usize;
+    loop {
+        let cand = format!("{clean}_{idx}");
+        if !used_names.contains(&cand) {
+            return (cand, preferred_param);
+        }
+        idx += 1;
+    }
+}
+
+fn render_synthesized_base_fn(
+    proto_src: &str,
+    site: &ReplaceableLitSite,
+    base_name: &str,
+    param_name: &str,
+    param_ty: &str,
+) -> Option<(syn::ItemFn, String)> {
+    let parsed: syn::ItemFn = syn::parse_str(proto_src).ok()?;
+
+    // Attempt byte-exact rewrite on `proto_src` to preserve readable formatting.
+    if let Some((lit_start, lit_end)) = site.byte_span
+        && let Some(ident_start) =
+            line_col_to_byte_offset(proto_src, parsed.sig.ident.span().start())
+        && let Some(ident_end) = line_col_to_byte_offset(proto_src, parsed.sig.ident.span().end())
+        && let Some(close_paren) =
+            line_col_to_byte_offset(proto_src, parsed.sig.paren_token.span.close().start())
+        && ident_end <= close_paren
+        && close_paren < lit_start
+        && lit_end <= proto_src.len()
+    {
+        let param_insert = if parsed.sig.inputs.is_empty() {
+            format!("{param_name}: {param_ty}")
+        } else if parsed.sig.inputs.trailing_punct() {
+            format!(" {param_name}: {param_ty}")
+        } else {
+            format!(", {param_name}: {param_ty}")
+        };
+        let mut rendered = proto_src.to_owned();
+        rendered.replace_range(lit_start..lit_end, param_name);
+        rendered.replace_range(close_paren..close_paren, &param_insert);
+        rendered.replace_range(ident_start..ident_end, base_name);
+        if let Ok(reparsed) = syn::parse_str::<syn::ItemFn>(&rendered) {
+            return Some((reparsed, rendered));
+        }
+    }
+
+    // Fallback: AST rewrite + token rendering.
+    let mut cloned = parsed;
+    cloned.attrs.clear();
+    cloned.vis = syn::parse_str::<syn::Visibility>("pub").ok()?;
+    cloned.sig.ident = syn::Ident::new(base_name, proc_macro2::Span::call_site());
+    let extra_arg: syn::FnArg = syn::parse_str(&format!("{param_name}: {param_ty}")).ok()?;
+    cloned.sig.inputs.push(extra_arg);
+    let mut counter = 0usize;
+    if !replace_nth_replaceable_lit_block(&mut cloned.block, site.occ_idx, &mut counter, param_name)
+    {
+        return None;
+    }
+    let rendered = format_canonical_fn(&cloned)?;
+    let reparsed: syn::ItemFn = syn::parse_str(&rendered).ok()?;
+    Some((reparsed, rendered))
+}
+
+#[derive(Clone)]
+struct ParamSynthMember {
+    entry_idx: usize,
+    class_idx: usize,
+    site: ReplaceableLitSite,
+}
+
+type ParamSynthKey = (String, String, &'static str, String);
+
+struct ParamSynthContext<'a> {
+    repo: &'a str,
+    classes: &'a mut [ConsolidationClass],
+    class_metas: &'a [PlannedClassMeta],
+    entries: &'a mut Vec<SharedFnEntry>,
+    current_helpers: &'a mut BTreeMap<String, syn::ItemFn>,
+    seen_names: &'a mut BTreeSet<String>,
+    call_edges: &'a mut BTreeMap<String, BTreeSet<String>>,
+    synthesized_bases: &'a mut Vec<SynthesizedBaseHelper>,
+}
+
+fn synthesize_param_bases_for_repo(ctx: &mut ParamSynthContext<'_>) {
+    let empty_ctx = LeanSynthesisContext::default();
+    let mut grouped: BTreeMap<ParamSynthKey, Vec<ParamSynthMember>> = BTreeMap::new();
+
+    for (entry_idx, entry) in ctx.entries.iter().enumerate() {
+        let Some(class_idx) = entry.class_idx else {
+            continue;
+        };
+        let cls = &ctx.classes[class_idx];
+        if cls.reused_existing || cls.external_crate_name.is_some() || cls.factored_from.is_some() {
+            continue;
+        }
+        let unfactored_src = &cls.canonical_fn_src;
+        let Ok(parsed_src) = syn::parse_str::<syn::ItemFn>(unfactored_src) else {
+            continue;
+        };
+        let mut sites = Vec::new();
+        collect_replaceable_lit_sites_block(unfactored_src, &parsed_src.block, &mut sites);
+        if sites.is_empty() {
+            continue;
+        }
+
+        let placeholder = choose_fresh_param_name(&parsed_src, "__vein_hole");
+        for site in sites {
+            for &param_ty in site.candidate_types {
+                let mut cand = parsed_src.clone();
+                let Ok(extra_arg) =
+                    syn::parse_str::<syn::FnArg>(&format!("{placeholder}: {param_ty}"))
+                else {
+                    continue;
+                };
+                cand.sig.inputs.push(extra_arg);
+                let mut counter = 0usize;
+                if !replace_nth_replaceable_lit_block(
+                    &mut cand.block,
+                    site.occ_idx,
+                    &mut counter,
+                    &placeholder,
+                ) {
+                    continue;
+                }
+                let Some(self_proof) = synthesize_lean_equiv_theorem_with_context(
+                    &cand, &cand, &empty_ctx, &empty_ctx,
+                ) else {
+                    continue;
+                };
+                if check_lean_proof_soundness_tokens(&self_proof).is_err() {
+                    continue;
+                }
+                let Some(template_hash) = algo_hash_for_standalone_fn(&cand) else {
+                    continue;
+                };
+                let Some(template_sig_key) = extract_lean_sig_key(&cand) else {
+                    continue;
+                };
+                let key = (
+                    cls.signature_key.clone(),
+                    template_sig_key,
+                    param_ty,
+                    template_hash,
+                );
+                let bucket = grouped.entry(key).or_default();
+                if !bucket.iter().any(|m| m.class_idx == class_idx) {
+                    bucket.push(ParamSynthMember {
+                        entry_idx,
+                        class_idx,
+                        site: site.clone(),
+                    });
+                }
+                // Found the first type-checked primitive type for this literal site.
+                break;
+            }
+        }
+    }
+
+    let mut candidates: Vec<(ParamSynthKey, Vec<ParamSynthMember>)> = grouped
+        .into_iter()
+        .filter(|(_, members)| members.len() >= 2)
+        .collect();
+    candidates.sort_by(|(ka, ma), (kb, mb)| {
+        (std::cmp::Reverse(ma.len()), ka).cmp(&(std::cmp::Reverse(mb.len()), kb))
+    });
+
+    for ((_orig_sig, template_sig_key, param_ty, template_hash), members) in candidates {
+        let active: Vec<ParamSynthMember> = members
+            .into_iter()
+            .filter(|m| ctx.classes[m.class_idx].factored_from.is_none())
+            .collect();
+        if active.len() < 2 {
+            continue;
+        }
+        let distinct_lits: BTreeSet<&str> =
+            active.iter().map(|m| m.site.lit_src.as_str()).collect();
+        if distinct_lits.len() < 2 {
+            continue;
+        }
+        let Some((template_param_types, template_ret_type)) = parse_sig_key(&template_sig_key)
+        else {
+            continue;
+        };
+
+        // Skip synthesizing a duplicate base helper if an equivalent helper already exists
+        // in `entries` (subsequent `try_literal_specialization` will factor onto it).
+        let already_has_base = ctx.entries.iter().any(|e| {
+            e.algo_hash == template_hash
+                && e.param_types == template_param_types
+                && e.ret_type == template_ret_type
+        });
+        if already_has_base {
+            continue;
+        }
+
+        // Deterministic prototype choice: shortest unfactored source, then canonical name.
+        let Some(proto_member) = active.iter().min_by_key(|m| {
+            let cls = &ctx.classes[m.class_idx];
+            (cls.canonical_fn_src.len(), cls.canonical_name.as_str())
+        }) else {
+            continue;
+        };
+        let proto_src = ctx.classes[proto_member.class_idx].canonical_fn_src.clone();
+        let Ok(proto_parsed) = syn::parse_str::<syn::ItemFn>(&proto_src) else {
+            continue;
+        };
+        let mut group_names: Vec<&str> = active
+            .iter()
+            .map(|m| ctx.classes[m.class_idx].canonical_name.as_str())
+            .collect();
+        group_names.sort_unstable();
+        let (base_name, preferred_param) = choose_synthesized_base_name(
+            &group_names,
+            param_ty,
+            proto_member.site.hint,
+            ctx.seen_names,
+        );
+        let param_name = choose_fresh_param_name(&proto_parsed, preferred_param);
+
+        let Some((base_ast, base_fn_src)) = render_synthesized_base_fn(
+            &proto_src,
+            &proto_member.site,
+            &base_name,
+            &param_name,
+            param_ty,
+        ) else {
+            continue;
+        };
+        let Some(base_param_names) = extract_simple_param_names(&base_ast) else {
+            continue;
+        };
+        let base_ir_nodes =
+            lower_item_fn(&base_ast).map_or(base_fn_src.len(), |ir| ir.node_count());
+        let base_entry = SharedFnEntry {
+            name: base_name.clone(),
+            param_names: base_param_names,
+            param_types: template_param_types,
+            ret_type: template_ret_type,
+            algo_hash: template_hash,
+            ir_node_count: base_ir_nodes,
+            unfactored_ast: base_ast.clone(),
+            egraph_self_contained: true,
+            class_idx: None,
+        };
+
+        let mut trial_helpers = ctx.current_helpers.clone();
+        trial_helpers.insert(base_name.clone(), base_ast.clone());
+
+        // Verify BOTH `algo_equiv` AND `lean_proof` (+ soundness guard) for every member of
+        // every rewritten class in this group. Fail closed if any proof fails to synthesize.
+        let mut verified_rewrites: Vec<(usize, String, syn::ItemFn, String, Vec<String>)> =
+            Vec::with_capacity(active.len());
+        let mut all_verified = true;
+        for m in &active {
+            let entry = &ctx.entries[m.entry_idx];
+            let unfactored_src = ctx.classes[m.class_idx].canonical_fn_src.clone();
+            let mut args = entry.param_names.clone();
+            args.push(m.site.lit_src.clone());
+            let call_expr = format!("{base_name}({})", args.join(", "));
+            let Some((factored_ast, factored_src)) =
+                replace_fn_body_src(&unfactored_src, &call_expr)
+            else {
+                all_verified = false;
+                break;
+            };
+            let verify_input = FactorVerifyInput {
+                fn_name: &entry.name,
+                unfactored_ast: &entry.unfactored_ast,
+                member_asts: &ctx.class_metas[m.class_idx].member_asts,
+                current_helpers: &trial_helpers,
+                call_edges: ctx.call_edges,
+                pre_verified_egraph: false,
+            };
+            let Some(new_member_proofs) =
+                verify_factored_candidate(&verify_input, &base_entry, &factored_ast)
+            else {
+                all_verified = false;
+                break;
+            };
+            verified_rewrites.push((
+                m.class_idx,
+                unfactored_src,
+                factored_ast,
+                factored_src,
+                new_member_proofs,
+            ));
+        }
+
+        if !all_verified || verified_rewrites.len() < 2 {
+            continue;
+        }
+
+        // Commit the synthesized base helper and all verified class rewrites.
+        ctx.seen_names.insert(base_name.clone());
+        ctx.current_helpers.insert(base_name.clone(), base_ast);
+        ctx.entries.push(base_entry);
+        ctx.synthesized_bases.push(SynthesizedBaseHelper {
+            repo: ctx.repo.to_owned(),
+            name: base_name.clone(),
+            fn_src: base_fn_src,
+            signature_key: template_sig_key,
+        });
+
+        for (class_idx, unfactored_src, factored_ast, factored_src, new_member_proofs) in
+            verified_rewrites
+        {
+            let cls = &mut ctx.classes[class_idx];
+            cls.unfactored_fn_src = Some(unfactored_src);
+            cls.canonical_fn_src = factored_src;
+            cls.factored_from = Some(base_name.clone());
+            for (member, proof) in cls.members.iter_mut().zip(new_member_proofs) {
+                member.lean_proof = proof;
+            }
+            ctx.current_helpers
+                .insert(cls.canonical_name.clone(), factored_ast);
+            ctx.call_edges
+                .entry(cls.canonical_name.clone())
+                .or_default()
+                .insert(base_name.clone());
+        }
+    }
+}
+
 fn factor_shared_crate_classes(
     classes: &mut [ConsolidationClass],
     class_metas: &[PlannedClassMeta],
     existing_shared_fns_by_repo: &BTreeMap<String, Vec<IndexedAlgoFn>>,
+    synthesize_param_bases: bool,
+    synthesized_bases: &mut Vec<SynthesizedBaseHelper>,
 ) {
     let mut class_indices_by_repo: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (idx, cls) in classes.iter().enumerate() {
+        if cls.external_crate_name.is_some() {
+            continue;
+        }
         class_indices_by_repo
             .entry(cls.repo.clone())
             .or_default()
@@ -1418,7 +2285,10 @@ fn factor_shared_crate_classes(
         // Add newly planned non-reused canonical functions.
         for &idx in &indices {
             let cls = &classes[idx];
-            if cls.reused_existing || !seen_names.insert(cls.canonical_name.clone()) {
+            if cls.reused_existing
+                || cls.external_crate_name.is_some()
+                || !seen_names.insert(cls.canonical_name.clone())
+            {
                 continue;
             }
             let Some((param_types, ret_type)) = parse_sig_key(&cls.signature_key) else {
@@ -1444,6 +2314,24 @@ fn factor_shared_crate_classes(
             });
         }
 
+        let mut call_edges: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+        // Automatically synthesize parameterized base helpers for >=2 non-reused classes
+        // differing only by a single integer or `&str` literal BEFORE `try_literal_specialization`.
+        if synthesize_param_bases {
+            let mut synth_ctx = ParamSynthContext {
+                repo: &repo,
+                classes,
+                class_metas,
+                entries: &mut entries,
+                current_helpers: &mut current_helpers,
+                seen_names: &mut seen_names,
+                call_edges: &mut call_edges,
+                synthesized_bases,
+            };
+            synthesize_param_bases_for_repo(&mut synth_ctx);
+        }
+
         // Deterministic factoring order: higher-arity base helpers first, then smaller-IR
         // specializations, then larger-IR refinements (so depth-2 chains verify cleanly).
         let mut order: Vec<usize> = (0..entries.len())
@@ -1462,12 +2350,14 @@ fn factor_shared_crate_classes(
                 ))
         });
 
-        let mut call_edges: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for entry_idx in order {
             let entry = &entries[entry_idx];
             let Some(class_idx) = entry.class_idx else {
                 continue;
             };
+            if classes[class_idx].factored_from.is_some() {
+                continue;
+            }
             let unfactored_src = classes[class_idx].canonical_fn_src.clone();
             let verify = FactorVerifyInput {
                 fn_name: &entry.name,
@@ -1499,21 +2389,126 @@ fn factor_shared_crate_classes(
     }
 }
 
+struct FleetLeafEntry {
+    crate_name: String,
+    dep_spec: String,
+    rel_path: String,
+    indexed: IndexedAlgoFn,
+    canonical_fn_src: String,
+}
+
+fn index_fleet_leaves(
+    fleet_leaves: &[FleetLeafSource],
+) -> BTreeMap<(String, String), FleetLeafEntry> {
+    let mut index: BTreeMap<(String, String), FleetLeafEntry> = BTreeMap::new();
+
+    for (idx, leaf) in fleet_leaves.iter().enumerate() {
+        let (_, pub_fn_names) = collect_top_level_names(&leaf.source);
+        if pub_fn_names.is_empty() {
+            continue;
+        }
+        let synthetic_repo = format!("__fleet_leaf_{idx}::{}", leaf.crate_name);
+        let groups = index_algo_functions(
+            &[(synthetic_repo, leaf.rel_path.clone(), leaf.source.clone())],
+            1,
+        );
+        for members in groups.into_values() {
+            for m in members {
+                if !matches!(m.item_fn.vis, syn::Visibility::Public(_))
+                    || !pub_fn_names.contains(&m.symbol)
+                {
+                    continue;
+                }
+                let Some(sig_key) = extract_lean_sig_key(&m.item_fn) else {
+                    continue;
+                };
+                // Fail closed unless the leaf helper itself translates soundly to Lean 4.
+                let Some(self_proof) = synthesize_lean_equiv_theorem_with_context(
+                    &m.item_fn,
+                    &m.item_fn,
+                    &m.lean_ctx,
+                    &m.lean_ctx,
+                ) else {
+                    continue;
+                };
+                if check_lean_proof_soundness_tokens(&self_proof).is_err() {
+                    continue;
+                }
+                let canonical_fn_src = format_canonical_fn(&m.item_fn)
+                    .unwrap_or_else(|| m.item_fn.to_token_stream().to_string());
+                let key = (m.algo_hash.clone(), sig_key);
+                let replace = match index.get(&key) {
+                    None => true,
+                    Some(prev) => {
+                        (
+                            leaf.crate_name.as_str(),
+                            leaf.rel_path.as_str(),
+                            m.line,
+                            m.symbol.as_str(),
+                        ) < (
+                            prev.crate_name.as_str(),
+                            prev.rel_path.as_str(),
+                            prev.indexed.line,
+                            prev.indexed.symbol.as_str(),
+                        )
+                    }
+                };
+                if replace {
+                    index.insert(
+                        key,
+                        FleetLeafEntry {
+                            crate_name: leaf.crate_name.clone(),
+                            dep_spec: leaf.dep_spec.clone(),
+                            rel_path: leaf.rel_path.clone(),
+                            indexed: m,
+                            canonical_fn_src,
+                        },
+                    );
+                }
+            }
+        }
+    }
+    index
+}
+
 /// Plan proof-carrying algorithmic consolidation across `sources` and `manifests`.
 ///
 /// Returns every qualifying equivalence class along with a synthesized Lean 4 equivalence
 /// theorem (`canonical ≡ member`) for each candidate member. Callers MUST kernel-verify
 /// those Lean 4 theorems before passing the verified member IDs into
-/// [`build_algo_consolidation_edits`].
+/// [`build_algo_consolidation_edits`] / [`build_algo_consolidation_edits_with_witnesses`].
 pub fn plan_algo_consolidation(
     sources: &BTreeMap<SourceKey, String>,
     manifests: &BTreeMap<SourceKey, String>,
+    config: &AlgoConsolidateConfig,
+) -> Result<AlgoConsolidationPlan, String> {
+    plan_algo_consolidation_inner(sources, manifests, &[], config)
+}
+
+/// Plan proof-carrying algorithmic consolidation across `sources` and `manifests`,
+/// delegating any local workspace function whose `algo_hash` matches an exported top-level
+/// `pub fn` in `fleet_leaves` directly to that external leaf crate with a synthesized Lean 4
+/// equivalence proof (`leaf_fn ≡ local_fn`).
+pub fn plan_algo_consolidation_against_fleet(
+    sources: &BTreeMap<SourceKey, String>,
+    manifests: &BTreeMap<SourceKey, String>,
+    fleet_leaves: &[FleetLeafSource],
+    config: &AlgoConsolidateConfig,
+) -> Result<AlgoConsolidationPlan, String> {
+    plan_algo_consolidation_inner(sources, manifests, fleet_leaves, config)
+}
+
+fn plan_algo_consolidation_inner(
+    sources: &BTreeMap<SourceKey, String>,
+    manifests: &BTreeMap<SourceKey, String>,
+    fleet_leaves: &[FleetLeafSource],
     config: &AlgoConsolidateConfig,
 ) -> Result<AlgoConsolidationPlan, String> {
     let shared_crate_name = sanitize_crate_name(&config.shared_crate_name);
     let shared_crate_ident = shared_crate_name.replace('-', "_");
     let shared_lib_path = format!("crates/{shared_crate_name}/src/lib.rs");
     let workspace = WorkspaceGraph::from_manifests(manifests);
+    let fleet_index = index_fleet_leaves(fleet_leaves);
 
     let flat_sources: Vec<(String, String, String)> = sources
         .iter()
@@ -1556,7 +2551,7 @@ pub fn plan_algo_consolidation(
         }
     }
 
-    for members in groups.into_values() {
+    for ((_, algo_hash), members) in groups {
         // Group strictly by `(repo, signature_key)` so we never mix repos or signatures.
         let mut by_repo_sig: BTreeMap<(String, String), Vec<&IndexedAlgoFn>> = BTreeMap::new();
         for m in &members {
@@ -1581,6 +2576,121 @@ pub fn plan_algo_consolidation(
         }
 
         for ((repo, sig_key), repo_members) in by_repo_sig {
+            // Check if an exported fleet leaf crate `pub fn` matches `(algo_hash, sig_key)`.
+            if let Some(leaf) = fleet_index.get(&(algo_hash.clone(), sig_key.clone())) {
+                let mut planned_members = Vec::new();
+                let mut planned_member_asts = Vec::new();
+                let mut skipped = Vec::new();
+                let require_existing_dep = leaf.dep_spec.trim().is_empty();
+
+                for m in &repo_members {
+                    let Some(krate) = workspace.crate_for_file(&m.repo, &m.path) else {
+                        skipped.push(SkippedConsolidationMember {
+                            repo: m.repo.clone(),
+                            path: m.path.clone(),
+                            symbol: m.symbol.clone(),
+                            line: m.line,
+                            reason: "file is not owned by a workspace Cargo crate".to_owned(),
+                        });
+                        continue;
+                    };
+                    if krate.name == leaf.crate_name {
+                        continue;
+                    }
+                    if require_existing_dep
+                        && !manifests
+                            .get(&(m.repo.clone(), krate.manifest_path.clone()))
+                            .is_some_and(|src| manifest_declares_dependency(src, &leaf.crate_name))
+                    {
+                        skipped.push(SkippedConsolidationMember {
+                            repo: m.repo.clone(),
+                            path: m.path.clone(),
+                            symbol: m.symbol.clone(),
+                            line: m.line,
+                            reason: format!(
+                                "crate `{}` does not declare direct dependency `{}` and `dep_spec` is empty",
+                                krate.name, leaf.crate_name
+                            ),
+                        });
+                        continue;
+                    }
+                    let Some(param_names) = extract_simple_param_names(&m.item_fn) else {
+                        skipped.push(SkippedConsolidationMember {
+                            repo: m.repo.clone(),
+                            path: m.path.clone(),
+                            symbol: m.symbol.clone(),
+                            line: m.line,
+                            reason:
+                                "function parameter pattern is not a simple immutable identifier"
+                                    .to_owned(),
+                        });
+                        continue;
+                    };
+                    let Some(lean_proof) = synthesize_lean_equiv_theorem_with_context(
+                        &leaf.indexed.item_fn,
+                        &m.item_fn,
+                        &leaf.indexed.lean_ctx,
+                        &m.lean_ctx,
+                    ) else {
+                        skipped.push(SkippedConsolidationMember {
+                            repo: m.repo.clone(),
+                            path: m.path.clone(),
+                            symbol: m.symbol.clone(),
+                            line: m.line,
+                            reason: "Lean 4 equivalence proof synthesis failed closed".to_owned(),
+                        });
+                        continue;
+                    };
+                    if check_lean_proof_soundness_tokens(&lean_proof).is_err() {
+                        skipped.push(SkippedConsolidationMember {
+                            repo: m.repo.clone(),
+                            path: m.path.clone(),
+                            symbol: m.symbol.clone(),
+                            line: m.line,
+                            reason: "Lean 4 equivalence proof failed soundness token check"
+                                .to_owned(),
+                        });
+                        continue;
+                    }
+                    planned_members.push(ConsolidationMember {
+                        id: member_id(&m.repo, &m.path, m.line, &m.symbol),
+                        repo: m.repo.clone(),
+                        path: m.path.clone(),
+                        symbol: m.symbol.clone(),
+                        line: m.line,
+                        crate_name: krate.name.clone(),
+                        manifest_path: krate.manifest_path.clone(),
+                        param_names,
+                        lean_proof,
+                        adopted_drift: false,
+                    });
+                    planned_member_asts.push((m.item_fn.clone(), m.lean_ctx.clone()));
+                }
+
+                if !planned_members.is_empty() {
+                    classes.push(ConsolidationClass {
+                        repo,
+                        algo_hash: leaf.indexed.algo_hash.clone(),
+                        canonical_ir: leaf.indexed.canonical_ir.clone(),
+                        signature_key: sig_key,
+                        canonical_name: leaf.indexed.symbol.clone(),
+                        canonical_fn_src: leaf.canonical_fn_src.clone(),
+                        members: planned_members,
+                        skipped,
+                        reused_existing: true,
+                        factored_from: None,
+                        unfactored_fn_src: None,
+                        external_crate_name: Some(leaf.crate_name.clone()),
+                        external_dep_spec: Some(leaf.dep_spec.clone()),
+                    });
+                    class_metas.push(PlannedClassMeta {
+                        unfactored_ast: leaf.indexed.item_fn.clone(),
+                        member_asts: planned_member_asts,
+                    });
+                }
+                continue;
+            }
+
             if repo_members.len() < config.min_cluster_size {
                 continue;
             }
@@ -1734,6 +2844,8 @@ pub fn plan_algo_consolidation(
                 reused_existing,
                 factored_from: None,
                 unfactored_fn_src: None,
+                external_crate_name: None,
+                external_dep_spec: None,
             });
             class_metas.push(PlannedClassMeta {
                 unfactored_ast: canonical_fn,
@@ -1742,9 +2854,20 @@ pub fn plan_algo_consolidation(
         }
     }
 
+    let mut synthesized_bases = Vec::new();
     if config.factor_shared_crate {
-        factor_shared_crate_classes(&mut classes, &class_metas, &existing_shared_fns_by_repo);
+        factor_shared_crate_classes(
+            &mut classes,
+            &class_metas,
+            &existing_shared_fns_by_repo,
+            config.synthesize_param_bases,
+            &mut synthesized_bases,
+        );
     }
+
+    synthesized_bases.sort_by(|a, b| {
+        (a.repo.as_str(), a.name.as_str()).cmp(&(b.repo.as_str(), b.name.as_str()))
+    });
 
     classes.sort_by(|a, b| {
         (
@@ -1767,6 +2890,9 @@ pub fn plan_algo_consolidation(
         classes,
         inline_private: config.inline_private,
         into_existing_crate: config.into_existing_crate,
+        emit_proof_cert: config.emit_proof_cert,
+        emit_witness_tests: config.emit_witness_tests,
+        synthesized_bases,
     })
 }
 
@@ -2539,6 +3665,548 @@ struct ActiveMemberSpec {
     fn_span: (usize, usize),
 }
 
+// ---------------------------------------------------------------------------
+// Persistent Lean 4 proof certificate & `#![no_std]` drift witness tests
+// ---------------------------------------------------------------------------
+
+/// Strip the top-level preamble (`-- ...`, `import ...`, `set_option ...`) from a freshly
+/// synthesized Lean 4 bundle and disambiguate any `VeinEquiv_*` namespaces that already
+/// appear in `existing_cert` so appending yields a valid single Lean 4 module.
+fn prepare_appended_lean_bundle(existing_cert: &str, fresh_bundle: &str) -> Result<String, String> {
+    let mut existing_ns = BTreeSet::new();
+    for line in existing_cert.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("namespace ") {
+            let name = rest.trim();
+            if !name.is_empty() {
+                existing_ns.insert(name.to_owned());
+            }
+        }
+    }
+
+    let mut body_lines = Vec::new();
+    let mut past_preamble = false;
+    for line in fresh_bundle.lines() {
+        let trimmed = line.trim();
+        if !past_preamble
+            && (trimmed.is_empty()
+                || trimmed.starts_with("-- Auto-generated")
+                || trimmed.starts_with("import ")
+                || trimmed.starts_with("set_option "))
+        {
+            continue;
+        }
+        past_preamble = true;
+        body_lines.push(line.to_owned());
+    }
+
+    let mut renames: BTreeMap<String, String> = BTreeMap::new();
+    for line in &body_lines {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("namespace ") {
+            let orig = rest.trim();
+            if !orig.is_empty() && existing_ns.contains(orig) && !renames.contains_key(orig) {
+                let mut suffix = 2usize;
+                let fresh = loop {
+                    let cand = format!("{orig}_inc_{suffix}");
+                    if !existing_ns.contains(&cand) {
+                        existing_ns.insert(cand.clone());
+                        break cand;
+                    }
+                    suffix += 1;
+                };
+                renames.insert(orig.to_owned(), fresh);
+            }
+        }
+    }
+
+    let mut out = String::new();
+    for line in body_lines {
+        let trimmed = line.trim();
+        if let Some(orig) = trimmed.strip_prefix("namespace ")
+            && let Some(new_ns) = renames.get(orig.trim())
+        {
+            let _ = writeln!(out, "namespace {new_ns}");
+        } else if let Some(orig) = trimmed.strip_prefix("end ")
+            && let Some(new_ns) = renames.get(orig.trim())
+        {
+            let _ = writeln!(out, "end {new_ns}");
+        } else {
+            let _ = writeln!(out, "{line}");
+        }
+    }
+    check_lean_proof_soundness_tokens(&out)?;
+    Ok(out)
+}
+
+#[derive(Clone)]
+enum EvalVal {
+    Bool(bool),
+    Usize(usize),
+    U8(u8),
+    Char(char),
+    Str(String),
+    OptStr(Option<String>),
+}
+
+enum EvalFlow {
+    Value(EvalVal),
+    Return(EvalVal),
+}
+
+fn eval_str_bool_fn(fn_src: &str, input: &str) -> Option<bool> {
+    let parsed: syn::ItemFn = syn::parse_str(fn_src).ok()?;
+    let params = extract_simple_param_names(&parsed)?;
+    if params.len() != 1 {
+        return None;
+    }
+    let mut env = BTreeMap::new();
+    env.insert(params[0].clone(), EvalVal::Str(input.to_owned()));
+    match eval_block(&parsed.block, &mut env)? {
+        EvalFlow::Value(EvalVal::Bool(b)) | EvalFlow::Return(EvalVal::Bool(b)) => Some(b),
+        _ => None,
+    }
+}
+
+fn eval_block(block: &syn::Block, env: &mut BTreeMap<String, EvalVal>) -> Option<EvalFlow> {
+    let saved = env.clone();
+    let mut last = EvalVal::Bool(false);
+    let len = block.stmts.len();
+    for (idx, stmt) in block.stmts.iter().enumerate() {
+        match stmt {
+            syn::Stmt::Local(local) => {
+                let init = local.init.as_ref()?;
+                if init.diverge.is_some() {
+                    return None;
+                }
+                let val = match eval_expr(&init.expr, env)? {
+                    EvalFlow::Value(v) => v,
+                    ret @ EvalFlow::Return(_) => {
+                        *env = saved;
+                        return Some(ret);
+                    }
+                };
+                let syn::Pat::Ident(pi) = &local.pat else {
+                    return None;
+                };
+                env.insert(pi.ident.to_string(), val);
+            }
+            syn::Stmt::Expr(expr, semi) => match eval_expr(expr, env)? {
+                EvalFlow::Value(v) => {
+                    if idx + 1 == len && semi.is_none() {
+                        last = v;
+                    }
+                }
+                ret @ EvalFlow::Return(_) => {
+                    *env = saved;
+                    return Some(ret);
+                }
+            },
+            _ => return None,
+        }
+    }
+    *env = saved;
+    Some(EvalFlow::Value(last))
+}
+
+fn eval_expr_val(expr: &syn::Expr, env: &mut BTreeMap<String, EvalVal>) -> Option<EvalVal> {
+    match eval_expr(expr, env)? {
+        EvalFlow::Value(v) => Some(v),
+        EvalFlow::Return(_) => None,
+    }
+}
+
+fn eval_closure_bool(
+    cl: &syn::ExprClosure,
+    arg_val: EvalVal,
+    env: &BTreeMap<String, EvalVal>,
+) -> Option<bool> {
+    if cl.inputs.len() != 1 {
+        return None;
+    }
+    let mut pat = &cl.inputs[0];
+    while let syn::Pat::Paren(p) = pat {
+        pat = &p.pat;
+    }
+    if let syn::Pat::Type(pt) = pat {
+        pat = &pt.pat;
+    }
+    let syn::Pat::Ident(pi) = pat else {
+        return None;
+    };
+    let mut child = env.clone();
+    child.insert(pi.ident.to_string(), arg_val);
+    match eval_expr(&cl.body, &mut child)? {
+        EvalFlow::Value(EvalVal::Bool(b)) | EvalFlow::Return(EvalVal::Bool(b)) => Some(b),
+        _ => None,
+    }
+}
+
+fn eval_range_contains(
+    range: &syn::ExprRange,
+    needle: &EvalVal,
+    env: &mut BTreeMap<String, EvalVal>,
+) -> Option<bool> {
+    let start = eval_expr_val(range.start.as_deref()?, env)?;
+    let end = eval_expr_val(range.end.as_deref()?, env)?;
+    let inclusive = matches!(range.limits, syn::RangeLimits::Closed(_));
+    match (start, end, needle) {
+        (EvalVal::U8(a), EvalVal::U8(b), EvalVal::U8(x)) => Some(if inclusive {
+            *x >= a && *x <= b
+        } else {
+            *x >= a && *x < b
+        }),
+        (EvalVal::Char(a), EvalVal::Char(b), EvalVal::Char(x)) => Some(if inclusive {
+            *x >= a && *x <= b
+        } else {
+            *x >= a && *x < b
+        }),
+        (EvalVal::Usize(a), EvalVal::Usize(b), EvalVal::Usize(x)) => Some(if inclusive {
+            *x >= a && *x <= b
+        } else {
+            *x >= a && *x < b
+        }),
+        _ => None,
+    }
+}
+
+fn eval_expr(expr: &syn::Expr, env: &mut BTreeMap<String, EvalVal>) -> Option<EvalFlow> {
+    match strip_parens_ref(expr) {
+        syn::Expr::Lit(el) => match &el.lit {
+            syn::Lit::Bool(lb) => Some(EvalFlow::Value(EvalVal::Bool(lb.value))),
+            syn::Lit::Int(li) => {
+                let n = li.base10_parse::<usize>().ok()?;
+                Some(EvalFlow::Value(EvalVal::Usize(n)))
+            }
+            syn::Lit::Byte(lb) => Some(EvalFlow::Value(EvalVal::U8(lb.value()))),
+            syn::Lit::Char(lc) => Some(EvalFlow::Value(EvalVal::Char(lc.value()))),
+            syn::Lit::Str(ls) => Some(EvalFlow::Value(EvalVal::Str(ls.value()))),
+            _ => None,
+        },
+        syn::Expr::Path(ep) if ep.qself.is_none() => {
+            let ident = ep.path.get_ident()?;
+            let val = env.get(&ident.to_string())?.clone();
+            Some(EvalFlow::Value(val))
+        }
+        syn::Expr::Reference(er) => eval_expr(&er.expr, env),
+        syn::Expr::Unary(eu) => match eu.op {
+            syn::UnOp::Not(_) => match eval_expr_val(&eu.expr, env)? {
+                EvalVal::Bool(b) => Some(EvalFlow::Value(EvalVal::Bool(!b))),
+                _ => None,
+            },
+            _ => None,
+        },
+        syn::Expr::Return(ret) => {
+            let val = eval_expr_val(ret.expr.as_deref()?, env)?;
+            Some(EvalFlow::Return(val))
+        }
+        syn::Expr::Block(eb) => eval_block(&eb.block, env),
+        syn::Expr::If(ei) => {
+            let cond = match eval_expr_val(&ei.cond, env)? {
+                EvalVal::Bool(b) => b,
+                _ => return None,
+            };
+            if cond {
+                eval_block(&ei.then_branch, env)
+            } else if let Some((_, els)) = &ei.else_branch {
+                eval_expr(els, env)
+            } else {
+                Some(EvalFlow::Value(EvalVal::Bool(false)))
+            }
+        }
+        syn::Expr::Binary(eb) => match eb.op {
+            syn::BinOp::And(_) => {
+                let EvalVal::Bool(lhs) = eval_expr_val(&eb.left, env)? else {
+                    return None;
+                };
+                if !lhs {
+                    return Some(EvalFlow::Value(EvalVal::Bool(false)));
+                }
+                let EvalVal::Bool(rhs) = eval_expr_val(&eb.right, env)? else {
+                    return None;
+                };
+                Some(EvalFlow::Value(EvalVal::Bool(rhs)))
+            }
+            syn::BinOp::Or(_) => {
+                let EvalVal::Bool(lhs) = eval_expr_val(&eb.left, env)? else {
+                    return None;
+                };
+                if lhs {
+                    return Some(EvalFlow::Value(EvalVal::Bool(true)));
+                }
+                let EvalVal::Bool(rhs) = eval_expr_val(&eb.right, env)? else {
+                    return None;
+                };
+                Some(EvalFlow::Value(EvalVal::Bool(rhs)))
+            }
+            _ => {
+                let lhs = eval_expr_val(&eb.left, env)?;
+                let rhs = eval_expr_val(&eb.right, env)?;
+                let res = match (lhs, rhs) {
+                    (EvalVal::Usize(a), EvalVal::Usize(b)) => match eb.op {
+                        syn::BinOp::Eq(_) => a == b,
+                        syn::BinOp::Ne(_) => a != b,
+                        syn::BinOp::Lt(_) => a < b,
+                        syn::BinOp::Le(_) => a <= b,
+                        syn::BinOp::Gt(_) => a > b,
+                        syn::BinOp::Ge(_) => a >= b,
+                        _ => return None,
+                    },
+                    (EvalVal::U8(a), EvalVal::U8(b)) => match eb.op {
+                        syn::BinOp::Eq(_) => a == b,
+                        syn::BinOp::Ne(_) => a != b,
+                        syn::BinOp::Lt(_) => a < b,
+                        syn::BinOp::Le(_) => a <= b,
+                        syn::BinOp::Gt(_) => a > b,
+                        syn::BinOp::Ge(_) => a >= b,
+                        _ => return None,
+                    },
+                    (EvalVal::Char(a), EvalVal::Char(b)) => match eb.op {
+                        syn::BinOp::Eq(_) => a == b,
+                        syn::BinOp::Ne(_) => a != b,
+                        syn::BinOp::Lt(_) => a < b,
+                        syn::BinOp::Le(_) => a <= b,
+                        syn::BinOp::Gt(_) => a > b,
+                        syn::BinOp::Ge(_) => a >= b,
+                        _ => return None,
+                    },
+                    (EvalVal::Bool(a), EvalVal::Bool(b)) => match eb.op {
+                        syn::BinOp::Eq(_) => a == b,
+                        syn::BinOp::Ne(_) => a != b,
+                        _ => return None,
+                    },
+                    _ => return None,
+                };
+                Some(EvalFlow::Value(EvalVal::Bool(res)))
+            }
+        },
+        syn::Expr::MethodCall(mc) => {
+            let method = mc.method.to_string();
+            // Special case: `(a..=b).contains(&x)`
+            if method == "contains"
+                && mc.args.len() == 1
+                && let syn::Expr::Range(range) = strip_parens_ref(&mc.receiver)
+            {
+                let needle = eval_expr_val(&mc.args[0], env)?;
+                return Some(EvalFlow::Value(EvalVal::Bool(eval_range_contains(
+                    range, &needle, env,
+                )?)));
+            }
+            // Special case: `s.bytes().all(|b| ...)` / `s.bytes().any(|b| ...)` / `s.chars().all/any`
+            if (method == "all" || method == "any")
+                && mc.args.len() == 1
+                && let syn::Expr::Closure(cl) = strip_parens_ref(&mc.args[0])
+                && let syn::Expr::MethodCall(inner_mc) = strip_parens_ref(&mc.receiver)
+                && inner_mc.args.is_empty()
+            {
+                let iter_kind = inner_mc.method.to_string();
+                let EvalVal::Str(s) = eval_expr_val(&inner_mc.receiver, env)? else {
+                    return None;
+                };
+                let is_all = method == "all";
+                if iter_kind == "bytes" {
+                    for b in s.bytes() {
+                        let ok = eval_closure_bool(cl, EvalVal::U8(b), env)?;
+                        if is_all && !ok {
+                            return Some(EvalFlow::Value(EvalVal::Bool(false)));
+                        }
+                        if !is_all && ok {
+                            return Some(EvalFlow::Value(EvalVal::Bool(true)));
+                        }
+                    }
+                    return Some(EvalFlow::Value(EvalVal::Bool(is_all)));
+                }
+                if iter_kind == "chars" {
+                    for ch in s.chars() {
+                        let ok = eval_closure_bool(cl, EvalVal::Char(ch), env)?;
+                        if is_all && !ok {
+                            return Some(EvalFlow::Value(EvalVal::Bool(false)));
+                        }
+                        if !is_all && ok {
+                            return Some(EvalFlow::Value(EvalVal::Bool(true)));
+                        }
+                    }
+                    return Some(EvalFlow::Value(EvalVal::Bool(is_all)));
+                }
+            }
+
+            let recv = eval_expr_val(&mc.receiver, env)?;
+            match (recv, method.as_str()) {
+                (EvalVal::Str(s), "len") if mc.args.is_empty() => {
+                    Some(EvalFlow::Value(EvalVal::Usize(s.len())))
+                }
+                (EvalVal::Str(s), "is_empty") if mc.args.is_empty() => {
+                    Some(EvalFlow::Value(EvalVal::Bool(s.is_empty())))
+                }
+                (EvalVal::Str(s), "starts_with") if mc.args.len() == 1 => {
+                    let EvalVal::Str(p) = eval_expr_val(&mc.args[0], env)? else {
+                        return None;
+                    };
+                    Some(EvalFlow::Value(EvalVal::Bool(s.starts_with(&p))))
+                }
+                (EvalVal::Str(s), "ends_with") if mc.args.len() == 1 => {
+                    let EvalVal::Str(p) = eval_expr_val(&mc.args[0], env)? else {
+                        return None;
+                    };
+                    Some(EvalFlow::Value(EvalVal::Bool(s.ends_with(&p))))
+                }
+                (EvalVal::Str(s), "strip_prefix") if mc.args.len() == 1 => {
+                    let EvalVal::Str(p) = eval_expr_val(&mc.args[0], env)? else {
+                        return None;
+                    };
+                    Some(EvalFlow::Value(EvalVal::OptStr(
+                        s.strip_prefix(&p).map(str::to_owned),
+                    )))
+                }
+                (EvalVal::Str(s), "strip_suffix") if mc.args.len() == 1 => {
+                    let EvalVal::Str(p) = eval_expr_val(&mc.args[0], env)? else {
+                        return None;
+                    };
+                    Some(EvalFlow::Value(EvalVal::OptStr(
+                        s.strip_suffix(&p).map(str::to_owned),
+                    )))
+                }
+                (EvalVal::OptStr(opt), "is_some") if mc.args.is_empty() => {
+                    Some(EvalFlow::Value(EvalVal::Bool(opt.is_some())))
+                }
+                (EvalVal::OptStr(opt), "is_none") if mc.args.is_empty() => {
+                    Some(EvalFlow::Value(EvalVal::Bool(opt.is_none())))
+                }
+                (EvalVal::OptStr(opt), "is_some_and") if mc.args.len() == 1 => {
+                    let syn::Expr::Closure(cl) = strip_parens_ref(&mc.args[0]) else {
+                        return None;
+                    };
+                    let res = match opt {
+                        Some(rest) => eval_closure_bool(cl, EvalVal::Str(rest), env)?,
+                        None => false,
+                    };
+                    Some(EvalFlow::Value(EvalVal::Bool(res)))
+                }
+                (EvalVal::U8(b), "is_ascii_hexdigit") if mc.args.is_empty() => {
+                    Some(EvalFlow::Value(EvalVal::Bool(b.is_ascii_hexdigit())))
+                }
+                (EvalVal::U8(b), "is_ascii_digit") if mc.args.is_empty() => {
+                    Some(EvalFlow::Value(EvalVal::Bool(b.is_ascii_digit())))
+                }
+                (EvalVal::U8(b), "is_ascii_lowercase") if mc.args.is_empty() => {
+                    Some(EvalFlow::Value(EvalVal::Bool(b.is_ascii_lowercase())))
+                }
+                (EvalVal::U8(b), "is_ascii_uppercase") if mc.args.is_empty() => {
+                    Some(EvalFlow::Value(EvalVal::Bool(b.is_ascii_uppercase())))
+                }
+                (EvalVal::U8(b), "is_ascii_alphabetic") if mc.args.is_empty() => {
+                    Some(EvalFlow::Value(EvalVal::Bool(b.is_ascii_alphabetic())))
+                }
+                (EvalVal::U8(b), "is_ascii_alphanumeric") if mc.args.is_empty() => {
+                    Some(EvalFlow::Value(EvalVal::Bool(b.is_ascii_alphanumeric())))
+                }
+                (EvalVal::U8(b), "is_ascii") if mc.args.is_empty() => {
+                    Some(EvalFlow::Value(EvalVal::Bool(b.is_ascii())))
+                }
+                (EvalVal::Char(c), "is_ascii_hexdigit") if mc.args.is_empty() => {
+                    Some(EvalFlow::Value(EvalVal::Bool(c.is_ascii_hexdigit())))
+                }
+                (EvalVal::Char(c), "is_ascii_digit") if mc.args.is_empty() => {
+                    Some(EvalFlow::Value(EvalVal::Bool(c.is_ascii_digit())))
+                }
+                (EvalVal::Char(c), "is_ascii_lowercase") if mc.args.is_empty() => {
+                    Some(EvalFlow::Value(EvalVal::Bool(c.is_ascii_lowercase())))
+                }
+                (EvalVal::Char(c), "is_ascii_uppercase") if mc.args.is_empty() => {
+                    Some(EvalFlow::Value(EvalVal::Bool(c.is_ascii_uppercase())))
+                }
+                (EvalVal::Char(c), "is_ascii_alphabetic") if mc.args.is_empty() => {
+                    Some(EvalFlow::Value(EvalVal::Bool(c.is_ascii_alphabetic())))
+                }
+                (EvalVal::Char(c), "is_ascii_alphanumeric") if mc.args.is_empty() => {
+                    Some(EvalFlow::Value(EvalVal::Bool(c.is_ascii_alphanumeric())))
+                }
+                (EvalVal::Char(c), "is_ascii") if mc.args.is_empty() => {
+                    Some(EvalFlow::Value(EvalVal::Bool(c.is_ascii())))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn synthesize_fallback_str_witness(fn_src: &str) -> Option<String> {
+    let parsed: syn::ItemFn = syn::parse_str(fn_src).ok()?;
+    let lits = collect_candidate_literals(&parsed.block);
+    let mut lengths = BTreeSet::new();
+    if let Some(ints) = lits.get("INT") {
+        for raw in ints {
+            if let Ok(lit) = syn::parse_str::<syn::LitInt>(raw)
+                && let Ok(n) = lit.base10_parse::<usize>()
+                && (1..=256).contains(&n)
+            {
+                lengths.insert(n);
+            }
+        }
+    }
+    let mut prefixes = BTreeSet::new();
+    if let Some(strs) = lits.get("&str") {
+        for raw in strs {
+            if let Ok(lit) = syn::parse_str::<syn::LitStr>(raw) {
+                let v = lit.value();
+                if !v.is_empty() && v.len() <= 64 {
+                    prefixes.insert(v);
+                }
+            }
+        }
+    }
+
+    let mut probes: Vec<String> = Vec::new();
+    for pfx in &prefixes {
+        for &n in &lengths {
+            probes.push(format!("{pfx}{}", "A".repeat(n)));
+            probes.push(format!("{pfx}{}", "!".repeat(n)));
+        }
+    }
+    for &n in &lengths {
+        probes.push("A".repeat(n));
+        probes.push("!".repeat(n));
+    }
+    probes.push(String::new());
+    probes.push("A".to_owned());
+    probes.push("!".to_owned());
+
+    probes
+        .into_iter()
+        .find(|cand| eval_str_bool_fn(fn_src, cand) == Some(false))
+}
+
+fn choose_witness_tests_mod_name(existing_names: &BTreeSet<String>) -> String {
+    if !existing_names.contains("witness_tests") {
+        return "witness_tests".to_owned();
+    }
+    let mut idx = 2usize;
+    loop {
+        let cand = format!("witness_tests_{idx}");
+        if !existing_names.contains(&cand) {
+            return cand;
+        }
+        idx += 1;
+    }
+}
+
+fn render_witness_tests_module(mod_name: &str, assertions: &BTreeSet<(String, String)>) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "#[cfg(test)]");
+    let _ = writeln!(out, "mod {mod_name} {{");
+    let _ = writeln!(out, "    use super::*;");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "    #[test]");
+    let _ = writeln!(out, "    fn rejects_drifted_witnesses() {{");
+    for (fn_name, witness) in assertions {
+        let _ = writeln!(out, "        assert!(!{fn_name}({witness:?}));");
+    }
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out, "}}");
+    out
+}
+
 /// Build exact, non-overlapping byte-valid `FileEdit`s strictly for members whose Lean 4
 /// equivalence proof appears in `verified_member_ids`, plus any explicitly opted-in
 /// `adopted_drift_by_algo_hash` sites (`canonical_algo_hash -> Vec<DriftSite>`).
@@ -2546,6 +4214,29 @@ pub fn build_algo_consolidation_edits(
     plan: &AlgoConsolidationPlan,
     verified_member_ids: &BTreeSet<String>,
     adopted_drift_by_algo_hash: &BTreeMap<String, Vec<DriftSite>>,
+    sources: &BTreeMap<SourceKey, String>,
+    manifests: &BTreeMap<SourceKey, String>,
+) -> Result<AlgoConsolidationEdits, String> {
+    build_algo_consolidation_edits_with_witnesses(
+        plan,
+        verified_member_ids,
+        adopted_drift_by_algo_hash,
+        &BTreeMap::new(),
+        sources,
+        manifests,
+    )
+}
+
+/// Build exact, non-overlapping byte-valid `FileEdit`s strictly for members whose Lean 4
+/// equivalence proof appears in `verified_member_ids`, plus any explicitly opted-in
+/// `adopted_drift_by_algo_hash` sites and optional `drift_witnesses`
+/// (`canonical_algo_hash -> Vec<String>` of full-string witnesses that the canonical helper
+/// must reject).
+pub fn build_algo_consolidation_edits_with_witnesses(
+    plan: &AlgoConsolidationPlan,
+    verified_member_ids: &BTreeSet<String>,
+    adopted_drift_by_algo_hash: &BTreeMap<String, Vec<DriftSite>>,
+    drift_witnesses: &BTreeMap<String, Vec<String>>,
     sources: &BTreeMap<SourceKey, String>,
     manifests: &BTreeMap<SourceKey, String>,
 ) -> Result<AlgoConsolidationEdits, String> {
@@ -2563,10 +4254,27 @@ pub fn build_algo_consolidation_edits(
     // Pass 1: resolve active consolidated classes & members before emitting edits so
     // factoring target availability and cross-member call-site overlaps are known upfront.
     for cls in &plan.classes {
+        let target_crate_name = cls.external_crate_name.as_deref().unwrap_or(shared_name);
+        let ext_requires_existing_dep = cls.external_crate_name.is_some()
+            && cls
+                .external_dep_spec
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .is_empty();
+
         let mut active_members: Vec<ConsolidationMember> = cls
             .members
             .iter()
             .filter(|m| verified_member_ids.contains(&m.id))
+            .filter(|m| {
+                if !ext_requires_existing_dep {
+                    return true;
+                }
+                manifests
+                    .get(&(m.repo.clone(), m.manifest_path.clone()))
+                    .is_some_and(|src| manifest_declares_dependency(src, target_crate_name))
+            })
             .cloned()
             .collect();
 
@@ -2592,7 +4300,14 @@ pub fn build_algo_consolidation_edits(
                 let Some(krate) = workspace.crate_for_file(&site.repo, &site.path) else {
                     continue;
                 };
-                if krate.name == *shared_name {
+                if krate.name == target_crate_name {
+                    continue;
+                }
+                if ext_requires_existing_dep
+                    && !manifests
+                        .get(&(site.repo.clone(), krate.manifest_path.clone()))
+                        .is_some_and(|msrc| manifest_declares_dependency(msrc, target_crate_name))
+                {
                     continue;
                 }
                 active_members.push(ConsolidationMember {
@@ -2610,7 +4325,11 @@ pub fn build_algo_consolidation_edits(
             }
         }
 
-        let min_needed = if cls.reused_existing { 1 } else { 2 };
+        let min_needed = if cls.reused_existing || cls.external_crate_name.is_some() {
+            1
+        } else {
+            2
+        };
         if active_members.len() < min_needed {
             continue;
         }
@@ -2660,13 +4379,18 @@ pub fn build_algo_consolidation_edits(
     }
 
     // Compute which shared-crate functions will be present in each repo (existing `pub fn`s
-    // in `crates/<shared>/src/lib.rs` plus newly emitted active canonical helpers) so any
-    // factored function whose target was dropped under partial verification falls back
-    // cleanly to its self-contained unfactored source.
+    // in `crates/<shared>/src/lib.rs`, referenced synthesized base helpers, and newly emitted
+    // active canonical helpers) so any factored function whose target was dropped under
+    // partial verification falls back cleanly to its self-contained unfactored source.
+    let mut existing_all_names_by_repo: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut available_fns_by_repo: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for ((repo, path), src) in sources {
         if path == &shared_lib_path {
-            let (_, pub_fns) = collect_top_level_names(src);
+            let (all_names, pub_fns) = collect_top_level_names(src);
+            existing_all_names_by_repo
+                .entry(repo.clone())
+                .or_default()
+                .extend(all_names);
             available_fns_by_repo
                 .entry(repo.clone())
                 .or_default()
@@ -2674,16 +4398,50 @@ pub fn build_algo_consolidation_edits(
         }
     }
     for bundle in &active_bundles {
-        available_fns_by_repo
-            .entry(bundle.cls.repo.clone())
-            .or_default()
-            .insert(bundle.cls.canonical_name.clone());
+        if bundle.cls.external_crate_name.is_none() {
+            available_fns_by_repo
+                .entry(bundle.cls.repo.clone())
+                .or_default()
+                .insert(bundle.cls.canonical_name.clone());
+        }
+    }
+
+    // Emit each synthesized base helper when at least one referencing local class is active.
+    let mut new_lib_fns_by_repo: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    let mut synthesized_base_helpers = 0usize;
+    for sb in &plan.synthesized_bases {
+        let referenced = active_bundles.iter().any(|b| {
+            b.cls.repo == sb.repo
+                && !b.cls.reused_existing
+                && b.cls.external_crate_name.is_none()
+                && b.cls.factored_from.as_deref() == Some(sb.name.as_str())
+        });
+        if !referenced {
+            continue;
+        }
+        let already_present = available_fns_by_repo
+            .get(&sb.repo)
+            .is_some_and(|avail| avail.contains(&sb.name));
+        if !already_present {
+            available_fns_by_repo
+                .entry(sb.repo.clone())
+                .or_default()
+                .insert(sb.name.clone());
+            new_lib_fns_by_repo
+                .entry(sb.repo.clone())
+                .or_default()
+                .push((sb.name.clone(), sb.fn_src.clone()));
+            synthesized_base_helpers += 1;
+        }
     }
 
     let mut edits: Vec<FileEdit> = Vec::new();
-    let mut new_lib_fns_by_repo: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
-    let mut active_repos: BTreeSet<String> = BTreeSet::new();
-    let mut consumer_manifests: BTreeMap<(String, String), String> = BTreeMap::new();
+    let mut active_local_repos: BTreeSet<String> = BTreeSet::new();
+    let mut verified_matches_by_repo: BTreeMap<String, Vec<AlgoEquivalenceMatch>> = BTreeMap::new();
+    let mut witness_assertions_by_repo: BTreeMap<String, BTreeSet<(String, String)>> =
+        BTreeMap::new();
+    // `(repo, manifest_path, dep_crate_name) -> toml dependency line`
+    let mut consumer_deps: BTreeMap<(String, String, String), String> = BTreeMap::new();
     let mut touched_crates: BTreeSet<String> = BTreeSet::new();
     let mut replaced_spans_by_file: BTreeMap<SourceKey, Vec<(usize, usize)>> = BTreeMap::new();
     let mut rewritten_functions = 0usize;
@@ -2696,27 +4454,87 @@ pub fn build_algo_consolidation_edits(
     for bundle in &active_bundles {
         let cls = bundle.cls;
         consolidated_classes += 1;
-        active_repos.insert(cls.repo.clone());
+        let is_external = cls.external_crate_name.is_some();
+        let target_crate_name = cls.external_crate_name.as_deref().unwrap_or(shared_name);
+        let target_crate_ident = match &cls.external_crate_name {
+            Some(ext) => ext.replace('-', "_"),
+            None => shared_ident.clone(),
+        };
 
-        if !cls.reused_existing {
-            let fn_src = match (&cls.factored_from, &cls.unfactored_fn_src) {
-                (Some(target), Some(unfactored))
-                    if !available_fns_by_repo
-                        .get(&cls.repo)
-                        .is_some_and(|avail| avail.contains(target)) =>
-                {
-                    unfactored.clone()
+        if !is_external {
+            active_local_repos.insert(cls.repo.clone());
+            if !cls.reused_existing {
+                let fn_src = match (&cls.factored_from, &cls.unfactored_fn_src) {
+                    (Some(target), Some(unfactored))
+                        if !available_fns_by_repo
+                            .get(&cls.repo)
+                            .is_some_and(|avail| avail.contains(target)) =>
+                    {
+                        unfactored.clone()
+                    }
+                    _ => cls.canonical_fn_src.clone(),
+                };
+                new_lib_fns_by_repo
+                    .entry(cls.repo.clone())
+                    .or_default()
+                    .push((cls.canonical_name.clone(), fn_src));
+            }
+
+            // Collect drift witnesses for `#![no_std]` `witness_tests` when enabled.
+            if plan.emit_witness_tests && cls.signature_key == "(&str) -> Bool" {
+                let explicit = drift_witnesses
+                    .get(&cls.algo_hash)
+                    .filter(|w| !w.is_empty());
+                if let Some(witnesses) = explicit {
+                    let set = witness_assertions_by_repo
+                        .entry(cls.repo.clone())
+                        .or_default();
+                    for w in witnesses {
+                        set.insert((cls.canonical_name.clone(), w.clone()));
+                    }
+                } else if bundle.members.iter().any(|spec| spec.member.adopted_drift) {
+                    let eval_src = cls
+                        .unfactored_fn_src
+                        .as_deref()
+                        .unwrap_or(&cls.canonical_fn_src);
+                    if let Some(fallback_witness) = synthesize_fallback_str_witness(eval_src) {
+                        witness_assertions_by_repo
+                            .entry(cls.repo.clone())
+                            .or_default()
+                            .insert((cls.canonical_name.clone(), fallback_witness));
+                    }
                 }
-                _ => cls.canonical_fn_src.clone(),
-            };
-            new_lib_fns_by_repo
-                .entry(cls.repo.clone())
-                .or_default()
-                .push((cls.canonical_name.clone(), fn_src));
+            }
         }
+
+        let left_path = match &cls.external_crate_name {
+            Some(ext) => format!("crates/{ext}/src/lib.rs"),
+            None => shared_lib_path.clone(),
+        };
 
         for spec in &bundle.members {
             let m = &spec.member;
+            if !m.adopted_drift && !m.lean_proof.is_empty() {
+                verified_matches_by_repo
+                    .entry(cls.repo.clone())
+                    .or_default()
+                    .push(AlgoEquivalenceMatch {
+                        left_repo: cls.repo.clone(),
+                        left_path: left_path.clone(),
+                        left_symbol: cls.canonical_name.clone(),
+                        left_line: 1,
+                        right_repo: m.repo.clone(),
+                        right_path: m.path.clone(),
+                        right_symbol: m.symbol.clone(),
+                        right_line: m.line,
+                        canonical_ir: cls.canonical_ir.clone(),
+                        syntactic_match: false,
+                        proof_test: None,
+                        vermilion_proof: None,
+                        lean_proof: Some(m.lean_proof.clone()),
+                    });
+            }
+
             let file_key = (m.repo.clone(), m.path.clone());
             let Some(src) = sources.get(&file_key) else {
                 continue;
@@ -2732,7 +4550,7 @@ pub fn build_algo_consolidation_edits(
                     &file,
                     &m.symbol,
                     m.line,
-                    shared_ident,
+                    &target_crate_ident,
                     m.param_names.len(),
                 )
             {
@@ -2752,7 +4570,7 @@ pub fn build_algo_consolidation_edits(
                         end_byte: inline_plan.fn_delete.1,
                         replacement: String::new(),
                         description: format!(
-                            "Inline and delete private wrapper `{}` (replaced by `{shared_ident}::{}`)",
+                            "Inline and delete private wrapper `{}` (replaced by `{target_crate_ident}::{}`)",
                             m.symbol, cls.canonical_name
                         ),
                     });
@@ -2783,7 +4601,7 @@ pub fn build_algo_consolidation_edits(
                     }
                 }
                 if !has_conflict {
-                    let target_path = format!("{shared_ident}::{}", cls.canonical_name);
+                    let target_path = format!("{target_crate_ident}::{}", cls.canonical_name);
                     for (start, end) in inline_plan.call_replacements {
                         // Call sites inside another consolidated function in the same file will
                         // be removed when that enclosing function is delegated/deleted.
@@ -2841,7 +4659,7 @@ pub fn build_algo_consolidation_edits(
                 let indent = line_indent_at_offset(src, start_byte);
                 let call_args = m.param_names.join(", ");
                 let replacement = format!(
-                    "{{\n{indent}    {shared_ident}::{}({call_args})\n{indent}}}",
+                    "{{\n{indent}    {target_crate_ident}::{}({call_args})\n{indent}}}",
                     cls.canonical_name
                 );
                 edits.push(FileEdit {
@@ -2853,12 +4671,12 @@ pub fn build_algo_consolidation_edits(
                     replacement,
                     description: if m.adopted_drift {
                         format!(
-                            "Fix semantic drift in `{}` by delegating to `{shared_ident}::{}`",
+                            "Fix semantic drift in `{}` by delegating to `{target_crate_ident}::{}`",
                             m.symbol, cls.canonical_name
                         )
                     } else {
                         format!(
-                            "Delegate Lean-verified `{}` to `{shared_ident}::{}`",
+                            "Delegate Lean-verified `{}` to `{target_crate_ident}::{}`",
                             m.symbol, cls.canonical_name
                         )
                     },
@@ -2874,25 +4692,58 @@ pub fn build_algo_consolidation_edits(
                 .or_default()
                 .push(spec.body_span);
             touched_crates.insert(m.crate_name.clone());
-            if let Some(krate) = workspace.crate_for_file(&cls.repo, &m.manifest_path) {
+
+            if is_external {
+                let dep_spec = cls.external_dep_spec.as_deref().unwrap_or("").trim();
+                if !dep_spec.is_empty() {
+                    consumer_deps.insert(
+                        (
+                            cls.repo.clone(),
+                            m.manifest_path.clone(),
+                            target_crate_name.to_owned(),
+                        ),
+                        format!("{target_crate_name} = {dep_spec}"),
+                    );
+                }
+            } else if let Some(krate) = workspace.crate_for_file(&cls.repo, &m.manifest_path) {
                 let rel = relative_path_to_shared_crate(&krate.root_prefix, &member_dir);
-                consumer_manifests.insert((cls.repo.clone(), m.manifest_path.clone()), rel);
+                consumer_deps.insert(
+                    (
+                        cls.repo.clone(),
+                        m.manifest_path.clone(),
+                        shared_name.clone(),
+                    ),
+                    format!("{shared_name} = {{ path = \"{rel}\" }}"),
+                );
             }
         }
     }
 
-    // Scaffold or incrementally update the `#![no_std]` zero-dependency shared crate for
-    // each touched repository.
-    for repo in &active_repos {
+    // Scaffold or incrementally update the `#![no_std]` zero-dependency shared crate,
+    // witness regression tests, and persistent Lean 4 proof certificates for each local repo.
+    let mut proof_cert_path: Option<String> = None;
+    let mut emitted_witness_tests = 0usize;
+
+    for repo in &active_local_repos {
         let cargo_toml_path = format!("{member_dir}/Cargo.toml");
         let lib_rs_path = format!("{member_dir}/src/lib.rs");
+        let cert_rel_path = format!("{member_dir}/proofs/EquivCerts.lean");
         let crate_exists = manifests.contains_key(&(repo.clone(), cargo_toml_path.clone()))
             || sources.contains_key(&(repo.clone(), lib_rs_path.clone()));
         let new_fns = new_lib_fns_by_repo
             .get(repo)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
+        let witness_assertions = witness_assertions_by_repo.get(repo);
+        let witness_mod_src = witness_assertions.filter(|s| !s.is_empty()).map(|set| {
+            emitted_witness_tests += set.len();
+            let empty_names = BTreeSet::new();
+            let existing_names = existing_all_names_by_repo.get(repo).unwrap_or(&empty_names);
+            let mod_name = choose_witness_tests_mod_name(existing_names);
+            render_witness_tests_module(&mod_name, set)
+        });
 
+        let mut creating_crate = false;
         if crate_exists {
             if !plan.into_existing_crate {
                 return Err(format!(
@@ -2912,101 +4763,154 @@ pub fn build_algo_consolidation_edits(
                     ),
                 });
             }
-            if !new_fns.is_empty() {
+            if let Some(wmod) = &witness_mod_src {
+                edits.push(FileEdit {
+                    repo: repo.clone(),
+                    path: lib_rs_path.clone(),
+                    kind: FileEditKind::CreateOrAppendFile,
+                    start_byte: 0,
+                    end_byte: 0,
+                    replacement: wmod.clone(),
+                    description: format!(
+                        "Append `#![no_std]` drift witness regression tests to `{lib_rs_path}`"
+                    ),
+                });
+            }
+            if !new_fns.is_empty() || witness_mod_src.is_some() {
                 touched_crates.insert(shared_name.clone());
             }
-            continue;
+        } else if !new_fns.is_empty() {
+            creating_crate = true;
+            let root_key = (repo.clone(), "Cargo.toml".to_owned());
+            let root_manifest = manifests.get(&root_key).ok_or_else(|| {
+                format!(
+                    "cannot scaffold shared crate `{shared_name}` in `{repo}` without root `Cargo.toml`"
+                )
+            })?;
+            let root_table: toml::Table = root_manifest
+                .parse()
+                .map_err(|e| format!("root `Cargo.toml` in `{repo}` is not valid TOML: {e}"))?;
+            let workspace_table = root_table
+                .get("workspace")
+                .and_then(toml::Value::as_table)
+                .ok_or_else(|| {
+                    format!("root `Cargo.toml` in `{repo}` is not a Cargo `[workspace]`")
+                })?;
+            let ws_pkg = workspace_table
+                .get("package")
+                .and_then(toml::Value::as_table);
+
+            let version_line = if ws_pkg.is_some_and(|p| p.contains_key("version")) {
+                "version.workspace = true".to_owned()
+            } else {
+                "version = \"0.1.0\"".to_owned()
+            };
+            let edition_line = if ws_pkg.is_some_and(|p| p.contains_key("edition")) {
+                "edition.workspace = true".to_owned()
+            } else {
+                "edition = \"2021\"".to_owned()
+            };
+            let mut cargo_toml =
+                format!("[package]\nname = \"{shared_name}\"\n{version_line}\n{edition_line}\n");
+            if ws_pkg.is_some_and(|p| p.contains_key("license")) {
+                cargo_toml.push_str("license.workspace = true\n");
+            }
+            edits.push(FileEdit {
+                repo: repo.clone(),
+                path: cargo_toml_path.clone(),
+                kind: FileEditKind::CreateFile,
+                start_byte: 0,
+                end_byte: 0,
+                replacement: cargo_toml,
+                description: format!(
+                    "Create `{cargo_toml_path}` for `#![no_std]` shared crate `{shared_name}`"
+                ),
+            });
+
+            let mut lib_rs = String::new();
+            let _ = writeln!(
+                lib_rs,
+                "//! Pure, `#![no_std]` shared primitives consolidated by `vein --consolidate-algo-equiv`."
+            );
+            let _ = writeln!(lib_rs, "#![no_std]");
+            let _ = writeln!(lib_rs, "#![forbid(unsafe_code)]");
+            for (_, fn_src) in new_fns {
+                let _ = writeln!(lib_rs, "\n{fn_src}");
+            }
+            if let Some(wmod) = &witness_mod_src {
+                let _ = write!(lib_rs, "\n{wmod}");
+            }
+            edits.push(FileEdit {
+                repo: repo.clone(),
+                path: lib_rs_path.clone(),
+                kind: FileEditKind::CreateFile,
+                start_byte: 0,
+                end_byte: 0,
+                replacement: lib_rs,
+                description: format!(
+                    "Create `{lib_rs_path}` with {} Lean-verified canonical helper(s)",
+                    new_fns.len()
+                ),
+            });
+
+            if let Some(ws_edit) =
+                workspace_member_edit(repo, root_manifest, workspace_table, &member_dir)?
+            {
+                edits.push(ws_edit);
+            }
+            touched_crates.insert(shared_name.clone());
         }
 
-        if new_fns.is_empty() {
-            continue;
-        }
-
-        let root_key = (repo.clone(), "Cargo.toml".to_owned());
-        let root_manifest = manifests.get(&root_key).ok_or_else(|| {
-            format!(
-                "cannot scaffold shared crate `{shared_name}` in `{repo}` without root `Cargo.toml`"
-            )
-        })?;
-        let root_table: toml::Table = root_manifest
-            .parse()
-            .map_err(|e| format!("root `Cargo.toml` in `{repo}` is not valid TOML: {e}"))?;
-        let workspace_table = root_table
-            .get("workspace")
-            .and_then(toml::Value::as_table)
-            .ok_or_else(|| format!("root `Cargo.toml` in `{repo}` is not a Cargo `[workspace]`"))?;
-        let ws_pkg = workspace_table
-            .get("package")
-            .and_then(toml::Value::as_table);
-
-        let version_line = if ws_pkg.is_some_and(|p| p.contains_key("version")) {
-            "version.workspace = true".to_owned()
-        } else {
-            "version = \"0.1.0\"".to_owned()
-        };
-        let edition_line = if ws_pkg.is_some_and(|p| p.contains_key("edition")) {
-            "edition.workspace = true".to_owned()
-        } else {
-            "edition = \"2021\"".to_owned()
-        };
-        let mut cargo_toml =
-            format!("[package]\nname = \"{shared_name}\"\n{version_line}\n{edition_line}\n");
-        if ws_pkg.is_some_and(|p| p.contains_key("license")) {
-            cargo_toml.push_str("license.workspace = true\n");
-        }
-        edits.push(FileEdit {
-            repo: repo.clone(),
-            path: cargo_toml_path.clone(),
-            kind: FileEditKind::CreateFile,
-            start_byte: 0,
-            end_byte: 0,
-            replacement: cargo_toml,
-            description: format!(
-                "Create `{cargo_toml_path}` for `#![no_std]` shared crate `{shared_name}`"
-            ),
-        });
-
-        let mut lib_rs = String::new();
-        let _ = writeln!(
-            lib_rs,
-            "//! Pure, `#![no_std]` shared primitives consolidated by `vein --consolidate-algo-equiv`."
-        );
-        let _ = writeln!(lib_rs, "#![no_std]");
-        let _ = writeln!(lib_rs, "#![forbid(unsafe_code)]");
-        for (_, fn_src) in new_fns {
-            let _ = writeln!(lib_rs, "\n{fn_src}");
-        }
-        edits.push(FileEdit {
-            repo: repo.clone(),
-            path: lib_rs_path.clone(),
-            kind: FileEditKind::CreateFile,
-            start_byte: 0,
-            end_byte: 0,
-            replacement: lib_rs,
-            description: format!(
-                "Create `{lib_rs_path}` with {} Lean-verified canonical helper(s)",
-                new_fns.len()
-            ),
-        });
-
-        if let Some(ws_edit) =
-            workspace_member_edit(repo, root_manifest, workspace_table, &member_dir)?
+        // Emit persistent Lean 4 equivalence proof certificate bundle when enabled and at least
+        // one Lean-verified member was consolidated in this repo.
+        if plan.emit_proof_cert
+            && let Some(matches) = verified_matches_by_repo.get(repo)
+            && !matches.is_empty()
         {
-            edits.push(ws_edit);
+            let bundle_src = synthesize_lean_equiv_bundle(matches);
+            check_lean_proof_soundness_tokens(&bundle_src)?;
+            let existing_cert = sources.get(&(repo.clone(), cert_rel_path.clone()));
+            if creating_crate || existing_cert.is_none() {
+                edits.push(FileEdit {
+                    repo: repo.clone(),
+                    path: cert_rel_path.clone(),
+                    kind: FileEditKind::CreateFile,
+                    start_byte: 0,
+                    end_byte: 0,
+                    replacement: bundle_src,
+                    description: format!(
+                        "Create persistent Lean 4 equivalence certificate `{cert_rel_path}` ({} proof(s))",
+                        matches.len()
+                    ),
+                });
+            } else if let Some(prev_cert) = existing_cert {
+                let append_src = prepare_appended_lean_bundle(prev_cert, &bundle_src)?;
+                edits.push(FileEdit {
+                    repo: repo.clone(),
+                    path: cert_rel_path.clone(),
+                    kind: FileEditKind::CreateOrAppendFile,
+                    start_byte: 0,
+                    end_byte: 0,
+                    replacement: append_src,
+                    description: format!(
+                        "Append {} Lean 4 equivalence proof(s) to `{cert_rel_path}`",
+                        matches.len()
+                    ),
+                });
+            }
+            proof_cert_path = Some(cert_rel_path);
         }
-        touched_crates.insert(shared_name.clone());
     }
 
-    // Wire path dependencies into every consumer crate's `Cargo.toml` that does not already
-    // declare a dependency on `shared_name`.
-    for ((repo, manifest_path), rel_path) in consumer_manifests {
+    // Wire dependencies into every consumer crate's `Cargo.toml` that does not already
+    // declare a dependency on the target shared/external crate.
+    for ((repo, manifest_path, dep_name), entry) in consumer_deps {
         if manifests
             .get(&(repo.clone(), manifest_path.clone()))
-            .is_some_and(|m| manifest_declares_dependency(m, shared_name))
+            .is_some_and(|m| manifest_declares_dependency(m, &dep_name))
         {
             continue;
         }
-        let entry = format!("{shared_name} = {{ path = \"{rel_path}\" }}");
         edits.push(FileEdit {
             repo,
             path: manifest_path.clone(),
@@ -3014,7 +4918,7 @@ pub fn build_algo_consolidation_edits(
             start_byte: 0,
             end_byte: 0,
             replacement: entry,
-            description: format!("Add `{shared_name}` path dependency to `{manifest_path}`"),
+            description: format!("Add `{dep_name}` dependency to `{manifest_path}`"),
         });
     }
 
@@ -3062,6 +4966,9 @@ pub fn build_algo_consolidation_edits(
         touched_crates: touched_crates.into_iter().collect(),
         edits,
         unified_diff,
+        proof_cert_path,
+        emitted_witness_tests,
+        synthesized_base_helpers,
     })
 }
 
@@ -3529,12 +5436,17 @@ mod tests {
 
         assert_eq!(built.consolidated_classes, 2);
         assert_eq!(built.rewritten_functions, 3);
+        assert_eq!(
+            built.proof_cert_path.as_deref(),
+            Some("crates/digest-core/proofs/EquivCerts.lean")
+        );
         assert!(
             built
                 .edits
                 .iter()
+                .filter(|e| e.path != "crates/digest-core/proofs/EquivCerts.lean")
                 .all(|e| e.kind != FileEditKind::CreateFile),
-            "incremental mode must not emit CreateFile edits: {:#?}",
+            "incremental mode must not emit CreateFile edits for crate sources/manifests: {:#?}",
             built.edits
         );
         assert!(
@@ -3797,5 +5709,551 @@ mod tests {
             plan.classes.iter().all(|c| c.factored_from.is_none()),
             "non-equivalent functions must NEVER be factored: {plan:#?}"
         );
+    }
+
+    #[test]
+    fn emits_persistent_proof_cert_and_witness_tests_fresh_and_incremental() {
+        let manifests = make_workspace_manifests(&["a", "b", "c"]);
+        let mut sources = BTreeMap::new();
+        sources.insert(
+            ("ws".to_owned(), "crates/a/src/lib.rs".to_owned()),
+            concat!(
+                "pub fn is_blake3_hex(v: &str) -> bool {\n",
+                "    v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())\n",
+                "}\n",
+            )
+            .to_owned(),
+        );
+        sources.insert(
+            ("ws".to_owned(), "crates/b/src/lib.rs".to_owned()),
+            concat!(
+                "pub fn is_blake3_hex(s: &str) -> bool {\n",
+                "    s.len() == 64 && s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))\n",
+                "}\n",
+            )
+            .to_owned(),
+        );
+        // Crate `c` has a drifted (strictly weaker) copy allowing uppercase hex.
+        sources.insert(
+            ("ws".to_owned(), "crates/c/src/lib.rs".to_owned()),
+            concat!(
+                "pub fn is_blake3_hex(s: &str) -> bool {\n",
+                "    s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit())\n",
+                "}\n",
+            )
+            .to_owned(),
+        );
+
+        let cfg = AlgoConsolidateConfig {
+            shared_crate_name: "digest-core".to_owned(),
+            ..AlgoConsolidateConfig::default()
+        };
+        let plan = plan_algo_consolidation(&sources, &manifests, &cfg).unwrap();
+        assert_eq!(plan.classes.len(), 1);
+        assert!(plan.emit_proof_cert);
+        assert!(plan.emit_witness_tests);
+        let cls = &plan.classes[0];
+        let verified: BTreeSet<String> = cls.members.iter().map(|m| m.id.clone()).collect();
+
+        // 1. Fresh crate with explicit drift witnesses (unsorted + duplicated to test sorting/dedup).
+        let w_upper = "C".repeat(64);
+        let w_short = "abc".to_owned();
+        let mut witnesses = BTreeMap::new();
+        witnesses.insert(
+            cls.algo_hash.clone(),
+            vec![w_upper.clone(), w_short.clone(), w_upper.clone()],
+        );
+        let built = build_algo_consolidation_edits_with_witnesses(
+            &plan,
+            &verified,
+            &BTreeMap::new(),
+            &witnesses,
+            &sources,
+            &manifests,
+        )
+        .unwrap();
+
+        assert_eq!(
+            built.proof_cert_path.as_deref(),
+            Some("crates/digest-core/proofs/EquivCerts.lean")
+        );
+        assert_eq!(built.emitted_witness_tests, 2);
+
+        let cert_edit = built
+            .edits
+            .iter()
+            .find(|e| e.path == "crates/digest-core/proofs/EquivCerts.lean")
+            .expect("must emit EquivCerts.lean");
+        assert_eq!(cert_edit.kind, FileEditKind::CreateFile);
+        assert!(
+            check_lean_proof_soundness_tokens(&cert_edit.replacement).is_ok(),
+            "EquivCerts.lean must contain zero sorry/axiom:\n{}",
+            cert_edit.replacement
+        );
+        assert!(
+            cert_edit.replacement.contains("namespace VeinEquiv_001_"),
+            "{}",
+            cert_edit.replacement
+        );
+        assert!(
+            cert_edit.replacement.contains("namespace VeinEquiv_002_"),
+            "{}",
+            cert_edit.replacement
+        );
+
+        let shared_lib = apply_for_path(&built.edits, "ws", "crates/digest-core/src/lib.rs", None);
+        syn::parse_file(&shared_lib).expect("shared lib.rs with witness_tests must parse");
+        assert!(shared_lib.contains("#![no_std]"), "{shared_lib}");
+        assert!(shared_lib.contains("mod witness_tests"), "{shared_lib}");
+        assert!(
+            shared_lib.contains("fn rejects_drifted_witnesses()"),
+            "{shared_lib}"
+        );
+        let pos_short = shared_lib
+            .find(&format!("assert!(!{}({w_short:?}));", cls.canonical_name))
+            .expect("short witness assertion present");
+        let pos_upper = shared_lib
+            .find(&format!("assert!(!{}({w_upper:?}));", cls.canonical_name))
+            .expect("upper witness assertion present");
+        assert!(
+            pos_upper < pos_short,
+            "witness assertions must be sorted deterministically:\n{shared_lib}"
+        );
+
+        // 2. Adopted drift class with NO explicit `drift_witnesses` still synthesizes a guaranteed-rejected witness.
+        let mut adopted_drift = BTreeMap::new();
+        adopted_drift.insert(
+            cls.algo_hash.clone(),
+            vec![DriftSite {
+                repo: "ws".to_owned(),
+                path: "crates/c/src/lib.rs".to_owned(),
+                symbol: "is_blake3_hex".to_owned(),
+                line: 1,
+            }],
+        );
+        let built_adopted =
+            build_algo_consolidation_edits(&plan, &verified, &adopted_drift, &sources, &manifests)
+                .unwrap();
+        assert_eq!(built_adopted.adopted_drift_functions, 1);
+        assert_eq!(built_adopted.emitted_witness_tests, 1);
+        let adopted_lib = apply_for_path(
+            &built_adopted.edits,
+            "ws",
+            "crates/digest-core/src/lib.rs",
+            None,
+        );
+        syn::parse_file(&adopted_lib).expect("adopted drift lib.rs parses");
+        assert!(
+            adopted_lib.contains(&format!(
+                "assert!(!{}({:?}));",
+                cls.canonical_name,
+                "A".repeat(64)
+            )),
+            "auto-synthesized fallback witness should reject 64-char uppercase hex:\n{adopted_lib}"
+        );
+
+        // 3. Incremental update when `EquivCerts.lean` already exists appends via `CreateOrAppendFile`
+        //    without duplicating `import` lines or colliding namespaces.
+        let mut inc_manifests = make_workspace_manifests(&["digest-core", "a", "b"]);
+        inc_manifests.insert(
+            ("ws".to_owned(), "crates/a/Cargo.toml".to_owned()),
+            "[package]\nname = \"a\"\nversion.workspace = true\nedition.workspace = true\n\n[dependencies]\ndigest-core = { workspace = true }\n".to_owned(),
+        );
+        let mut inc_sources = BTreeMap::new();
+        inc_sources.insert(
+            ("ws".to_owned(), "crates/digest-core/src/lib.rs".to_owned()),
+            "#![no_std]\n#![forbid(unsafe_code)]\n\npub fn existing_hex64(v: &str) -> bool {\n    v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())\n}\n".to_owned(),
+        );
+        inc_sources.insert(
+            (
+                "ws".to_owned(),
+                "crates/digest-core/proofs/EquivCerts.lean".to_owned(),
+            ),
+            cert_edit.replacement.clone(),
+        );
+        inc_sources.insert(
+            ("ws".to_owned(), "crates/a/src/lib.rs".to_owned()),
+            "pub fn is_blake3_hex(v: &str) -> bool {\n    v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())\n}\n".to_owned(),
+        );
+        let inc_cfg = AlgoConsolidateConfig {
+            shared_crate_name: "digest-core".to_owned(),
+            into_existing_crate: true,
+            ..AlgoConsolidateConfig::default()
+        };
+        let inc_plan = plan_algo_consolidation(&inc_sources, &inc_manifests, &inc_cfg).unwrap();
+        let inc_verified: BTreeSet<String> = inc_plan
+            .classes
+            .iter()
+            .flat_map(|c| c.members.iter().map(|m| m.id.clone()))
+            .collect();
+        let inc_built = build_algo_consolidation_edits(
+            &inc_plan,
+            &inc_verified,
+            &BTreeMap::new(),
+            &inc_sources,
+            &inc_manifests,
+        )
+        .unwrap();
+        let inc_cert_edit = inc_built
+            .edits
+            .iter()
+            .find(|e| e.path == "crates/digest-core/proofs/EquivCerts.lean")
+            .expect("must append to existing EquivCerts.lean");
+        assert_eq!(inc_cert_edit.kind, FileEditKind::CreateOrAppendFile);
+        let updated_cert = apply_for_path(
+            &inc_built.edits,
+            "ws",
+            "crates/digest-core/proofs/EquivCerts.lean",
+            Some(&cert_edit.replacement),
+        );
+        assert_eq!(
+            updated_cert.matches("import Std.Tactic.BVDecide").count(),
+            1,
+            "appended EquivCerts.lean must not duplicate `import` mid-file:\n{updated_cert}"
+        );
+        assert!(
+            check_lean_proof_soundness_tokens(&updated_cert).is_ok(),
+            "{updated_cert}"
+        );
+    }
+
+    #[test]
+    fn synthesizes_param_base_helper_for_length_and_prefix_families_with_lean_proofs() {
+        let manifests = make_workspace_manifests(&["a", "b"]);
+        let mut sources = BTreeMap::new();
+        sources.insert(
+            ("ws".to_owned(), "crates/a/src/lib.rs".to_owned()),
+            concat!(
+                "pub fn is_sha1_hex(v: &str) -> bool {\n",
+                "    v.len() == 40 && v.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())\n",
+                "}\n",
+                "\n",
+                "pub fn is_blake3_hex(v: &str) -> bool {\n",
+                "    v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())\n",
+                "}\n",
+                "\n",
+                "pub fn is_b3_digest(s: &str) -> bool {\n",
+                "    s.strip_prefix(\"b3:\").is_some_and(|r| r.len() == 64 && r.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))\n",
+                "}\n",
+                "\n",
+                "pub fn is_sha256_digest(s: &str) -> bool {\n",
+                "    s.strip_prefix(\"sha256:\").is_some_and(|r| r.len() == 64 && r.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))\n",
+                "}\n",
+            )
+            .to_owned(),
+        );
+        sources.insert(
+            ("ws".to_owned(), "crates/b/src/lib.rs".to_owned()),
+            concat!(
+                "pub fn is_sha1_hex(s: &str) -> bool {\n",
+                "    s.len() == 40 && s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))\n",
+                "}\n",
+                "\n",
+                "pub fn is_blake3_hex(s: &str) -> bool {\n",
+                "    s.len() == 64 && s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))\n",
+                "}\n",
+                "\n",
+                "pub fn is_b3_digest(val: &str) -> bool {\n",
+                "    val.strip_prefix(\"b3:\").is_some_and(|r| r.len() == 64 && r.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)))\n",
+                "}\n",
+                "\n",
+                "pub fn is_sha256_digest(val: &str) -> bool {\n",
+                "    val.strip_prefix(\"sha256:\").is_some_and(|r| r.len() == 64 && r.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)))\n",
+                "}\n",
+            )
+            .to_owned(),
+        );
+
+        let cfg = AlgoConsolidateConfig {
+            shared_crate_name: "digest-core".to_owned(),
+            factor_shared_crate: true,
+            synthesize_param_bases: true,
+            ..AlgoConsolidateConfig::default()
+        };
+        let plan = plan_algo_consolidation(&sources, &manifests, &cfg).unwrap();
+        assert_eq!(plan.classes.len(), 4, "{plan:#?}");
+        assert_eq!(
+            plan.synthesized_bases.len(),
+            2,
+            "should synthesize one length base and one prefix base: {:#?}",
+            plan.synthesized_bases
+        );
+
+        let len_base = plan
+            .synthesized_bases
+            .iter()
+            .find(|b| b.signature_key == "(&str, Usize) -> Bool")
+            .expect("must synthesize usize length base helper");
+        assert!(
+            len_base.name.ends_with("_with_len"),
+            "expected `*_with_len`, got `{}`",
+            len_base.name
+        );
+        assert!(
+            len_base.fn_src.contains("expected_len: usize"),
+            "{}",
+            len_base.fn_src
+        );
+
+        let pfx_base = plan
+            .synthesized_bases
+            .iter()
+            .find(|b| b.signature_key == "(&str, &str) -> Bool")
+            .expect("must synthesize &str prefix base helper");
+        assert!(
+            pfx_base.name.ends_with("_with_prefix"),
+            "expected `*_with_prefix`, got `{}`",
+            pfx_base.name
+        );
+        assert!(
+            pfx_base.fn_src.contains("prefix: &str"),
+            "{}",
+            pfx_base.fn_src
+        );
+
+        let by_name: BTreeMap<&str, &ConsolidationClass> = plan
+            .classes
+            .iter()
+            .map(|c| (c.canonical_name.as_str(), c))
+            .collect();
+        assert_eq!(
+            by_name["is_sha1_hex"].factored_from.as_deref(),
+            Some(len_base.name.as_str())
+        );
+        assert_eq!(
+            by_name["is_blake3_hex"].factored_from.as_deref(),
+            Some(len_base.name.as_str())
+        );
+        assert!(
+            by_name["is_sha1_hex"].canonical_fn_src.contains(", 40)"),
+            "{}",
+            by_name["is_sha1_hex"].canonical_fn_src
+        );
+        assert!(
+            by_name["is_blake3_hex"].canonical_fn_src.contains(", 64)"),
+            "{}",
+            by_name["is_blake3_hex"].canonical_fn_src
+        );
+        assert_eq!(
+            by_name["is_b3_digest"].factored_from.as_deref(),
+            Some(pfx_base.name.as_str())
+        );
+        assert_eq!(
+            by_name["is_sha256_digest"].factored_from.as_deref(),
+            Some(pfx_base.name.as_str())
+        );
+
+        // Every member proof across all 4 classes is sound (zero sorry/axiom).
+        for cls in &plan.classes {
+            for m in &cls.members {
+                assert!(
+                    check_lean_proof_soundness_tokens(&m.lean_proof).is_ok(),
+                    "unsound proof for {}:\n{}",
+                    m.id,
+                    m.lean_proof
+                );
+            }
+        }
+
+        // Full verification emits both synthesized base helpers and all 4 specializations.
+        let all_verified: BTreeSet<String> = plan
+            .classes
+            .iter()
+            .flat_map(|c| c.members.iter().map(|m| m.id.clone()))
+            .collect();
+        let built = build_algo_consolidation_edits(
+            &plan,
+            &all_verified,
+            &BTreeMap::new(),
+            &sources,
+            &manifests,
+        )
+        .unwrap();
+        assert_eq!(built.synthesized_base_helpers, 2);
+        let shared_lib = apply_for_path(&built.edits, "ws", "crates/digest-core/src/lib.rs", None);
+        syn::parse_file(&shared_lib).expect("lib.rs with synthesized base helpers must parse");
+        assert!(
+            shared_lib.contains(&format!("pub fn {}", len_base.name)),
+            "{shared_lib}"
+        );
+        assert!(
+            shared_lib.contains(&format!("pub fn {}", pfx_base.name)),
+            "{shared_lib}"
+        );
+
+        // Partial verification: verifying only `is_sha1_hex` emits ONLY the length base helper.
+        let only_sha1: BTreeSet<String> = by_name["is_sha1_hex"]
+            .members
+            .iter()
+            .map(|m| m.id.clone())
+            .collect();
+        let partial = build_algo_consolidation_edits(
+            &plan,
+            &only_sha1,
+            &BTreeMap::new(),
+            &sources,
+            &manifests,
+        )
+        .unwrap();
+        assert_eq!(partial.synthesized_base_helpers, 1);
+        let partial_lib =
+            apply_for_path(&partial.edits, "ws", "crates/digest-core/src/lib.rs", None);
+        syn::parse_file(&partial_lib).expect("partial lib.rs parses");
+        assert!(partial_lib.contains(&format!("pub fn {}", len_base.name)));
+        assert!(!partial_lib.contains(&format!("pub fn {}", pfx_base.name)));
+
+        // Disabling `synthesize_param_bases` leaves `synthesized_bases` empty.
+        let cfg_off = AlgoConsolidateConfig {
+            shared_crate_name: "digest-core".to_owned(),
+            synthesize_param_bases: false,
+            ..AlgoConsolidateConfig::default()
+        };
+        let off_plan = plan_algo_consolidation(&sources, &manifests, &cfg_off).unwrap();
+        assert!(off_plan.synthesized_bases.is_empty());
+        assert!(off_plan.classes.iter().all(|c| c.factored_from.is_none()));
+    }
+
+    #[test]
+    fn cross_repo_fleet_leaf_consolidation_delegates_directly_without_scaffolding_duplicate_crate()
+    {
+        let mut manifests = make_workspace_manifests(&["a", "b"]);
+        // Crate `b` already declares `onix-core-primitives` directly.
+        manifests.insert(
+            ("ws".to_owned(), "crates/b/Cargo.toml".to_owned()),
+            "[package]\nname = \"b\"\nversion.workspace = true\nedition.workspace = true\n\n[dependencies]\nonix-core-primitives = { workspace = true }\n".to_owned(),
+        );
+
+        let mut sources = BTreeMap::new();
+        sources.insert(
+            ("ws".to_owned(), "crates/a/src/lib.rs".to_owned()),
+            concat!(
+                "pub fn check_digest_a(v: &str) -> bool {\n",
+                "    v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())\n",
+                "}\n",
+            )
+            .to_owned(),
+        );
+        sources.insert(
+            ("ws".to_owned(), "crates/b/src/lib.rs".to_owned()),
+            concat!(
+                "pub fn check_digest_b(s: &str) -> bool {\n",
+                "    s.len() == 64 && s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))\n",
+                "}\n",
+            )
+            .to_owned(),
+        );
+
+        let leaf_src = concat!(
+            "#![no_std]\n",
+            "pub fn is_blake3_hex(v: &str) -> bool {\n",
+            "    v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())\n",
+            "}\n",
+        );
+
+        // 1. With non-empty `dep_spec`, both crates delegate directly to `onix_core_primitives`
+        //    and NO duplicate local `crates/vein-shared-core` crate is scaffolded!
+        let fleet_leaves = vec![FleetLeafSource {
+            crate_name: "onix-core-primitives".to_owned(),
+            dep_spec: "{ path = \"../../onix-core/crates/onix-core-primitives\" }".to_owned(),
+            rel_path: "src/lib.rs".to_owned(),
+            source: leaf_src.to_owned(),
+        }];
+        let cfg = AlgoConsolidateConfig::default();
+        let plan = plan_algo_consolidation_against_fleet(&sources, &manifests, &fleet_leaves, &cfg)
+            .unwrap();
+        assert_eq!(plan.classes.len(), 1, "{plan:#?}");
+        let cls = &plan.classes[0];
+        assert!(cls.reused_existing);
+        assert_eq!(
+            cls.external_crate_name.as_deref(),
+            Some("onix-core-primitives")
+        );
+        assert_eq!(
+            cls.external_dep_spec.as_deref(),
+            Some("{ path = \"../../onix-core/crates/onix-core-primitives\" }")
+        );
+        assert_eq!(cls.canonical_name, "is_blake3_hex");
+        assert_eq!(cls.members.len(), 2);
+        for m in &cls.members {
+            assert!(
+                check_lean_proof_soundness_tokens(&m.lean_proof).is_ok(),
+                "fleet proof must be sound:\n{}",
+                m.lean_proof
+            );
+        }
+
+        let verified: BTreeSet<String> = cls.members.iter().map(|m| m.id.clone()).collect();
+        let built = build_algo_consolidation_edits_with_witnesses(
+            &plan,
+            &verified,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &sources,
+            &manifests,
+        )
+        .unwrap();
+
+        assert_eq!(built.consolidated_classes, 1);
+        assert_eq!(built.rewritten_functions, 2);
+        assert!(
+            built.proof_cert_path.is_none(),
+            "all-external consolidation must not scaffold local shared crate cert"
+        );
+        assert!(
+            built
+                .edits
+                .iter()
+                .all(|e| !e.path.starts_with("crates/vein-shared-core") && e.path != "Cargo.toml"),
+            "must NOT scaffold duplicate local shared crate or edit root Cargo.toml: {:#?}",
+            built.edits
+        );
+
+        let updated_a = apply_for_path(
+            &built.edits,
+            "ws",
+            "crates/a/src/lib.rs",
+            sources
+                .get(&("ws".to_owned(), "crates/a/src/lib.rs".to_owned()))
+                .map(String::as_str),
+        );
+        syn::parse_file(&updated_a).expect("delegated crate `a` parses");
+        assert!(
+            updated_a.contains("onix_core_primitives::is_blake3_hex(v)"),
+            "{updated_a}"
+        );
+
+        let updated_a_manifest = apply_for_path(
+            &built.edits,
+            "ws",
+            "crates/a/Cargo.toml",
+            manifests
+                .get(&("ws".to_owned(), "crates/a/Cargo.toml".to_owned()))
+                .map(String::as_str),
+        );
+        assert!(
+            updated_a_manifest.contains(
+                "onix-core-primitives = { path = \"../../onix-core/crates/onix-core-primitives\" }"
+            ),
+            "{updated_a_manifest}"
+        );
+        assert!(
+            built.edits.iter().all(|e| e.path != "crates/b/Cargo.toml"),
+            "crate `b` already declares `onix-core-primitives` and must not be edited"
+        );
+
+        // 2. With empty `dep_spec`, ONLY crate `b` (already declaring the dep) is consolidated!
+        let existing_dep_only = vec![FleetLeafSource {
+            crate_name: "onix-core-primitives".to_owned(),
+            dep_spec: String::new(),
+            rel_path: "src/lib.rs".to_owned(),
+            source: leaf_src.to_owned(),
+        }];
+        let plan_dep_only =
+            plan_algo_consolidation_against_fleet(&sources, &manifests, &existing_dep_only, &cfg)
+                .unwrap();
+        assert_eq!(plan_dep_only.classes.len(), 1);
+        assert_eq!(plan_dep_only.classes[0].members.len(), 1);
+        assert_eq!(plan_dep_only.classes[0].members[0].crate_name, "b");
+        assert_eq!(plan_dep_only.classes[0].skipped.len(), 1);
     }
 }

@@ -15,8 +15,8 @@ use std::fmt::Write as _;
 use syn::visit::Visit;
 
 use crate::extract::lean_proof::{
-    FlatAdtMap, collect_flat_adts, collect_nonempty_vars_from_cond, expr_nonneg_int_lit,
-    expr_seq_base_ident,
+    DESUGARED_SELF_PARAM, FlatAdtMap, collect_flat_adts, collect_nonempty_vars_from_cond,
+    collect_pure_impl_methods, expr_nonneg_int_lit, expr_seq_base_ident,
 };
 use crate::extract::{
     LeanSynthesisContext, synthesize_differential_test, synthesize_lean_equiv_theorem_with_context,
@@ -230,6 +230,10 @@ pub enum AlgoExpr {
     },
     StripPrefix(Box<AlgoExpr>, Box<AlgoExpr>),
     Field(Box<AlgoExpr>, String),
+    Struct {
+        name: String,
+        fields: Vec<(String, AlgoExpr)>,
+    },
     If {
         cond: Box<AlgoExpr>,
         then_e: Box<AlgoExpr>,
@@ -289,6 +293,9 @@ impl AlgoExpr {
                 then_e,
                 else_e,
             } => 1 + cond.node_count() + then_e.node_count() + else_e.node_count(),
+            Self::Struct { fields, .. } => {
+                1 + fields.iter().map(|(_, v)| v.node_count()).sum::<usize>()
+            }
             Self::Call { args, .. } => 1 + args.iter().map(Self::node_count).sum::<usize>(),
         }
     }
@@ -464,6 +471,19 @@ impl AlgoExpr {
                 Box::new(a.substitute_params_inner(param_args, depth_shift, budget)?),
                 name.clone(),
             ),
+            Self::Struct { name, fields } => {
+                let mut new_fields = Vec::with_capacity(fields.len());
+                for (fname, fexpr) in fields {
+                    new_fields.push((
+                        fname.clone(),
+                        fexpr.substitute_params_inner(param_args, depth_shift, budget)?,
+                    ));
+                }
+                Self::Struct {
+                    name: name.clone(),
+                    fields: new_fields,
+                }
+            }
             Self::If {
                 cond,
                 then_e,
@@ -510,18 +530,21 @@ struct LowerEnv<'h> {
     nodes: usize,
     /// Optional table of pure same-file helper functions: name -> (param_count, body_ir).
     helpers: &'h BTreeMap<String, (usize, AlgoExpr)>,
+    /// Enclosing `impl` type name when lowering a desugared inherent method.
+    self_type: Option<&'h str>,
     /// Remaining inline depth for helper calls.
     inline_depth: usize,
 }
 
 impl<'h> LowerEnv<'h> {
-    fn new(helpers: &'h BTreeMap<String, (usize, AlgoExpr)>) -> Self {
+    fn new(helpers: &'h BTreeMap<String, (usize, AlgoExpr)>, self_type: Option<&'h str>) -> Self {
         Self {
             scopes: vec![BTreeMap::new()],
             nonempty_vars: BTreeSet::new(),
             binder_depth: 0,
             nodes: 0,
             helpers,
+            self_type,
             inline_depth: MAX_HELPER_INLINE_DEPTH,
         }
     }
@@ -562,7 +585,9 @@ impl<'h> LowerEnv<'h> {
     }
 
     fn bind(&mut self, name: String, expr: AlgoExpr) {
-        self.nonempty_vars.remove(&name);
+        let prefix = format!("{name}.");
+        self.nonempty_vars
+            .retain(|k| k != &name && !k.starts_with(&prefix));
         if let Some(top) = self.scopes.last_mut() {
             top.insert(name, expr);
         }
@@ -657,13 +682,14 @@ fn strip_parens_and_refs(mut expr: &syn::Expr) -> &syn::Expr {
 pub fn lower_item_fn(item_fn: &syn::ItemFn) -> Option<AlgoExpr> {
     let empty_helpers = BTreeMap::new();
     let empty_consts = PrimitiveConstMap::new();
-    lower_item_fn_with_context(item_fn, &empty_helpers, &empty_consts)
+    lower_item_fn_with_context(item_fn, &empty_helpers, &empty_consts, None)
 }
 
 fn lower_item_fn_with_context(
     item_fn: &syn::ItemFn,
     helpers: &BTreeMap<String, (usize, AlgoExpr)>,
     consts: &PrimitiveConstMap,
+    self_type: Option<&str>,
 ) -> Option<AlgoExpr> {
     if item_fn.attrs.iter().any(is_test_attr) {
         return None;
@@ -685,7 +711,7 @@ fn lower_item_fn_with_context(
     let pattern_consts = ConstScope::default();
     canonicalize_fn_block(sig, &mut block, &const_scope, &pattern_consts);
 
-    let mut env = LowerEnv::new(helpers);
+    let mut env = LowerEnv::new(helpers, self_type);
     for (idx, input) in sig.inputs.iter().enumerate() {
         let syn::FnArg::Typed(pat_ty) = input else {
             return None;
@@ -726,6 +752,19 @@ fn lower_stmts(stmts: &[syn::Stmt], env: &mut LowerEnv<'_>) -> Option<AlgoExpr> 
             env.push_scope();
             env.bind(acc_name, fold_expr);
             let res = lower_stmts(&rest[1..], env);
+            env.pop_scope();
+            env.nonempty_vars = saved_nonempty;
+            return res;
+        }
+
+        // Single-field tuple struct irrefutable destructuring: `let Wrapper(x) = init; rest`
+        if let Some(inner_name) = extract_newtype_pat_ident(&local.pat) {
+            let init_expr = lower_expr(&init.expr, env)?;
+            let field_expr = AlgoExpr::Field(Box::new(init_expr), "0".to_owned());
+            let saved_nonempty = env.nonempty_vars.clone();
+            env.push_scope();
+            env.bind(inner_name, field_expr);
+            let res = lower_stmts(rest, env);
             env.pop_scope();
             env.nonempty_vars = saved_nonempty;
             return res;
@@ -1203,9 +1242,38 @@ fn lower_expr(expr: &syn::Expr, env: &mut LowerEnv<'_>) -> Option<AlgoExpr> {
         syn::Expr::Match(em) => lower_match_expr(em, env),
         syn::Expr::MethodCall(mc) => lower_method_call(mc, env),
         syn::Expr::Call(ec) => lower_call_expr(ec, env),
+        syn::Expr::Struct(es) => lower_struct_expr(es, env),
         syn::Expr::Macro(em) => lower_macro_expr(em, env),
         _ => None,
     }
+}
+
+fn lower_struct_expr(es: &syn::ExprStruct, env: &mut LowerEnv<'_>) -> Option<AlgoExpr> {
+    if es.qself.is_some() || es.rest.is_some() {
+        return None;
+    }
+    let name = es
+        .path
+        .segments
+        .iter()
+        .map(|s| s.ident.to_string())
+        .collect::<Vec<_>>()
+        .join("::");
+    let mut fields: BTreeMap<String, AlgoExpr> = BTreeMap::new();
+    for fval in &es.fields {
+        let syn::Member::Named(id) = &fval.member else {
+            return None;
+        };
+        let fname = id.to_string();
+        let fexpr = lower_expr(&fval.expr, env)?;
+        if fields.insert(fname, fexpr).is_some() {
+            return None;
+        }
+    }
+    Some(AlgoExpr::Struct {
+        name,
+        fields: fields.into_iter().collect(),
+    })
 }
 
 fn lower_lit(lit: &syn::Lit) -> Option<AlgoExpr> {
@@ -1257,6 +1325,29 @@ fn lower_if_expr(ei: &syn::ExprIf, env: &mut LowerEnv<'_>) -> Option<AlgoExpr> {
     })
 }
 
+fn extract_newtype_pat_ident(pat: &syn::Pat) -> Option<String> {
+    let mut cur = pat;
+    loop {
+        match cur {
+            syn::Pat::Paren(pp) => cur = &pp.pat,
+            syn::Pat::Reference(pr) if pr.mutability.is_none() => cur = &pr.pat,
+            syn::Pat::Type(pt) => cur = &pt.pat,
+            _ => break,
+        }
+    }
+    let syn::Pat::TupleStruct(pts) = cur else {
+        return None;
+    };
+    if pts.qself.is_some() || pts.path.segments.len() != 1 || pts.elems.len() != 1 {
+        return None;
+    }
+    let name = pts.path.segments[0].ident.to_string();
+    if matches!(name.as_str(), "Some" | "Ok" | "Err") {
+        return None;
+    }
+    simple_pat_ident(&pts.elems[0])
+}
+
 fn extract_some_or_ok_pat_ident(pat: &syn::Pat) -> Option<String> {
     let syn::Pat::TupleStruct(pts) = pat else {
         return None;
@@ -1290,10 +1381,44 @@ fn is_none_err_or_wild_pat(pat: &syn::Pat) -> bool {
     }
 }
 
+fn pat_bool_lit(pat: &syn::Pat) -> Option<bool> {
+    let mut cur = pat;
+    while let syn::Pat::Paren(pp) = cur {
+        cur = &pp.pat;
+    }
+    match cur {
+        syn::Pat::Lit(syn::ExprLit {
+            lit: syn::Lit::Bool(b),
+            ..
+        }) => Some(b.value),
+        _ => None,
+    }
+}
+
+fn is_wild_pat(pat: &syn::Pat) -> bool {
+    let mut cur = pat;
+    while let syn::Pat::Paren(pp) = cur {
+        cur = &pp.pat;
+    }
+    matches!(cur, syn::Pat::Wild(_))
+}
+
 fn lower_match_expr(em: &syn::ExprMatch, env: &mut LowerEnv<'_>) -> Option<AlgoExpr> {
-    if em.arms.len() != 2 || em.arms.iter().any(|a| a.guard.is_some()) {
+    if em.arms.len() < 2 || em.arms.iter().any(|a| a.guard.is_some()) {
         return None;
     }
+    if em.arms.len() == 2 {
+        if let Some(res) = try_lower_option_result_match(em, env) {
+            return Some(res);
+        }
+        if let Some(res) = try_lower_bool_match(em, env) {
+            return Some(res);
+        }
+    }
+    try_lower_pat_match_chain(em, env)
+}
+
+fn try_lower_option_result_match(em: &syn::ExprMatch, env: &mut LowerEnv<'_>) -> Option<AlgoExpr> {
     let (some_arm, none_arm) = if extract_some_or_ok_pat_ident(&em.arms[0].pat).is_some()
         && is_none_err_or_wild_pat(&em.arms[1].pat)
     {
@@ -1322,6 +1447,50 @@ fn lower_match_expr(em: &syn::ExprMatch, env: &mut LowerEnv<'_>) -> Option<AlgoE
     let some_expr = some_expr?;
 
     Some(build_map_or_expr(opt_expr, none_expr, binder_id, some_expr))
+}
+
+fn try_lower_bool_match(em: &syn::ExprMatch, env: &mut LowerEnv<'_>) -> Option<AlgoExpr> {
+    let (then_arm, else_arm) = match (pat_bool_lit(&em.arms[0].pat), pat_bool_lit(&em.arms[1].pat))
+    {
+        (Some(true), Some(false)) => (&em.arms[0], &em.arms[1]),
+        (Some(false), Some(true)) => (&em.arms[1], &em.arms[0]),
+        (Some(true), None) if is_wild_pat(&em.arms[1].pat) => (&em.arms[0], &em.arms[1]),
+        (Some(false), None) if is_wild_pat(&em.arms[1].pat) => (&em.arms[1], &em.arms[0]),
+        _ => return None,
+    };
+    let cond = lower_expr(&em.expr, env)?;
+    let mut then_nonempty = BTreeSet::new();
+    collect_nonempty_vars_from_cond(&em.expr, true, &mut then_nonempty);
+    let then_e = env.with_extra_nonempty(&then_nonempty, |e| lower_expr(&then_arm.body, e))?;
+    let mut else_nonempty = BTreeSet::new();
+    collect_nonempty_vars_from_cond(&em.expr, false, &mut else_nonempty);
+    let else_e = env.with_extra_nonempty(&else_nonempty, |e| lower_expr(&else_arm.body, e))?;
+    env.charge(1)?;
+    Some(AlgoExpr::If {
+        cond: Box::new(cond),
+        then_e: Box::new(then_e),
+        else_e: Box::new(else_e),
+    })
+}
+
+fn try_lower_pat_match_chain(em: &syn::ExprMatch, env: &mut LowerEnv<'_>) -> Option<AlgoExpr> {
+    let last = em.arms.last()?;
+    if !is_wild_pat(&last.pat) {
+        return None;
+    }
+    let scrut = lower_expr(&em.expr, env)?;
+    let mut acc = lower_expr(&last.body, env)?;
+    for arm in em.arms[..em.arms.len() - 1].iter().rev() {
+        let cond = lower_pat_predicate(&scrut, &arm.pat, env)?;
+        let then_e = lower_expr(&arm.body, env)?;
+        env.charge(1)?;
+        acc = AlgoExpr::If {
+            cond: Box::new(cond),
+            then_e: Box::new(then_e),
+            else_e: Box::new(acc),
+        };
+    }
+    Some(acc)
 }
 
 fn lower_unary_closure(expr: &syn::Expr, env: &mut LowerEnv<'_>) -> Option<(usize, AlgoExpr)> {
@@ -1599,7 +1768,32 @@ fn lower_method_call(mc: &syn::ExprMethodCall, env: &mut LowerEnv<'_>) -> Option
             opt: Box::new(lower_expr(&mc.receiver, env)?),
             default: Box::new(lower_expr(&mc.args[0], env)?),
         }),
-        _ => None,
+        _ => {
+            // Inline same-type inherent helper calls on `self`: `self.helper(args...)`.
+            if env.inline_depth > 0
+                && is_ident_expr(&mc.receiver, DESUGARED_SELF_PARAM)
+                && let Some(tname) = env.self_type
+            {
+                let qualified = format!("{tname}::{method}");
+                if let Some((param_count, helper_body)) = env.helpers.get(&qualified)
+                    && *param_count == mc.args.len() + 1
+                {
+                    let mut lowered_args = Vec::with_capacity(mc.args.len() + 1);
+                    lowered_args.push(lower_expr(&mc.receiver, env)?);
+                    for arg in &mc.args {
+                        lowered_args.push(lower_expr(arg, env)?);
+                    }
+                    env.inline_depth -= 1;
+                    let inlined = helper_body.substitute_params(&lowered_args, env.binder_depth);
+                    env.inline_depth += 1;
+                    if let Some(expr) = inlined {
+                        env.charge(expr.node_count())?;
+                        return Some(expr);
+                    }
+                }
+            }
+            None
+        }
     }
 }
 
@@ -1852,6 +2046,7 @@ enum ENode {
     OptionUnwrapOr(EClassId, EClassId),
     StripPrefix(EClassId, EClassId),
     Field(EClassId, String),
+    Struct(String, Vec<(String, EClassId)>),
     If(EClassId, EClassId, EClassId),
     Call(String, Vec<EClassId>),
 }
@@ -1996,6 +2191,13 @@ impl AlgoEGraph {
             ENode::OptionUnwrapOr(o, d) => ENode::OptionUnwrapOr(self.find(o), self.find(d)),
             ENode::StripPrefix(a, b) => ENode::StripPrefix(self.find(a), self.find(b)),
             ENode::Field(a, name) => ENode::Field(self.find(a), name),
+            ENode::Struct(name, fields) => {
+                let canon_fields = fields
+                    .into_iter()
+                    .map(|(fname, fid)| (fname, self.find(fid)))
+                    .collect();
+                ENode::Struct(name, canon_fields)
+            }
             ENode::If(c, t, e) => ENode::If(self.find(c), self.find(t), self.find(e)),
             ENode::Call(name, args) => {
                 let canon_args = args.into_iter().map(|a| self.find(a)).collect();
@@ -2149,6 +2351,13 @@ impl AlgoEGraph {
             }
             AlgoExpr::StripPrefix(a, b) => ENode::StripPrefix(self.add_expr(a)?, self.add_expr(b)?),
             AlgoExpr::Field(a, name) => ENode::Field(self.add_expr(a)?, name.clone()),
+            AlgoExpr::Struct { name, fields } => {
+                let mut field_ids = Vec::with_capacity(fields.len());
+                for (fname, fexpr) in fields {
+                    field_ids.push((fname.clone(), self.add_expr(fexpr)?));
+                }
+                ENode::Struct(name.clone(), field_ids)
+            }
             AlgoExpr::If {
                 cond,
                 then_e,
@@ -2657,6 +2866,34 @@ impl AlgoEGraph {
                             }
                         }
                     }
+                    ENode::IterAny(it, v, pred_class) => {
+                        let rp = self.find_const(pred_class);
+                        if let Some(p_nodes) = self.classes.get(&rp) {
+                            for pn in p_nodes {
+                                if let ENode::Unary(AlgoUnaryOp::Not, inner_p) = *pn {
+                                    actions.push(RewriteAction::AddUnaryOfBinaryAndUnion {
+                                        target: cid,
+                                        unary: AlgoUnaryOp::Not,
+                                        inner: ENode::IterAll(it, v, inner_p),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    ENode::IterAll(it, v, pred_class) => {
+                        let rp = self.find_const(pred_class);
+                        if let Some(p_nodes) = self.classes.get(&rp) {
+                            for pn in p_nodes {
+                                if let ENode::Unary(AlgoUnaryOp::Not, inner_p) = *pn {
+                                    actions.push(RewriteAction::AddUnaryOfBinaryAndUnion {
+                                        target: cid,
+                                        unary: AlgoUnaryOp::Not,
+                                        inner: ENode::IterAny(it, v, inner_p),
+                                    });
+                                }
+                            }
+                        }
+                    }
                     ENode::If(c, t, e) => {
                         let t_true = self.class_has_bool(t, true);
                         let t_false = self.class_has_bool(t, false);
@@ -3122,6 +3359,17 @@ fn format_enode_with_best(
             let (ca, sa) = get(*a)?;
             Some((1 + ca, format!("(field {sa} {name})")))
         }
+        ENode::Struct(name, fields) => {
+            let mut cost = 1usize;
+            let mut rendered = format!("(struct {name}");
+            for (fname, fid) in fields {
+                let (cf, sf) = get(*fid)?;
+                cost += cf;
+                let _ = write!(rendered, " ({fname} {sf})");
+            }
+            rendered.push(')');
+            Some((cost, rendered))
+        }
         ENode::If(c, t, e) => {
             let (cc, sc) = get(*c)?;
             let (ct, st) = get(*t)?;
@@ -3219,8 +3467,19 @@ pub(crate) struct IndexedAlgoFn {
     pub(crate) lean_ctx: LeanSynthesisContext,
 }
 
-/// Index all pure non-test Rust functions across `sources` that lower to [`AlgoExpr`] with
-/// at least `min_nodes` nodes, returning them grouped deterministically by `(param_count, algo_hash)`.
+struct CollectedAlgoFn {
+    symbol: String,
+    short_name: String,
+    line: usize,
+    self_type: Option<String>,
+    item_fn: syn::ItemFn,
+    consts: PrimitiveConstMap,
+    adts: FlatAdtMap,
+}
+
+/// Index all pure non-test Rust functions (including pure inherent `impl` methods, associated
+/// functions, and `impl TryFrom<&str>`) across `sources` that lower to [`AlgoExpr`] with at least
+/// `min_nodes` nodes, returning them grouped deterministically by `(param_count, algo_hash)`.
 pub(crate) fn index_algo_functions(
     sources: &[(String, String, String)],
     min_nodes: usize,
@@ -3250,20 +3509,28 @@ pub(crate) fn index_algo_functions(
         collect_non_test_fns_with_context(&file.items, &empty_consts, &empty_adts, &mut fns);
 
         let mut helpers: BTreeMap<String, (usize, AlgoExpr)> = BTreeMap::new();
-        let mut helper_asts: BTreeMap<String, &syn::ItemFn> = BTreeMap::new();
+        let mut helper_asts: BTreeMap<String, syn::ItemFn> = BTreeMap::new();
         let empty_helpers = BTreeMap::new();
-        for (f, consts, _) in &fns {
-            if let Some(ir) = lower_item_fn_with_context(f, &empty_helpers, consts)
-                && ir.node_count() <= 32
+        for entry in &fns {
+            if let Some(ir) = lower_item_fn_with_context(
+                &entry.item_fn,
+                &empty_helpers,
+                &entry.consts,
+                entry.self_type.as_deref(),
+            ) && ir.node_count() <= 32
             {
-                let name = f.sig.ident.to_string();
-                helpers.insert(name.clone(), (f.sig.inputs.len(), ir));
-                helper_asts.insert(name, *f);
+                helpers.insert(entry.symbol.clone(), (entry.item_fn.sig.inputs.len(), ir));
+                helper_asts.insert(entry.symbol.clone(), entry.item_fn.clone());
             }
         }
 
-        for (f, consts, adts) in fns {
-            let Some(ir) = lower_item_fn_with_context(f, &helpers, &consts) else {
+        for entry in fns {
+            let Some(ir) = lower_item_fn_with_context(
+                &entry.item_fn,
+                &helpers,
+                &entry.consts,
+                entry.self_type.as_deref(),
+            ) else {
                 continue;
             };
             if ir.node_count() < min_nodes {
@@ -3272,12 +3539,14 @@ pub(crate) fn index_algo_functions(
             let Some((canonical_ir, algo_hash)) = canonicalize_algo_expr(&ir) else {
                 continue;
             };
-            let symbol = f.sig.ident.to_string();
-            let line = f.sig.ident.span().start().line;
-            let exact_hash = exact_hashes.get(&(symbol.clone(), line)).cloned();
-            let param_count = f.sig.inputs.len();
-            let picked_helpers = collect_referenced_helpers(f, &helper_asts);
-            let lean_ctx = LeanSynthesisContext::new(consts, picked_helpers).with_adts(adts);
+            let exact_hash = exact_hashes
+                .get(&(entry.short_name.clone(), entry.line))
+                .cloned();
+            let param_count = entry.item_fn.sig.inputs.len();
+            let picked_helpers =
+                collect_referenced_helpers(&entry.symbol, &entry.item_fn, &helper_asts);
+            let lean_ctx =
+                LeanSynthesisContext::new(entry.consts, picked_helpers).with_adts(entry.adts);
 
             groups
                 .entry((param_count, algo_hash.clone()))
@@ -3285,12 +3554,12 @@ pub(crate) fn index_algo_functions(
                 .push(IndexedAlgoFn {
                     repo: repo.clone(),
                     path: path.clone(),
-                    symbol,
-                    line,
+                    symbol: entry.symbol,
+                    line: entry.line,
                     canonical_ir,
                     algo_hash,
                     exact_hash,
-                    item_fn: f.clone(),
+                    item_fn: entry.item_fn,
                     lean_ctx,
                 });
         }
@@ -3309,11 +3578,11 @@ pub(crate) fn index_algo_functions(
     groups
 }
 
-fn collect_non_test_fns_with_context<'a>(
-    items: &'a [syn::Item],
+fn collect_non_test_fns_with_context(
+    items: &[syn::Item],
     outer_consts: &PrimitiveConstMap,
     outer_adts: &FlatAdtMap,
-    out: &mut Vec<(&'a syn::ItemFn, PrimitiveConstMap, FlatAdtMap)>,
+    out: &mut Vec<CollectedAlgoFn>,
 ) {
     let mut local_consts = outer_consts.clone();
     for (k, v) in collect_primitive_consts(items) {
@@ -3327,7 +3596,16 @@ fn collect_non_test_fns_with_context<'a>(
         match item {
             syn::Item::Fn(f) => {
                 if !f.attrs.iter().any(is_test_attr) {
-                    out.push((f, local_consts.clone(), local_adts.clone()));
+                    let name = f.sig.ident.to_string();
+                    out.push(CollectedAlgoFn {
+                        symbol: name.clone(),
+                        short_name: name,
+                        line: f.sig.ident.span().start().line,
+                        self_type: None,
+                        item_fn: f.clone(),
+                        consts: local_consts.clone(),
+                        adts: local_adts.clone(),
+                    });
                 }
             }
             syn::Item::Mod(m) => {
@@ -3341,41 +3619,78 @@ fn collect_non_test_fns_with_context<'a>(
             _ => {}
         }
     }
+    for method in collect_pure_impl_methods(items) {
+        out.push(CollectedAlgoFn {
+            symbol: method.qualified_symbol,
+            short_name: method.method_name,
+            line: method.line,
+            self_type: Some(method.type_name),
+            item_fn: method.item_fn,
+            consts: local_consts.clone(),
+            adts: local_adts.clone(),
+        });
+    }
 }
 
-fn collect_called_idents(block: &syn::Block) -> BTreeSet<String> {
-    struct CalleeCollector(BTreeSet<String>);
-    impl<'ast> Visit<'ast> for CalleeCollector {
+fn collect_called_helpers(
+    block: &syn::Block,
+    all_helpers: &BTreeMap<String, syn::ItemFn>,
+) -> BTreeSet<String> {
+    struct CalleeCollector<'a> {
+        found: BTreeSet<String>,
+        all_helpers: &'a BTreeMap<String, syn::ItemFn>,
+    }
+    impl<'ast> Visit<'ast> for CalleeCollector<'_> {
         fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
             if let syn::Expr::Path(ep) = strip_parens_and_refs(&node.func)
                 && ep.qself.is_none()
-                && let Some(ident) = ep.path.get_ident()
             {
-                self.0.insert(ident.to_string());
+                let segs: Vec<String> = ep
+                    .path
+                    .segments
+                    .iter()
+                    .map(|s| s.ident.to_string())
+                    .collect();
+                if segs.len() == 1 || segs.len() == 2 {
+                    self.found.insert(segs.join("::"));
+                }
             }
             syn::visit::visit_expr_call(self, node);
         }
+
+        fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+            let suffix = format!("::{}", node.method);
+            for key in self.all_helpers.keys() {
+                if key.ends_with(&suffix) {
+                    self.found.insert(key.clone());
+                }
+            }
+            syn::visit::visit_expr_method_call(self, node);
+        }
     }
-    let mut v = CalleeCollector(BTreeSet::new());
+    let mut v = CalleeCollector {
+        found: BTreeSet::new(),
+        all_helpers,
+    };
     v.visit_block(block);
-    v.0
+    v.found
 }
 
 fn collect_referenced_helpers(
+    root_symbol: &str,
     root_fn: &syn::ItemFn,
-    all_helpers: &BTreeMap<String, &syn::ItemFn>,
+    all_helpers: &BTreeMap<String, syn::ItemFn>,
 ) -> BTreeMap<String, syn::ItemFn> {
     let mut picked: BTreeMap<String, syn::ItemFn> = BTreeMap::new();
-    let mut frontier = collect_called_idents(&root_fn.block);
-    let root_name = root_fn.sig.ident.to_string();
+    let mut frontier = collect_called_helpers(&root_fn.block, all_helpers);
     for _ in 0..MAX_HELPER_INLINE_DEPTH {
         let mut next = BTreeSet::new();
         for name in frontier {
-            if name == root_name || picked.contains_key(&name) {
+            if name == root_symbol || picked.contains_key(&name) {
                 continue;
             }
-            if let Some(&helper_fn) = all_helpers.get(&name) {
-                next.extend(collect_called_idents(&helper_fn.block));
+            if let Some(helper_fn) = all_helpers.get(&name) {
+                next.extend(collect_called_helpers(&helper_fn.block, all_helpers));
                 picked.insert(name, helper_fn.clone());
             }
         }
@@ -3826,5 +4141,78 @@ mod tests {
         let ssub_ab = parse_fn("fn f(a: u32, b: u32) -> u32 { a.saturating_sub(b) }");
         let ssub_ba = parse_fn("fn g(a: u32, b: u32) -> u32 { b.saturating_sub(a) }");
         assert!(!are_algorithmically_equivalent(&ssub_ab, &ssub_ba));
+    }
+
+    #[test]
+    fn wave22_impl_methods_newtypes_struct_ctors_and_helper_inlining() {
+        // 1. Struct constructors with reordered field order unify canonically.
+        let ctor_a = parse_fn(
+            r#"
+            fn mk_a(size: u64, ok: bool) -> Summary {
+                Summary { size: size, ok: ok }
+            }
+            "#,
+        );
+        let ctor_b = parse_fn(
+            r#"
+            fn mk_b(n: u64, flag: bool) -> Summary {
+                Summary { ok: flag, size: n }
+            }
+            "#,
+        );
+        assert!(are_algorithmically_equivalent(&ctor_a, &ctor_b));
+
+        // 2. Inherent `&self` methods (including `self.helper()` and `Self::helper()` inlining)
+        //    match equivalent free functions with qualified symbol names.
+        let sources = vec![
+            (
+                "repo-a".to_owned(),
+                "src/a.rs".to_owned(),
+                r#"
+                pub struct Digest<'a>(&'a str);
+                impl Digest<'_> {
+                    fn is_lower_hex(b: u8) -> bool {
+                        b.is_ascii_hexdigit() && !b.is_ascii_uppercase()
+                    }
+                    fn has_len(&self) -> bool {
+                        self.0.len() == 64
+                    }
+                    pub fn is_valid(&self) -> bool {
+                        self.has_len() && self.0.bytes().all(|b| Self::is_lower_hex(b))
+                    }
+                }
+                "#
+                .to_owned(),
+            ),
+            (
+                "repo-b".to_owned(),
+                "src/b.rs".to_owned(),
+                r#"
+                pub struct Digest<'a>(&'a str);
+                pub fn check_digest(d: &Digest<'_>) -> bool {
+                    if d.0.len() != 64 {
+                        return false;
+                    }
+                    for b in d.0.bytes() {
+                        if !matches!(b, b'0'..=b'9' | b'a'..=b'f') {
+                            return false;
+                        }
+                    }
+                    true
+                }
+                "#
+                .to_owned(),
+            ),
+        ];
+        let matches = find_algorithmic_equivalences(&sources, 3);
+        let pair = matches
+            .iter()
+            .find(|m| m.left_symbol == "Digest::is_valid" && m.right_symbol == "check_digest")
+            .expect("expected Digest::is_valid == check_digest");
+        assert!(!pair.syntactic_match);
+        assert!(
+            pair.lean_proof.is_some(),
+            "expected Lean proof for Digest::is_valid == check_digest"
+        );
     }
 }

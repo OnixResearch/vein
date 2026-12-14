@@ -126,6 +126,139 @@ pub fn is_length_constant_only_diff(canonical_ir: &str, drift_ir: &str) -> bool 
     canonical_ir != drift_ir && mask_ints(canonical_ir) == mask_ints(drift_ir)
 }
 
+/// Generic boilerplate tokens ignored when checking domain-name affinity between two
+/// function clusters.
+const DOMAIN_NAME_STOPWORDS: &[&str] = &[
+    "is",
+    "valid",
+    "validate",
+    "check",
+    "verify",
+    "parse",
+    "safe",
+    "good",
+    "ok",
+    "from",
+    "to",
+    "as",
+    "get",
+    "has",
+    "of",
+    "the",
+    "for",
+    "in",
+    "non",
+    "empty",
+    "ascii",
+    "lower",
+    "lowercase",
+    "upper",
+    "uppercase",
+    "str",
+    "bytes",
+    "byte",
+    "char",
+    "len",
+    "length",
+    "canonical",
+    "admissible",
+    "allowed",
+    "expected",
+    "value",
+    "input",
+    "fn",
+];
+
+fn extract_domain_stems(sites: &[DriftSite]) -> BTreeSet<String> {
+    let mut stems = BTreeSet::new();
+    for site in sites {
+        let leaf = site
+            .symbol
+            .rsplit("::")
+            .next()
+            .unwrap_or(site.symbol.as_str());
+        for raw in leaf.split('_') {
+            let tok = raw.to_ascii_lowercase();
+            if tok.len() >= 3 && !DOMAIN_NAME_STOPWORDS.contains(&tok.as_str()) {
+                stems.insert(tok);
+            }
+        }
+    }
+    stems
+}
+
+/// Returns `true` when the canonical and drifting function clusters refer to the same
+/// domain concept (either an exact shared function name or at least one shared
+/// domain-specific identifier stem like `blake3`, `digest`, `hex`, `path`, `segment`).
+pub fn has_domain_name_affinity(
+    canonical_sites: &[DriftSite],
+    drift_sites: &[DriftSite],
+    shared_names: &[String],
+) -> bool {
+    if !shared_names.is_empty() {
+        return true;
+    }
+    let canon_stems = extract_domain_stems(canonical_sites);
+    let drift_stems = extract_domain_stems(drift_sites);
+    canon_stems.iter().any(|stem| drift_stems.contains(stem))
+}
+
+/// Inputs for domain-affinity high-confidence drift classification.
+#[derive(Debug, Clone, Copy)]
+pub struct DriftConfidenceInput<'a> {
+    pub relation: DriftRelation,
+    pub canonical_ir: &'a str,
+    pub drift_ir: &'a str,
+    pub shared_names: &'a [String],
+    pub canonical_sites: &'a [DriftSite],
+    pub drift_sites: &'a [DriftSite],
+    pub counterexample: Option<&'a str>,
+    pub include_cross_domain: bool,
+}
+
+/// Evaluate whether a semantic-drift finding is high-confidence enough to gate CI under
+/// `--fail-on-weaker-drift`, factoring in domain-name affinity unless `include_cross_domain`
+/// is set.
+pub fn is_high_confidence_drift_with_affinity(input: &DriftConfidenceInput<'_>) -> bool {
+    if !is_high_confidence_drift(
+        input.relation,
+        input.canonical_ir,
+        input.drift_ir,
+        input.shared_names,
+        input.canonical_sites.len(),
+        input.counterexample,
+    ) {
+        return false;
+    }
+    if input.include_cross_domain {
+        return true;
+    }
+    has_domain_name_affinity(input.canonical_sites, input.drift_sites, input.shared_names)
+}
+
+/// Content-addressed BLAKE3 fingerprint of a [`DriftCandidate`]'s synthesized Lean 4 probes.
+///
+/// Keying the CLI's persistent probe cache on this fingerprint guarantees that any change to
+/// the functions or `lean_proof.rs` codegen invalidates the cached verdict automatically.
+pub fn drift_probe_fingerprint(cand: &DriftCandidate) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"vein-drift-probe-v1\0");
+    hasher.update(cand.equiv_probe_lean.as_bytes());
+    hasher.update(b"\0lr\0");
+    if let Some(src) = &cand.left_implies_right_lean {
+        hasher.update(src.as_bytes());
+    }
+    hasher.update(b"\0rl\0");
+    if let Some(src) = &cand.right_implies_left_lean {
+        hasher.update(src.as_bytes());
+    }
+    hasher.update(b"\0cex\0");
+    if let Some(src) = &cand.pointwise_cex_lean {
+        hasher.update(src.as_bytes());
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
 /// Evaluate whether a semantic-drift finding is high-confidence enough to gate CI under
 /// `--fail-on-weaker-drift`: excludes intentional length-constant-only diffs (like 40 vs 64)
 /// and requires either an exact shared function name or a multi-site canonical majority with
@@ -524,5 +657,74 @@ mod tests {
             synthesize_full_input_witness(ir_64, ir_rec, None),
             Some("0".repeat(64))
         );
+    }
+
+    #[test]
+    fn domain_name_affinity_eliminates_cross_domain_false_positives() {
+        let ir_strict =
+            "(and (eq (len $P0) int(64)) (iter_all (bytes $P0) $B0 (is_ascii_lower_hex $B0)))";
+        let ir_weak =
+            "(and (eq (len $P0) int(64)) (iter_all (bytes $P0) $B0 (is_ascii_hexdigit $B0)))";
+        let site = |sym: &str| DriftSite {
+            repo: "mantle".to_owned(),
+            path: "src/lib.rs".to_owned(),
+            symbol: sym.to_owned(),
+            line: 1,
+        };
+
+        // Cross-domain pair (`is_valid_derivation_name` vs `identifier`): suppressed by default,
+        // allowed when `include_cross_domain == true`.
+        let canon_ident = vec![
+            site("identifier"),
+            site("identifier_ref"),
+            site("identifier"),
+        ];
+        let drift_drv = vec![
+            site("is_valid_derivation_name"),
+            site("is_valid_derivation_name"),
+        ];
+        assert!(!has_domain_name_affinity(&canon_ident, &drift_drv, &[]));
+        assert!(!is_high_confidence_drift_with_affinity(
+            &DriftConfidenceInput {
+                relation: DriftRelation::StrictlyWeaker,
+                canonical_ir: ir_strict,
+                drift_ir: ir_weak,
+                shared_names: &[],
+                canonical_sites: &canon_ident,
+                drift_sites: &drift_drv,
+                counterexample: Some("b = 63 ('?')"),
+                include_cross_domain: false,
+            }
+        ));
+        assert!(is_high_confidence_drift_with_affinity(
+            &DriftConfidenceInput {
+                relation: DriftRelation::StrictlyWeaker,
+                canonical_ir: ir_strict,
+                drift_ir: ir_weak,
+                shared_names: &[],
+                canonical_sites: &canon_ident,
+                drift_sites: &drift_drv,
+                counterexample: Some("b = 63 ('?')"),
+                include_cross_domain: true,
+            }
+        ));
+
+        // Same domain stem (`valid_blake3_digest` vs `is_blake3_hex`): high confidence even without
+        // identical symbol names.
+        let canon_b3 = vec![site("is_blake3_hex"), site("valid_digest")];
+        let drift_b3 = vec![site("valid_blake3_digest")];
+        assert!(has_domain_name_affinity(&canon_b3, &drift_b3, &[]));
+        assert!(is_high_confidence_drift_with_affinity(
+            &DriftConfidenceInput {
+                relation: DriftRelation::StrictlyWeaker,
+                canonical_ir: ir_strict,
+                drift_ir: ir_weak,
+                shared_names: &[],
+                canonical_sites: &canon_b3,
+                drift_sites: &drift_b3,
+                counterexample: Some("b = 67 ('C')"),
+                include_cross_domain: false,
+            }
+        ));
     }
 }

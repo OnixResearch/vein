@@ -19,15 +19,20 @@
 //! * `vein_scan_summary`: top ROI seam clusters and structural type clusters.
 //! * `vein_recommend_crate`: where code shared by two crates of one workspace should live.
 //! * `vein_index_stats`: index size and cumulative hit/miss counts; `clear` drops it.
+//! * `vein_find_algo_equiv`: bounded e-graph algorithmic equivalence across Rust repos.
+//! * `vein_check_semantic_drift`: semantic-drift candidate discovery with optional Lean 4 verification.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufRead, ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rayon::prelude::*;
 use serde_json::{Map, Value, json};
+use vein_core::algo_equiv::find_algorithmic_equivalences;
+use vein_core::extract::check_lean_proof_soundness_tokens;
 use vein_core::fleet_index::{DEFAULT_MIN_LEAF_FN_TOKENS, FleetExtractionMatch, FleetLeafIndex};
 use vein_core::index::AnalysisConfig;
 use vein_core::intern::compute_shingles_tokens;
@@ -40,6 +45,11 @@ use vein_core::octet_api::{
     OctetSeamCheckConfig, OctetSeamDiagnostic, RULE_FLEET_LEAF_DUPLICATE, RULE_TYPE_SHAPE_CLONE,
     check_candidate_against_corpus, check_candidate_against_fleet_index, diagnostics_from_report,
     snippet_has_top_level_receiver_fn,
+};
+use vein_core::semantic_drift::{
+    DriftCandidate, DriftRelation, SemanticDriftConfig, SemanticDriftFinding,
+    classify_drift_probes, find_semantic_drift_candidates, is_high_confidence_drift,
+    parse_bv_decide_counterexample, synthesize_full_input_witness,
 };
 use vein_core::workspace::WorkspaceGraph;
 use vein_core::{
@@ -54,7 +64,7 @@ use crate::deps::{
 };
 use crate::walk::{
     WalkOptions, bound_utf8_snippet, canonical_or_self, language_of, resolve_repo_name,
-    walk_filtered_paths,
+    walk_filtered_paths, walk_source_files,
 };
 
 /// MCP protocol revision this server implements.
@@ -71,6 +81,14 @@ const DEFAULT_MAX_RESULTS: usize = 20;
 const MAX_RESULTS_CAP: usize = 200;
 const DEFAULT_MAX_CLUSTERS: usize = 20;
 const MAX_CLUSTERS_CAP: usize = 200;
+const DEFAULT_ALGO_MIN_NODES: usize = 3;
+const MAX_ALGO_MIN_NODES: usize = 10_000;
+const DEFAULT_ALGO_MAX_MATCHES: usize = 50;
+const MAX_ALGO_MATCHES_CAP: usize = 500;
+const DEFAULT_DRIFT_MIN_SIMILARITY: f64 = 0.55;
+const DEFAULT_DRIFT_MAX_FINDINGS: usize = 30;
+const MAX_DRIFT_FINDINGS_CAP: usize = 200;
+const MAX_EXCLUDE_GLOBS: usize = 128;
 const DEFAULT_SNIPPET_MIN_TOKENS: usize = 20;
 /// Lower default token floor when filtering for proof/goal units (`#statement`/`#proof`/`#spec`/`#body`)
 /// or querying elaborated `Lean.Expr` exports, where short theorems like `n + 0 = n` are ~10-15 tokens.
@@ -351,6 +369,8 @@ impl McpServer {
             "vein_scan_summary" => self.scan_summary(args),
             "vein_recommend_crate" => self.recommend_crate(args),
             "vein_index_stats" => self.index_stats(args),
+            "vein_find_algo_equiv" => self.find_algo_equiv(args),
+            "vein_check_semantic_drift" => self.check_semantic_drift(args),
             other => {
                 return Err(RpcError::new(
                     INVALID_PARAMS,
@@ -961,6 +981,328 @@ impl McpServer {
             "cleared": clear,
         }))
     }
+
+    fn find_algo_equiv(&mut self, args: &Args) -> Result<Value, String> {
+        let started = Instant::now();
+        check_keys(
+            args,
+            &[
+                "repos",
+                "min_nodes",
+                "include_tests",
+                "exclude",
+                "max_matches",
+            ],
+        )?;
+        let repos = repos_arg(args)?;
+        let min_nodes = usize_arg(
+            args,
+            "min_nodes",
+            DEFAULT_ALGO_MIN_NODES,
+            MAX_ALGO_MIN_NODES,
+        )?;
+        let include_tests = bool_arg(args, "include_tests")?;
+        let excludes = optional_exclude_arg(args)?;
+        let max_matches = usize_arg(
+            args,
+            "max_matches",
+            DEFAULT_ALGO_MAX_MATCHES,
+            MAX_ALGO_MATCHES_CAP,
+        )?;
+
+        let sources = walk_rust_sources_for_mcp(&repos, include_tests, excludes)?;
+        let matches = find_algorithmic_equivalences(&sources, min_nodes);
+        let non_syntactic_count = matches.iter().filter(|m| !m.syntactic_match).count();
+        let lean_proof_synthesized_count =
+            matches.iter().filter(|m| m.lean_proof.is_some()).count();
+        let encoded: Vec<Value> = matches
+            .iter()
+            .take(max_matches)
+            .map(|m| {
+                json!({
+                    "left_repo": m.left_repo,
+                    "left_path": m.left_path,
+                    "left_line": m.left_line,
+                    "left_symbol": m.left_symbol,
+                    "right_repo": m.right_repo,
+                    "right_path": m.right_path,
+                    "right_line": m.right_line,
+                    "right_symbol": m.right_symbol,
+                    "syntactic_match": m.syntactic_match,
+                    "has_lean_proof": m.lean_proof.is_some(),
+                    "canonical_ir": m.canonical_ir,
+                })
+            })
+            .collect();
+
+        Ok(json!({
+            "files_scanned": sources.len(),
+            "match_count": matches.len(),
+            "non_syntactic_count": non_syntactic_count,
+            "lean_proof_synthesized_count": lean_proof_synthesized_count,
+            "matches": encoded,
+            "elapsed_ms": elapsed_ms(started),
+        }))
+    }
+
+    fn check_semantic_drift(&mut self, args: &Args) -> Result<Value, String> {
+        let started = Instant::now();
+        check_keys(
+            args,
+            &[
+                "repos",
+                "min_nodes",
+                "min_similarity",
+                "verify_lean",
+                "exclude",
+                "max_findings",
+            ],
+        )?;
+        let repos = repos_arg(args)?;
+        let min_nodes = usize_arg(
+            args,
+            "min_nodes",
+            DEFAULT_ALGO_MIN_NODES,
+            MAX_ALGO_MIN_NODES,
+        )?;
+        let min_similarity = f64_unit_arg(args, "min_similarity", DEFAULT_DRIFT_MIN_SIMILARITY)?;
+        let verify_lean = bool_arg_default(args, "verify_lean", true)?;
+        let excludes = optional_exclude_arg(args)?;
+        let max_findings = usize_arg(
+            args,
+            "max_findings",
+            DEFAULT_DRIFT_MAX_FINDINGS,
+            MAX_DRIFT_FINDINGS_CAP,
+        )?;
+
+        let sources = walk_rust_sources_for_mcp(&repos, false, excludes)?;
+        let cfg = SemanticDriftConfig {
+            min_nodes,
+            min_similarity,
+        };
+        let candidates = find_semantic_drift_candidates(&sources, &cfg);
+
+        if verify_lean && let Some(lean_bin) = find_lean_binary() {
+            let findings = if candidates.is_empty() {
+                Vec::new()
+            } else {
+                probe_drift_candidates_for_mcp(&lean_bin, &candidates)
+            };
+            let strictly_weaker_count = findings
+                .iter()
+                .filter(|f| f.relation == DriftRelation::StrictlyWeaker)
+                .count();
+            let high_confidence_weaker_count = findings
+                .iter()
+                .filter(|f| f.high_confidence && f.relation == DriftRelation::StrictlyWeaker)
+                .count();
+            let shown = &findings[..findings.len().min(max_findings)];
+            return Ok(json!({
+                "files_scanned": sources.len(),
+                "candidate_count": candidates.len(),
+                "lean_verified": true,
+                "finding_count": findings.len(),
+                "strictly_weaker_count": strictly_weaker_count,
+                "high_confidence_weaker_count": high_confidence_weaker_count,
+                "findings": shown,
+                "elapsed_ms": elapsed_ms(started),
+            }));
+        }
+
+        let candidate_summaries: Vec<Value> = candidates
+            .iter()
+            .take(max_findings)
+            .map(|c| {
+                json!({
+                    "canonical_algo_hash": c.canonical_algo_hash,
+                    "drift_algo_hash": c.drift_algo_hash,
+                    "signature_key": c.signature_key,
+                    "shared_names": c.shared_names,
+                    "token_similarity": c.token_similarity,
+                    "canonical_ir": c.canonical_ir,
+                    "drift_ir": c.drift_ir,
+                    "canonical_sites": c.canonical_sites,
+                    "drift_sites": c.drift_sites,
+                    "has_implication_probes": c.left_implies_right_lean.is_some()
+                        && c.right_implies_left_lean.is_some(),
+                    "has_pointwise_cex_probe": c.pointwise_cex_lean.is_some(),
+                })
+            })
+            .collect();
+        Ok(json!({
+            "files_scanned": sources.len(),
+            "candidate_count": candidates.len(),
+            "lean_verified": false,
+            "finding_count": candidates.len(),
+            "strictly_weaker_count": 0,
+            "high_confidence_weaker_count": 0,
+            "findings": candidate_summaries,
+            "elapsed_ms": elapsed_ms(started),
+        }))
+    }
+}
+
+fn walk_rust_sources_for_mcp(
+    repos: &[PathBuf],
+    include_tests: bool,
+    excludes: Vec<String>,
+) -> Result<Vec<(String, String, String)>, String> {
+    let rust_only = BTreeSet::from([SourceLanguage::Rust]);
+    let walk_opts = WalkOptions {
+        include_tests,
+        excludes,
+    };
+    let mut seen_keys = BTreeSet::new();
+    let mut sources = Vec::new();
+    for (repo_name, repo_dir) in crate::resolve_repo_names(repos)? {
+        let key = canonical_or_self(repo_dir);
+        if !seen_keys.insert(key) {
+            continue;
+        }
+        for (file, _) in walk_source_files(repo_dir, &walk_opts, &rust_only)? {
+            sources.push((repo_name.clone(), file.rel_path, file.source));
+        }
+    }
+    Ok(sources)
+}
+
+fn find_lean_binary() -> Option<PathBuf> {
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join("lean");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let elan_lean = PathBuf::from(home).join(".elan/bin/lean");
+        if elan_lean.is_file() {
+            return Some(elan_lean);
+        }
+    }
+    None
+}
+
+fn run_lean_probe_stdin(lean_bin: &Path, lean_src: &str) -> (bool, String) {
+    if let Err(err) = check_lean_proof_soundness_tokens(lean_src) {
+        return (false, err);
+    }
+    let mut child = match Command::new(lean_bin)
+        .arg("--stdin")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(e) => return (false, format!("failed to spawn lean: {e}")),
+    };
+    if let Some(mut stdin) = child.stdin.take()
+        && let Err(e) = stdin.write_all(lean_src.as_bytes())
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        return (false, format!("failed to write lean stdin: {e}"));
+    }
+    match child.wait_with_output() {
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            (out.status.success(), format!("{stdout}\n{stderr}"))
+        }
+        Err(e) => (false, format!("failed to wait on lean: {e}")),
+    }
+}
+
+fn probe_drift_candidates_for_mcp(
+    lean_bin: &Path,
+    candidates: &[DriftCandidate],
+) -> Vec<SemanticDriftFinding> {
+    let mut findings: Vec<SemanticDriftFinding> = candidates
+        .par_iter()
+        .filter_map(|cand| {
+            let (equiv_ok, _) = run_lean_probe_stdin(lean_bin, &cand.equiv_probe_lean);
+            if equiv_ok {
+                return None;
+            }
+            let left_imp_right = cand
+                .left_implies_right_lean
+                .as_deref()
+                .is_some_and(|src| run_lean_probe_stdin(lean_bin, src).0);
+            let right_imp_left = cand
+                .right_implies_left_lean
+                .as_deref()
+                .is_some_and(|src| run_lean_probe_stdin(lean_bin, src).0);
+            let relation = classify_drift_probes(false, left_imp_right, right_imp_left);
+
+            let counterexample = cand.pointwise_cex_lean.as_deref().and_then(|src| {
+                let (ok, out) = run_lean_probe_stdin(lean_bin, src);
+                if ok {
+                    None
+                } else {
+                    parse_bv_decide_counterexample(&out)
+                }
+            });
+            let full_input_witness = synthesize_full_input_witness(
+                &cand.canonical_ir,
+                &cand.drift_ir,
+                counterexample.as_deref(),
+            );
+            let high_confidence = is_high_confidence_drift(
+                relation,
+                &cand.canonical_ir,
+                &cand.drift_ir,
+                &cand.shared_names,
+                cand.canonical_sites.len(),
+                counterexample.as_deref(),
+            );
+
+            Some(SemanticDriftFinding {
+                canonical_algo_hash: cand.canonical_algo_hash.clone(),
+                drift_algo_hash: cand.drift_algo_hash.clone(),
+                relation,
+                signature_key: cand.signature_key.clone(),
+                shared_names: cand.shared_names.clone(),
+                token_similarity: cand.token_similarity,
+                canonical_ir: cand.canonical_ir.clone(),
+                drift_ir: cand.drift_ir.clone(),
+                canonical_sites: cand.canonical_sites.clone(),
+                drift_sites: cand.drift_sites.clone(),
+                counterexample,
+                full_input_witness,
+                high_confidence,
+            })
+        })
+        .collect();
+
+    findings.sort_by(|a, b| {
+        let rank = |r: DriftRelation| match r {
+            DriftRelation::StrictlyWeaker => 0u8,
+            DriftRelation::Incomparable => 1u8,
+            DriftRelation::StrictlyStronger => 2u8,
+            DriftRelation::ProvenEquivalent => 3u8,
+        };
+        (
+            !a.high_confidence,
+            rank(a.relation),
+            a.shared_names.is_empty(),
+            std::cmp::Reverse(a.canonical_sites.len()),
+            std::cmp::Reverse(a.drift_sites.len()),
+            a.canonical_sites.first(),
+            a.drift_sites.first(),
+        )
+            .cmp(&(
+                !b.high_confidence,
+                rank(b.relation),
+                b.shared_names.is_empty(),
+                std::cmp::Reverse(b.canonical_sites.len()),
+                std::cmp::Reverse(b.drift_sites.len()),
+                b.canonical_sites.first(),
+                b.drift_sites.first(),
+            ))
+    });
+    findings
 }
 
 fn extract_source_for_rel(
@@ -1925,6 +2267,72 @@ fn tool_definitions() -> Value {
                 },
                 "additionalProperties": false
             }
+        },
+        {
+            "name": "vein_find_algo_equiv",
+            "description": "Find pure Rust functions across `repos` that are algorithmically equivalent under bounded e-graph saturation (including non-syntactic rewrites such as `for` loops vs `.bytes().all(...)`), noting whether a Lean 4 equivalence proof was synthesized.",
+            "annotations": read_only,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repos": repos,
+                    "min_nodes": {
+                        "type": "integer", "minimum": 1, "maximum": MAX_ALGO_MIN_NODES,
+                        "description": format!("Minimum e-graph IR nodes per function (default {DEFAULT_ALGO_MIN_NODES}, capped at {MAX_ALGO_MIN_NODES}).")
+                    },
+                    "include_tests": {
+                        "type": "boolean",
+                        "description": "Include test directories when walking repositories (default false)."
+                    },
+                    "exclude": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "maxItems": MAX_EXCLUDE_GLOBS,
+                        "description": format!("Optional glob patterns to exclude from repository walking (max {MAX_EXCLUDE_GLOBS}).")
+                    },
+                    "max_matches": {
+                        "type": "integer", "minimum": 1, "maximum": MAX_ALGO_MATCHES_CAP,
+                        "description": format!("Maximum matches returned (default {DEFAULT_ALGO_MAX_MATCHES}, capped at {MAX_ALGO_MATCHES_CAP}).")
+                    }
+                },
+                "required": ["repos"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "vein_check_semantic_drift",
+            "description": "Discover same-signature, non-equivalent pure Rust function pairs across `repos` and optionally verify implication direction (`strictly-weaker`, `strictly-stronger`, `incomparable`) plus concrete `bv_decide` counterexamples using Lean 4.",
+            "annotations": read_only,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repos": repos,
+                    "min_nodes": {
+                        "type": "integer", "minimum": 1, "maximum": MAX_ALGO_MIN_NODES,
+                        "description": format!("Minimum e-graph IR nodes per function (default {DEFAULT_ALGO_MIN_NODES}, capped at {MAX_ALGO_MIN_NODES}).")
+                    },
+                    "min_similarity": {
+                        "type": "number", "minimum": 0.0, "maximum": 1.0,
+                        "description": format!("Minimum normalized canonical-IR token Jaccard similarity for pairs without a shared name (default {DEFAULT_DRIFT_MIN_SIMILARITY}).")
+                    },
+                    "verify_lean": {
+                        "type": "boolean",
+                        "description": "Run synthesized Lean 4 implication and counterexample probes when a `lean` binary is available (default true; falls back cleanly with `lean_verified: false` if disabled or unavailable)."
+                    },
+                    "exclude": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "maxItems": MAX_EXCLUDE_GLOBS,
+                        "description": format!("Optional glob patterns to exclude from repository walking (max {MAX_EXCLUDE_GLOBS}).")
+                    },
+                    "max_findings": {
+                        "type": "integer", "minimum": 1, "maximum": MAX_DRIFT_FINDINGS_CAP,
+                        "description": format!("Maximum findings or candidates returned (default {DEFAULT_DRIFT_MAX_FINDINGS}, capped at {MAX_DRIFT_FINDINGS_CAP}).")
+                    }
+                },
+                "required": ["repos"],
+                "additionalProperties": false
+            }
         }
     ])
 }
@@ -2022,6 +2430,47 @@ fn usize_arg(args: &Args, key: &str, default: usize, max: usize) -> Result<usize
             .map(|n| usize::try_from(n).unwrap_or(usize::MAX).clamp(1, max))
             .ok_or_else(|| format!("`{key}` must be a non-negative integer")),
     }
+}
+
+/// Optional unit-interval floating-point number in `0.0..=1.0`.
+fn f64_unit_arg(args: &Args, key: &str, default: f64) -> Result<f64, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(value) => {
+            let Some(n) = value.as_f64() else {
+                return Err(format!("`{key}` must be a number between 0.0 and 1.0"));
+            };
+            if !n.is_finite() || !(0.0..=1.0).contains(&n) {
+                return Err(format!("`{key}` must be between 0.0 and 1.0"));
+            }
+            Ok(n)
+        }
+    }
+}
+
+fn optional_exclude_arg(args: &Args) -> Result<Vec<String>, String> {
+    let Some(value) = args.get("exclude") else {
+        return Ok(Vec::new());
+    };
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    let list = value
+        .as_array()
+        .ok_or_else(|| "`exclude` must be an array of glob strings".to_owned())?;
+    if list.len() > MAX_EXCLUDE_GLOBS {
+        return Err(format!(
+            "`exclude` may list at most {MAX_EXCLUDE_GLOBS} globs"
+        ));
+    }
+    list.iter()
+        .map(|v| {
+            v.as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| "`exclude` entries must be non-empty strings".to_owned())
+        })
+        .collect()
 }
 
 enum FleetIndexSource {
@@ -3232,7 +3681,7 @@ mod tests {
     }
 
     #[test]
-    fn tools_list_exposes_four_read_only_schemas() {
+    fn tools_list_exposes_six_read_only_schemas() {
         let list = rpc(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}));
         let tools = list["result"]["tools"].as_array().unwrap();
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
@@ -3242,7 +3691,9 @@ mod tests {
                 "vein_find_similar",
                 "vein_scan_summary",
                 "vein_recommend_crate",
-                "vein_index_stats"
+                "vein_index_stats",
+                "vein_find_algo_equiv",
+                "vein_check_semantic_drift",
             ]
         );
         for tool in tools {
@@ -3257,6 +3708,35 @@ mod tests {
             assert!(props.contains_key("include_deps"), "{props:?}");
             assert!(props.contains_key("include_private_deps"), "{props:?}");
             assert!(props.contains_key("offline"), "{props:?}");
+        }
+        assert_eq!(tools[4]["inputSchema"]["required"], json!(["repos"]));
+        let algo_props = tools[4]["inputSchema"]["properties"].as_object().unwrap();
+        for key in [
+            "repos",
+            "min_nodes",
+            "include_tests",
+            "exclude",
+            "max_matches",
+        ] {
+            assert!(
+                algo_props.contains_key(key),
+                "missing {key}: {algo_props:?}"
+            );
+        }
+        assert_eq!(tools[5]["inputSchema"]["required"], json!(["repos"]));
+        let drift_props = tools[5]["inputSchema"]["properties"].as_object().unwrap();
+        for key in [
+            "repos",
+            "min_nodes",
+            "min_similarity",
+            "verify_lean",
+            "exclude",
+            "max_findings",
+        ] {
+            assert!(
+                drift_props.contains_key(key),
+                "missing {key}: {drift_props:?}"
+            );
         }
     }
 
@@ -5154,5 +5634,152 @@ mod tests {
             bad_hit["proof_guidance"]["shared_delegate"].is_null(),
             "{bad_hit:#}"
         );
+    }
+
+    #[test]
+    fn find_algo_equiv_tool_detects_non_syntactic_clones_and_honors_exclude() {
+        let root = TempDir::new("mcp-algo-equiv");
+        root.write(
+            "repo-a/src/lib.rs",
+            r#"
+pub fn check_hex_loop(s: &str) -> bool {
+    for b in s.bytes() {
+        if !(b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
+            return false;
+        }
+    }
+    true
+}
+"#,
+        );
+        root.write(
+            "repo-b/src/lib.rs",
+            r#"
+pub fn check_hex_all(input: &str) -> bool {
+    input.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+}
+"#,
+        );
+        root.write(
+            "repo-b/src/excluded.rs",
+            r#"
+pub fn check_hex_extra(v: &str) -> bool {
+    v.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+"#,
+        );
+
+        let repos = json!([root.path_str("repo-a"), root.path_str("repo-b")]);
+        let (is_err, payload) = call(
+            "vein_find_algo_equiv",
+            json!({
+                "repos": repos,
+                "min_nodes": 3,
+                "exclude": ["**/excluded.rs"],
+                "max_matches": 10,
+            }),
+        );
+        assert!(!is_err, "{payload}");
+        assert_eq!(payload["match_count"], 1, "{payload:#}");
+        assert_eq!(payload["non_syntactic_count"], 1, "{payload:#}");
+        assert_eq!(payload["lean_proof_synthesized_count"], 1, "{payload:#}");
+        let m = &payload["matches"][0];
+        assert_eq!(m["left_repo"], "repo-a");
+        assert_eq!(m["left_path"], "src/lib.rs");
+        assert_eq!(m["left_symbol"], "check_hex_loop");
+        assert_eq!(m["right_repo"], "repo-b");
+        assert_eq!(m["right_path"], "src/lib.rs");
+        assert_eq!(m["right_symbol"], "check_hex_all");
+        assert_eq!(m["syntactic_match"], false);
+        assert_eq!(m["has_lean_proof"], true);
+        assert!(
+            m["canonical_ir"].as_str().is_some_and(|s| !s.is_empty()),
+            "{m:#}"
+        );
+    }
+
+    #[test]
+    fn check_semantic_drift_tool_handles_unverified_and_lean_verified_modes() {
+        let root = TempDir::new("mcp-semantic-drift");
+        root.write(
+            "repo-a/src/a.rs",
+            "pub fn is_blake3_hex(v: &str) -> bool { v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) }\n",
+        );
+        root.write(
+            "repo-a/src/b.rs",
+            "pub fn valid_digest(v: &str) -> bool { v.len() == 64 && v.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) }\n",
+        );
+        root.write(
+            "repo-b/src/drift.rs",
+            "pub fn is_blake3_hex(v: &str) -> bool { v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()) }\n",
+        );
+        let repos = json!([root.path_str("repo-a"), root.path_str("repo-b")]);
+
+        // 1. Unverified mode (`verify_lean: false`) returns candidate summaries without invoking Lean.
+        let (is_err, unverified) = call(
+            "vein_check_semantic_drift",
+            json!({
+                "repos": repos,
+                "min_nodes": 3,
+                "min_similarity": 0.55,
+                "verify_lean": false,
+                "max_findings": 10,
+            }),
+        );
+        assert!(!is_err, "{unverified}");
+        assert_eq!(unverified["lean_verified"], false, "{unverified:#}");
+        assert_eq!(unverified["finding_count"], 1, "{unverified:#}");
+        assert_eq!(
+            unverified["findings"][0]["shared_names"],
+            json!(["is_blake3_hex"]),
+            "{unverified:#}"
+        );
+        assert_eq!(
+            unverified["findings"][0]["has_implication_probes"], true,
+            "{unverified:#}"
+        );
+        assert_eq!(
+            unverified["findings"][0]["has_pointwise_cex_probe"], true,
+            "{unverified:#}"
+        );
+
+        // 2. Verified mode (`verify_lean: true`): uses Lean 4 when available, otherwise falls back cleanly.
+        let (is_err, verified) = call(
+            "vein_check_semantic_drift",
+            json!({
+                "repos": repos,
+                "verify_lean": true,
+            }),
+        );
+        assert!(!is_err, "{verified}");
+        if find_lean_binary().is_some() {
+            assert_eq!(verified["lean_verified"], true, "{verified:#}");
+            assert_eq!(verified["finding_count"], 1, "{verified:#}");
+            assert_eq!(verified["strictly_weaker_count"], 1, "{verified:#}");
+            assert_eq!(verified["high_confidence_weaker_count"], 1, "{verified:#}");
+            assert_eq!(
+                verified["findings"][0]["relation"], "strictly-weaker",
+                "{verified:#}"
+            );
+            assert_eq!(
+                verified["findings"][0]["high_confidence"], true,
+                "{verified:#}"
+            );
+            assert!(
+                verified["findings"][0]["counterexample"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty()),
+                "{verified:#}"
+            );
+            assert!(
+                verified["findings"][0]["full_input_witness"]
+                    .as_str()
+                    .is_some_and(|s| s.len() == 64),
+                "{verified:#}"
+            );
+        } else {
+            assert_eq!(verified["lean_verified"], false, "{verified:#}");
+            assert_eq!(verified["finding_count"], 1, "{verified:#}");
+        }
     }
 }

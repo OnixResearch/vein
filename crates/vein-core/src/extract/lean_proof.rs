@@ -69,6 +69,11 @@ impl LeanSynthesisContext {
                 helpers.insert(f.sig.ident.to_string(), f.clone());
             }
         }
+        for method in collect_pure_impl_methods(items) {
+            if !has_disallowed_cfg_or_unsafe(&method.item_fn, false) {
+                helpers.insert(method.qualified_symbol, method.item_fn);
+            }
+        }
         Self {
             consts,
             helpers,
@@ -94,6 +99,24 @@ impl LeanSynthesisContext {
         let left: syn::ItemFn = syn::parse_str(left_fn_src).ok()?;
         let right: syn::ItemFn = syn::parse_str(right_fn_src).ok()?;
         synthesize_lean_equiv_theorem_with_context(&left, &right, self, right_ctx)
+    }
+
+    /// Parse two Rust module source strings, locate `left_symbol` and `right_symbol` (either
+    /// free function names like `"check_nar"` or qualified inherent/`TryFrom<&str>` method names
+    /// like `"Digest::is_valid"`), and synthesize a Lean 4 equivalence theorem between them.
+    pub fn synthesize_symbol_equiv_from_sources(
+        left_src: &str,
+        left_symbol: &str,
+        right_src: &str,
+        right_symbol: &str,
+    ) -> Option<String> {
+        let left_file = syn::parse_file(left_src).ok()?;
+        let right_file = syn::parse_file(right_src).ok()?;
+        let left_ctx = Self::from_items(&left_file.items);
+        let right_ctx = Self::from_items(&right_file.items);
+        let left_fn = left_ctx.helpers.get(left_symbol)?;
+        let right_fn = right_ctx.helpers.get(right_symbol)?;
+        synthesize_lean_equiv_theorem_with_context(left_fn, right_fn, &left_ctx, &right_ctx)
     }
 }
 
@@ -414,11 +437,12 @@ impl ScalarTy {
     }
 }
 
-/// Pure same-file flat `struct` definition with named fields of pure [`LeanTy`].
+/// Pure same-file flat `struct` definition (named fields or 1-field tuple newtype) of pure [`LeanTy`].
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct FlatStructDef {
     pub(crate) name: String,
     pub(crate) fields: Vec<(String, LeanTy)>,
+    pub(crate) is_tuple: bool,
 }
 
 /// One variant of a pure same-file flat `enum` (unit or 1-field tuple variant).
@@ -514,8 +538,8 @@ fn is_disallowed_adt_name(name: &str) -> bool {
         )
 }
 
-/// Collect pure, non-recursive, lifetime-only flat `struct` (named fields) and `enum`
-/// (unit or 1-field tuple variants) definitions from a module's items.
+/// Collect pure, non-recursive, lifetime-only flat `struct` (named fields or 1-field tuple
+/// newtypes) and `enum` (unit or 1-field tuple variants) definitions from a module's items.
 pub(crate) fn collect_flat_adts(items: &[syn::Item]) -> FlatAdtMap {
     enum Candidate<'a> {
         Struct(&'a syn::ItemStruct),
@@ -540,10 +564,18 @@ pub(crate) fn collect_flat_adts(items: &[syn::Item]) -> FlatAdtMap {
                 {
                     continue;
                 }
-                if let syn::Fields::Named(fields) = &s.fields
-                    && !fields.named.iter().any(|f| has_cfg_attr(&f.attrs))
-                {
-                    candidates.push((name, Candidate::Struct(s)));
+                match &s.fields {
+                    syn::Fields::Named(fields)
+                        if !fields.named.iter().any(|f| has_cfg_attr(&f.attrs)) =>
+                    {
+                        candidates.push((name, Candidate::Struct(s)));
+                    }
+                    syn::Fields::Unnamed(fields)
+                        if fields.unnamed.len() == 1 && !has_cfg_attr(&fields.unnamed[0].attrs) =>
+                    {
+                        candidates.push((name, Candidate::Struct(s)));
+                    }
+                    _ => {}
                 }
             }
             syn::Item::Enum(e) => {
@@ -589,32 +621,42 @@ pub(crate) fn collect_flat_adts(items: &[syn::Item]) -> FlatAdtMap {
                 continue;
             }
             let maybe_def = match cand {
-                Candidate::Struct(s) => {
-                    let syn::Fields::Named(named) = &s.fields else {
-                        continue;
-                    };
-                    let mut fields = Vec::with_capacity(named.named.len());
-                    let mut all_ok = true;
-                    for f in &named.named {
-                        let Some(f_ident) = &f.ident else {
-                            all_ok = false;
-                            break;
-                        };
-                        let Some(fty) = LeanTy::from_syn_with_adts(&f.ty, &resolved) else {
-                            all_ok = false;
-                            break;
-                        };
-                        fields.push((f_ident.to_string(), fty));
+                Candidate::Struct(s) => match &s.fields {
+                    syn::Fields::Named(named) => {
+                        let mut fields = Vec::with_capacity(named.named.len());
+                        let mut all_ok = true;
+                        for f in &named.named {
+                            let Some(f_ident) = &f.ident else {
+                                all_ok = false;
+                                break;
+                            };
+                            let Some(fty) = LeanTy::from_syn_with_adts(&f.ty, &resolved) else {
+                                all_ok = false;
+                                break;
+                            };
+                            fields.push((f_ident.to_string(), fty));
+                        }
+                        if all_ok {
+                            Some(FlatAdtDef::Struct(FlatStructDef {
+                                name: name.clone(),
+                                fields,
+                                is_tuple: false,
+                            }))
+                        } else {
+                            None
+                        }
                     }
-                    if all_ok {
-                        Some(FlatAdtDef::Struct(FlatStructDef {
-                            name: name.clone(),
-                            fields,
-                        }))
-                    } else {
-                        None
+                    syn::Fields::Unnamed(unnamed) if unnamed.unnamed.len() == 1 => {
+                        LeanTy::from_syn_with_adts(&unnamed.unnamed[0].ty, &resolved).map(|fty| {
+                            FlatAdtDef::Struct(FlatStructDef {
+                                name: name.clone(),
+                                fields: vec![("f0".to_owned(), fty)],
+                                is_tuple: true,
+                            })
+                        })
                     }
-                }
+                    _ => None,
+                },
                 Candidate::Enum(e) => {
                     let mut variants = Vec::with_capacity(e.variants.len());
                     let mut all_ok = true;
@@ -661,6 +703,626 @@ pub(crate) fn collect_flat_adts(items: &[syn::Item]) -> FlatAdtMap {
     }
 
     resolved
+}
+
+// ---------------------------------------------------------------------------
+// Pure Inherent `impl` & `TryFrom<&str>` Method Desugaring
+// ---------------------------------------------------------------------------
+
+/// Synthetic parameter name used when desugaring `&self` / `self` receivers into standalone
+/// `syn::ItemFn` items for e-graph lowering and Lean 4 proof synthesis.
+pub(crate) const DESUGARED_SELF_PARAM: &str = "__vein_self";
+
+/// A pure `impl` method or associated function desugared into a standalone `syn::ItemFn`.
+#[derive(Clone)]
+pub(crate) struct DesugaredImplMethod {
+    pub(crate) type_name: String,
+    pub(crate) method_name: String,
+    pub(crate) qualified_symbol: String,
+    pub(crate) line: usize,
+    pub(crate) item_fn: syn::ItemFn,
+}
+
+fn has_cfg_or_test_attr(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|a| {
+        a.path().is_ident("cfg") || a.path().is_ident("cfg_attr") || a.path().is_ident("test")
+    })
+}
+
+/// Extract `(type_name, self_type_path)` when `ty` is a simple single-segment named type with
+/// no type/const generics (only optional lifetime arguments, e.g. `Digest<'_>` or `Summary`).
+fn extract_simple_impl_type(ty: &syn::Type) -> Option<(String, syn::TypePath)> {
+    match ty {
+        syn::Type::Paren(p) => extract_simple_impl_type(&p.elem),
+        syn::Type::Group(g) => extract_simple_impl_type(&g.elem),
+        syn::Type::Path(tp) if tp.qself.is_none() && tp.path.segments.len() == 1 => {
+            let seg = &tp.path.segments[0];
+            let name = seg.ident.to_string();
+            if is_disallowed_adt_name(&name) {
+                return None;
+            }
+            match &seg.arguments {
+                syn::PathArguments::None => Some((name, tp.clone())),
+                syn::PathArguments::AngleBracketed(ab)
+                    if ab
+                        .args
+                        .iter()
+                        .all(|a| matches!(a, syn::GenericArgument::Lifetime(_))) =>
+                {
+                    Some((name, tp.clone()))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn is_str_ref_type(ty: &syn::Type) -> bool {
+    match ty {
+        syn::Type::Paren(p) => is_str_ref_type(&p.elem),
+        syn::Type::Group(g) => is_str_ref_type(&g.elem),
+        syn::Type::Reference(tr) if tr.mutability.is_none() => match tr.elem.as_ref() {
+            syn::Type::Path(tp) => tp.qself.is_none() && tp.path.is_ident("str"),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Return `Some(error_ty)` when `item_impl` is a positive `impl TryFrom<&str> for TypeName`
+/// with a single unambiguous `type Error = ...;` associated type.
+fn extract_try_from_str_error_ty(item_impl: &syn::ItemImpl) -> Option<syn::Type> {
+    let (neg, trait_path, _) = item_impl.trait_.as_ref()?;
+    if neg.is_some() {
+        return None;
+    }
+    let segs = path_segments(trait_path);
+    let is_try_from = matches!(
+        segs.iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .as_slice(),
+        ["TryFrom"] | ["core", "convert", "TryFrom"] | ["std", "convert", "TryFrom"]
+    );
+    if !is_try_from {
+        return None;
+    }
+    let last = trait_path.segments.last()?;
+    let syn::PathArguments::AngleBracketed(ab) = &last.arguments else {
+        return None;
+    };
+    if ab.args.len() != 1 {
+        return None;
+    }
+    let syn::GenericArgument::Type(arg_ty) = &ab.args[0] else {
+        return None;
+    };
+    if !is_str_ref_type(arg_ty) {
+        return None;
+    }
+    let mut found_error: Option<syn::Type> = None;
+    for item in &item_impl.items {
+        if let syn::ImplItem::Type(it) = item
+            && it.ident == "Error"
+        {
+            if found_error.is_some()
+                || has_cfg_or_test_attr(&it.attrs)
+                || !it.generics.params.is_empty()
+                || it.generics.where_clause.is_some()
+            {
+                return None;
+            }
+            found_error = Some(it.ty.clone());
+        }
+    }
+    found_error
+}
+
+struct SelfRewriter<'a> {
+    type_name: &'a str,
+    self_type_path: &'a syn::TypePath,
+    assoc_error_ty: Option<&'a syn::Type>,
+    rewrite_self_val: bool,
+}
+
+impl SelfRewriter<'_> {
+    fn rewrite_type(&self, ty: &mut syn::Type) {
+        match ty {
+            syn::Type::Path(tp) if tp.qself.is_none() => {
+                if tp.path.is_ident("Self") {
+                    *ty = syn::Type::Path(self.self_type_path.clone());
+                    return;
+                }
+                if tp.path.segments.len() == 2
+                    && tp.path.segments[0].ident == "Self"
+                    && tp.path.segments[1].ident == "Error"
+                    && let Some(err_ty) = self.assoc_error_ty
+                {
+                    *ty = err_ty.clone();
+                    return;
+                }
+                for seg in &mut tp.path.segments {
+                    self.rewrite_path_arguments(&mut seg.arguments);
+                }
+            }
+            syn::Type::Reference(tr) => self.rewrite_type(&mut tr.elem),
+            syn::Type::Tuple(tt) => {
+                for elem in &mut tt.elems {
+                    self.rewrite_type(elem);
+                }
+            }
+            syn::Type::Slice(ts) => self.rewrite_type(&mut ts.elem),
+            syn::Type::Array(ta) => self.rewrite_type(&mut ta.elem),
+            syn::Type::Paren(tp) => self.rewrite_type(&mut tp.elem),
+            syn::Type::Group(tg) => self.rewrite_type(&mut tg.elem),
+            _ => {}
+        }
+    }
+
+    fn rewrite_path_arguments(&self, args: &mut syn::PathArguments) {
+        if let syn::PathArguments::AngleBracketed(ab) = args {
+            for arg in &mut ab.args {
+                if let syn::GenericArgument::Type(t) = arg {
+                    self.rewrite_type(t);
+                }
+            }
+        }
+    }
+
+    fn rewrite_expr_or_pat_path(&self, path: &mut syn::Path) {
+        if path.leading_colon.is_none()
+            && let Some(first) = path.segments.first_mut()
+            && first.ident == "Self"
+            && first.arguments.is_none()
+        {
+            first.ident = syn::Ident::new(self.type_name, first.ident.span());
+        }
+        for seg in &mut path.segments {
+            self.rewrite_path_arguments(&mut seg.arguments);
+        }
+    }
+
+    fn rewrite_token_stream(&self, ts: proc_macro2::TokenStream) -> proc_macro2::TokenStream {
+        let mut out = Vec::new();
+        let mut prev_was_member_sep = false;
+        for tt in ts {
+            match tt {
+                proc_macro2::TokenTree::Group(g) => {
+                    let inner = self.rewrite_token_stream(g.stream());
+                    let mut ng = proc_macro2::Group::new(g.delimiter(), inner);
+                    ng.set_span(g.span());
+                    out.push(proc_macro2::TokenTree::Group(ng));
+                    prev_was_member_sep = false;
+                }
+                proc_macro2::TokenTree::Ident(id) => {
+                    let text = id.to_string();
+                    let new_id = if !prev_was_member_sep && self.rewrite_self_val && text == "self"
+                    {
+                        proc_macro2::Ident::new(DESUGARED_SELF_PARAM, id.span())
+                    } else if !prev_was_member_sep && text == "Self" {
+                        proc_macro2::Ident::new(self.type_name, id.span())
+                    } else {
+                        id
+                    };
+                    out.push(proc_macro2::TokenTree::Ident(new_id));
+                    prev_was_member_sep = false;
+                }
+                proc_macro2::TokenTree::Punct(p) => {
+                    prev_was_member_sep = p.as_char() == '.' || p.as_char() == ':';
+                    out.push(proc_macro2::TokenTree::Punct(p));
+                }
+                other => {
+                    prev_was_member_sep = false;
+                    out.push(other);
+                }
+            }
+        }
+        out.into_iter().collect()
+    }
+
+    fn rewrite_pat(&self, pat: &mut syn::Pat) {
+        match pat {
+            syn::Pat::Or(po) => {
+                for case in &mut po.cases {
+                    self.rewrite_pat(case);
+                }
+            }
+            syn::Pat::Paren(pp) => self.rewrite_pat(&mut pp.pat),
+            syn::Pat::Reference(pr) => self.rewrite_pat(&mut pr.pat),
+            syn::Pat::Slice(ps) => {
+                for elem in &mut ps.elems {
+                    self.rewrite_pat(elem);
+                }
+            }
+            syn::Pat::Struct(ps) => {
+                if ps.qself.is_none() {
+                    self.rewrite_expr_or_pat_path(&mut ps.path);
+                }
+                for fp in &mut ps.fields {
+                    self.rewrite_pat(&mut fp.pat);
+                }
+            }
+            syn::Pat::Tuple(pt) => {
+                for elem in &mut pt.elems {
+                    self.rewrite_pat(elem);
+                }
+            }
+            syn::Pat::TupleStruct(pts) => {
+                if pts.qself.is_none() {
+                    self.rewrite_expr_or_pat_path(&mut pts.path);
+                }
+                for elem in &mut pts.elems {
+                    self.rewrite_pat(elem);
+                }
+            }
+            syn::Pat::Type(pt) => {
+                self.rewrite_pat(&mut pt.pat);
+                self.rewrite_type(&mut pt.ty);
+            }
+            syn::Pat::Path(pp) if pp.qself.is_none() => {
+                self.rewrite_expr_or_pat_path(&mut pp.path);
+            }
+            syn::Pat::Ident(pi) => {
+                if let Some((_, sub)) = &mut pi.subpat {
+                    self.rewrite_pat(sub);
+                }
+            }
+            syn::Pat::Range(pr) => {
+                if let Some(start) = &mut pr.start {
+                    self.rewrite_expr(start);
+                }
+                if let Some(end) = &mut pr.end {
+                    self.rewrite_expr(end);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn rewrite_block(&self, block: &mut syn::Block) {
+        for stmt in &mut block.stmts {
+            self.rewrite_stmt(stmt);
+        }
+    }
+
+    fn rewrite_stmt(&self, stmt: &mut syn::Stmt) {
+        match stmt {
+            syn::Stmt::Local(local) => {
+                self.rewrite_pat(&mut local.pat);
+                if let Some(init) = &mut local.init {
+                    self.rewrite_expr(&mut init.expr);
+                    if let Some((_, div)) = &mut init.diverge {
+                        self.rewrite_expr(div);
+                    }
+                }
+            }
+            syn::Stmt::Expr(expr, _) => self.rewrite_expr(expr),
+            syn::Stmt::Macro(sm) => {
+                sm.mac.tokens = self.rewrite_token_stream(std::mem::take(&mut sm.mac.tokens));
+            }
+            syn::Stmt::Item(_) => {}
+        }
+    }
+
+    fn rewrite_expr(&self, expr: &mut syn::Expr) {
+        match expr {
+            syn::Expr::Path(ep) if ep.qself.is_none() => {
+                if self.rewrite_self_val && ep.path.is_ident("self") {
+                    if let Some(seg) = ep.path.segments.first_mut() {
+                        seg.ident = syn::Ident::new(DESUGARED_SELF_PARAM, seg.ident.span());
+                    }
+                } else {
+                    self.rewrite_expr_or_pat_path(&mut ep.path);
+                }
+            }
+            syn::Expr::Array(ea) => {
+                for elem in &mut ea.elems {
+                    self.rewrite_expr(elem);
+                }
+            }
+            syn::Expr::Assign(ea) => {
+                self.rewrite_expr(&mut ea.left);
+                self.rewrite_expr(&mut ea.right);
+            }
+            syn::Expr::Binary(eb) => {
+                self.rewrite_expr(&mut eb.left);
+                self.rewrite_expr(&mut eb.right);
+            }
+            syn::Expr::Block(eb) => self.rewrite_block(&mut eb.block),
+            syn::Expr::Break(eb) => {
+                if let Some(e) = &mut eb.expr {
+                    self.rewrite_expr(e);
+                }
+            }
+            syn::Expr::Call(ec) => {
+                self.rewrite_expr(&mut ec.func);
+                for arg in &mut ec.args {
+                    self.rewrite_expr(arg);
+                }
+            }
+            syn::Expr::Cast(ec) => {
+                self.rewrite_expr(&mut ec.expr);
+                self.rewrite_type(&mut ec.ty);
+            }
+            syn::Expr::Closure(cl) => {
+                for input in &mut cl.inputs {
+                    self.rewrite_pat(input);
+                }
+                if let syn::ReturnType::Type(_, rt) = &mut cl.output {
+                    self.rewrite_type(rt);
+                }
+                self.rewrite_expr(&mut cl.body);
+            }
+            syn::Expr::Field(ef) => self.rewrite_expr(&mut ef.base),
+            syn::Expr::ForLoop(fl) => {
+                self.rewrite_pat(&mut fl.pat);
+                self.rewrite_expr(&mut fl.expr);
+                self.rewrite_block(&mut fl.body);
+            }
+            syn::Expr::Group(eg) => self.rewrite_expr(&mut eg.expr),
+            syn::Expr::If(ei) => {
+                self.rewrite_expr(&mut ei.cond);
+                self.rewrite_block(&mut ei.then_branch);
+                if let Some((_, else_e)) = &mut ei.else_branch {
+                    self.rewrite_expr(else_e);
+                }
+            }
+            syn::Expr::Index(ei) => {
+                self.rewrite_expr(&mut ei.expr);
+                self.rewrite_expr(&mut ei.index);
+            }
+            syn::Expr::Let(el) => {
+                self.rewrite_pat(&mut el.pat);
+                self.rewrite_expr(&mut el.expr);
+            }
+            syn::Expr::Loop(el) => self.rewrite_block(&mut el.body),
+            syn::Expr::Macro(em) => {
+                em.mac.tokens = self.rewrite_token_stream(std::mem::take(&mut em.mac.tokens));
+            }
+            syn::Expr::Match(em) => {
+                self.rewrite_expr(&mut em.expr);
+                for arm in &mut em.arms {
+                    self.rewrite_pat(&mut arm.pat);
+                    if let Some((_, guard)) = &mut arm.guard {
+                        self.rewrite_expr(guard);
+                    }
+                    self.rewrite_expr(&mut arm.body);
+                }
+            }
+            syn::Expr::MethodCall(mc) => {
+                self.rewrite_expr(&mut mc.receiver);
+                if let Some(tf) = &mut mc.turbofish {
+                    for arg in &mut tf.args {
+                        if let syn::GenericArgument::Type(t) = arg {
+                            self.rewrite_type(t);
+                        }
+                    }
+                }
+                for arg in &mut mc.args {
+                    self.rewrite_expr(arg);
+                }
+            }
+            syn::Expr::Paren(ep) => self.rewrite_expr(&mut ep.expr),
+            syn::Expr::Range(er) => {
+                if let Some(s) = &mut er.start {
+                    self.rewrite_expr(s);
+                }
+                if let Some(e) = &mut er.end {
+                    self.rewrite_expr(e);
+                }
+            }
+            syn::Expr::Reference(er) => self.rewrite_expr(&mut er.expr),
+            syn::Expr::Repeat(er) => {
+                self.rewrite_expr(&mut er.expr);
+                self.rewrite_expr(&mut er.len);
+            }
+            syn::Expr::Return(er) => {
+                if let Some(e) = &mut er.expr {
+                    self.rewrite_expr(e);
+                }
+            }
+            syn::Expr::Struct(es) => {
+                if es.qself.is_none() {
+                    self.rewrite_expr_or_pat_path(&mut es.path);
+                }
+                for f in &mut es.fields {
+                    self.rewrite_expr(&mut f.expr);
+                }
+                if let Some(rest) = &mut es.rest {
+                    self.rewrite_expr(rest);
+                }
+            }
+            syn::Expr::Try(et) => self.rewrite_expr(&mut et.expr),
+            syn::Expr::Tuple(et) => {
+                for elem in &mut et.elems {
+                    self.rewrite_expr(elem);
+                }
+            }
+            syn::Expr::Unary(eu) => self.rewrite_expr(&mut eu.expr),
+            syn::Expr::While(ew) => {
+                self.rewrite_expr(&mut ew.cond);
+                self.rewrite_block(&mut ew.body);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Desugar a single pure `syn::ImplItemFn` inside `item_impl` into a standalone `syn::ItemFn`,
+/// prepending `__vein_self: &TypeName` / `__vein_self: TypeName` for `&self` / `self` receivers
+/// and rewriting `self` / `Self` / `Self::Error` across the signature and body.
+fn desugar_impl_item_fn(
+    item_impl: &syn::ItemImpl,
+    method: &syn::ImplItemFn,
+    type_name: &str,
+    self_type_path: &syn::TypePath,
+    assoc_error_ty: Option<&syn::Type>,
+) -> Option<DesugaredImplMethod> {
+    if method.defaultness.is_some()
+        || has_cfg_or_test_attr(&method.attrs)
+        || method.sig.unsafety.is_some()
+        || method.sig.asyncness.is_some()
+        || method.sig.variadic.is_some()
+        || method.sig.abi.is_some()
+        || !generics_lifetime_only(&method.sig.generics)
+    {
+        return None;
+    }
+
+    let mut sig = method.sig.clone();
+    let mut new_inputs: syn::punctuated::Punctuated<syn::FnArg, syn::Token![,]> =
+        syn::punctuated::Punctuated::new();
+    let mut has_self_receiver = false;
+
+    for (idx, arg) in sig.inputs.into_iter().enumerate() {
+        match arg {
+            syn::FnArg::Receiver(recv) => {
+                if idx != 0
+                    || recv.mutability.is_some()
+                    || recv.colon_token.is_some()
+                    || has_cfg_or_test_attr(&recv.attrs)
+                {
+                    return None;
+                }
+                has_self_receiver = true;
+                let self_ty = match recv.reference {
+                    Some((and_token, lifetime)) => syn::Type::Reference(syn::TypeReference {
+                        and_token,
+                        lifetime,
+                        mutability: None,
+                        elem: Box::new(syn::Type::Path(self_type_path.clone())),
+                    }),
+                    None => syn::Type::Path(self_type_path.clone()),
+                };
+                let self_ident = syn::Ident::new(DESUGARED_SELF_PARAM, recv.self_token.span);
+                let pat = syn::Pat::Ident(syn::PatIdent {
+                    attrs: Vec::new(),
+                    by_ref: None,
+                    mutability: None,
+                    ident: self_ident,
+                    subpat: None,
+                });
+                new_inputs.push(syn::FnArg::Typed(syn::PatType {
+                    attrs: Vec::new(),
+                    pat: Box::new(pat),
+                    colon_token: Default::default(),
+                    ty: Box::new(self_ty),
+                }));
+            }
+            syn::FnArg::Typed(pt) => {
+                if simple_immutable_ident_pat(&pt.pat).as_deref() == Some(DESUGARED_SELF_PARAM) {
+                    return None;
+                }
+                new_inputs.push(syn::FnArg::Typed(pt));
+            }
+        }
+    }
+    sig.inputs = new_inputs;
+
+    // Merge lifetime-only generic parameters from the enclosing `impl` block.
+    let mut existing_lifetimes: BTreeSet<String> = sig
+        .generics
+        .params
+        .iter()
+        .filter_map(|p| match p {
+            syn::GenericParam::Lifetime(lt) => Some(lt.lifetime.ident.to_string()),
+            _ => None,
+        })
+        .collect();
+    for gp in &item_impl.generics.params {
+        if let syn::GenericParam::Lifetime(lt) = gp
+            && existing_lifetimes.insert(lt.lifetime.ident.to_string())
+        {
+            sig.generics
+                .params
+                .push(syn::GenericParam::Lifetime(lt.clone()));
+        }
+    }
+
+    let rewriter = SelfRewriter {
+        type_name,
+        self_type_path,
+        assoc_error_ty,
+        rewrite_self_val: has_self_receiver,
+    };
+    for input in &mut sig.inputs {
+        if let syn::FnArg::Typed(pt) = input {
+            rewriter.rewrite_pat(&mut pt.pat);
+            rewriter.rewrite_type(&mut pt.ty);
+        }
+    }
+    if let syn::ReturnType::Type(_, rt) = &mut sig.output {
+        rewriter.rewrite_type(rt);
+    }
+
+    let mut block = method.block.clone();
+    rewriter.rewrite_block(&mut block);
+
+    let method_name = method.sig.ident.to_string();
+    let line = method.sig.ident.span().start().line;
+    let qualified_symbol = format!("{type_name}::{method_name}");
+    let item_fn = syn::ItemFn {
+        attrs: method.attrs.clone(),
+        vis: method.vis.clone(),
+        sig,
+        block: Box::new(block),
+    };
+
+    Some(DesugaredImplMethod {
+        type_name: type_name.to_owned(),
+        method_name,
+        qualified_symbol,
+        line,
+        item_fn,
+    })
+}
+
+/// Collect pure inherent `impl` methods/associated functions (and `impl TryFrom<&str> for T`)
+/// from a module's top-level items, desugaring each into a standalone `syn::ItemFn`.
+pub(crate) fn collect_pure_impl_methods(items: &[syn::Item]) -> Vec<DesugaredImplMethod> {
+    let mut out = Vec::new();
+    for item in items {
+        let syn::Item::Impl(item_impl) = item else {
+            continue;
+        };
+        if item_impl.unsafety.is_some()
+            || item_impl.defaultness.is_some()
+            || has_cfg_or_test_attr(&item_impl.attrs)
+            || !generics_lifetime_only(&item_impl.generics)
+        {
+            continue;
+        }
+        let Some((type_name, self_type_path)) = extract_simple_impl_type(&item_impl.self_ty) else {
+            continue;
+        };
+        let (is_try_from, assoc_error_ty) = if item_impl.trait_.is_none() {
+            (false, None)
+        } else if let Some(err_ty) = extract_try_from_str_error_ty(item_impl) {
+            (true, Some(err_ty))
+        } else {
+            continue;
+        };
+
+        for impl_item in &item_impl.items {
+            let syn::ImplItem::Fn(method) = impl_item else {
+                continue;
+            };
+            if is_try_from && method.sig.ident != "try_from" {
+                continue;
+            }
+            if let Some(desugared) = desugar_impl_item_fn(
+                item_impl,
+                method,
+                &type_name,
+                &self_type_path,
+                assoc_error_ty.as_ref(),
+            ) {
+                out.push(desugared);
+            }
+        }
+    }
+    out
 }
 
 /// Topologically order `needed` ADT names (dependencies before dependents, deterministic
@@ -1591,6 +2253,14 @@ fn expr_simple_ident(expr: &syn::Expr) -> Option<String> {
     match strip_parens_expr(expr) {
         syn::Expr::Path(ep) if ep.qself.is_none() => ep.path.get_ident().map(ToString::to_string),
         syn::Expr::Reference(er) if er.mutability.is_none() => expr_simple_ident(&er.expr),
+        syn::Expr::Field(ef) => {
+            let base = expr_simple_ident(&ef.base)?;
+            let member = match &ef.member {
+                syn::Member::Named(id) => id.to_string(),
+                syn::Member::Unnamed(idx) => idx.index.to_string(),
+            };
+            Some(format!("{base}.{member}"))
+        }
         _ => None,
     }
 }
@@ -1818,7 +2488,9 @@ impl<'ctx> LeanTranslator<'ctx> {
 
     fn bind(&mut self, rust_name: String, ty: LeanTy) -> String {
         self.note_ty(&ty);
-        self.nonempty_vars.remove(&rust_name);
+        let prefix = format!("{rust_name}.");
+        self.nonempty_vars
+            .retain(|k| k != &rust_name && !k.starts_with(&prefix));
         let lean_name = self.alloc_lean_name(&rust_name);
         if let Some(top) = self.scopes.last_mut() {
             top.insert(
@@ -1969,7 +2641,7 @@ impl<'ctx> LeanTranslator<'ctx> {
                 let FlatAdtDef::Struct(sdef) = self.ctx.adts.get(sname)?.clone() else {
                     return None;
                 };
-                if ps.rest.is_none() && ps.fields.len() != sdef.fields.len() {
+                if sdef.is_tuple || (ps.rest.is_none() && ps.fields.len() != sdef.fields.len()) {
                     return None;
                 }
                 for fp in &ps.fields {
@@ -1981,6 +2653,21 @@ impl<'ctx> LeanTranslator<'ctx> {
                     let proj = format!("({val_expr}).{}", sanitize_lean_ident(&fname));
                     self.bind_irrefutable_pat(&fp.pat, &proj, fty, let_binds)?;
                 }
+                Some(())
+            }
+            syn::Pat::TupleStruct(pts) if pts.qself.is_none() && pts.elems.len() == 1 => {
+                let sname = ty.named_adt_name()?;
+                if pts.path.get_ident().is_none_or(|id| id != sname) {
+                    return None;
+                }
+                let FlatAdtDef::Struct(sdef) = self.ctx.adts.get(sname)?.clone() else {
+                    return None;
+                };
+                if !sdef.is_tuple || sdef.fields.len() != 1 {
+                    return None;
+                }
+                let proj = format!("({val_expr}).f0");
+                self.bind_irrefutable_pat(&pts.elems[0], &proj, &sdef.fields[0].1, let_binds)?;
                 Some(())
             }
             _ => None,
@@ -2031,7 +2718,10 @@ impl<'ctx> LeanTranslator<'ctx> {
             syn::Expr::Struct(es) if es.qself.is_none() && es.rest.is_none() => {
                 let ident = es.path.get_ident()?;
                 let name = ident.to_string();
-                if matches!(self.ctx.adts.get(&name), Some(FlatAdtDef::Struct(_))) {
+                if matches!(
+                    self.ctx.adts.get(&name),
+                    Some(FlatAdtDef::Struct(sdef)) if !sdef.is_tuple
+                ) {
                     Some(LeanTy::Named(name))
                 } else {
                     None
@@ -2041,16 +2731,30 @@ impl<'ctx> LeanTranslator<'ctx> {
                 let base_ty = self.infer_expr_ty_with_extra(&ef.base, extra)?;
                 match &ef.member {
                     syn::Member::Unnamed(idx) => {
-                        let LeanTy::Tuple(elems) = base_ty else {
-                            return None;
-                        };
-                        elems.get(idx.index as usize).cloned()
+                        let field_idx = idx.index as usize;
+                        match base_ty {
+                            LeanTy::Tuple(elems) => elems.get(field_idx).cloned(),
+                            LeanTy::Named(sname) | LeanTy::RefNamed(sname) if field_idx == 0 => {
+                                let FlatAdtDef::Struct(sdef) = self.ctx.adts.get(&sname)? else {
+                                    return None;
+                                };
+                                if sdef.is_tuple && sdef.fields.len() == 1 {
+                                    Some(sdef.fields[0].1.clone())
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
+                        }
                     }
                     syn::Member::Named(ident) => {
                         let sname = base_ty.named_adt_name()?;
                         let FlatAdtDef::Struct(sdef) = self.ctx.adts.get(sname)? else {
                             return None;
                         };
+                        if sdef.is_tuple {
+                            return None;
+                        }
                         let fname = ident.to_string();
                         sdef.fields
                             .iter()
@@ -2140,6 +2844,13 @@ impl<'ctx> LeanTranslator<'ctx> {
                             err: Box::new(LeanTy::Unit),
                         });
                     }
+                    if segs.len() == 1
+                        && let Some(FlatAdtDef::Struct(sdef)) = self.ctx.adts.get(&segs[0])
+                        && sdef.is_tuple
+                        && sdef.fields.len() == 1
+                    {
+                        return Some(LeanTy::Named(sdef.name.clone()));
+                    }
                     if segs.len() == 2
                         && let Some(FlatAdtDef::Enum(edef)) = self.ctx.adts.get(&segs[0])
                         && edef
@@ -2150,8 +2861,8 @@ impl<'ctx> LeanTranslator<'ctx> {
                         return Some(LeanTy::Named(edef.name.clone()));
                     }
                 }
-                if let Some(ident) = ep.path.get_ident()
-                    && let Some(helper_fn) = self.ctx.helpers.get(&ident.to_string())
+                if (segs.len() == 1 || segs.len() == 2)
+                    && let Some(helper_fn) = self.ctx.helpers.get(&segs.join("::"))
                     && helper_fn.sig.inputs.len() == ec.args.len()
                 {
                     let (_, helper_ret) = extract_pure_sig_with_adts(helper_fn, &self.ctx.adts)?;
@@ -2425,7 +3136,21 @@ impl<'ctx> LeanTranslator<'ctx> {
                 }
                 _ => None,
             },
-            LeanTy::Unit | LeanTy::Tuple(_) | LeanTy::Named(_) | LeanTy::RefNamed(_) => None,
+            LeanTy::Named(tname) | LeanTy::RefNamed(tname) => {
+                let key = format!("{tname}::{method}");
+                let helper_fn = self.ctx.helpers.get(&key)?;
+                if helper_fn.sig.inputs.len() != mc.args.len() + 1 {
+                    return None;
+                }
+                let (helper_params, helper_ret) =
+                    extract_pure_sig_with_adts(helper_fn, &self.ctx.adts)?;
+                if helper_params.first()?.1.named_adt_name() == Some(tname.as_str()) {
+                    Some(helper_ret)
+                } else {
+                    None
+                }
+            }
+            LeanTy::Unit | LeanTy::Tuple(_) => None,
         }
     }
 
@@ -3201,6 +3926,9 @@ impl<'ctx> LeanTranslator<'ctx> {
         let FlatAdtDef::Struct(sdef) = self.ctx.adts.get(&sname)?.clone() else {
             return None;
         };
+        if sdef.is_tuple {
+            return None;
+        }
         let struct_ty = LeanTy::Named(sdef.name.clone());
         if let Some(exp) = expected
             && exp != &struct_ty
@@ -3332,27 +4060,56 @@ impl<'ctx> LeanTranslator<'ctx> {
         match &ef.member {
             syn::Member::Unnamed(idx) => {
                 let field_idx = idx.index as usize;
-                let LeanTy::Tuple(elems) = &base_ty else {
-                    return None;
-                };
-                let field_ty = elems.get(field_idx)?.clone();
-                if let Some(exp) = expected
-                    && exp != &field_ty
-                {
-                    return None;
+                match &base_ty {
+                    LeanTy::Tuple(elems) => {
+                        let field_ty = elems.get(field_idx)?.clone();
+                        if let Some(exp) = expected
+                            && exp != &field_ty
+                        {
+                            return None;
+                        }
+                        let (base_code, actual_base_ty) =
+                            self.translate_expr(&ef.base, Some(&base_ty))?;
+                        if actual_base_ty != base_ty {
+                            return None;
+                        }
+                        let proj = emit_tuple_proj(&base_code, field_idx, elems.len())?;
+                        Some((proj, field_ty))
+                    }
+                    LeanTy::Named(sname) | LeanTy::RefNamed(sname) if field_idx == 0 => {
+                        let sname = sname.clone();
+                        let FlatAdtDef::Struct(sdef) = self.ctx.adts.get(&sname)?.clone() else {
+                            return None;
+                        };
+                        if !sdef.is_tuple || sdef.fields.len() != 1 {
+                            return None;
+                        }
+                        let field_ty = sdef.fields[0].1.clone();
+                        if let Some(exp) = expected
+                            && exp != &field_ty
+                        {
+                            return None;
+                        }
+                        self.note_ty(&base_ty);
+                        self.note_ty(&field_ty);
+                        let (base_code, actual_base_ty) =
+                            self.translate_expr(&ef.base, Some(&base_ty))?;
+                        if actual_base_ty != base_ty {
+                            return None;
+                        }
+                        Some((format!("({base_code}).f0"), field_ty))
+                    }
+                    _ => None,
                 }
-                let (base_code, actual_base_ty) = self.translate_expr(&ef.base, Some(&base_ty))?;
-                if actual_base_ty != base_ty {
-                    return None;
-                }
-                let proj = emit_tuple_proj(&base_code, field_idx, elems.len())?;
-                Some((proj, field_ty))
             }
             syn::Member::Named(ident) => {
                 let sname = base_ty.named_adt_name()?.to_owned();
                 let FlatAdtDef::Struct(sdef) = self.ctx.adts.get(&sname)?.clone() else {
                     return None;
                 };
+                if sdef.is_tuple {
+                    return None;
+                }
                 let fname = ident.to_string();
                 let (_, field_ty) = sdef.fields.iter().find(|(n, _)| n == &fname)?;
                 let field_ty = field_ty.clone();
@@ -3549,6 +4306,28 @@ impl<'ctx> LeanTranslator<'ctx> {
                 return Some((code, res_ty));
             }
 
+            // Single-field tuple struct constructor: `Digest(s)`, `ByteCount(n)`
+            if segs.len() == 1
+                && let Some(FlatAdtDef::Struct(sdef)) = self.ctx.adts.get(&segs[0]).cloned()
+                && sdef.is_tuple
+                && sdef.fields.len() == 1
+            {
+                let struct_ty = LeanTy::Named(sdef.name.clone());
+                if let Some(exp) = expected
+                    && exp != &struct_ty
+                {
+                    return None;
+                }
+                let field_ty = &sdef.fields[0].1;
+                let (arg_code, arg_ty) = self.translate_expr(&ec.args[0], Some(field_ty))?;
+                if &arg_ty != field_ty {
+                    return None;
+                }
+                self.note_ty(&struct_ty);
+                let lean_sname = sanitize_lean_ident(&sdef.name);
+                return Some((format!("({lean_sname}.mk {arg_code})"), struct_ty));
+            }
+
             // Flat enum 1-field tuple variant: `OutputBlocker::InvalidSize(n)`
             if segs.len() == 2
                 && let Some(FlatAdtDef::Enum(edef)) = self.ctx.adts.get(&segs[0]).cloned()
@@ -3575,14 +4354,14 @@ impl<'ctx> LeanTranslator<'ctx> {
             }
         }
 
-        // Pure same-file helper call (bounded by `MAX_LEAN_HELPER_INLINE_DEPTH`).
+        // Pure same-file helper or associated function call (bounded by `MAX_LEAN_HELPER_INLINE_DEPTH`).
         if self.inline_depth < MAX_LEAN_HELPER_INLINE_DEPTH
-            && let Some(ident) = ep.path.get_ident()
-            && let Some(helper_fn) = self.ctx.helpers.get(&ident.to_string())
+            && (segs.len() == 1 || segs.len() == 2)
+            && let Some(helper_fn) = self.ctx.helpers.get(&segs.join("::")).cloned()
             && helper_fn.sig.inputs.len() == ec.args.len()
         {
             let (helper_params, helper_ret) =
-                extract_pure_sig_with_adts(helper_fn, &self.ctx.adts)?;
+                extract_pure_sig_with_adts(&helper_fn, &self.ctx.adts)?;
             if let Some(exp) = expected
                 && exp != &helper_ret
             {
@@ -3596,49 +4375,58 @@ impl<'ctx> LeanTranslator<'ctx> {
                 }
                 arg_codes.push((code, param_ty.clone()));
             }
-
-            // Translate helper body in an isolated lexical scope stack so it cannot capture
-            // caller locals, while sharing temp names and collected iterator predicates.
-            let saved_scopes = std::mem::take(&mut self.scopes);
-            let saved_nonempty = std::mem::take(&mut self.nonempty_vars);
-            let saved_ret = std::mem::replace(&mut self.fn_ret_ty, helper_ret.clone());
-            let saved_try_frames = std::mem::take(&mut self.try_frames);
-            let saved_try_allowed = self.try_allowed;
-            let saved_in_closure = self.in_closure;
-            let saved_thresh = self.outer_lookup_threshold;
-            let saved_hit = self.outer_lookup_hit.get();
-            self.scopes = vec![BTreeMap::new()];
-            self.try_allowed = false;
-            self.in_closure = false;
-            self.outer_lookup_threshold = None;
-            self.outer_lookup_hit.set(false);
-            self.inline_depth += 1;
-
-            let mut param_binds = Vec::with_capacity(helper_params.len());
-            for ((pname, pty), (acode, _)) in helper_params.into_iter().zip(arg_codes) {
-                let lean_p = self.bind(pname, pty.clone());
-                param_binds.push((lean_p, acode, pty));
-            }
-            let body_res = self.translate_block(&helper_fn.block, &helper_ret);
-
-            self.inline_depth -= 1;
-            self.scopes = saved_scopes;
-            self.nonempty_vars = saved_nonempty;
-            self.fn_ret_ty = saved_ret;
-            self.try_frames = saved_try_frames;
-            self.try_allowed = saved_try_allowed;
-            self.in_closure = saved_in_closure;
-            self.outer_lookup_threshold = saved_thresh;
-            self.outer_lookup_hit.set(saved_hit);
-
-            let mut code = body_res?;
-            for (lean_p, acode, pty) in param_binds.into_iter().rev() {
-                code = format!("(let {lean_p} : {} := {acode}; {code})", pty.lean_type());
-            }
-            return Some((code, helper_ret));
+            return self.inline_helper_fn(&helper_fn, helper_params, helper_ret, arg_codes);
         }
 
         None
+    }
+
+    fn inline_helper_fn(
+        &mut self,
+        helper_fn: &syn::ItemFn,
+        helper_params: Vec<(String, LeanTy)>,
+        helper_ret: LeanTy,
+        arg_codes: Vec<(String, LeanTy)>,
+    ) -> Option<(String, LeanTy)> {
+        // Translate helper body in an isolated lexical scope stack so it cannot capture
+        // caller locals, while sharing temp names and collected iterator predicates.
+        let saved_scopes = std::mem::take(&mut self.scopes);
+        let saved_nonempty = std::mem::take(&mut self.nonempty_vars);
+        let saved_ret = std::mem::replace(&mut self.fn_ret_ty, helper_ret.clone());
+        let saved_try_frames = std::mem::take(&mut self.try_frames);
+        let saved_try_allowed = self.try_allowed;
+        let saved_in_closure = self.in_closure;
+        let saved_thresh = self.outer_lookup_threshold;
+        let saved_hit = self.outer_lookup_hit.get();
+        self.scopes = vec![BTreeMap::new()];
+        self.try_allowed = false;
+        self.in_closure = false;
+        self.outer_lookup_threshold = None;
+        self.outer_lookup_hit.set(false);
+        self.inline_depth += 1;
+
+        let mut param_binds = Vec::with_capacity(helper_params.len());
+        for ((pname, pty), (acode, _)) in helper_params.into_iter().zip(arg_codes) {
+            let lean_p = self.bind(pname, pty.clone());
+            param_binds.push((lean_p, acode, pty));
+        }
+        let body_res = self.translate_block(&helper_fn.block, &helper_ret);
+
+        self.inline_depth -= 1;
+        self.scopes = saved_scopes;
+        self.nonempty_vars = saved_nonempty;
+        self.fn_ret_ty = saved_ret;
+        self.try_frames = saved_try_frames;
+        self.try_allowed = saved_try_allowed;
+        self.in_closure = saved_in_closure;
+        self.outer_lookup_threshold = saved_thresh;
+        self.outer_lookup_hit.set(saved_hit);
+
+        let mut code = body_res?;
+        for (lean_p, acode, pty) in param_binds.into_iter().rev() {
+            code = format!("(let {lean_p} : {} := {acode}; {code})", pty.lean_type());
+        }
+        Some((code, helper_ret))
     }
 
     fn emit_int_try_from(
@@ -4646,7 +5434,8 @@ impl<'ctx> LeanTranslator<'ctx> {
                                         ));
                                     }
                                     Some(syn::Pat::Struct(ps))
-                                        if ps.qself.is_none()
+                                        if !sdef.is_tuple
+                                            && ps.qself.is_none()
                                             && ps
                                                 .path
                                                 .get_ident()
@@ -4672,6 +5461,22 @@ impl<'ctx> LeanTranslator<'ctx> {
                                                 (proj, fty.clone(), Some(&fp.pat)),
                                             );
                                         }
+                                    }
+                                    Some(syn::Pat::TupleStruct(pts))
+                                        if sdef.is_tuple
+                                            && sdef.fields.len() == 1
+                                            && pts.qself.is_none()
+                                            && pts.elems.len() == 1
+                                            && pts
+                                                .path
+                                                .get_ident()
+                                                .is_some_and(|id| id == &sdef.name) =>
+                                    {
+                                        let proj = format!("({col_var}).f0");
+                                        row.cols.insert(
+                                            pos,
+                                            (proj, sdef.fields[0].1.clone(), Some(&pts.elems[0])),
+                                        );
                                     }
                                     _ => return None,
                                 }
@@ -4908,7 +5713,32 @@ impl<'ctx> LeanTranslator<'ctx> {
             LeanTy::Result { ok, err } => {
                 self.translate_result_method(*ok, *err, &recv_code, &method, &mc.args, expected)?
             }
-            LeanTy::Unit | LeanTy::Tuple(_) | LeanTy::Named(_) | LeanTy::RefNamed(_) => {
+            LeanTy::Named(tname) | LeanTy::RefNamed(tname) => {
+                if self.inline_depth >= MAX_LEAN_HELPER_INLINE_DEPTH {
+                    return None;
+                }
+                let key = format!("{tname}::{method}");
+                let helper_fn = self.ctx.helpers.get(&key)?.clone();
+                if helper_fn.sig.inputs.len() != mc.args.len() + 1 {
+                    return None;
+                }
+                let (helper_params, helper_ret) =
+                    extract_pure_sig_with_adts(&helper_fn, &self.ctx.adts)?;
+                if helper_params.first()?.1.named_adt_name() != Some(tname.as_str()) {
+                    return None;
+                }
+                let mut arg_codes = Vec::with_capacity(helper_params.len());
+                arg_codes.push((recv_code, helper_params[0].1.clone()));
+                for (arg_expr, (_, param_ty)) in mc.args.iter().zip(helper_params.iter().skip(1)) {
+                    let (code, actual_ty) = self.translate_expr(arg_expr, Some(param_ty))?;
+                    if &actual_ty != param_ty {
+                        return None;
+                    }
+                    arg_codes.push((code, param_ty.clone()));
+                }
+                self.inline_helper_fn(&helper_fn, helper_params, helper_ret, arg_codes)?
+            }
+            LeanTy::Unit | LeanTy::Tuple(_) => {
                 return None;
             }
         };
@@ -5874,6 +6704,7 @@ fn collect_inferred_pat_bindings(
         syn::Pat::Struct(ps) if ps.qself.is_none() => {
             if let Some(sname) = ty.named_adt_name()
                 && let Some(FlatAdtDef::Struct(sdef)) = adts.get(sname)
+                && !sdef.is_tuple
             {
                 for fp in &ps.fields {
                     if let syn::Member::Named(fident) = &fp.member {
@@ -5896,6 +6727,16 @@ fn collect_inferred_pat_bindings(
                 }
                 LeanTy::Result { err, .. } if is_err_path_segments(&segs) => {
                     collect_inferred_pat_bindings(&pts.elems[0], err, adts, out);
+                }
+                LeanTy::Named(sname) | LeanTy::RefNamed(sname)
+                    if segs.len() == 1 && segs[0] == *sname =>
+                {
+                    if let Some(FlatAdtDef::Struct(sdef)) = adts.get(sname)
+                        && sdef.is_tuple
+                        && sdef.fields.len() == 1
+                    {
+                        collect_inferred_pat_bindings(&pts.elems[0], &sdef.fields[0].1, adts, out);
+                    }
                 }
                 LeanTy::Named(ename) | LeanTy::RefNamed(ename)
                     if segs.len() == 2 && segs[0] == *ename =>
@@ -6365,10 +7206,13 @@ fn emit_proof_tactic_script(body: &mut String, script_ctx: &ProofScriptContext<'
         let _ = writeln!(body, "    | decide");
         let _ = writeln!(body, "    | omega");
         let _ = writeln!(body, "    | simp");
-        let _ = writeln!(body, "    | ({peel_ctors}; all_goals {leaf_first})");
         let _ = writeln!(
             body,
-            "    | (try dsimp only; repeat split; all_goals first | {leaf_first} | (exfalso; first | bv_decide (config := {{ acNf := true }}) | bv_decide | grind | omega) | ({peel_ctors}; all_goals {leaf_first}))"
+            "    | ({peel_ctors}; try congr 1; all_goals {leaf_first})"
+        );
+        let _ = writeln!(
+            body,
+            "    | (try dsimp only; repeat split; all_goals first | {leaf_first} | (exfalso; first | bv_decide (config := {{ acNf := true }}) | bv_decide | grind | omega) | ({peel_ctors}; try congr 1; all_goals {leaf_first}))"
         );
         return;
     }
@@ -6406,10 +7250,13 @@ fn emit_proof_tactic_script(body: &mut String, script_ctx: &ProofScriptContext<'
     let _ = writeln!(body, "{indent}| decide");
     let _ = writeln!(body, "{indent}| omega");
     let _ = writeln!(body, "{indent}| simp");
-    let _ = writeln!(body, "{indent}| ({peel_ctors}; all_goals {leaf_first})");
     let _ = writeln!(
         body,
-        "{indent}| (try dsimp only; repeat split; all_goals first | {leaf_first} | (exfalso; first | bv_decide (config := {{ acNf := true }}) | bv_decide | grind | omega) | ({peel_ctors}; all_goals {leaf_first}))"
+        "{indent}| ({peel_ctors}; try congr 1; all_goals {leaf_first})"
+    );
+    let _ = writeln!(
+        body,
+        "{indent}| (try dsimp only; repeat split; all_goals first | {leaf_first} | (exfalso; first | bv_decide (config := {{ acNf := true }}) | bv_decide | grind | omega) | ({peel_ctors}; try congr 1; all_goals {leaf_first}))"
     );
 }
 
@@ -7507,6 +8354,70 @@ mod tests {
         assert!(lean.contains("inductive OutputBlocker where"), "{lean}");
         assert!(lean.contains("structure NarSummaryFacts where"), "{lean}");
         assert!(lean.contains("deriving BEq, DecidableEq"), "{lean}");
+        assert!(check_lean_proof_soundness_tokens(&lean).is_ok());
+    }
+
+    #[test]
+    fn wave22_collect_tuple_struct_newtypes_and_desugar_impl_methods() {
+        let src = r#"
+            pub struct Digest<'a>(&'a str);
+            pub struct ByteCount(usize);
+            pub struct Pair(u32, u32);
+            pub struct Empty();
+            pub struct GenericNewtype<T>(T);
+
+            impl Digest<'_> {
+                pub fn is_valid(&self) -> bool {
+                    self.0.len() == 64
+                        && self.0.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                }
+            }
+
+            impl ByteCount {
+                pub fn bump(self, n: usize) -> Self {
+                    Self(self.0.wrapping_add(n))
+                }
+            }
+        "#;
+        let file = syn::parse_file(src).expect("valid Rust");
+        let adts = collect_flat_adts(&file.items);
+        assert!(matches!(
+            adts.get("Digest"),
+            Some(FlatAdtDef::Struct(s)) if s.is_tuple && s.fields.len() == 1 && s.fields[0].0 == "f0"
+        ));
+        assert!(matches!(
+            adts.get("ByteCount"),
+            Some(FlatAdtDef::Struct(s)) if s.is_tuple && s.fields.len() == 1 && s.fields[0].0 == "f0"
+        ));
+        assert!(!adts.contains_key("Pair"));
+        assert!(!adts.contains_key("Empty"));
+        assert!(!adts.contains_key("GenericNewtype"));
+
+        let methods = collect_pure_impl_methods(&file.items);
+        assert_eq!(methods.len(), 2);
+        assert_eq!(methods[0].qualified_symbol, "Digest::is_valid");
+        assert_eq!(methods[1].qualified_symbol, "ByteCount::bump");
+
+        let right_src = r#"
+            pub struct Digest<'a>(&'a str);
+            pub fn check_digest(d: &Digest<'_>) -> bool {
+                for b in d.0.bytes() {
+                    if !(b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
+                        return false;
+                    }
+                }
+                d.0.len() == 64
+            }
+        "#;
+        let lean = LeanSynthesisContext::synthesize_symbol_equiv_from_sources(
+            src,
+            "Digest::is_valid",
+            right_src,
+            "check_digest",
+        )
+        .expect("expected Lean proof for Digest::is_valid == check_digest");
+        assert!(lean.contains("structure Digest where"), "{lean}");
+        assert!(lean.contains("f0 : (List UInt8)"), "{lean}");
         assert!(check_lean_proof_soundness_tokens(&lean).is_ok());
     }
 }

@@ -1440,6 +1440,207 @@ impl DepCache {
     }
 }
 
+/// Cache file name under `<cache dir>/vein/` for content-addressed Lean 4 drift probe verdicts.
+const DRIFT_CACHE_FILE_NAME: &str = "drift-probes-v1.json";
+
+/// Maximum entries persisted in [`DriftProbeCache`].
+const MAX_DRIFT_CACHE_ENTRIES: usize = 20_000;
+
+/// Maximum on-disk byte size accepted when loading [`DriftProbeCache`].
+const MAX_DRIFT_CACHE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Cached outcome of running Lean 4 probes for a single content-addressed [`DriftCandidate`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedDriftVerdict {
+    pub equiv_ok: bool,
+    pub left_implies_right: bool,
+    pub right_implies_left: bool,
+    pub counterexample: Option<String>,
+}
+
+impl CachedDriftVerdict {
+    fn to_json_value(&self) -> serde_json::Value {
+        let mut obj = serde_json::Map::new();
+        obj.insert(
+            "equiv_ok".to_owned(),
+            serde_json::Value::Bool(self.equiv_ok),
+        );
+        obj.insert(
+            "left_implies_right".to_owned(),
+            serde_json::Value::Bool(self.left_implies_right),
+        );
+        obj.insert(
+            "right_implies_left".to_owned(),
+            serde_json::Value::Bool(self.right_implies_left),
+        );
+        if let Some(cex) = &self.counterexample {
+            obj.insert(
+                "counterexample".to_owned(),
+                serde_json::Value::String(cex.clone()),
+            );
+        }
+        serde_json::Value::Object(obj)
+    }
+
+    fn from_json_value(val: &serde_json::Value) -> Option<Self> {
+        let obj = val.as_object()?;
+        let equiv_ok = obj.get("equiv_ok")?.as_bool()?;
+        let left_implies_right = obj.get("left_implies_right")?.as_bool()?;
+        let right_implies_left = obj.get("right_implies_left")?.as_bool()?;
+        let counterexample = match obj.get("counterexample") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(s)) => Some(s.clone()),
+            Some(_) => return None,
+        };
+        Some(Self {
+            equiv_ok,
+            left_implies_right,
+            right_implies_left,
+            counterexample,
+        })
+    }
+}
+
+/// Default path for the persistent Lean 4 drift probe cache (`$XDG_CACHE_HOME/vein/drift-probes-v1.json`).
+pub fn default_drift_cache_path() -> Option<PathBuf> {
+    cache_root_from(std::env::var_os("XDG_CACHE_HOME"), std::env::var_os("HOME"))
+        .map(|root| root.join(DRIFT_CACHE_FILE_NAME))
+}
+
+/// Content-addressed persistent cache of Lean 4 semantic-drift probe outcomes keyed by the
+/// BLAKE3 fingerprint of the synthesized Lean probe sources.
+#[derive(Debug)]
+pub struct DriftProbeCache {
+    path: Option<PathBuf>,
+    entries: BTreeMap<String, CachedDriftVerdict>,
+    dirty: bool,
+}
+
+impl DriftProbeCache {
+    /// Open the persistent drift probe cache, honoring `--no-cache` and `--clear-cache`.
+    pub fn open(opts: &CacheOptions) -> Result<Self, String> {
+        Self::open_at(opts, default_drift_cache_path())
+    }
+
+    /// Open a drift probe cache at an explicit path (used by tests).
+    pub fn open_at(opts: &CacheOptions, path: Option<PathBuf>) -> Result<Self, String> {
+        if opts.clear_first
+            && let Some(p) = path.as_deref()
+        {
+            reject_symlinks(p)?;
+            match fs::remove_file(p) {
+                Ok(()) => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(format!(
+                        "failed to remove drift probe cache {}: {e}",
+                        p.display()
+                    ));
+                }
+            }
+        }
+        if opts.mode == CacheMode::Disabled {
+            return Ok(Self {
+                path: None,
+                entries: BTreeMap::new(),
+                dirty: false,
+            });
+        }
+        let entries = path
+            .as_deref()
+            .and_then(Self::load_entries)
+            .unwrap_or_default();
+        Ok(Self {
+            path,
+            entries,
+            dirty: false,
+        })
+    }
+
+    fn load_entries(path: &Path) -> Option<BTreeMap<String, CachedDriftVerdict>> {
+        if reject_symlinks(path).is_err() {
+            return None;
+        }
+        let meta = fs::symlink_metadata(path).ok()?;
+        if !meta.file_type().is_file() || meta.len() > MAX_DRIFT_CACHE_BYTES {
+            return None;
+        }
+        let bytes = fs::read(path).ok()?;
+        let root: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        let obj = root.as_object()?;
+        if obj.len() > MAX_DRIFT_CACHE_ENTRIES {
+            return None;
+        }
+        let mut parsed = BTreeMap::new();
+        for (k, v) in obj {
+            parsed.insert(k.clone(), CachedDriftVerdict::from_json_value(v)?);
+        }
+        Some(parsed)
+    }
+
+    pub fn get(&self, fingerprint: &str) -> Option<&CachedDriftVerdict> {
+        self.entries.get(fingerprint)
+    }
+
+    pub fn insert(&mut self, fingerprint: String, verdict: CachedDriftVerdict) {
+        if self.entries.len() >= MAX_DRIFT_CACHE_ENTRIES
+            && !self.entries.contains_key(&fingerprint)
+            && let Some(first_key) = self.entries.keys().next().cloned()
+        {
+            self.entries.remove(&first_key);
+        }
+        if self.entries.get(&fingerprint) != Some(&verdict) {
+            self.entries.insert(fingerprint, verdict);
+            self.dirty = true;
+        }
+    }
+
+    /// Atomically persist the drift probe cache when enabled and modified.
+    pub fn finish(&self) -> Result<(), String> {
+        let Some(path) = self.path.as_deref() else {
+            return Ok(());
+        };
+        if !self.dirty {
+            return Ok(());
+        }
+        reject_symlinks(path)?;
+        let parent = path
+            .parent()
+            .ok_or_else(|| format!("drift cache path {} has no parent", path.display()))?;
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create drift cache dir {}: {e}", parent.display()))?;
+        let mut obj = serde_json::Map::with_capacity(self.entries.len());
+        for (k, v) in &self.entries {
+            obj.insert(k.clone(), v.to_json_value());
+        }
+        let payload = serde_json::to_vec(&serde_json::Value::Object(obj))
+            .map_err(|e| format!("failed to serialize drift probe cache: {e}"))?;
+        let suffix = NEXT_TEMP_SUFFIX.fetch_add(1, Ordering::Relaxed);
+        let tmp = parent.join(format!(
+            ".{DRIFT_CACHE_FILE_NAME}.tmp.{}.{suffix}",
+            std::process::id()
+        ));
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| format!("failed to create drift cache temp {}: {e}", tmp.display()))?;
+        if let Err(e) = file.write_all(&payload).and_then(|()| file.sync_all()) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("failed to write drift cache temp: {e}"));
+        }
+        drop(file);
+        if let Err(e) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!(
+                "failed to replace drift cache {}: {e}",
+                path.display()
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2456,5 +2657,54 @@ mod tests {
             .map(|l| serde_json::from_slice(l).unwrap())
             .collect();
         eprintln!("json decode {}: {:?}", parsed.len(), t.elapsed());
+    }
+
+    #[test]
+    fn drift_probe_cache_round_trips_atomically_and_honors_disabled_and_clear() {
+        let dir = TempDir::new("drift-probes");
+        let path = dir.0.join(DRIFT_CACHE_FILE_NAME);
+        let enabled = CacheOptions {
+            mode: CacheMode::Enabled,
+            print_stats: false,
+            clear_first: false,
+        };
+        let verdict = CachedDriftVerdict {
+            equiv_ok: false,
+            left_implies_right: true,
+            right_implies_left: false,
+            counterexample: Some("b = 67 ('C')".to_owned()),
+        };
+
+        let mut cache = DriftProbeCache::open_at(&enabled, Some(path.clone())).unwrap();
+        assert!(cache.get("fp-1").is_none());
+        cache.insert("fp-1".to_owned(), verdict.clone());
+        cache.finish().unwrap();
+
+        let reloaded = DriftProbeCache::open_at(&enabled, Some(path.clone())).unwrap();
+        assert_eq!(reloaded.get("fp-1"), Some(&verdict));
+
+        // Disabled mode ignores persisted entries.
+        let disabled = CacheOptions {
+            mode: CacheMode::Disabled,
+            print_stats: false,
+            clear_first: false,
+        };
+        let bypass = DriftProbeCache::open_at(&disabled, Some(path.clone())).unwrap();
+        assert!(bypass.get("fp-1").is_none());
+
+        // Corrupt file degrades safely to empty without error.
+        fs::write(&path, b"{not valid json").unwrap();
+        let corrupt = DriftProbeCache::open_at(&enabled, Some(path.clone())).unwrap();
+        assert!(corrupt.get("fp-1").is_none());
+
+        // Clear removes file cleanly.
+        let clear = CacheOptions {
+            mode: CacheMode::Enabled,
+            print_stats: false,
+            clear_first: true,
+        };
+        let cleared = DriftProbeCache::open_at(&clear, Some(path.clone())).unwrap();
+        assert!(cleared.get("fp-1").is_none());
+        assert!(!path.exists());
     }
 }

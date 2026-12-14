@@ -527,6 +527,10 @@ struct RawArgs {
     /// `strictly-weaker` semantic drift finding (CI regression gate).
     #[arg(long, requires = "find_semantic_drift")]
     fail_on_weaker_drift: bool,
+    /// Include cross-domain pairs with no shared identifier stem in `--find-semantic-drift`
+    /// high-confidence classification and `--fail-on-weaker-drift` gating.
+    #[arg(long, requires = "find_semantic_drift")]
+    drift_include_cross_domain: bool,
     /// Proof-carrying algorithmic consolidation: verify cross-crate pure equivalence classes
     /// in Lean 4, scaffold a `#![no_std]` zero-dependency shared crate, delegate every verified
     /// duplicate, and prune dead `const`/`use` items (dry-run by default; `--apply` writes).
@@ -554,6 +558,25 @@ struct RawArgs {
     /// shared crate synthesized by `--consolidate-algo-equiv`.
     #[arg(long, requires = "consolidate_algo_equiv")]
     no_factor_shared: bool,
+    /// Disable automatic synthesis of parameterized base helpers (e.g. `40` vs `64` -> `len: usize`)
+    /// during `--consolidate-algo-equiv`.
+    #[arg(long, requires = "consolidate_algo_equiv")]
+    no_synth_param_bases: bool,
+    /// Skip emitting `crates/<shared>/proofs/EquivCerts.lean` during `--consolidate-algo-equiv`.
+    #[arg(long, requires = "consolidate_algo_equiv")]
+    no_proof_cert: bool,
+    /// Skip emitting `#[cfg(test)] mod witness_tests` regression tests in the shared crate
+    /// during `--consolidate-algo-equiv`.
+    #[arg(long, requires = "consolidate_algo_equiv")]
+    no_witness_tests: bool,
+    /// External owned leaf repository directory to match and delegate against during
+    /// `--consolidate-algo-equiv` with Lean 4 equivalence proofs (repeatable).
+    #[arg(
+        long,
+        value_name = "LEAF_REPO_DIR",
+        requires = "consolidate_algo_equiv"
+    )]
+    fleet_leaf_repo: Vec<PathBuf>,
     /// Opt-in with `--consolidate-algo-equiv`: also fix and consolidate Lean-proven
     /// `strictly-weaker` drift sites that share a function name with the canonical class.
     #[arg(long, requires = "consolidate_algo_equiv")]
@@ -656,6 +679,8 @@ pub struct CliArgs {
     /// Exit non-zero when `--find-semantic-drift` reports high-confidence `strictly-weaker`
     /// findings (`--fail-on-weaker-drift`).
     pub fail_on_weaker_drift: bool,
+    /// Include cross-domain pairs in high-confidence drift gating (`--drift-include-cross-domain`).
+    pub drift_include_cross_domain: bool,
     /// Run proof-carrying algorithmic consolidation (`--consolidate-algo-equiv`).
     pub consolidate_algo_equiv: bool,
     /// Shared crate name for `--consolidate-algo-equiv` (`--shared-crate-name` or `--into-crate`).
@@ -665,6 +690,15 @@ pub struct CliArgs {
     /// Hierarchically factor specialized helpers inside the shared crate (default `true`;
     /// disabled by `--no-factor-shared`).
     pub factor_shared_crate: bool,
+    /// Auto-synthesize parameterized base helpers from literal-divergent classes (default `true`;
+    /// disabled by `--no-synth-param-bases`).
+    pub synthesize_param_bases: bool,
+    /// Emit `crates/<shared>/proofs/EquivCerts.lean` (default `true`; disabled by `--no-proof-cert`).
+    pub emit_proof_cert: bool,
+    /// Emit `#[cfg(test)] mod witness_tests` in the shared crate (default `true`; disabled by `--no-witness-tests`).
+    pub emit_witness_tests: bool,
+    /// External owned leaf repository directories for cross-repo consolidation (`--fleet-leaf-repo`).
+    pub fleet_leaf_repos: Vec<PathBuf>,
     /// Adopt Lean-proven `strictly-weaker` same-named drift sites (`--adopt-drift`).
     pub adopt_drift: bool,
     /// Auto-exclude peer-claimed Kiln scopes on scanned repos (`--respect-kiln-claims`).
@@ -875,10 +909,15 @@ impl From<RawArgs> for CliArgs {
             emit_lean_proofs: raw.emit_lean_proofs,
             find_semantic_drift: raw.find_semantic_drift,
             fail_on_weaker_drift: raw.fail_on_weaker_drift,
+            drift_include_cross_domain: raw.drift_include_cross_domain,
             consolidate_algo_equiv: raw.consolidate_algo_equiv,
             into_existing_crate: raw.into_crate.is_some(),
             shared_crate_name: raw.into_crate.or(raw.shared_crate_name),
             factor_shared_crate: !raw.no_factor_shared,
+            synthesize_param_bases: !raw.no_synth_param_bases,
+            emit_proof_cert: !raw.no_proof_cert,
+            emit_witness_tests: !raw.no_witness_tests,
+            fleet_leaf_repos: raw.fleet_leaf_repo,
             adopt_drift: raw.adopt_drift,
             respect_kiln_claims: raw.respect_kiln_claims,
             kiln_session: raw.kiln_session,
@@ -1568,5 +1607,51 @@ mod tests {
             .is_err()
         );
         assert!(parse_args_from(["--kiln-session", "s", "/tmp/repo"].map(str::to_owned)).is_err());
+    }
+
+    #[test]
+    fn wave22_proof_crate_drift_domain_and_fleet_leaf_flags_parse() {
+        let drift = parse(&[
+            "--find-semantic-drift",
+            "--fail-on-weaker-drift",
+            "--drift-include-cross-domain",
+            "/tmp/repo",
+        ]);
+        assert!(drift.drift_include_cross_domain);
+
+        let cons = parse(&[
+            "--consolidate-algo-equiv",
+            "--no-proof-cert",
+            "--no-witness-tests",
+            "--no-synth-param-bases",
+            "--fleet-leaf-repo",
+            "/tmp/leaf-a",
+            "--fleet-leaf-repo",
+            "/tmp/leaf-b",
+            "/tmp/repo",
+        ]);
+        assert!(!cons.emit_proof_cert);
+        assert!(!cons.emit_witness_tests);
+        assert!(!cons.synthesize_param_bases);
+        assert_eq!(
+            cons.fleet_leaf_repos,
+            vec![PathBuf::from("/tmp/leaf-a"), PathBuf::from("/tmp/leaf-b")]
+        );
+
+        let default_cons = parse(&["--consolidate-algo-equiv", "/tmp/repo"]);
+        assert!(default_cons.emit_proof_cert);
+        assert!(default_cons.emit_witness_tests);
+        assert!(default_cons.synthesize_param_bases);
+        assert!(default_cons.fleet_leaf_repos.is_empty());
+
+        assert!(
+            parse_args_from(["--drift-include-cross-domain", "/tmp/repo"].map(str::to_owned))
+                .is_err()
+        );
+        assert!(parse_args_from(["--no-proof-cert", "/tmp/repo"].map(str::to_owned)).is_err());
+        assert!(
+            parse_args_from(["--fleet-leaf-repo", "/tmp/leaf", "/tmp/repo"].map(str::to_owned))
+                .is_err()
+        );
     }
 }

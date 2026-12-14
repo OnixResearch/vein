@@ -622,7 +622,7 @@ fn lattice_workflows_pass_import_check_and_include_fixpoint_circuit_breakers() {
 
     for (path, expected_name, expected_nodes, expected_edges) in [
         (&gen_proofs, "generate-lean-proofs", "nodes: 5", "edges: 4"),
-        (&fleet_audit, "fleet-seam-audit", "nodes: 8", "edges: 7"),
+        (&fleet_audit, "fleet-seam-audit", "nodes: 10", "edges: 9"),
     ] {
         let out = Command::new(&lattice)
             .args(["import", "--check"])

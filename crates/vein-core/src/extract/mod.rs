@@ -89,8 +89,10 @@ pub use acyclicity::{
 };
 pub use algo_consolidate::{
     AlgoConsolidateConfig, AlgoConsolidationEdits, AlgoConsolidationPlan, ConsolidationClass,
-    ConsolidationMember, DEFAULT_SHARED_CRATE_NAME, SkippedConsolidationMember,
-    build_algo_consolidation_edits, plan_algo_consolidation,
+    ConsolidationMember, DEFAULT_SHARED_CRATE_NAME, FleetLeafSource, SkippedConsolidationMember,
+    SynthesizedBaseHelper, build_algo_consolidation_edits,
+    build_algo_consolidation_edits_with_witnesses, plan_algo_consolidation,
+    plan_algo_consolidation_against_fleet,
 };
 pub use anti_unify::{ClosureUnification, LiftedOp, anti_unify_with_closures};
 pub use block_extract::{

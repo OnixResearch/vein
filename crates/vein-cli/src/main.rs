@@ -47,12 +47,14 @@ use vein_core::extract::{
     AlgoConsolidateConfig, AutoParameterize, BlockExtractionPolicy, CreateSharedCratePolicy,
     CrossCrateExtraction, DEFAULT_LEAN_MIN_TOKENS, DEFAULT_NICKEL_MIN_TOKENS,
     DEFAULT_SHARED_CRATE_NAME, DepDelegationPolicy, ExtractConfig, ExtractionActionKind,
-    ExtractionPlan, FileEdit, LeanExtractConfig, ManualPlanReason, MethodExtraction,
-    NickelExtractConfig, PrivateInlinePolicy, SemanticInferencePolicy, SourceKey, apply_file_edits,
-    build_algo_consolidation_edits, check_lean_proof_soundness_tokens, plan_algo_consolidation,
-    plan_cross_repo_nickel_extraction, plan_extractions_with_unit_graph, plan_lean_extractions,
-    plan_nickel_extractions, render_unified_diff, sanitize_lean_ident,
-    synthesize_lean_equiv_bundle, validate_lean_target, validate_nickel_target,
+    ExtractionPlan, FileEdit, FleetLeafSource, LeanExtractConfig, ManualPlanReason,
+    MethodExtraction, NickelExtractConfig, PrivateInlinePolicy, SemanticInferencePolicy, SourceKey,
+    apply_file_edits, build_algo_consolidation_edits_with_witnesses,
+    check_lean_proof_soundness_tokens, plan_algo_consolidation,
+    plan_algo_consolidation_against_fleet, plan_cross_repo_nickel_extraction,
+    plan_extractions_with_unit_graph, plan_lean_extractions, plan_nickel_extractions,
+    render_unified_diff, sanitize_lean_ident, synthesize_lean_equiv_bundle, validate_lean_target,
+    validate_nickel_target,
 };
 use vein_core::extract_dag::{ExtractDagConfig, build_extract_dag};
 use vein_core::fleet_index::{FleetLeafIndex, LeafCrateInput, parse_lib_target};
@@ -66,15 +68,18 @@ use vein_core::schema_drift::{
     SchemaAlignment, SchemaDriftConfig, detect_cross_language_schema_drift,
 };
 use vein_core::semantic_drift::{
-    DriftCandidate, DriftRelation, DriftSite, SemanticDriftConfig, SemanticDriftFinding,
-    classify_drift_probes, find_semantic_drift_candidates, is_high_confidence_drift,
+    DriftCandidate, DriftConfidenceInput, DriftRelation, DriftSite, SemanticDriftConfig,
+    SemanticDriftFinding, classify_drift_probes, drift_probe_fingerprint,
+    find_semantic_drift_candidates, is_high_confidence_drift_with_affinity,
     parse_bv_decide_counterexample, synthesize_full_input_witness,
 };
 use vein_core::unit_graph::{UnitGraph, plan_shared_lib_bundles};
 use vein_core::workspace::WorkspaceGraph;
 use vein_core::{Analyzer, CrossRepoPolicy, SourceLanguage, SourceRole, TestPolicy};
 
-use crate::cache::{CacheKey, CacheStats, DepCache, ScanCache};
+use crate::cache::{
+    CacheKey, CacheStats, CachedDriftVerdict, DepCache, DriftProbeCache, ScanCache,
+};
 use crate::cli::{
     BlockDetection, BlockExtractionMode, CacheOptions, CliArgs, CreateSharedCrateMode,
     CrossCrateMode, DepDelegationMode, DiffExplanation, ExtractMode, MethodExtractionMode,
@@ -1902,68 +1907,134 @@ fn run_lean_probe_source(lean_bin: &Path, lean_src: &str, tag: &str) -> (bool, S
     }
 }
 
+struct DriftProbeOutcome {
+    findings: Vec<SemanticDriftFinding>,
+    cache_hits: usize,
+    cache_misses: usize,
+}
+
 fn probe_semantic_drift_candidates(
     lean_bin: &Path,
     candidates: &[DriftCandidate],
-) -> Vec<SemanticDriftFinding> {
-    let mut findings: Vec<SemanticDriftFinding> =
-        candidates
-            .par_iter()
-            .enumerate()
-            .filter_map(|(idx, cand)| {
-                let (equiv_ok, _) =
-                    run_lean_probe_source(lean_bin, &cand.equiv_probe_lean, &format!("eq-{idx}"));
-                if equiv_ok {
-                    return None;
+    cache_opts: &CacheOptions,
+    include_cross_domain: bool,
+) -> Result<DriftProbeOutcome, String> {
+    let mut probe_cache = DriftProbeCache::open(cache_opts)?;
+    let fingerprints: Vec<String> = candidates.iter().map(drift_probe_fingerprint).collect();
+
+    let mut cached_verdicts: Vec<Option<CachedDriftVerdict>> = vec![None; candidates.len()];
+    let mut miss_indices: Vec<usize> = Vec::new();
+    let mut cache_hits = 0usize;
+    for (idx, fp) in fingerprints.iter().enumerate() {
+        if let Some(verdict) = probe_cache.get(fp) {
+            cached_verdicts[idx] = Some(verdict.clone());
+            cache_hits += 1;
+        } else {
+            miss_indices.push(idx);
+        }
+    }
+    let cache_misses = miss_indices.len();
+
+    let fresh_verdicts: Vec<(usize, CachedDriftVerdict)> = miss_indices
+        .par_iter()
+        .map(|&idx| {
+            let cand = &candidates[idx];
+            let (equiv_ok, _) =
+                run_lean_probe_source(lean_bin, &cand.equiv_probe_lean, &format!("eq-{idx}"));
+            if equiv_ok {
+                return (
+                    idx,
+                    CachedDriftVerdict {
+                        equiv_ok: true,
+                        left_implies_right: true,
+                        right_implies_left: true,
+                        counterexample: None,
+                    },
+                );
+            }
+            let left_implies_right = cand
+                .left_implies_right_lean
+                .as_deref()
+                .is_some_and(|src| run_lean_probe_source(lean_bin, src, &format!("lr-{idx}")).0);
+            let right_implies_left = cand
+                .right_implies_left_lean
+                .as_deref()
+                .is_some_and(|src| run_lean_probe_source(lean_bin, src, &format!("rl-{idx}")).0);
+            let counterexample = cand.pointwise_cex_lean.as_deref().and_then(|src| {
+                let (ok, out) = run_lean_probe_source(lean_bin, src, &format!("cex-{idx}"));
+                if ok {
+                    None
+                } else {
+                    parse_bv_decide_counterexample(&out)
                 }
-                let left_imp_right = cand.left_implies_right_lean.as_deref().is_some_and(|src| {
-                    run_lean_probe_source(lean_bin, src, &format!("lr-{idx}")).0
-                });
-                let right_imp_left = cand.right_implies_left_lean.as_deref().is_some_and(|src| {
-                    run_lean_probe_source(lean_bin, src, &format!("rl-{idx}")).0
-                });
-                let relation = classify_drift_probes(false, left_imp_right, right_imp_left);
-
-                let counterexample = cand.pointwise_cex_lean.as_deref().and_then(|src| {
-                    let (ok, out) = run_lean_probe_source(lean_bin, src, &format!("cex-{idx}"));
-                    if ok {
-                        None
-                    } else {
-                        parse_bv_decide_counterexample(&out)
-                    }
-                });
-
-                let full_input_witness = synthesize_full_input_witness(
-                    &cand.canonical_ir,
-                    &cand.drift_ir,
-                    counterexample.as_deref(),
-                );
-                let high_confidence = is_high_confidence_drift(
-                    relation,
-                    &cand.canonical_ir,
-                    &cand.drift_ir,
-                    &cand.shared_names,
-                    cand.canonical_sites.len(),
-                    counterexample.as_deref(),
-                );
-
-                Some(SemanticDriftFinding {
-                    canonical_algo_hash: cand.canonical_algo_hash.clone(),
-                    drift_algo_hash: cand.drift_algo_hash.clone(),
-                    relation,
-                    signature_key: cand.signature_key.clone(),
-                    shared_names: cand.shared_names.clone(),
-                    token_similarity: cand.token_similarity,
-                    canonical_ir: cand.canonical_ir.clone(),
-                    drift_ir: cand.drift_ir.clone(),
-                    canonical_sites: cand.canonical_sites.clone(),
-                    drift_sites: cand.drift_sites.clone(),
+            });
+            (
+                idx,
+                CachedDriftVerdict {
+                    equiv_ok: false,
+                    left_implies_right,
+                    right_implies_left,
                     counterexample,
-                    full_input_witness,
-                    high_confidence,
-                })
+                },
+            )
+        })
+        .collect();
+
+    for (idx, verdict) in fresh_verdicts {
+        probe_cache.insert(fingerprints[idx].clone(), verdict.clone());
+        cached_verdicts[idx] = Some(verdict);
+    }
+    if let Err(err) = probe_cache.finish() {
+        eprintln!("vein: warning: failed to save drift probe cache: {err}");
+    }
+
+    let mut findings: Vec<SemanticDriftFinding> = candidates
+        .iter()
+        .zip(cached_verdicts)
+        .filter_map(|(cand, verdict_opt)| {
+            let verdict = verdict_opt?;
+            if verdict.equiv_ok {
+                return None;
+            }
+            let relation = classify_drift_probes(
+                false,
+                verdict.left_implies_right,
+                verdict.right_implies_left,
+            );
+            let counterexample = verdict.counterexample;
+            let full_input_witness = synthesize_full_input_witness(
+                &cand.canonical_ir,
+                &cand.drift_ir,
+                counterexample.as_deref(),
+            );
+            let high_confidence = is_high_confidence_drift_with_affinity(&DriftConfidenceInput {
+                relation,
+                canonical_ir: &cand.canonical_ir,
+                drift_ir: &cand.drift_ir,
+                shared_names: &cand.shared_names,
+                canonical_sites: &cand.canonical_sites,
+                drift_sites: &cand.drift_sites,
+                counterexample: counterexample.as_deref(),
+                include_cross_domain,
+            });
+
+            Some(SemanticDriftFinding {
+                canonical_algo_hash: cand.canonical_algo_hash.clone(),
+                drift_algo_hash: cand.drift_algo_hash.clone(),
+                relation,
+                signature_key: cand.signature_key.clone(),
+                shared_names: cand.shared_names.clone(),
+                token_similarity: cand.token_similarity,
+                canonical_ir: cand.canonical_ir.clone(),
+                drift_ir: cand.drift_ir.clone(),
+                canonical_sites: cand.canonical_sites.clone(),
+                drift_sites: cand.drift_sites.clone(),
+                counterexample,
+                full_input_witness,
+                high_confidence,
             })
-            .collect();
+        })
+        .collect();
 
     findings.sort_by(|a, b| {
         let rank = |r: DriftRelation| match r {
@@ -1991,7 +2062,11 @@ fn probe_semantic_drift_candidates(
                 b.drift_sites.first(),
             ))
     });
-    findings
+    Ok(DriftProbeOutcome {
+        findings,
+        cache_hits,
+        cache_misses,
+    })
 }
 
 fn run_find_semantic_drift(cli: &CliArgs) -> Result<(), String> {
@@ -2009,12 +2084,22 @@ fn run_find_semantic_drift(cli: &CliArgs) -> Result<(), String> {
         min_similarity: cli.explicit_min_jaccard.unwrap_or(0.55),
     };
     let candidates = find_semantic_drift_candidates(&sources, &cfg);
-    let findings = if candidates.is_empty() {
-        Vec::new()
+    let outcome = if candidates.is_empty() {
+        DriftProbeOutcome {
+            findings: Vec::new(),
+            cache_hits: 0,
+            cache_misses: 0,
+        }
     } else {
         let lean_bin = resolve_lean_binary()?;
-        probe_semantic_drift_candidates(&lean_bin, &candidates)
+        probe_semantic_drift_candidates(
+            &lean_bin,
+            &candidates,
+            &cli.cache,
+            cli.drift_include_cross_domain,
+        )?
     };
+    let findings = outcome.findings;
 
     let strictly_weaker = findings
         .iter()
@@ -2046,6 +2131,8 @@ fn run_find_semantic_drift(cli: &CliArgs) -> Result<(), String> {
                 "high_confidence_weaker_count": high_confidence_weaker,
                 "strictly_stronger_count": strictly_stronger,
                 "incomparable_count": incomparable,
+                "cache_hits": outcome.cache_hits,
+                "cache_misses": outcome.cache_misses,
                 "kiln_excluded_paths": kiln_excluded_paths,
                 "findings": findings,
             });
@@ -2124,6 +2211,44 @@ fn run_find_semantic_drift(cli: &CliArgs) -> Result<(), String> {
     Ok(())
 }
 
+fn load_fleet_leaf_sources(leaf_repos: &[PathBuf]) -> Result<Vec<FleetLeafSource>, String> {
+    let rust_only = BTreeSet::from([SourceLanguage::Rust]);
+    let walk_opts = WalkOptions {
+        include_tests: false,
+        excludes: Vec::new(),
+    };
+    let mut leaves = Vec::new();
+    for leaf_dir in leaf_repos {
+        let canonical = canonical_or_self(leaf_dir);
+        let repo_name = resolve_repo_name(&canonical);
+        let manifests = walk_cargo_manifests(&canonical, &walk_opts)?;
+        let mut manifest_map: BTreeMap<SourceKey, String> = BTreeMap::new();
+        for (rel_toml, toml_src) in manifests {
+            manifest_map.insert((repo_name.clone(), rel_toml), toml_src);
+        }
+        let ws = WorkspaceGraph::from_manifests(&manifest_map);
+        let files = walk_source_files(&canonical, &walk_opts, &rust_only)?;
+        for (sf, _) in files {
+            let Some(ws_crate) = ws.crate_for_file(&repo_name, &sf.rel_path) else {
+                continue;
+            };
+            let crate_abs = if ws_crate.root_prefix.is_empty() {
+                canonical.clone()
+            } else {
+                canonical.join(ws_crate.root_prefix.trim_end_matches('/'))
+            };
+            let dep_spec = format!("{{ path = {:?} }}", crate_abs.display().to_string());
+            leaves.push(FleetLeafSource {
+                crate_name: ws_crate.name.clone(),
+                dep_spec,
+                rel_path: sf.rel_path,
+                source: sf.source,
+            });
+        }
+    }
+    Ok(leaves)
+}
+
 fn run_consolidate_algo_equiv(cli: &CliArgs) -> Result<(), String> {
     reject_sarif(cli, "--consolidate-algo-equiv")?;
     let rust_only = BTreeSet::from([SourceLanguage::Rust]);
@@ -2143,10 +2268,30 @@ fn run_consolidate_algo_equiv(cli: &CliArgs) -> Result<(), String> {
         include_tests: false,
         excludes: walked.excludes,
     };
+    let shared_name_hint = cli
+        .shared_crate_name
+        .clone()
+        .unwrap_or_else(|| DEFAULT_SHARED_CRATE_NAME.to_owned());
+    let existing_cert_rel = format!("crates/{shared_name_hint}/proofs/EquivCerts.lean");
     for (repo_name, repo_dir) in resolve_repo_names(&cli.repos)? {
         let canonical_dir = canonical_or_self(repo_dir);
         for (rel_path, source) in walk_cargo_manifests(&canonical_dir, &manifest_walk_opts)? {
             manifests_map.insert((repo_name.clone(), rel_path), source);
+        }
+        if cli.into_existing_crate {
+            let cert_abs = canonical_dir.join(&existing_cert_rel);
+            if cert_abs.is_file() {
+                let existing_cert = fs::read_to_string(&cert_abs).map_err(|e| {
+                    format!(
+                        "failed to read existing proof certificate {}: {e}",
+                        cert_abs.display()
+                    )
+                })?;
+                sources_map.insert(
+                    (repo_name.clone(), existing_cert_rel.clone()),
+                    existing_cert,
+                );
+            }
         }
         repo_roots.insert(repo_name, canonical_dir);
     }
@@ -2154,16 +2299,21 @@ fn run_consolidate_algo_equiv(cli: &CliArgs) -> Result<(), String> {
     let config = AlgoConsolidateConfig {
         min_nodes: cli.min_tokens.unwrap_or(3),
         min_cluster_size: 2,
-        shared_crate_name: cli
-            .shared_crate_name
-            .clone()
-            .unwrap_or_else(|| DEFAULT_SHARED_CRATE_NAME.to_owned()),
+        shared_crate_name: shared_name_hint,
         symbol_filter: None,
         inline_private: cli.features.inline_private != PrivateInlineMode::KeepWrappers,
         into_existing_crate: cli.into_existing_crate,
         factor_shared_crate: cli.factor_shared_crate,
+        emit_proof_cert: cli.emit_proof_cert,
+        emit_witness_tests: cli.emit_witness_tests,
+        synthesize_param_bases: cli.synthesize_param_bases,
     };
-    let plan = plan_algo_consolidation(&sources_map, &manifests_map, &config)?;
+    let plan = if cli.fleet_leaf_repos.is_empty() {
+        plan_algo_consolidation(&sources_map, &manifests_map, &config)?
+    } else {
+        let fleet_leaves = load_fleet_leaf_sources(&cli.fleet_leaf_repos)?;
+        plan_algo_consolidation_against_fleet(&sources_map, &manifests_map, &fleet_leaves, &config)?
+    };
     let lean_bin = resolve_lean_binary()?;
 
     // Kernel-verify EVERY candidate member's Lean 4 equivalence proof (`canonical ≡ member`)
@@ -2218,6 +2368,7 @@ fn run_consolidate_algo_equiv(cli: &CliArgs) -> Result<(), String> {
     // Opt-in `--adopt-drift`: adopt Lean-certified `strictly-weaker` drift sites that share
     // an exact symbol name with a consolidated canonical class.
     let mut adopted_drift: BTreeMap<String, Vec<DriftSite>> = BTreeMap::new();
+    let mut drift_witnesses: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut drift_findings: Vec<SemanticDriftFinding> = Vec::new();
     if cli.adopt_drift {
         let drift_cfg = SemanticDriftConfig {
@@ -2225,7 +2376,8 @@ fn run_consolidate_algo_equiv(cli: &CliArgs) -> Result<(), String> {
             min_similarity: cli.explicit_min_jaccard.unwrap_or(0.55),
         };
         let cands = find_semantic_drift_candidates(&flat_sources, &drift_cfg);
-        drift_findings = probe_semantic_drift_candidates(&lean_bin, &cands);
+        drift_findings =
+            probe_semantic_drift_candidates(&lean_bin, &cands, &cli.cache, false)?.findings;
         for f in &drift_findings {
             if f.high_confidence
                 && f.relation == DriftRelation::StrictlyWeaker
@@ -2235,14 +2387,21 @@ fn run_consolidate_algo_equiv(cli: &CliArgs) -> Result<(), String> {
                     .entry(f.canonical_algo_hash.clone())
                     .or_default()
                     .extend(f.drift_sites.iter().cloned());
+                if let Some(w) = &f.full_input_witness {
+                    drift_witnesses
+                        .entry(f.canonical_algo_hash.clone())
+                        .or_default()
+                        .push(w.clone());
+                }
             }
         }
     }
 
-    let built = build_algo_consolidation_edits(
+    let built = build_algo_consolidation_edits_with_witnesses(
         &plan,
         &verified_ids,
         &adopted_drift,
+        &drift_witnesses,
         &sources_map,
         &manifests_map,
     )?;
@@ -2297,6 +2456,9 @@ fn run_consolidate_algo_equiv(cli: &CliArgs) -> Result<(), String> {
                 "consolidated_classes": built.consolidated_classes,
                 "reused_existing_classes": reused_existing_classes,
                 "factored_classes": factored_classes,
+                "synthesized_base_helpers": built.synthesized_base_helpers,
+                "proof_cert_path": built.proof_cert_path,
+                "emitted_witness_tests": built.emitted_witness_tests,
                 "rewritten_functions": built.rewritten_functions,
                 "inlined_wrappers": built.inlined_wrappers,
                 "adopted_drift_functions": built.adopted_drift_functions,
@@ -2315,19 +2477,25 @@ fn run_consolidate_algo_equiv(cli: &CliArgs) -> Result<(), String> {
             let verb = if apply { "applied" } else { "dry-run" };
             writeln!(
                 out,
-                "consolidate-algo-equiv ({verb}): shared crate `{}`, {} class(es) ({} reused, {} factored), {} function(s) rewritten ({} Lean-verified, {} inlined, {} adopted drift), {} dead item(s) pruned across {} crate(s)",
+                "consolidate-algo-equiv ({verb}): shared crate `{}`, {} class(es) ({} reused, {} factored, {} synthesized base), {} function(s) rewritten ({} Lean-verified, {} inlined, {} adopted drift), {} witness test(s), {} dead item(s) pruned across {} crate(s)",
                 built.shared_crate_name,
                 built.consolidated_classes,
                 reused_existing_classes,
                 factored_classes,
+                built.synthesized_base_helpers,
                 built.rewritten_functions,
                 verified_ids.len(),
                 built.inlined_wrappers,
                 built.adopted_drift_functions,
+                built.emitted_witness_tests,
                 built.pruned_dead_items,
                 built.touched_crates.len()
             )
             .map_err(|e| format!("failed to write output: {e}"))?;
+            if let Some(cert_path) = &built.proof_cert_path {
+                writeln!(out, "  proof-cert: {cert_path}")
+                    .map_err(|e| format!("failed to write output: {e}"))?;
+            }
             if !kiln_excluded_paths.is_empty() {
                 writeln!(out, "  kiln-excluded: {}", kiln_excluded_paths.join(", "))
                     .map_err(|e| format!("failed to write output: {e}"))?;

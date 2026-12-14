@@ -1,5 +1,7 @@
 # Nightly Fleet Seam-Eradication Factory DAG:
-#   scan-and-sarif -> refresh-fleet-index -> ratchet-gate -> tier1-auto-apply -> emit-cairn -> emit-mneme
+#   scan-and-sarif -> refresh-fleet-index -> ratchet-gate -> tier1-auto-apply
+#     -> schema-drift-audit -> arch-audit -> semantic-drift-gate
+#     -> algo-consolidate-preview -> emit-cairn -> emit-mneme
 #
 # Validate:  lattice import --check workflows/fleet-seam-audit.ncl
 # Import:    lattice import workflows/fleet-seam-audit.ncl
@@ -28,6 +30,8 @@ let Workflow = (import "./shared.ncl").Workflow in
 #   (when empty, `refresh-fleet-index` skips cleanly).
 # - VEIN_AUTO_APPLY: set to "1" to enable Kiln-claimed Tier 1 auto-apply with `--verify-auto`;
 #   defaults to "0" (dry-run only).
+# - VEIN_FAIL_ON_DRIFT: set to "1" (default) to pass `--fail-on-weaker-drift` to `semantic-drift-gate`.
+# - VEIN_RESPECT_KILN_CLAIMS: set to "1" (default) to pass `--respect-kiln-claims` to drift/consolidation nodes.
 let audit_env = [
   { key = "VEIN_BIN", value = "vein" },
   { key = "VEIN_REPOS", value = "." },
@@ -36,6 +40,8 @@ let audit_env = [
   { key = "VEIN_OUT", value = "target/vein-audit" },
   { key = "VEIN_BASELINE", value = "target/vein-audit/baseline.json" },
   { key = "VEIN_AUTO_APPLY", value = "0" },
+  { key = "VEIN_FAIL_ON_DRIFT", value = "1" },
+  { key = "VEIN_RESPECT_KILN_CLAIMS", value = "1" },
   { key = "VEIN_CLAIM_OWNER", value = "OnixResearch" },
   { key = "VEIN_BASE_REV", value = "" },
   { key = "VEIN_IDEMPOTENCY_KEY", value = "vein-fleet-seam-audit" },
@@ -68,15 +74,17 @@ let ratchet_gate = 3 in
 let tier1_auto_apply = 4 in
 let schema_drift_audit = 5 in
 let arch_audit = 6 in
-let emit_cairn = 7 in
-let emit_mneme = 8 in
+let semantic_drift_gate = 7 in
+let algo_consolidate_preview = 8 in
+let emit_cairn = 9 in
+let emit_mneme = 10 in
 (
   {
     meta = {
       name = "fleet-seam-audit",
-      description = "Closed-loop nightly fleet architecture factory: incremental SARIF scan, warm fleet leaf index refresh, baseline ratchet gate, gated Kiln-claimed Tier 1 auto-apply with --verify-auto, cross-language Rust/Nickel/TS schema drift audit, architectural coupling/vendor-drift audit, Tier 2 Cairn proposals, and Mneme workspace command.",
+      description = "Closed-loop nightly fleet architecture factory: incremental SARIF scan, warm fleet leaf index refresh, baseline ratchet gate, gated Kiln-claimed Tier 1 auto-apply with --verify-auto, cross-language Rust/Nickel/TS schema drift audit, architectural coupling/vendor-drift audit, Lean 4 semantic-drift gate, dry-run proof-carrying algorithmic consolidation preview, Tier 2 Cairn proposals, and Mneme workspace command.",
       created = "2026-12-07T00:00:00Z",
-      modified = "2026-12-10T00:00:00Z",
+      modified = "2026-12-14T00:00:00Z",
     },
     nodes = [
       shell_node scan_and_sarif "scan-and-sarif",
@@ -85,6 +93,8 @@ let emit_mneme = 8 in
       shell_node tier1_auto_apply "tier1-auto-apply",
       shell_node schema_drift_audit "schema-drift-audit",
       shell_node arch_audit "arch-audit",
+      shell_node semantic_drift_gate "semantic-drift-gate",
+      shell_node algo_consolidate_preview "algo-consolidate-preview",
       shell_node emit_cairn "emit-cairn",
       shell_node emit_mneme "emit-mneme",
     ],
@@ -94,7 +104,9 @@ let emit_mneme = 8 in
       chain ratchet_gate tier1_auto_apply,
       chain tier1_auto_apply schema_drift_audit,
       chain schema_drift_audit arch_audit,
-      chain arch_audit emit_cairn,
+      chain arch_audit semantic_drift_gate,
+      chain semantic_drift_gate algo_consolidate_preview,
+      chain algo_consolidate_preview emit_cairn,
       chain emit_cairn emit_mneme,
     ],
     configs = [
@@ -316,7 +328,45 @@ let emit_mneme = 8 in
         "$VEIN_BIN" --json --audit-arch --deps direct --offline "$@" > "$VEIN_OUT/arch-audit.json"
         printf 'arch_audit=%s\n' "$VEIN_OUT/arch-audit.json"
       "%,
-      # 7. Emit Tier 2 Cairn proposals for remaining structural seams.
+      # 7. Lean 4 semantic-drift gate: detects strictly-weaker validation drift with concrete counterexamples.
+      shell_config semantic_drift_gate 1800 m%"
+        set -eu
+        set -f
+        set -- ${VEIN_REPOS:-}
+        if [ "$#" -eq 0 ]; then
+          printf 'semantic-drift-gate: VEIN_REPOS is empty\n' >&2
+          exit 1
+        fi
+        mkdir -p "$VEIN_OUT"
+        KILN_FLAG=""
+        if [ "${VEIN_RESPECT_KILN_CLAIMS:-1}" = "1" ]; then
+          KILN_FLAG="--respect-kiln-claims"
+        fi
+        FAIL_FLAG=""
+        if [ "${VEIN_FAIL_ON_DRIFT:-1}" = "1" ]; then
+          FAIL_FLAG="--fail-on-weaker-drift"
+        fi
+        "$VEIN_BIN" --json $KILN_FLAG --find-semantic-drift $FAIL_FLAG "$@" > "$VEIN_OUT/semantic-drift.json"
+        printf 'semantic_drift=%s\n' "$VEIN_OUT/semantic-drift.json"
+      "%,
+      # 8. Dry-run proof-carrying algorithmic consolidation preview (never mutates files).
+      shell_config algo_consolidate_preview 1800 m%"
+        set -eu
+        set -f
+        set -- ${VEIN_REPOS:-}
+        if [ "$#" -eq 0 ]; then
+          printf 'algo-consolidate-preview: VEIN_REPOS is empty\n' >&2
+          exit 1
+        fi
+        mkdir -p "$VEIN_OUT"
+        KILN_FLAG=""
+        if [ "${VEIN_RESPECT_KILN_CLAIMS:-1}" = "1" ]; then
+          KILN_FLAG="--respect-kiln-claims"
+        fi
+        "$VEIN_BIN" --json $KILN_FLAG --consolidate-algo-equiv "$@" > "$VEIN_OUT/algo-consolidate.json"
+        printf 'algo_consolidate=%s\n' "$VEIN_OUT/algo-consolidate.json"
+      "%,
+      # 9. Emit Tier 2 Cairn proposals for remaining structural seams.
       shell_config emit_cairn 1800 m%"
         set -eu
         set -f
@@ -328,7 +378,7 @@ let emit_mneme = 8 in
         "$VEIN_BIN" --emit-cairn "$VEIN_OUT/cairn" --max-cairn-proposals 5 %{scan_flags} "$@" > /dev/null
         printf 'cairn=%s\n' "$VEIN_OUT/cairn"
       "%,
-      # 6. Emit Mneme workspace command JSON for fleet tracking.
+      # 10. Emit Mneme workspace command JSON for fleet tracking.
       shell_config emit_mneme 1800 m%"
         set -eu
         set -f

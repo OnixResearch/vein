@@ -42,6 +42,12 @@ pub const RULE_NEAR_CLONE: &str = "vein/near-clone";
 pub const RULE_TYPE_SHAPE_CLONE: &str = "vein/type-shape-clone";
 /// Rule for candidate code or types duplicating an owned leaf-crate helper/type in a [`FleetLeafIndex`].
 pub const RULE_FLEET_LEAF_DUPLICATE: &str = "vein/fleet-leaf-duplicate";
+/// Rule for pure Rust functions proven algorithmically equivalent by bounded e-graph saturation.
+pub const RULE_ALGO_EQUIV: &str = "vein/algo-equiv";
+
+/// Default minimum e-graph IR node count used when [`check_sources_for_seams`] runs
+/// algorithmic equivalence checks (`include_algo_equiv: true`).
+const DEFAULT_ALGO_EQUIV_MIN_NODES: usize = 3;
 
 /// Lint severity of a seam diagnostic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -72,6 +78,10 @@ pub struct OctetSeamDiagnostic {
     pub message: String,
 }
 
+fn default_algo_equiv_severity() -> SeamSeverity {
+    SeamSeverity::Warning
+}
+
 /// Analysis thresholds plus per-rule severities.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct OctetSeamCheckConfig {
@@ -81,6 +91,10 @@ pub struct OctetSeamCheckConfig {
     pub near_severity: SeamSeverity,
     pub type_shape_severity: SeamSeverity,
     pub include_type_shapes: bool,
+    #[serde(default = "default_algo_equiv_severity")]
+    pub algo_equiv_severity: SeamSeverity,
+    #[serde(default)]
+    pub include_algo_equiv: bool,
 }
 
 impl Default for OctetSeamCheckConfig {
@@ -92,6 +106,8 @@ impl Default for OctetSeamCheckConfig {
             near_severity: SeamSeverity::Note,
             type_shape_severity: SeamSeverity::Note,
             include_type_shapes: true,
+            algo_equiv_severity: default_algo_equiv_severity(),
+            include_algo_equiv: false,
         }
     }
 }
@@ -123,7 +139,8 @@ pub fn snippet_has_top_level_receiver_fn(snippet: &str) -> bool {
 
 /// Analyze every `(repo, path, source)` triple and flag both sides of every reported
 /// clone match, plus (when `include_type_shapes`) every member of every structural
-/// type cluster. Sources that fail to parse are skipped.
+/// type cluster and (when `include_algo_equiv`) deduplicated algorithmic equivalences.
+/// Sources that fail to parse are skipped.
 pub fn check_sources_for_seams(
     sources: &[(String, String, String)],
     config: &OctetSeamCheckConfig,
@@ -132,7 +149,77 @@ pub fn check_sources_for_seams(
     for (repo, path, source) in sources {
         analyzer.ingest_source(repo, path, source);
     }
-    diagnostics_from_report(&analyzer.finish(), config)
+    let mut out = diagnostics_from_report(&analyzer.finish(), config);
+    if config.include_algo_equiv {
+        let algo_diags = check_sources_for_algo_equiv(
+            sources,
+            DEFAULT_ALGO_EQUIV_MIN_NODES,
+            config.algo_equiv_severity,
+        );
+        let prior_len = out.len();
+        for diag in algo_diags {
+            if config.analysis.cross_repo == CrossRepoPolicy::CrossRepoOnly
+                && diag.repo == diag.counterpart_repo
+            {
+                continue;
+            }
+            if out[..prior_len]
+                .iter()
+                .any(|prior| prior_covers_algo_diag(prior, &diag))
+            {
+                continue;
+            }
+            out.push(diag);
+        }
+    }
+    out
+}
+
+/// Analyze `(repo, path, source)` triples for pure Rust functions that are algorithmically
+/// equivalent under bounded e-graph saturation (including non-syntactic rewrites such as
+/// imperative `for` loops vs `.bytes().all(...)`).
+///
+/// Emits deterministic, sorted [`OctetSeamDiagnostic`] pairs anchored on both sides with
+/// [`RULE_ALGO_EQUIV`] and `jaccard = 1.0`. Sources that fail to parse are skipped.
+pub fn check_sources_for_algo_equiv(
+    sources: &[(String, String, String)],
+    min_nodes: usize,
+    severity: SeamSeverity,
+) -> Vec<OctetSeamDiagnostic> {
+    let matches = crate::algo_equiv::find_algorithmic_equivalences(sources, min_nodes);
+    let mut out = Vec::with_capacity(matches.len() * 2);
+    for m in &matches {
+        let has_lean_proof = m.lean_proof.is_some();
+        let left = AlgoDiagSide {
+            repo: &m.left_repo,
+            path: &m.left_path,
+            symbol: &m.left_symbol,
+            line: m.left_line,
+        };
+        let right = AlgoDiagSide {
+            repo: &m.right_repo,
+            path: &m.right_path,
+            symbol: &m.right_symbol,
+            line: m.right_line,
+        };
+        out.push(algo_equiv_diagnostic(
+            left,
+            right,
+            m.syntactic_match,
+            has_lean_proof,
+            severity,
+        ));
+        out.push(algo_equiv_diagnostic(
+            right,
+            left,
+            m.syntactic_match,
+            has_lean_proof,
+            severity,
+        ));
+    }
+    out.sort_by(algo_diag_order);
+    out.dedup_by(|later, first| algo_diag_key(later) == algo_diag_key(first));
+    out
 }
 
 /// Convert an existing [`AnalysisReport`] into diagnostics, as
@@ -776,6 +863,88 @@ fn type_diagnostic(
     }
 }
 
+#[derive(Clone, Copy)]
+struct AlgoDiagSide<'a> {
+    repo: &'a str,
+    path: &'a str,
+    symbol: &'a str,
+    line: usize,
+}
+
+fn algo_equiv_diagnostic(
+    primary: AlgoDiagSide<'_>,
+    counterpart: AlgoDiagSide<'_>,
+    syntactic_match: bool,
+    has_lean_proof: bool,
+    severity: SeamSeverity,
+) -> OctetSeamDiagnostic {
+    let match_kind = if syntactic_match {
+        "syntactic"
+    } else {
+        "non-syntactic"
+    };
+    let proof_note = if has_lean_proof {
+        " (Lean 4 equivalence proof synthesized)"
+    } else {
+        ""
+    };
+    OctetSeamDiagnostic {
+        rule_id: RULE_ALGO_EQUIV.to_owned(),
+        severity,
+        repo: primary.repo.to_owned(),
+        path: primary.path.to_owned(),
+        start_line: primary.line,
+        end_line: primary.line,
+        symbol: primary.symbol.to_owned(),
+        counterpart_repo: counterpart.repo.to_owned(),
+        counterpart_path: counterpart.path.to_owned(),
+        counterpart_symbol: counterpart.symbol.to_owned(),
+        counterpart_start_line: counterpart.line,
+        jaccard: 1.0,
+        message: format!(
+            "function `{}` is algorithmically equivalent ({match_kind}) to `{}` at {}:{}:{}{proof_note}; \
+             consolidate behind a single shared implementation",
+            primary.symbol,
+            counterpart.symbol,
+            counterpart.repo,
+            counterpart.path,
+            counterpart.line,
+        ),
+    }
+}
+
+fn algo_diag_key(d: &OctetSeamDiagnostic) -> (&str, &str, usize, &str, &str, &str, usize, &str) {
+    (
+        d.repo.as_str(),
+        d.path.as_str(),
+        d.start_line,
+        d.symbol.as_str(),
+        d.counterpart_repo.as_str(),
+        d.counterpart_path.as_str(),
+        d.counterpart_start_line,
+        d.counterpart_symbol.as_str(),
+    )
+}
+
+fn algo_diag_order(a: &OctetSeamDiagnostic, b: &OctetSeamDiagnostic) -> Ordering {
+    algo_diag_key(a).cmp(&algo_diag_key(b))
+}
+
+fn short_symbol(symbol: &str) -> &str {
+    symbol.rsplit("::").next().unwrap_or(symbol)
+}
+
+fn prior_covers_algo_diag(prior: &OctetSeamDiagnostic, algo: &OctetSeamDiagnostic) -> bool {
+    prior.rule_id != RULE_TYPE_SHAPE_CLONE
+        && prior.repo == algo.repo
+        && prior.path == algo.path
+        && prior.counterpart_repo == algo.counterpart_repo
+        && prior.counterpart_path == algo.counterpart_path
+        && short_symbol(&prior.symbol) == algo.symbol
+        && short_symbol(&prior.counterpart_symbol) == algo.counterpart_symbol
+        && (prior.start_line..=prior.end_line).contains(&algo.start_line)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1336,5 +1505,163 @@ fn check_api_secret(raw: &str) -> bool {
             "{}",
             diags[0].message
         );
+    }
+
+    #[test]
+    fn algo_equiv_detects_non_syntactic_loop_vs_iter_all_across_files() {
+        let loop_src = r#"
+pub fn check_hex_loop(s: &str) -> bool {
+    for b in s.bytes() {
+        if !(b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) {
+            return false;
+        }
+    }
+    true
+}
+"#;
+        let iter_src = r#"
+pub fn check_hex_all(input: &str) -> bool {
+    input.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
+}
+"#;
+        let sources = [
+            triple("repo-a", "src/loop_impl.rs", loop_src),
+            triple("repo-b", "src/iter_impl.rs", iter_src),
+        ];
+        let diags = check_sources_for_algo_equiv(&sources, 3, SeamSeverity::Error);
+        assert_eq!(diags.len(), 2, "{diags:#?}");
+        assert!(diags.iter().all(|d| d.rule_id == RULE_ALGO_EQUIV));
+        assert!(diags.iter().all(|d| d.severity == SeamSeverity::Error));
+        assert!(diags.iter().all(|d| (d.jaccard - 1.0).abs() < 1e-9));
+        assert_eq!(diags[0].repo, "repo-a");
+        assert_eq!(diags[0].symbol, "check_hex_loop");
+        assert_eq!(diags[0].counterpart_repo, "repo-b");
+        assert_eq!(diags[0].counterpart_symbol, "check_hex_all");
+        assert_eq!(diags[1].repo, "repo-b");
+        assert_eq!(diags[1].symbol, "check_hex_all");
+        assert_eq!(diags[1].counterpart_repo, "repo-a");
+        assert_eq!(diags[1].counterpart_symbol, "check_hex_loop");
+        for d in &diags {
+            assert!(d.message.contains("non-syntactic"), "{}", d.message);
+            assert!(
+                d.message.contains("Lean 4 equivalence proof synthesized"),
+                "{}",
+                d.message
+            );
+        }
+
+        // Order-independence check.
+        let reversed = [sources[1].clone(), sources[0].clone()];
+        assert_eq!(
+            diags,
+            check_sources_for_algo_equiv(&reversed, 3, SeamSeverity::Error)
+        );
+
+        // Default `check_sources_for_seams` keeps `include_algo_equiv: false` (opt-in).
+        let mut cfg = OctetSeamCheckConfig::default();
+        assert!(
+            check_sources_for_seams(&sources, &cfg)
+                .iter()
+                .all(|d| d.rule_id != RULE_ALGO_EQUIV)
+        );
+
+        // Opting in surfaces `RULE_ALGO_EQUIV` through `check_sources_for_seams`.
+        cfg.include_algo_equiv = true;
+        cfg.algo_equiv_severity = SeamSeverity::Warning;
+        let opted_in = check_sources_for_seams(&sources, &cfg);
+        let algo_only: Vec<_> = opted_in
+            .iter()
+            .filter(|d| d.rule_id == RULE_ALGO_EQUIV)
+            .collect();
+        assert_eq!(algo_only.len(), 2, "{opted_in:#?}");
+        assert!(
+            algo_only
+                .iter()
+                .all(|d| d.severity == SeamSeverity::Warning)
+        );
+    }
+
+    #[test]
+    fn check_sources_for_seams_deduplicates_algo_equiv_against_syntactic_clones() {
+        let same_fn_a = r#"
+pub fn verify_hex_a(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+"#;
+        let same_fn_b = r#"
+pub fn verify_hex_b(v: &str) -> bool {
+    v.len() == 64 && v.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+}
+"#;
+        let sources = [
+            triple("repo-a", "src/a.rs", same_fn_a),
+            triple("repo-b", "src/b.rs", same_fn_b),
+        ];
+        let mut cfg = OctetSeamCheckConfig {
+            analysis: AnalysisConfig {
+                min_fn_tokens: 10,
+                min_shared_shingles: 3,
+                ..Default::default()
+            },
+            include_algo_equiv: true,
+            ..Default::default()
+        };
+        let diags = check_sources_for_seams(&sources, &cfg);
+        assert_eq!(
+            diags
+                .iter()
+                .filter(|d| d.rule_id == RULE_EXACT_CLONE)
+                .count(),
+            2,
+            "{diags:#?}"
+        );
+        assert_eq!(
+            diags
+                .iter()
+                .filter(|d| d.rule_id == RULE_ALGO_EQUIV)
+                .count(),
+            0,
+            "syntactic clones already reported must not emit duplicate RULE_ALGO_EQUIV: {diags:#?}"
+        );
+
+        // Same-repo pairs are excluded when `CrossRepoOnly`.
+        let same_repo = [
+            triple("repo-a", "src/a.rs", same_fn_a),
+            triple(
+                "repo-a",
+                "src/b.rs",
+                "pub fn verify_hex_loop(s: &str) -> bool { if s.len() != 64 { return false; } for b in s.bytes() { if !(b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) { return false; } } true }\n",
+            ),
+        ];
+        assert!(
+            check_sources_for_seams(&same_repo, &cfg)
+                .iter()
+                .all(|d| d.rule_id != RULE_ALGO_EQUIV)
+        );
+        cfg.analysis.cross_repo = CrossRepoPolicy::IncludeSameRepo;
+        assert_eq!(
+            check_sources_for_seams(&same_repo, &cfg)
+                .iter()
+                .filter(|d| d.rule_id == RULE_ALGO_EQUIV)
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn octet_seam_check_config_deserializes_legacy_json_without_algo_equiv_fields() {
+        let legacy_json = serde_json::json!({
+            "analysis": AnalysisConfig::default(),
+            "exact_severity": "warning",
+            "literal_severity": "warning",
+            "near_severity": "note",
+            "type_shape_severity": "note",
+            "include_type_shapes": true
+        });
+        let parsed: OctetSeamCheckConfig =
+            serde_json::from_value(legacy_json).expect("legacy JSON must deserialize");
+        assert_eq!(parsed.algo_equiv_severity, SeamSeverity::Warning);
+        assert!(!parsed.include_algo_equiv);
+        assert!(parsed.include_type_shapes);
     }
 }
