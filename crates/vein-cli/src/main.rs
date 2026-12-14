@@ -1102,7 +1102,219 @@ fn run_build_fleet_index(cli: &CliArgs, out_path: &Path) -> Result<(), String> {
         .iter()
         .map(|(input, root)| (input, root.as_deref()))
         .collect();
-    let index = FleetLeafIndex::build_with_lib_paths(&inputs_with_roots, &cfg);
+    let mut index = FleetLeafIndex::build_with_lib_paths(&inputs_with_roots, &cfg);
+    if !cli.lean_elab_json.is_empty() {
+        use vein_core::fleet_index::{
+            DEFAULT_MIN_LEAF_FN_TOKENS, FleetCrateSummary, FleetLeafEntry,
+        };
+        use vein_core::intern::compute_shingles_tokens;
+        use vein_core::lang::lean_elab::{
+            ElaboratedDeclKind, ElaboratedLeanExport, extract_elaborated_lean_json,
+        };
+        use vein_core::{UnitKind, Visibility};
+
+        const MAX_ELAB_SIG_VALUE_BYTES: usize = 4096;
+        let min_leaf_tokens = cfg.min_fn_tokens.min(DEFAULT_MIN_LEAF_FN_TOKENS);
+        let shingle_width = index.shingle_width;
+
+        let mut elab_paths: Vec<&PathBuf> = cli.lean_elab_json.iter().collect();
+        elab_paths.sort();
+
+        let mut used_labels: BTreeMap<String, usize> = BTreeMap::new();
+        for json_path in elab_paths {
+            let raw = fs::read_to_string(json_path).map_err(|e| {
+                format!(
+                    "failed to read elaborated Lean JSON {}: {e}",
+                    json_path.display()
+                )
+            })?;
+            let export: ElaboratedLeanExport = serde_json::from_str(&raw).map_err(|e| {
+                format!("invalid elaborated Lean JSON {}: {e}", json_path.display())
+            })?;
+            let by_path = extract_elaborated_lean_json(&raw, min_leaf_tokens).map_err(|e| {
+                format!("invalid elaborated Lean JSON {}: {e}", json_path.display())
+            })?;
+            let base = json_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("lean-elab");
+            let seq = used_labels.entry(base.to_owned()).or_insert(0);
+            *seq += 1;
+            let repo_label = if *seq == 1 {
+                base.to_owned()
+            } else {
+                format!("{base}#{seq}")
+            };
+            let crate_name = repo_label.replace('-', "_");
+
+            let mut value_exprs: BTreeMap<(String, String, usize), String> = BTreeMap::new();
+            for decl in &export.decls {
+                if decl.kind == ElaboratedDeclKind::Theorem
+                    && let Some(val) = decl
+                        .value_expr
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                {
+                    let bounded = if val.len() <= MAX_ELAB_SIG_VALUE_BYTES {
+                        val.to_owned()
+                    } else {
+                        const SUFFIX: &str = "\n... [truncated]";
+                        let mut cut = MAX_ELAB_SIG_VALUE_BYTES.saturating_sub(SUFFIX.len());
+                        while cut > 0 && !val.is_char_boundary(cut) {
+                            cut -= 1;
+                        }
+                        format!("{}{SUFFIX}", &val[..cut])
+                    };
+                    value_exprs.insert(
+                        (
+                            decl.path.clone(),
+                            decl.name.replace('.', "::"),
+                            decl.start_line.max(1),
+                        ),
+                        bounded,
+                    );
+                }
+            }
+
+            let mut added = 0usize;
+            for (source_path, extraction) in by_path {
+                if SourceLanguage::Lean.is_test_path(&source_path) {
+                    continue;
+                }
+                for unit in &extraction.units {
+                    let is_stmt =
+                        unit.kind == UnitKind::Block && unit.symbol_name.ends_with("#statement");
+                    if unit.is_test
+                        || unit.visibility != Visibility::Public
+                        || (!matches!(unit.kind, UnitKind::Function | UnitKind::Method) && !is_stmt)
+                    {
+                        continue;
+                    }
+                    if unit.normalized_tokens.len() < min_leaf_tokens {
+                        continue;
+                    }
+                    let mut shingles =
+                        compute_shingles_tokens(&unit.normalized_tokens, shingle_width);
+                    shingles.sort_unstable();
+                    shingles.dedup();
+                    let fn_name = unit
+                        .symbol_name
+                        .rsplit("::")
+                        .next()
+                        .unwrap_or(&unit.symbol_name)
+                        .to_owned();
+                    let qualified_path = format!("{crate_name}::{}", unit.symbol_name);
+                    let base_symbol = unit
+                        .symbol_name
+                        .strip_suffix("#statement")
+                        .unwrap_or(&unit.symbol_name);
+                    let signature = match value_exprs.get(&(
+                        source_path.clone(),
+                        base_symbol.to_owned(),
+                        unit.start_line,
+                    )) {
+                        Some(val) => format!("lean-elab {} := {val}", unit.symbol_name),
+                        None => format!("lean-elab {} ({source_path})", unit.symbol_name),
+                    };
+                    let param_count = unit
+                        .normalized_tokens
+                        .iter()
+                        .filter_map(|t| t.strip_prefix('#')?.parse::<usize>().ok())
+                        .max()
+                        .map_or(0, |m| m + 1);
+                    index.entries.push(FleetLeafEntry {
+                        crate_name: crate_name.clone(),
+                        package_name: repo_label.clone(),
+                        repo: repo_label.clone(),
+                        qualified_path,
+                        fn_name,
+                        signature,
+                        param_count,
+                        source_path: source_path.clone(),
+                        start_line: unit.start_line,
+                        end_line: unit.end_line,
+                        token_count: unit.normalized_tokens.len(),
+                        ast_hash: unit.strict_blake3.clone(),
+                        literal_blind_hash: unit.literal_blake3.clone(),
+                        shingles,
+                        unit_kind: unit.kind,
+                    });
+                    added += 1;
+                }
+            }
+
+            if let Some(existing) = index.crates.iter_mut().find(|c| {
+                c.name == crate_name && c.package_name == repo_label && c.repo == repo_label
+            }) {
+                existing.exported_fn_count += added;
+            } else {
+                index.crates.push(FleetCrateSummary {
+                    name: crate_name,
+                    package_name: repo_label.clone(),
+                    repo: repo_label,
+                    exported_fn_count: added,
+                    exported_type_count: 0,
+                });
+            }
+        }
+
+        index.crates.sort_by(|a, b| {
+            (a.package_name.as_str(), a.name.as_str(), a.repo.as_str()).cmp(&(
+                b.package_name.as_str(),
+                b.name.as_str(),
+                b.repo.as_str(),
+            ))
+        });
+        index.entries.sort_by(|a, b| {
+            (
+                a.qualified_path.as_str(),
+                a.package_name.as_str(),
+                a.source_path.as_str(),
+                a.start_line,
+                a.end_line,
+                a.ast_hash.as_str(),
+            )
+                .cmp(&(
+                    b.qualified_path.as_str(),
+                    b.package_name.as_str(),
+                    b.source_path.as_str(),
+                    b.start_line,
+                    b.end_line,
+                    b.ast_hash.as_str(),
+                ))
+        });
+        index.entries.dedup_by(|a, b| {
+            a.qualified_path == b.qualified_path
+                && a.package_name == b.package_name
+                && a.source_path == b.source_path
+                && a.start_line == b.start_line
+                && a.end_line == b.end_line
+                && a.ast_hash == b.ast_hash
+        });
+        let mut counts: BTreeMap<(String, String, String), usize> = BTreeMap::new();
+        for entry in &index.entries {
+            *counts
+                .entry((
+                    entry.package_name.clone(),
+                    entry.crate_name.clone(),
+                    entry.repo.clone(),
+                ))
+                .or_default() += 1;
+        }
+        for summary in &mut index.crates {
+            summary.exported_fn_count = counts
+                .get(&(
+                    summary.package_name.clone(),
+                    summary.name.clone(),
+                    summary.repo.clone(),
+                ))
+                .copied()
+                .unwrap_or(0);
+        }
+        index.rebuild_lookup_tables();
+    }
     let bytes = index.to_json_bytes()?;
     write_bytes_atomically(out_path, &bytes)?;
 

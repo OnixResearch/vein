@@ -29,17 +29,23 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ignore::WalkBuilder;
 use rayon::prelude::*;
 use serde_json::{Map, Value, json};
-use vein_core::fleet_index::FleetLeafIndex;
+use vein_core::fleet_index::{DEFAULT_MIN_LEAF_FN_TOKENS, FleetExtractionMatch, FleetLeafIndex};
 use vein_core::index::{AnalysisConfig, BlockDetectionPolicy};
 use vein_core::intern::compute_shingles_tokens;
+use vein_core::lang::lean_elab::{
+    ELAB_LEAN_SCHEMA_VERSION, ElaboratedDeclKind, ElaboratedLeanExport,
+    extract_elaborated_lean_json,
+};
 use vein_core::normalize::FileExtraction;
 use vein_core::octet_api::{
-    OctetSeamCheckConfig, RULE_TYPE_SHAPE_CLONE, check_candidate_against_corpus,
-    check_candidate_against_fleet_index, snippet_has_top_level_receiver_fn,
+    OctetSeamCheckConfig, OctetSeamDiagnostic, RULE_FLEET_LEAF_DUPLICATE, RULE_TYPE_SHAPE_CLONE,
+    check_candidate_against_corpus, check_candidate_against_fleet_index, diagnostics_from_report,
+    snippet_has_top_level_receiver_fn,
 };
 use vein_core::workspace::WorkspaceGraph;
 use vein_core::{
-    Analyzer, CrossRepoPolicy, DepMatchScope, SourceLanguage, SourceRole, TestPolicy, Visibility,
+    Analyzer, CrossRepoPolicy, DepMatchScope, ExactMatchKind, SourceLanguage, SourceRole,
+    TestPolicy, UnitKind, Visibility,
 };
 
 use crate::cache::CacheKey;
@@ -55,11 +61,18 @@ const PROTOCOL_VERSION: &str = "2024-11-05";
 const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 /// Most repositories one tool call may walk.
 const MAX_REPOS: usize = 64;
+/// Most elaborated Lean JSON files one tool call may ingest.
+const MAX_LEAN_ELAB_JSON_PATHS: usize = 64;
+/// Maximum byte length of a paired `proof_template` attached to a search result.
+const MAX_PROOF_TEMPLATE_BYTES: usize = 4096;
 const DEFAULT_MAX_RESULTS: usize = 20;
 const MAX_RESULTS_CAP: usize = 200;
 const DEFAULT_MAX_CLUSTERS: usize = 20;
 const MAX_CLUSTERS_CAP: usize = 200;
 const DEFAULT_SNIPPET_MIN_TOKENS: usize = 20;
+/// Lower default token floor when filtering for proof/goal units (`#statement`/`#proof`/`#spec`/`#body`)
+/// or querying elaborated `Lean.Expr` exports, where short theorems like `n + 0 = n` are ~10-15 tokens.
+const DEFAULT_FILTERED_MIN_TOKENS: usize = 6;
 const MAX_SNIPPET_MIN_TOKENS: usize = 100_000;
 /// Repository and path of the virtual candidate file built from a snippet.
 const SNIPPET_REPO: &str = "<snippet>";
@@ -83,7 +96,13 @@ const RACY_WINDOW: Duration = Duration::from_secs(2);
 
 /// Directory names never descended into (in addition to hidden directories); kept in
 /// step with `walk.rs` so the index sees exactly the files a scan does.
-const SKIP_DIRS: &[&str] = &["target", "vendor", "node_modules", "result", "lake-packages"];
+const SKIP_DIRS: &[&str] = &[
+    "target",
+    "vendor",
+    "node_modules",
+    "result",
+    "lake-packages",
+];
 /// Directory names skipped unless tests are included.
 const TEST_DIRS: &[&str] = &["tests", "benches", "examples", "fixtures"];
 
@@ -383,6 +402,8 @@ impl McpServer {
                 "language",
                 "repos",
                 "fleet_index",
+                "lean_elab_json",
+                "unit_filter",
                 "min_tokens",
                 "max_results",
                 "include_deps",
@@ -391,23 +412,40 @@ impl McpServer {
             ],
         )?;
         let snippet = str_arg(args, "snippet")?;
-        let language = optional_language_arg(args)?;
-        let languages = BTreeSet::from([language]);
+        let unit_filter = optional_unit_filter_arg(args)?;
+        let lean_elab_json_paths = optional_lean_elab_json_arg(args)?;
         let fleet_index_source = optional_fleet_index_arg(args, ambient_fleet_index)?;
         let repos = if args.contains_key("repos") {
             repos_arg(args)?
-        } else if fleet_index_source.is_some() {
+        } else if fleet_index_source.is_some() || !lean_elab_json_paths.is_empty() {
             Vec::new()
         } else {
             return Err(
-                "`repos` must be an array of directory paths (or pass `fleet_index` / set `VEIN_FLEET_INDEX`)"
+                "`repos` must be an array of directory paths (or pass `fleet_index` / `lean_elab_json` / set `VEIN_FLEET_INDEX`)"
                     .to_owned(),
             );
         };
+        let language = if args.contains_key("language") {
+            optional_language_arg(args)?
+        } else if repos.is_empty()
+            && (!lean_elab_json_paths.is_empty()
+                || (fleet_index_source.is_some() && is_elaborated_lean_sexp(snippet)))
+        {
+            SourceLanguage::Lean
+        } else {
+            SourceLanguage::Rust
+        };
+        let languages = BTreeSet::from([language]);
+        let default_min_tokens =
+            if unit_filter != UnitFilter::All || !lean_elab_json_paths.is_empty() {
+                DEFAULT_FILTERED_MIN_TOKENS
+            } else {
+                DEFAULT_SNIPPET_MIN_TOKENS
+            };
         let min_tokens = usize_arg(
             args,
             "min_tokens",
-            DEFAULT_SNIPPET_MIN_TOKENS,
+            default_min_tokens,
             MAX_SNIPPET_MIN_TOKENS,
         )?;
         let max_results = usize_arg(args, "max_results", DEFAULT_MAX_RESULTS, MAX_RESULTS_CAP)?;
@@ -425,53 +463,49 @@ impl McpServer {
                 min_fn_tokens: min_tokens,
                 min_file_tokens: usize::MAX,
                 min_shared_shingles: defaults.min_shared_shingles.min(reachable_shingles),
-                max_matches: max_results,
+                max_matches: if unit_filter != UnitFilter::All {
+                    usize::MAX
+                } else {
+                    max_results
+                },
                 cross_repo: CrossRepoPolicy::CrossRepoOnly,
                 dep_match_scope: DepMatchScope::FirstPartyVsDeps,
                 dep_public_only,
                 ..defaults
             },
-            include_type_shapes: true,
+            include_type_shapes: unit_filter == UnitFilter::All,
             ..OctetSeamCheckConfig::default()
         };
         let extractor = Analyzer::new(config.analysis.clone());
-        let (candidate, wrap_label, snippet_path) = if language == SourceLanguage::Rust {
-            let (cand, wrap) = virtual_candidate(snippet, &extractor)?;
-            (cand, wrap.as_str(), SNIPPET_PATH.to_owned())
-        } else {
-            let ext = language.extensions().first().copied().unwrap_or("txt");
-            (snippet.to_owned(), "raw", format!("snippet.{ext}"))
-        };
+        let prepared = prepare_snippet_candidate(snippet, language, unit_filter, &extractor)?;
         let width = config.analysis.shingle_width;
 
-        let mut fleet_diagnostics = Vec::new();
+        let mut fleet_results = Vec::new();
         match &fleet_index_source {
             Some(FleetIndexSource::Explicit(index_path)) => {
                 let fleet_index = self
                     .index
                     .load_fleet_index(index_path)
                     .map_err(FleetIndexLoadError::into_message)?;
-                fleet_diagnostics = check_candidate_against_fleet_index(
-                    SNIPPET_REPO,
-                    &snippet_path,
-                    &candidate,
-                    fleet_index,
-                    &config,
-                );
+                fleet_results =
+                    query_fleet_index_for_candidate(fleet_index, &prepared, &config, unit_filter)?;
             }
             Some(FleetIndexSource::AmbientEnv(index_path)) => {
                 match self.index.load_fleet_index(index_path) {
                     Ok(fleet_index) => {
-                        fleet_diagnostics = check_candidate_against_fleet_index(
-                            SNIPPET_REPO,
-                            &snippet_path,
-                            &candidate,
+                        fleet_results = query_fleet_index_for_candidate(
                             fleet_index,
+                            &prepared,
                             &config,
-                        );
+                            unit_filter,
+                        )?;
                     }
-                    Err(FleetIndexLoadError::NotFound(msg)) if !repos.is_empty() => {
-                        eprintln!("vein mcp: warning: {msg}; continuing with `repos` only");
+                    Err(FleetIndexLoadError::NotFound(msg))
+                        if !repos.is_empty() || !lean_elab_json_paths.is_empty() =>
+                    {
+                        eprintln!(
+                            "vein mcp: warning: {msg}; continuing without ambient fleet index"
+                        );
                     }
                     Err(err) => return Err(err.into_message()),
                 }
@@ -488,10 +522,10 @@ impl McpServer {
         let mut dep_public_units: BTreeMap<(String, String), BTreeSet<(String, usize)>> =
             BTreeMap::new();
 
-        if !repos.is_empty() {
+        if !repos.is_empty() && prepared.elab_json.is_none() {
             let candidate_digest = SimilarityDigest::of(
                 extractor
-                    .extract_source_for_language(language, &candidate)
+                    .extract_source_for_language(language, &prepared.source)
                     .as_ref(),
                 width,
             );
@@ -638,8 +672,8 @@ impl McpServer {
         } else {
             check_candidate_against_corpus(
                 SNIPPET_REPO,
-                &snippet_path,
-                &candidate,
+                &prepared.snippet_path,
+                &prepared.source,
                 &corpus,
                 &config,
             )
@@ -661,20 +695,85 @@ impl McpServer {
                     })
             });
         }
-        let fleet_count_before_trunc = fleet_diagnostics.len();
-        if !fleet_diagnostics.is_empty() {
-            fleet_diagnostics.extend(diagnostics);
-            diagnostics = fleet_diagnostics;
+        diagnostics.retain(|diag| unit_filter.matches_diagnostic(diag));
+
+        let corpus_sources: BTreeMap<(&str, &str), &str> = corpus
+            .iter()
+            .map(|(repo, path, src)| ((repo.as_str(), path.as_str()), src.as_str()))
+            .collect();
+        let corpus_results: Vec<McpSimilarResult> = diagnostics
+            .into_iter()
+            .map(|diagnostic| {
+                let proof_template = corpus_sources
+                    .get(&(
+                        diagnostic.counterpart_repo.as_str(),
+                        diagnostic.counterpart_path.as_str(),
+                    ))
+                    .and_then(|src| {
+                        extract_source_proof_template(
+                            src,
+                            &diagnostic.counterpart_path,
+                            &diagnostic.counterpart_symbol,
+                            diagnostic.counterpart_start_line,
+                        )
+                    });
+                McpSimilarResult {
+                    diagnostic,
+                    proof_template,
+                }
+            })
+            .collect();
+
+        // Fill in `proof_template` for any surface Lean/Verus fleet match whose source file
+        // happened to be loaded in `corpus`.
+        for item in &mut fleet_results {
+            if item.proof_template.is_none()
+                && let Some(src) = corpus_sources.get(&(
+                    item.diagnostic.counterpart_repo.as_str(),
+                    item.diagnostic.counterpart_path.as_str(),
+                ))
+            {
+                item.proof_template = extract_source_proof_template(
+                    src,
+                    &item.diagnostic.counterpart_path,
+                    &item.diagnostic.counterpart_symbol,
+                    item.diagnostic.counterpart_start_line,
+                );
+            }
         }
-        diagnostics.truncate(max_results);
-        let fleet_index_matches = fleet_count_before_trunc.min(diagnostics.len());
+
+        let (lean_elab_files_scanned, elab_results) = if lean_elab_json_paths.is_empty() {
+            (0, Vec::new())
+        } else {
+            query_lean_elab_json_files(
+                &lean_elab_json_paths,
+                language,
+                &prepared,
+                &config,
+                unit_filter,
+            )?
+        };
+        files_scanned += lean_elab_files_scanned;
+
+        let fleet_count_before_trunc = fleet_results.len();
+        let mut results = fleet_results;
+        results.extend(corpus_results);
+        results.extend(elab_results);
+        results.truncate(max_results);
+        let fleet_index_matches = fleet_count_before_trunc.min(results.len());
+        let encoded_results: Vec<Value> = results
+            .iter()
+            .map(McpSimilarResult::to_json)
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(json!({
-            "snippet_wrapped_as": wrap_label,
+            "snippet_wrapped_as": prepared.wrap_label,
+            "unit_filter": unit_filter.as_str(),
             "files_scanned": files_scanned,
+            "lean_elab_files_scanned": lean_elab_files_scanned,
             "deps_scanned": deps_scanned,
             "fleet_index_matches": fleet_index_matches,
-            "result_count": diagnostics.len(),
-            "results": diagnostics,
+            "result_count": encoded_results.len(),
+            "results": encoded_results,
             "corpus_files_checked": corpus.len(),
             "index_cache_hits": hits,
             "index_reparsed_files": reparsed,
@@ -724,9 +823,9 @@ impl McpServer {
         };
         let fingerprint = extraction_fingerprint(&config);
         let mut analyzer = Analyzer::new(config);
-        let views =
-            self.index
-                .refresh_sources_for_languages(&repos, include_tests, &languages)?;
+        let views = self
+            .index
+            .refresh_sources_for_languages(&repos, include_tests, &languages)?;
         let mut reparsed = self.index.ensure_derived(
             &views,
             |derived| &mut derived.scan,
@@ -1158,22 +1257,20 @@ impl DepIndexCache {
     ) -> (Vec<String>, usize, usize) {
         let skip_nested = dep.ecosystem == DepEcosystem::Cargo;
         let langs = ctx.languages;
-        let walked = match walk_paths_with_predicate(
-            &dep.root_dir,
-            ctx.include_tests,
-            skip_nested,
-            |path| matches_languages(path, langs),
-        ) {
-            Ok(paths) => paths,
-            Err(e) => {
-                eprintln!(
-                    "vein mcp: skipped dependency `{}` ({}): {e}",
-                    dep.repo_id,
-                    dep.root_dir.display()
-                );
-                return (Vec::new(), 0, 0);
-            }
-        };
+        let walked =
+            match walk_paths_with_predicate(&dep.root_dir, ctx.include_tests, skip_nested, |path| {
+                matches_languages(path, langs)
+            }) {
+                Ok(paths) => paths,
+                Err(e) => {
+                    eprintln!(
+                        "vein mcp: skipped dependency `{}` ({}): {e}",
+                        dep.repo_id,
+                        dep.root_dir.display()
+                    );
+                    return (Vec::new(), 0, 0);
+                }
+            };
 
         let pkg_key = dep_package_key(dep);
         let pkg = self.packages.entry(pkg_key).or_default();
@@ -1810,12 +1907,12 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name": "vein_find_similar",
-            "description": "Search before writing: report functions and methods already in `repos` (and optionally their dependencies) that are exact, literal-only, or near clones of a Rust snippet (whole items, a single fn or method, or a bare function body), ranked by similarity.",
+            "description": "Search before writing: report functions, methods, Lean theorems/goal statements, and Verus specs already in `repos`, `fleet_index`, or `lean_elab_json` that match a snippet (Rust items/method/body, Lean declaration/goal statement, or elaborated `Lean.Expr` S-expression), ranked by similarity. Matched Lean `#statement` / elaborated Lean theorems and Verus `#spec` results include a bounded `proof_template` with the verified proof body.",
             "annotations": read_only,
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "snippet": { "type": "string", "description": "Source code to check (Rust by default, or `language`)." },
+                    "snippet": { "type": "string", "description": "Source code to check (Rust by default, or `language`; accepts Lean theorem statements or elaborated `Lean.Expr` S-expressions when `language` is `lean`)." },
                     "language": {
                         "type": "string",
                         "description": "Source language of the snippet and scanned files: rust (default), lean, nix, nickel, python, or typescript."
@@ -1825,9 +1922,21 @@ fn tool_definitions() -> Value {
                         "type": "string",
                         "description": "Optional path to a pre-built fleet leaf-crate index JSON (`vein --build-fleet-index`) for sub-50ms duplicate checks without walking leaf repos (defaults to $VEIN_FLEET_INDEX if set)."
                     },
+                    "lean_elab_json": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "minItems": 1,
+                        "maxItems": MAX_LEAN_ELAB_JSON_PATHS,
+                        "description": format!("Optional paths to elaborated Lean 4 `Lean.Expr` JSON exports (`vein --emit-lean-dumper` + `lake env lean --run`, max {MAX_LEAN_ELAB_JSON_PATHS} files) for kernel-level proof retrieval without requiring `repos`.")
+                    },
+                    "unit_filter": {
+                        "type": "string",
+                        "enum": ["all", "statement", "proof"],
+                        "description": "Filter matched units by proof/goal role: `all` (default), `statement` (Lean `#statement` / elaborated `#statement` and Verus `#spec` only), or `proof` (Lean `#proof` and Verus `#body` only)."
+                    },
                     "min_tokens": {
                         "type": "integer", "minimum": 1, "maximum": MAX_SNIPPET_MIN_TOKENS,
-                        "description": format!("Minimum normalized tokens per function (default {DEFAULT_SNIPPET_MIN_TOKENS}).")
+                        "description": format!("Minimum normalized tokens per function (default {DEFAULT_SNIPPET_MIN_TOKENS}, or {DEFAULT_FILTERED_MIN_TOKENS} when `unit_filter` or `lean_elab_json` is used).")
                     },
                     "max_results": {
                         "type": "integer", "minimum": 1, "maximum": MAX_RESULTS_CAP,
@@ -2093,6 +2202,705 @@ fn normalize_rel_path(path: &str) -> String {
         rest = stripped;
     }
     rest.to_owned()
+}
+
+/// Optional proof/goal unit filter for `vein_find_similar`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnitFilter {
+    All,
+    Statement,
+    Proof,
+}
+
+impl UnitFilter {
+    fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "all" => Ok(Self::All),
+            "statement" => Ok(Self::Statement),
+            "proof" => Ok(Self::Proof),
+            other => Err(format!(
+                "unknown `unit_filter` `{other}` (expected \"all\", \"statement\", or \"proof\")"
+            )),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Statement => "statement",
+            Self::Proof => "proof",
+        }
+    }
+
+    fn matches_symbol(self, symbol: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Statement => symbol.ends_with("#statement") || symbol.ends_with("#spec"),
+            Self::Proof => symbol.ends_with("#proof") || symbol.ends_with("#body"),
+        }
+    }
+
+    fn matches_diagnostic(self, diag: &OctetSeamDiagnostic) -> bool {
+        match self {
+            Self::All => true,
+            Self::Statement | Self::Proof => {
+                diag.rule_id != RULE_TYPE_SHAPE_CLONE
+                    && self.matches_symbol(&diag.symbol)
+                    && self.matches_symbol(&diag.counterpart_symbol)
+            }
+        }
+    }
+}
+
+fn optional_unit_filter_arg(args: &Args) -> Result<UnitFilter, String> {
+    match args.get("unit_filter") {
+        None | Some(Value::Null) => Ok(UnitFilter::All),
+        Some(value) => {
+            let raw = value
+                .as_str()
+                .ok_or_else(|| "`unit_filter` must be a string".to_owned())?;
+            UnitFilter::parse(raw)
+        }
+    }
+}
+
+fn optional_lean_elab_json_arg(args: &Args) -> Result<Vec<PathBuf>, String> {
+    let Some(value) = args.get("lean_elab_json") else {
+        return Ok(Vec::new());
+    };
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    let list = value
+        .as_array()
+        .ok_or_else(|| "`lean_elab_json` must be an array of file paths".to_owned())?;
+    if list.is_empty() || list.len() > MAX_LEAN_ELAB_JSON_PATHS {
+        return Err(format!(
+            "`lean_elab_json` must list 1 to {MAX_LEAN_ELAB_JSON_PATHS} files"
+        ));
+    }
+    list.iter()
+        .map(|v| {
+            v.as_str()
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .ok_or_else(|| "`lean_elab_json` entries must be non-empty strings".to_owned())
+        })
+        .collect()
+}
+
+/// One `vein_find_similar` result: an [`OctetSeamDiagnostic`] plus an optional bounded
+/// verified `proof_template` for matched Lean `#statement` / elaborated theorems and Verus `#spec`s.
+#[derive(Debug, Clone)]
+struct McpSimilarResult {
+    diagnostic: OctetSeamDiagnostic,
+    proof_template: Option<String>,
+}
+
+impl McpSimilarResult {
+    fn to_json(&self) -> Result<Value, String> {
+        let mut val = serde_json::to_value(&self.diagnostic)
+            .map_err(|e| format!("failed to encode diagnostic: {e}"))?;
+        if let (Some(template), Some(obj)) = (&self.proof_template, val.as_object_mut()) {
+            obj.insert("proof_template".to_owned(), Value::String(template.clone()));
+        }
+        Ok(val)
+    }
+}
+
+/// Prepared snippet ready for matching against fleet index, repo corpus, and/or `lean_elab_json`.
+struct PreparedCandidate {
+    source: String,
+    wrap_label: &'static str,
+    snippet_path: String,
+    /// Present when `snippet` is a raw elaborated `Lean.Expr` S-expression.
+    elab_json: Option<String>,
+}
+
+/// Whether `snippet` is a raw elaborated `Lean.Expr` S-expression emitted by
+/// `LEAN_ELAB_DUMPER_SCRIPT` (e.g., `(forall Nat (app ...))`).
+fn is_elaborated_lean_sexp(snippet: &str) -> bool {
+    let trimmed = snippet.trim();
+    if !(trimmed.starts_with('(') && trimmed.ends_with(')')) {
+        return false;
+    }
+    let inner = trimmed[1..trimmed.len() - 1].trim_start();
+    let head_end = inner
+        .find(|c: char| c.is_whitespace() || c == '(' || c == ')')
+        .unwrap_or(inner.len());
+    matches!(
+        &inner[..head_end],
+        "forall" | "lam" | "app" | "let" | "proj" | "fvar" | "mvar" | "nat" | "str" | "sort"
+    )
+}
+
+fn prepare_snippet_candidate(
+    snippet: &str,
+    language: SourceLanguage,
+    unit_filter: UnitFilter,
+    extractor: &Analyzer,
+) -> Result<PreparedCandidate, String> {
+    if language == SourceLanguage::Rust {
+        let (source, wrap) = virtual_candidate(snippet, extractor)?;
+        return Ok(PreparedCandidate {
+            source,
+            wrap_label: wrap.as_str(),
+            snippet_path: SNIPPET_PATH.to_owned(),
+            elab_json: None,
+        });
+    }
+    if language == SourceLanguage::Lean {
+        if is_elaborated_lean_sexp(snippet) {
+            let synthetic = json!({
+                "schema_version": ELAB_LEAN_SCHEMA_VERSION,
+                "decls": [{
+                    "name": SNIPPET_FN,
+                    "kind": "theorem",
+                    "path": "snippet.lean",
+                    "start_line": 1,
+                    "end_line": 1,
+                    "type_expr": snippet.trim(),
+                    "value_expr": Value::Null,
+                    "is_private": false,
+                    "is_test": false,
+                }]
+            })
+            .to_string();
+            return Ok(PreparedCandidate {
+                source: snippet.to_owned(),
+                wrap_label: "lean-elab-sexp",
+                snippet_path: "snippet.lean".to_owned(),
+                elab_json: Some(synthetic),
+            });
+        }
+        let raw_has_match = extractor
+            .extract_source_for_language(SourceLanguage::Lean, snippet)
+            .is_some_and(|ex| {
+                ex.units
+                    .iter()
+                    .any(|u| unit_filter.matches_symbol(&u.symbol_name))
+            });
+        if !raw_has_match {
+            if let Some(wrapped) = wrap_bare_lean_statement(snippet, unit_filter)
+                && extractor
+                    .extract_source_for_language(SourceLanguage::Lean, &wrapped)
+                    .is_some_and(|ex| {
+                        ex.units
+                            .iter()
+                            .any(|u| u.symbol_name.ends_with("#statement"))
+                    })
+            {
+                return Ok(PreparedCandidate {
+                    source: wrapped,
+                    wrap_label: "lean-statement",
+                    snippet_path: "snippet.lean".to_owned(),
+                    elab_json: None,
+                });
+            }
+            if unit_filter == UnitFilter::Proof
+                && let Some(wrapped) = wrap_bare_lean_proof(snippet)
+                && extractor
+                    .extract_source_for_language(SourceLanguage::Lean, &wrapped)
+                    .is_some_and(|ex| ex.units.iter().any(|u| u.symbol_name.ends_with("#proof")))
+            {
+                return Ok(PreparedCandidate {
+                    source: wrapped,
+                    wrap_label: "lean-proof",
+                    snippet_path: "snippet.lean".to_owned(),
+                    elab_json: None,
+                });
+            }
+        }
+        return Ok(PreparedCandidate {
+            source: snippet.to_owned(),
+            wrap_label: "raw",
+            snippet_path: "snippet.lean".to_owned(),
+            elab_json: None,
+        });
+    }
+    let ext = language.extensions().first().copied().unwrap_or("txt");
+    Ok(PreparedCandidate {
+        source: snippet.to_owned(),
+        wrap_label: "raw",
+        snippet_path: format!("snippet.{ext}"),
+        elab_json: None,
+    })
+}
+
+/// Wrap a bare Lean theorem header or goal proposition without `:=` into a complete
+/// theorem stub (`... := by sorry`) so the Lean frontend emits its `#statement` unit.
+fn wrap_bare_lean_statement(snippet: &str, unit_filter: UnitFilter) -> Option<String> {
+    let trimmed = snippet.trim();
+    if trimmed.is_empty() || trimmed.contains(":=") {
+        return None;
+    }
+    let first_word = leading_lean_decl_word(trimmed);
+    if matches!(first_word, Some("theorem" | "lemma")) {
+        return Some(format!("{trimmed} := by sorry\n"));
+    }
+    if unit_filter != UnitFilter::Statement {
+        return None;
+    }
+    if matches!(
+        first_word,
+        Some(
+            "def"
+                | "abbrev"
+                | "structure"
+                | "inductive"
+                | "coinductive"
+                | "class"
+                | "instance"
+                | "opaque"
+                | "axiom"
+                | "example"
+                | "namespace"
+                | "section"
+                | "end"
+                | "import"
+                | "open"
+                | "variable"
+                | "variables"
+                | "universe"
+                | "universes"
+                | "mutual"
+                | "set_option"
+                | "attribute"
+        )
+    ) {
+        return None;
+    }
+    if trimmed.starts_with(['(', '{', '[', '⦃']) {
+        Some(format!("theorem {SNIPPET_FN} {trimmed} := by sorry\n"))
+    } else {
+        Some(format!("theorem {SNIPPET_FN} : {trimmed} := by sorry\n"))
+    }
+}
+
+/// Wrap a bare Lean `by ...` tactic script so `#proof` matching works directly.
+fn wrap_bare_lean_proof(snippet: &str) -> Option<String> {
+    let trimmed = snippet.trim();
+    let rest = trimmed.strip_prefix("by")?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    Some(format!("theorem {SNIPPET_FN} : True := {trimmed}\n"))
+}
+
+/// First non-modifier keyword at the start of a Lean declaration (skipping `@[...]` and modifiers).
+fn leading_lean_decl_word(s: &str) -> Option<&str> {
+    let mut rest = s.trim_start();
+    loop {
+        if let Some(after_at) = rest.strip_prefix("@[") {
+            let close = after_at.find(']')?;
+            rest = after_at[close + 1..].trim_start();
+            continue;
+        }
+        let end = rest
+            .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .unwrap_or(rest.len());
+        if end == 0 {
+            return None;
+        }
+        let word = &rest[..end];
+        if matches!(
+            word,
+            "private"
+                | "protected"
+                | "public"
+                | "noncomputable"
+                | "partial"
+                | "unsafe"
+                | "nonrec"
+                | "scoped"
+                | "local"
+                | "meta"
+                | "irreducible"
+        ) {
+            rest = rest[end..].trim_start();
+            continue;
+        }
+        return Some(word);
+    }
+}
+
+fn exact_kind_rank(kind: ExactMatchKind) -> u8 {
+    match kind {
+        ExactMatchKind::ExactNormalizedAst => 3,
+        ExactMatchKind::LiteralParameterized => 2,
+        ExactMatchKind::NearClone => 1,
+    }
+}
+
+fn exact_kind_label(kind: ExactMatchKind) -> &'static str {
+    match kind {
+        ExactMatchKind::ExactNormalizedAst => "exact",
+        ExactMatchKind::LiteralParameterized => "literal-parameterized",
+        ExactMatchKind::NearClone => "near-clone",
+    }
+}
+
+fn fleet_match_to_diagnostic(
+    snippet_path: &str,
+    matched: &FleetExtractionMatch,
+    config: &OctetSeamCheckConfig,
+) -> OctetSeamDiagnostic {
+    let entry = &matched.best_match.entry;
+    let kind = matched.best_match.match_kind;
+    let jaccard = matched.best_match.jaccard;
+    let severity = match kind {
+        ExactMatchKind::ExactNormalizedAst => config.exact_severity,
+        ExactMatchKind::LiteralParameterized => config.literal_severity,
+        ExactMatchKind::NearClone => config.near_severity,
+    };
+    OctetSeamDiagnostic {
+        rule_id: RULE_FLEET_LEAF_DUPLICATE.to_owned(),
+        severity,
+        repo: SNIPPET_REPO.to_owned(),
+        path: snippet_path.to_owned(),
+        start_line: matched.candidate_start_line,
+        end_line: matched.candidate_end_line,
+        symbol: matched.candidate_symbol.clone(),
+        counterpart_repo: entry.package_name.clone(),
+        counterpart_path: entry.source_path.clone(),
+        counterpart_symbol: entry.qualified_path.clone(),
+        counterpart_start_line: entry.start_line,
+        jaccard,
+        message: format!(
+            "duplicates owned leaf crate helper `{}` ({}; jaccard={jaccard:.2}) — \
+             delegate to `{}(...)` (add `{}` dependency if needed) instead of reimplementing",
+            entry.qualified_path,
+            exact_kind_label(kind),
+            entry.qualified_path,
+            entry.package_name,
+        ),
+    }
+}
+
+/// Extract a bounded `proof_template` from a `FleetLeafEntry` created from `--lean-elab-json`.
+fn extract_fleet_entry_proof_template(
+    entry: &vein_core::fleet_index::FleetLeafEntry,
+) -> Option<String> {
+    let rest = entry.signature.strip_prefix("lean-elab ")?;
+    let (_, value_expr) = rest.split_once(" := ")?;
+    bound_proof_template(value_expr, MAX_PROOF_TEMPLATE_BYTES)
+}
+
+fn query_fleet_index_for_candidate(
+    fleet_index: &FleetLeafIndex,
+    prepared: &PreparedCandidate,
+    config: &OctetSeamCheckConfig,
+    unit_filter: UnitFilter,
+) -> Result<Vec<McpSimilarResult>, String> {
+    if let Some(elab_json) = &prepared.elab_json {
+        let min_leaf_tokens = config
+            .analysis
+            .min_fn_tokens
+            .min(DEFAULT_MIN_LEAF_FN_TOKENS);
+        let by_path = extract_elaborated_lean_json(elab_json, min_leaf_tokens)?;
+        let mut ranked: Vec<(ExactMatchKind, McpSimilarResult)> = Vec::new();
+        for extracted in by_path.values() {
+            for m in fleet_index.query_extraction(SNIPPET_REPO, extracted, &config.analysis) {
+                let diagnostic = fleet_match_to_diagnostic(&prepared.snippet_path, &m, config);
+                if !unit_filter.matches_diagnostic(&diagnostic) {
+                    continue;
+                }
+                let proof_template = extract_fleet_entry_proof_template(&m.best_match.entry);
+                ranked.push((
+                    m.best_match.match_kind,
+                    McpSimilarResult {
+                        diagnostic,
+                        proof_template,
+                    },
+                ));
+            }
+        }
+        ranked.sort_by(|(ka, a), (kb, b)| {
+            exact_kind_rank(*kb)
+                .cmp(&exact_kind_rank(*ka))
+                .then_with(|| b.diagnostic.jaccard.total_cmp(&a.diagnostic.jaccard))
+                .then_with(|| {
+                    (
+                        a.diagnostic.repo.as_str(),
+                        a.diagnostic.path.as_str(),
+                        a.diagnostic.start_line,
+                        a.diagnostic.end_line,
+                        a.diagnostic.symbol.as_str(),
+                        a.diagnostic.counterpart_symbol.as_str(),
+                    )
+                        .cmp(&(
+                            b.diagnostic.repo.as_str(),
+                            b.diagnostic.path.as_str(),
+                            b.diagnostic.start_line,
+                            b.diagnostic.end_line,
+                            b.diagnostic.symbol.as_str(),
+                            b.diagnostic.counterpart_symbol.as_str(),
+                        ))
+                })
+        });
+        return Ok(ranked
+            .into_iter()
+            .take(config.analysis.max_matches)
+            .map(|(_, item)| item)
+            .collect());
+    }
+
+    let diagnostics = check_candidate_against_fleet_index(
+        SNIPPET_REPO,
+        &prepared.snippet_path,
+        &prepared.source,
+        fleet_index,
+        config,
+    );
+    Ok(diagnostics
+        .into_iter()
+        .filter(|d| unit_filter.matches_diagnostic(d))
+        .map(|diagnostic| {
+            let proof_template = fleet_index
+                .entries
+                .iter()
+                .find(|e| {
+                    e.package_name == diagnostic.counterpart_repo
+                        && e.source_path == diagnostic.counterpart_path
+                        && e.qualified_path == diagnostic.counterpart_symbol
+                        && e.start_line == diagnostic.counterpart_start_line
+                })
+                .and_then(extract_fleet_entry_proof_template);
+            McpSimilarResult {
+                diagnostic,
+                proof_template,
+            }
+        })
+        .collect())
+}
+
+fn query_lean_elab_json_files(
+    paths: &[PathBuf],
+    language: SourceLanguage,
+    prepared: &PreparedCandidate,
+    config: &OctetSeamCheckConfig,
+    unit_filter: UnitFilter,
+) -> Result<(usize, Vec<McpSimilarResult>), String> {
+    let elab_analysis = AnalysisConfig {
+        max_matches: usize::MAX,
+        cross_repo: CrossRepoPolicy::CrossRepoOnly,
+        dep_match_scope: DepMatchScope::FirstPartyVsDeps,
+        dep_public_only: false,
+        ..config.analysis.clone()
+    };
+    let mut analyzer = Analyzer::new(elab_analysis);
+    if let Some(elab_json) = &prepared.elab_json {
+        analyzer.ingest_elaborated_lean_json(SNIPPET_REPO, elab_json)?;
+    } else {
+        analyzer.ingest_source_for_language(
+            language,
+            SNIPPET_REPO,
+            &prepared.snippet_path,
+            &prepared.source,
+        );
+    }
+
+    let mut used_labels: BTreeMap<String, usize> = BTreeMap::new();
+    let mut elab_value_exprs: BTreeMap<(String, String, String, usize), String> = BTreeMap::new();
+    let mut modules_scanned = 0usize;
+
+    for json_path in paths {
+        let raw = fs::read_to_string(json_path).map_err(|e| {
+            format!(
+                "failed to read elaborated Lean JSON {}: {e}",
+                json_path.display()
+            )
+        })?;
+        let export: ElaboratedLeanExport = serde_json::from_str(&raw)
+            .map_err(|e| format!("invalid elaborated Lean JSON {}: {e}", json_path.display()))?;
+        let base = json_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("lean-elab");
+        let count = used_labels.entry(base.to_owned()).or_insert(0);
+        *count += 1;
+        let repo_label = if *count == 1 {
+            base.to_owned()
+        } else {
+            format!("{base}#{count}")
+        };
+        for decl in &export.decls {
+            if decl.kind == ElaboratedDeclKind::Theorem
+                && let Some(val) = decl
+                    .value_expr
+                    .as_deref()
+                    .and_then(|v| bound_proof_template(v, MAX_PROOF_TEMPLATE_BYTES))
+            {
+                elab_value_exprs.insert(
+                    (
+                        repo_label.clone(),
+                        decl.path.clone(),
+                        decl.name.replace('.', "::"),
+                        decl.start_line.max(1),
+                    ),
+                    val,
+                );
+            }
+        }
+        analyzer.set_repo_role(&repo_label, SourceRole::DirectDependency, None);
+        let mod_count = analyzer
+            .ingest_elaborated_lean_json(&repo_label, &raw)
+            .map_err(|e| format!("invalid elaborated Lean JSON {}: {e}", json_path.display()))?;
+        modules_scanned += mod_count;
+    }
+
+    let report = analyzer.finish();
+    let mut diag_cfg = config.clone();
+    diag_cfg.include_type_shapes = false;
+    let results = diagnostics_from_report(&report, &diag_cfg)
+        .into_iter()
+        .filter(|d| d.repo == SNIPPET_REPO && unit_filter.matches_diagnostic(d))
+        .map(|diagnostic| {
+            let base_sym = diagnostic
+                .counterpart_symbol
+                .strip_suffix("#statement")
+                .unwrap_or(&diagnostic.counterpart_symbol);
+            let proof_template = elab_value_exprs
+                .get(&(
+                    diagnostic.counterpart_repo.clone(),
+                    diagnostic.counterpart_path.clone(),
+                    base_sym.to_owned(),
+                    diagnostic.counterpart_start_line,
+                ))
+                .cloned();
+            McpSimilarResult {
+                diagnostic,
+                proof_template,
+            }
+        })
+        .collect();
+    Ok((modules_scanned, results))
+}
+
+fn symbol_matches_qualified(counterpart_base: &str, unit_symbol: &str) -> bool {
+    counterpart_base == unit_symbol
+        || counterpart_base
+            .strip_suffix(unit_symbol)
+            .is_some_and(|prefix| prefix.ends_with("::"))
+}
+
+/// Slice the full verified declaration/proof body for a matched Lean `#statement` or Verus `#spec`.
+fn extract_source_proof_template(
+    source: &str,
+    path: &str,
+    counterpart_symbol: &str,
+    counterpart_start_line: usize,
+) -> Option<String> {
+    if let Some(base_symbol) = counterpart_symbol.strip_suffix("#statement") {
+        if SourceLanguage::from_path(path) != Some(SourceLanguage::Lean) {
+            return None;
+        }
+        let extracted = vein_core::lang::lean::extract_lean(source, 1, usize::MAX);
+        let decl_unit = extracted
+            .units
+            .iter()
+            .find(|u| {
+                matches!(u.kind, UnitKind::Function | UnitKind::Method)
+                    && u.start_line == counterpart_start_line
+                    && symbol_matches_qualified(base_symbol, &u.symbol_name)
+            })
+            .or_else(|| {
+                extracted.units.iter().find(|u| {
+                    matches!(u.kind, UnitKind::Function | UnitKind::Method)
+                        && u.start_line == counterpart_start_line
+                })
+            })?;
+        return slice_lines_bounded(
+            source,
+            decl_unit.start_line,
+            decl_unit.end_line,
+            MAX_PROOF_TEMPLATE_BYTES,
+        );
+    }
+
+    if let Some(base_symbol) = counterpart_symbol.strip_suffix("#spec") {
+        if SourceLanguage::from_path(path) != Some(SourceLanguage::Rust) {
+            return None;
+        }
+        let min1 = Analyzer::new(AnalysisConfig {
+            min_fn_tokens: 1,
+            min_file_tokens: usize::MAX,
+            ..AnalysisConfig::default()
+        });
+        let extracted = min1.extract_source(source)?;
+        let fn_unit = extracted
+            .units
+            .iter()
+            .find(|u| {
+                matches!(u.kind, UnitKind::Function | UnitKind::Method)
+                    && u.start_line == counterpart_start_line
+                    && symbol_matches_qualified(base_symbol, &u.symbol_name)
+            })
+            .or_else(|| {
+                extracted.units.iter().find(|u| {
+                    matches!(u.kind, UnitKind::Function | UnitKind::Method)
+                        && u.start_line == counterpart_start_line
+                })
+            })?;
+        return slice_lines_bounded(
+            source,
+            fn_unit.start_line,
+            fn_unit.end_line,
+            MAX_PROOF_TEMPLATE_BYTES,
+        );
+    }
+
+    None
+}
+
+/// Slice 1-based inclusive lines `[start_line..=end_line]` from `source`, bounded to `max_bytes`.
+fn slice_lines_bounded(
+    source: &str,
+    start_line: usize,
+    end_line: usize,
+    max_bytes: usize,
+) -> Option<String> {
+    let start_idx = start_line.saturating_sub(1);
+    let end_idx = end_line.max(start_line);
+    let count = end_idx.saturating_sub(start_idx);
+    if count == 0 {
+        return None;
+    }
+    let sliced: String = source
+        .lines()
+        .skip(start_idx)
+        .take(count)
+        .collect::<Vec<_>>()
+        .join("\n");
+    bound_proof_template(&sliced, max_bytes)
+}
+
+/// Bound a proof template to at most `max_bytes` UTF-8 bytes without splitting a char.
+fn bound_proof_template(raw: &str, max_bytes: usize) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || max_bytes == 0 {
+        return None;
+    }
+    if trimmed.len() <= max_bytes {
+        return Some(trimmed.to_owned());
+    }
+    const SUFFIX: &str = "\n... [truncated]";
+    if max_bytes <= SUFFIX.len() {
+        let mut cut = max_bytes;
+        while cut > 0 && !trimmed.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        return Some(trimmed[..cut].to_owned());
+    }
+    let mut cut = max_bytes - SUFFIX.len();
+    while cut > 0 && !trimmed.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let mut out = String::with_capacity(cut + SUFFIX.len());
+    out.push_str(&trimmed[..cut]);
+    out.push_str(SUFFIX);
+    Some(out)
 }
 
 #[cfg(test)]
@@ -3463,6 +4271,363 @@ mod tests {
         assert!(
             summary_res["match_count"].as_u64().unwrap_or(0) >= 1,
             "expected Lean match from vein_scan_summary: {summary_res}"
+        );
+    }
+
+    #[test]
+    fn find_similar_schema_documents_unit_filter_and_lean_elab_json() {
+        let list = rpc(&json!({"jsonrpc": "2.0", "id": 11, "method": "tools/list"}));
+        let tools = list["result"]["tools"].as_array().unwrap();
+        let find_props = tools[0]["inputSchema"]["properties"].as_object().unwrap();
+        assert!(find_props.contains_key("unit_filter"), "{find_props:?}");
+        assert_eq!(
+            find_props["unit_filter"]["enum"],
+            json!(["all", "statement", "proof"])
+        );
+        assert!(find_props.contains_key("lean_elab_json"), "{find_props:?}");
+        assert_eq!(
+            find_props["lean_elab_json"]["maxItems"],
+            MAX_LEAN_ELAB_JSON_PATHS
+        );
+    }
+
+    #[test]
+    fn find_similar_rejects_invalid_unit_filter_and_lean_elab_json_args() {
+        let dir = TempDir::new("bad-filter");
+        dir.write(
+            "lean/A.lean",
+            "theorem t (n : Nat) : n + 0 = n := by omega\n",
+        );
+
+        let (is_err, msg) = call(
+            "vein_find_similar",
+            json!({
+                "snippet": "theorem g (n : Nat) : n + 0 = n := by sorry",
+                "language": "lean",
+                "unit_filter": "tactics",
+                "repos": [dir.path_str("")],
+            }),
+        );
+        assert!(is_err, "{msg}");
+        assert!(
+            msg.as_str().unwrap().contains("unknown `unit_filter`"),
+            "{msg}"
+        );
+
+        let (is_err, msg) = call(
+            "vein_find_similar",
+            json!({
+                "snippet": "theorem g (n : Nat) : n + 0 = n := by sorry",
+                "language": "lean",
+                "unit_filter": 42,
+                "repos": [dir.path_str("")],
+            }),
+        );
+        assert!(is_err, "{msg}");
+        assert!(
+            msg.as_str()
+                .unwrap()
+                .contains("`unit_filter` must be a string"),
+            "{msg}"
+        );
+
+        let (is_err, msg) = call(
+            "vein_find_similar",
+            json!({
+                "snippet": "(forall Nat (app P #0))",
+                "language": "lean",
+                "lean_elab_json": [],
+            }),
+        );
+        assert!(is_err, "{msg}");
+        assert!(
+            msg.as_str()
+                .unwrap()
+                .contains("`lean_elab_json` must list 1 to"),
+            "{msg}"
+        );
+
+        let too_many: Vec<String> = (0..=MAX_LEAN_ELAB_JSON_PATHS)
+            .map(|i| format!("/tmp/elab_{i}.json"))
+            .collect();
+        let (is_err, msg) = call(
+            "vein_find_similar",
+            json!({
+                "snippet": "(forall Nat (app P #0))",
+                "language": "lean",
+                "lean_elab_json": too_many,
+            }),
+        );
+        assert!(is_err, "{msg}");
+        assert!(
+            msg.as_str()
+                .unwrap()
+                .contains("`lean_elab_json` must list 1 to"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn find_similar_lean_statement_and_proof_filters_attach_verified_proof_template() {
+        let dir = TempDir::new("lean-filters");
+        let verified_thm = concat!(
+            "theorem add_zero_verified (x : Nat) : x + 0 = x := by\n",
+            "  induction x with\n",
+            "  | zero => rfl\n",
+            "  | succ k ih =>\n",
+            "    rw [Nat.succ_add]\n",
+            "    rw [ih]\n",
+            "\n",
+            "theorem unrelated_mul (a : Nat) : a * 1 = a := by\n",
+            "  omega\n",
+        );
+        dir.write("lean/Arith.lean", verified_thm);
+
+        let mut server = McpServer::new();
+
+        // 1. Bare theorem with `:= by sorry` + `unit_filter: "statement"` matches ONLY `#statement`
+        //    and includes the complete verified `proof_template`.
+        let (is_err, res) = call_on(
+            &mut server,
+            "vein_find_similar",
+            json!({
+                "snippet": "theorem goal (n : Nat) : n + 0 = n := by sorry",
+                "language": "lean",
+                "unit_filter": "statement",
+                "repos": [dir.path_str("")],
+            }),
+        );
+        assert!(!is_err, "{res}");
+        assert_eq!(res["unit_filter"], "statement", "{res}");
+        let results = res["results"].as_array().unwrap();
+        assert!(!results.is_empty(), "{res}");
+        assert!(
+            results.iter().all(|r| {
+                r["symbol"].as_str().unwrap().ends_with("#statement")
+                    && r["counterpart_symbol"]
+                        .as_str()
+                        .unwrap()
+                        .ends_with("#statement")
+            }),
+            "every result under unit_filter=statement must be a #statement unit: {res}"
+        );
+        let hit = &results[0];
+        assert_eq!(hit["symbol"], "goal#statement", "{hit}");
+        assert_eq!(
+            hit["counterpart_symbol"], "add_zero_verified#statement",
+            "{hit}"
+        );
+        assert_eq!(hit["rule_id"], "vein/exact-clone", "{hit}");
+        assert_eq!(hit["jaccard"], 1.0, "{hit}");
+        let template = hit["proof_template"]
+            .as_str()
+            .expect("expected paired proof_template on Lean #statement match");
+        assert!(
+            template.contains("theorem add_zero_verified (x : Nat) : x + 0 = x := by"),
+            "{template}"
+        );
+        assert!(template.contains("induction x with"), "{template}");
+        assert!(template.contains("rw [ih]"), "{template}");
+        assert!(
+            !template.contains("unrelated_mul"),
+            "proof_template must slice only the matched theorem: {template}"
+        );
+
+        // 2. Header-only Lean statement (without `:= by sorry`) also wraps cleanly and matches.
+        let (is_err, bare_res) = call_on(
+            &mut server,
+            "vein_find_similar",
+            json!({
+                "snippet": "theorem goal_no_body (m : Nat) : m + 0 = m",
+                "language": "lean",
+                "unit_filter": "statement",
+                "repos": [dir.path_str("")],
+            }),
+        );
+        assert!(!is_err, "{bare_res}");
+        assert_eq!(
+            bare_res["snippet_wrapped_as"], "lean-statement",
+            "{bare_res}"
+        );
+        assert!(
+            bare_res["result_count"].as_u64().unwrap() >= 1,
+            "{bare_res}"
+        );
+        assert_eq!(
+            bare_res["results"][0]["counterpart_symbol"],
+            "add_zero_verified#statement"
+        );
+        assert!(bare_res["results"][0]["proof_template"].is_string());
+
+        // 3. `unit_filter: "proof"` matches identical proof tactics even with a different statement,
+        //    returns ONLY `#proof` units, and omits `proof_template`.
+        let proof_query = concat!(
+            "theorem other_goal (y : Nat) : y + 1 = Nat.succ y := by\n",
+            "  induction y with\n",
+            "  | zero => rfl\n",
+            "  | succ j ih =>\n",
+            "    rw [Nat.succ_add]\n",
+            "    rw [ih]\n",
+        );
+        let (is_err, proof_res) = call_on(
+            &mut server,
+            "vein_find_similar",
+            json!({
+                "snippet": proof_query,
+                "language": "lean",
+                "unit_filter": "proof",
+                "repos": [dir.path_str("")],
+            }),
+        );
+        assert!(!is_err, "{proof_res}");
+        assert_eq!(proof_res["unit_filter"], "proof", "{proof_res}");
+        assert_eq!(proof_res["result_count"], 1, "{proof_res}");
+        let phit = &proof_res["results"][0];
+        assert_eq!(phit["symbol"], "other_goal#proof", "{phit}");
+        assert_eq!(
+            phit["counterpart_symbol"], "add_zero_verified#proof",
+            "{phit}"
+        );
+        assert!(
+            phit.get("proof_template").is_none(),
+            "proof_template is for statement/spec matches: {phit}"
+        );
+    }
+
+    #[test]
+    fn find_similar_verus_spec_and_body_filters_attach_proof_template() {
+        let dir = TempDir::new("verus-filters");
+        let verus_corpus = concat!(
+            "verus! {\n",
+            "    pub proof fn lemma_bound(x: nat, lim: nat)\n",
+            "        requires x <= lim,\n",
+            "        ensures x + 0 <= lim,\n",
+            "    {\n",
+            "        let y = x + 0;\n",
+            "        assert(y == x);\n",
+            "        assert(y <= lim);\n",
+            "    }\n",
+            "}\n",
+        );
+        dir.write("src/proofs.rs", verus_corpus);
+
+        let spec_query = concat!(
+            "verus! {\n",
+            "    pub proof fn goal_bound(a: nat, hi: nat)\n",
+            "        requires a <= hi,\n",
+            "        ensures a + 0 <= hi,\n",
+            "    {\n",
+            "        admit();\n",
+            "    }\n",
+            "}\n",
+        );
+        let (is_err, res) = call(
+            "vein_find_similar",
+            json!({
+                "snippet": spec_query,
+                "language": "rust",
+                "unit_filter": "statement",
+                "repos": [dir.path_str("")],
+            }),
+        );
+        assert!(!is_err, "{res}");
+        assert_eq!(res["result_count"], 1, "{res}");
+        let hit = &res["results"][0];
+        assert_eq!(hit["symbol"], "goal_bound#spec", "{hit}");
+        assert_eq!(hit["counterpart_symbol"], "lemma_bound#spec", "{hit}");
+        let template = hit["proof_template"]
+            .as_str()
+            .expect("expected paired proof_template on Verus #spec match");
+        assert!(template.contains("pub proof fn lemma_bound"), "{template}");
+        assert!(template.contains("assert(y <= lim);"), "{template}");
+
+        let body_query = concat!(
+            "verus! {\n",
+            "    pub proof fn other_spec(p: nat, q: nat)\n",
+            "        requires p < q,\n",
+            "        ensures p < q + 1,\n",
+            "    {\n",
+            "        let z = p + 0;\n",
+            "        assert(z == p);\n",
+            "        assert(z <= q);\n",
+            "    }\n",
+            "}\n",
+        );
+        let (is_err, body_res) = call(
+            "vein_find_similar",
+            json!({
+                "snippet": body_query,
+                "language": "rust",
+                "unit_filter": "proof",
+                "repos": [dir.path_str("")],
+            }),
+        );
+        assert!(!is_err, "{body_res}");
+        assert_eq!(body_res["result_count"], 1, "{body_res}");
+        assert_eq!(body_res["results"][0]["symbol"], "other_spec#body");
+        assert_eq!(
+            body_res["results"][0]["counterpart_symbol"],
+            "lemma_bound#body"
+        );
+    }
+
+    #[test]
+    fn find_similar_lean_elab_json_without_repos_returns_value_expr_proof_template() {
+        let dir = TempDir::new("elab-json");
+        let type_sexp = "(forall Nat (app (app (app Eq Nat) (app (app HAdd.hAdd #0) (nat 0))) #0))";
+        let proof_sexp = "(lam Nat (app Nat.add_zero #0))";
+        let export = json!({
+            "schema_version": 1,
+            "decls": [
+                {
+                    "name": "Vermilion.Arith.add_zero",
+                    "kind": "theorem",
+                    "path": "Vermilion/Arith.lean",
+                    "start_line": 12,
+                    "end_line": 16,
+                    "type_expr": type_sexp,
+                    "value_expr": proof_sexp,
+                    "is_private": false,
+                    "is_test": false
+                }
+            ]
+        });
+        dir.write("elab/vermilion_elab.json", &export.to_string());
+
+        let (is_err, res) = call(
+            "vein_find_similar",
+            json!({
+                "snippet": type_sexp,
+                "language": "lean",
+                "unit_filter": "statement",
+                "lean_elab_json": [dir.path_str("elab/vermilion_elab.json")],
+            }),
+        );
+        assert!(!is_err, "{res}");
+        assert_eq!(res["snippet_wrapped_as"], "lean-elab-sexp", "{res}");
+        assert_eq!(res["lean_elab_files_scanned"], 1, "{res}");
+        assert_eq!(res["result_count"], 1, "{res}");
+        let hit = &res["results"][0];
+        assert_eq!(hit["rule_id"], "vein/exact-clone", "{hit}");
+        assert_eq!(hit["symbol"], "__vein_snippet#statement", "{hit}");
+        assert_eq!(
+            hit["counterpart_symbol"], "Vermilion::Arith::add_zero#statement",
+            "{hit}"
+        );
+        assert_eq!(hit["counterpart_repo"], "vermilion_elab", "{hit}");
+        assert_eq!(hit["proof_template"], proof_sexp, "{hit}");
+    }
+
+    #[test]
+    fn bound_proof_template_truncates_multibyte_utf8_within_limit() {
+        let unicode_proof = "∀ α : Type, ".repeat(500);
+        assert!(unicode_proof.len() > MAX_PROOF_TEMPLATE_BYTES);
+        let bounded = bound_proof_template(&unicode_proof, MAX_PROOF_TEMPLATE_BYTES).unwrap();
+        assert!(bounded.len() <= MAX_PROOF_TEMPLATE_BYTES);
+        assert!(bounded.ends_with("... [truncated]"), "{bounded}");
+        assert_eq!(
+            bound_proof_template("   \n\t  ", MAX_PROOF_TEMPLATE_BYTES),
+            None
         );
     }
 }
