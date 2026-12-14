@@ -315,9 +315,56 @@ fn extract_cex_byte(counterexample: &str) -> Option<u8> {
     num_tok.parse::<u8>().ok()
 }
 
+fn extract_ir_str_literals_after(ir: &str, needle: &str, out: &mut BTreeSet<String>) {
+    let mut rest = ir;
+    while let Some(pos) = rest.find(needle) {
+        let after = &rest[pos + needle.len()..];
+        let mut lit = String::new();
+        let mut chars = after.chars();
+        let mut closed = false;
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                let Some(esc) = chars.next() else {
+                    break;
+                };
+                match esc {
+                    '\\' => lit.push('\\'),
+                    '"' => lit.push('"'),
+                    'n' => lit.push('\n'),
+                    'r' => lit.push('\r'),
+                    't' => lit.push('\t'),
+                    other => lit.push(other),
+                }
+            } else if c == '"' {
+                closed = true;
+                break;
+            } else {
+                lit.push(c);
+            }
+        }
+        if closed {
+            out.insert(lit);
+        }
+        rest = after;
+    }
+}
+
+fn collect_ir_witness_exclusions(
+    ir: &str,
+    excluded_exact: &mut BTreeSet<String>,
+    forbidden_prefixes: &mut BTreeSet<String>,
+    forbidden_suffixes: &mut BTreeSet<String>,
+) {
+    extract_ir_str_literals_after(ir, "(ne $P0 str(\"", excluded_exact);
+    extract_ir_str_literals_after(ir, "(not (eq $P0 str(\"", excluded_exact);
+    extract_ir_str_literals_after(ir, "(not (starts_with $P0 str(\"", forbidden_prefixes);
+    extract_ir_str_literals_after(ir, "(not (ends_with $P0 str(\"", forbidden_suffixes);
+}
+
 /// Lift a byte-level `bv_decide` counterexample (or structural guard difference like the
 /// non-zero record guard `byte(48)`) into a concrete full `&str` witness input (e.g.
-/// `"CCCC...C"` or `"0000...0"`).
+/// `"CCCC...C"` or `"0000...0"`), avoiding string exclusion guards such as `s != "."` or
+/// `!s.starts_with("/")` present in either IR.
 pub fn synthesize_full_input_witness(
     canonical_ir: &str,
     drift_ir: &str,
@@ -328,13 +375,64 @@ pub fn synthesize_full_input_witness(
         .unwrap_or_default();
     let len = extract_ir_len_constant(canonical_ir).or_else(|| extract_ir_len_constant(drift_ir));
 
+    let mut excluded_exact = BTreeSet::new();
+    let mut forbidden_prefixes = BTreeSet::new();
+    let mut forbidden_suffixes = BTreeSet::new();
+    collect_ir_witness_exclusions(
+        canonical_ir,
+        &mut excluded_exact,
+        &mut forbidden_prefixes,
+        &mut forbidden_suffixes,
+    );
+    collect_ir_witness_exclusions(
+        drift_ir,
+        &mut excluded_exact,
+        &mut forbidden_prefixes,
+        &mut forbidden_suffixes,
+    );
+    let is_blocked = |candidate: &str| -> bool {
+        excluded_exact.contains(candidate)
+            || forbidden_prefixes
+                .iter()
+                .any(|p| !p.is_empty() && candidate.starts_with(p.as_str()))
+            || forbidden_suffixes
+                .iter()
+                .any(|s| !s.is_empty() && candidate.ends_with(s.as_str()))
+    };
+
     if let Some(cex) = counterexample
         && let Some(b) = extract_cex_byte(cex)
         && b.is_ascii_graphic()
     {
         let ch = char::from(b);
-        let body = ch.to_string().repeat(len.unwrap_or(1));
-        return Some(format!("{prefix}{body}"));
+        let default = format!("{prefix}{}", ch.to_string().repeat(len.unwrap_or(1)));
+        if !is_blocked(&default) {
+            return Some(default);
+        }
+        let pad = if ch == 'a' { 'b' } else { 'a' };
+        let alternatives: Vec<String> = match len {
+            None => vec![
+                format!("{prefix}{pad}{ch}"),
+                format!("{prefix}{ch}{pad}"),
+                format!("{prefix}{pad}{ch}{pad}"),
+                format!("{prefix}{ch}{ch}{ch}"),
+                format!("{prefix}{pad}{ch}0"),
+            ],
+            Some(n) if n >= 2 => {
+                let tail = ch.to_string().repeat(n - 1);
+                let mid = ch.to_string().repeat(n.saturating_sub(2));
+                let mut alts = vec![
+                    format!("{prefix}{pad}{tail}"),
+                    format!("{prefix}{tail}{pad}"),
+                ];
+                if n >= 3 {
+                    alts.push(format!("{prefix}{pad}{mid}{pad}"));
+                }
+                alts
+            }
+            Some(_) => Vec::new(),
+        };
+        return alternatives.into_iter().find(|cand| !is_blocked(cand));
     }
 
     // All-zero record digest refinement (`iter_any (bytes $P0) $B0 (ne $B0 byte(48))`):
@@ -342,7 +440,10 @@ pub fn synthesize_full_input_witness(
     if (canonical_ir.contains(zero_guard) ^ drift_ir.contains(zero_guard))
         && let Some(n) = len
     {
-        return Some(format!("{prefix}{}", "0".repeat(n)));
+        let zero_witness = format!("{prefix}{}", "0".repeat(n));
+        if !is_blocked(&zero_witness) {
+            return Some(zero_witness);
+        }
     }
 
     None
@@ -735,5 +836,41 @@ mod tests {
                 include_cross_domain: false,
             }
         ));
+    }
+
+    #[test]
+    fn synthesize_full_input_witness_avoids_excluded_literals_and_forbidden_affixes() {
+        let safe_path_ir = r#"(and (not (is_empty $P0)) (and (ne $P0 str(".")) (and (ne $P0 str("..")) (iter_all (bytes $P0) $B0 (or (is_ascii_alphanumeric $B0) (eq $B0 byte(46)))))))"#;
+        let strict_id_ir =
+            r#"(and (not (is_empty $P0)) (iter_all (bytes $P0) $B0 (is_ascii_alphanumeric $B0)))"#;
+        assert_eq!(
+            synthesize_full_input_witness(strict_id_ir, safe_path_ir, Some("b = 46 ('.')")),
+            Some("a.".to_owned()),
+            "must avoid excluded exact literal \".\" and \"..\""
+        );
+
+        let no_leading_slash = r#"(and (not (starts_with $P0 str("/"))) (iter_all (bytes $P0) $B0 (or (is_ascii_alphanumeric $B0) (eq $B0 byte(47)))))"#;
+        assert_eq!(
+            synthesize_full_input_witness(strict_id_ir, no_leading_slash, Some("b = 47 ('/')")),
+            Some("a/".to_owned()),
+            "must avoid forbidden leading prefix \"/\""
+        );
+
+        let no_edge_slash = r#"(and (not (starts_with $P0 str("/"))) (and (not (ends_with $P0 str("/"))) (iter_all (bytes $P0) $B0 (or (is_ascii_alphanumeric $B0) (eq $B0 byte(47))))))"#;
+        assert_eq!(
+            synthesize_full_input_witness(strict_id_ir, no_edge_slash, Some("b = 47 ('/')")),
+            Some("a/a".to_owned()),
+            "must avoid both forbidden prefix and forbidden suffix \"/\""
+        );
+
+        let hex_canon =
+            r#"(and (eq (len $P0) int(64)) (iter_all (bytes $P0) $B0 (is_ascii_lower_hex $B0)))"#;
+        let hex_weak =
+            r#"(and (eq (len $P0) int(64)) (iter_all (bytes $P0) $B0 (is_ascii_hexdigit $B0)))"#;
+        assert_eq!(
+            synthesize_full_input_witness(hex_canon, hex_weak, Some("b = 67 ('C')")),
+            Some("C".repeat(64)),
+            "unblocked 64-hex witness must remain unchanged"
+        );
     }
 }
