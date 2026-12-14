@@ -437,3 +437,99 @@ let is_valid_port = fun x => x >= 1 && x <= 65535 in
     );
     assert!(bad.is_empty());
 }
+
+#[test]
+fn cli_check_rust_nickel_drift_supports_sarif_weaker_gate_and_probe_cache() {
+    let _lean_bin = find_real_lean_binary()
+        .expect("expected Lean 4 binary in $HOME/.elan/bin/lean or PATH for Wave 24 CLI test");
+    let scratch = ScratchDir::new("cli-w24-sarif-cache");
+    let repo = scratch.0.join("demo");
+    fs::create_dir_all(&repo).unwrap();
+    scratch.put(
+        "demo/src/digest.rs",
+        r#"
+pub fn is_blake3_hex(v: &str) -> bool {
+    v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+"#,
+    );
+    scratch.put(
+        "demo/contracts.ncl",
+        r#"
+let Blake3Algorithm = std.contract.from_predicate (fun value =>
+  std.is_string value && value == "BLAKE3"
+) in
+let Blake3HexContract = std.contract.from_predicate (fun value =>
+  std.is_string value && std.string.is_match "^[0-9a-fA-F]{64}$" value
+) in
+{ Blake3Algorithm, Blake3HexContract }
+"#,
+    );
+    let cache_dir = scratch.0.join("cache");
+    let bin = env!("CARGO_BIN_EXE_vein");
+
+    // 1. Cold JSON run with --fail-on-weaker-rust-nickel-drift: Blake3Algorithm is suppressed,
+    //    Blake3HexContract is caught as high-confidence strictly-weaker, and cache is populated.
+    let cold = Command::new(bin)
+        .env("XDG_CACHE_HOME", &cache_dir)
+        .args([
+            "--check-rust-nickel-drift",
+            "--fail-on-weaker-rust-nickel-drift",
+            "--json",
+        ])
+        .arg(&repo)
+        .output()
+        .unwrap();
+    assert!(
+        !cold.status.success(),
+        "expected non-zero exit on weaker Nickel contract; stdout={}",
+        String::from_utf8_lossy(&cold.stdout)
+    );
+    let cold_json: serde_json::Value =
+        serde_json::from_slice(&cold.stdout).expect("valid JSON output");
+    assert_eq!(
+        cold_json["finding_count"], 1,
+        "Blake3Algorithm must be suppressed: {cold_json}"
+    );
+    assert_eq!(cold_json["high_confidence_weaker_count"], 1);
+    assert_eq!(cold_json["cache_hits"], 0);
+    assert_eq!(cold_json["cache_misses"], 1);
+
+    // 2. Warm JSON run reuses DriftProbeCache (sub-second, 0 Lean misses).
+    let warm = Command::new(bin)
+        .env("XDG_CACHE_HOME", &cache_dir)
+        .args(["--check-rust-nickel-drift", "--json"])
+        .arg(&repo)
+        .output()
+        .unwrap();
+    assert!(
+        warm.status.success(),
+        "warm run without fail gate must succeed: {}",
+        String::from_utf8_lossy(&warm.stderr)
+    );
+    let warm_json: serde_json::Value =
+        serde_json::from_slice(&warm.stdout).expect("valid warm JSON output");
+    assert_eq!(warm_json["cache_hits"], 1);
+    assert_eq!(warm_json["cache_misses"], 0);
+    assert_eq!(warm_json["findings"][0]["high_confidence"], true);
+
+    // 3. SARIF 2.1.0 output emits VEIN-RN001 for Blake3HexContract.
+    let sarif_out = Command::new(bin)
+        .env("XDG_CACHE_HOME", &cache_dir)
+        .args(["--check-rust-nickel-drift", "--sarif"])
+        .arg(&repo)
+        .output()
+        .unwrap();
+    assert!(
+        sarif_out.status.success(),
+        "SARIF run failed: {}",
+        String::from_utf8_lossy(&sarif_out.stderr)
+    );
+    let sarif: serde_json::Value =
+        serde_json::from_slice(&sarif_out.stdout).expect("valid SARIF output");
+    assert_eq!(sarif["version"], "2.1.0");
+    let results = sarif["runs"][0]["results"].as_array().unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0]["ruleId"], "VEIN-RN001");
+    assert_eq!(results[0]["level"], "error");
+}

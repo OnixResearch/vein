@@ -63,13 +63,17 @@ use vein_core::fleet_index::{FleetLeafIndex, LeafCrateInput, parse_lib_target};
 use vein_core::index::{AnalysisConfig, AnalysisReport, BlockDetectionPolicy};
 use vein_core::lang::lean_elab::LEAN_ELAB_DUMPER_SCRIPT;
 use vein_core::nickel_rust_equiv::{
-    RustNickelDriftFinding, build_rust_nickel_finding, find_rust_nickel_candidates,
+    RustNickelDriftCandidate, RustNickelDriftFinding,
+    build_rust_nickel_finding_with_counterexample, find_rust_nickel_candidates,
+    rust_nickel_probe_fingerprint,
 };
 use vein_core::octet_api::{
     OctetSeamCheckConfig, OctetSeamDiagnostic, check_sources_against_fleet_index,
 };
 use vein_core::ratchet::{BaselineSnapshot, diff_against_baseline};
-use vein_core::sarif::{render_algo_equiv_sarif, render_semantic_drift_sarif};
+use vein_core::sarif::{
+    render_algo_equiv_sarif, render_rust_nickel_drift_sarif, render_semantic_drift_sarif,
+};
 use vein_core::schema_drift::{
     SchemaAlignment, SchemaDriftConfig, detect_cross_language_schema_drift,
 };
@@ -2131,8 +2135,116 @@ fn resolve_external_tool(name: &str, fallback_target_rel: &str) -> Option<PathBu
     None
 }
 
+struct RustNickelProbeOutcome {
+    findings: Vec<RustNickelDriftFinding>,
+    cache_hits: usize,
+    cache_misses: usize,
+}
+
+fn probe_rust_nickel_candidates(
+    lean_bin: &Path,
+    candidates: &[RustNickelDriftCandidate],
+    cache_opts: &CacheOptions,
+) -> Result<RustNickelProbeOutcome, String> {
+    let mut probe_cache = DriftProbeCache::open(cache_opts)?;
+    let fingerprints: Vec<String> = candidates
+        .iter()
+        .map(rust_nickel_probe_fingerprint)
+        .collect();
+
+    let mut cached_verdicts: Vec<Option<CachedDriftVerdict>> = vec![None; candidates.len()];
+    let mut miss_indices: Vec<usize> = Vec::new();
+    let mut cache_hits = 0usize;
+    for (idx, fp) in fingerprints.iter().enumerate() {
+        if let Some(verdict) = probe_cache.get(fp) {
+            cached_verdicts[idx] = Some(verdict.clone());
+            cache_hits += 1;
+        } else {
+            miss_indices.push(idx);
+        }
+    }
+    let cache_misses = miss_indices.len();
+
+    let fresh_verdicts: Vec<(usize, CachedDriftVerdict)> = miss_indices
+        .par_iter()
+        .map(|&idx| {
+            let cand = &candidates[idx];
+            let (equiv_ok, _) =
+                run_lean_probe_source(lean_bin, &cand.equiv_probe_lean, &format!("rn-eq-{idx}"));
+            if equiv_ok {
+                return (
+                    idx,
+                    CachedDriftVerdict {
+                        equiv_ok: true,
+                        left_implies_right: true,
+                        right_implies_left: true,
+                        counterexample: None,
+                    },
+                );
+            }
+            let rust_imp = run_lean_probe_source(
+                lean_bin,
+                &cand.rust_implies_nickel_lean,
+                &format!("rn-ri-{idx}"),
+            )
+            .0;
+            let nickel_imp = run_lean_probe_source(
+                lean_bin,
+                &cand.nickel_implies_rust_lean,
+                &format!("rn-ni-{idx}"),
+            )
+            .0;
+            let counterexample = cand.pointwise_cex_lean.as_deref().and_then(|src| {
+                let (ok, out) = run_lean_probe_source(lean_bin, src, &format!("rn-cex-{idx}"));
+                if ok {
+                    None
+                } else {
+                    parse_bv_decide_counterexample(&out)
+                }
+            });
+            (
+                idx,
+                CachedDriftVerdict {
+                    equiv_ok: false,
+                    left_implies_right: rust_imp,
+                    right_implies_left: nickel_imp,
+                    counterexample,
+                },
+            )
+        })
+        .collect();
+
+    for (idx, verdict) in fresh_verdicts {
+        probe_cache.insert(fingerprints[idx].clone(), verdict.clone());
+        cached_verdicts[idx] = Some(verdict);
+    }
+    if let Err(err) = probe_cache.finish() {
+        eprintln!("vein: warning: failed to save drift probe cache: {err}");
+    }
+
+    let findings: Vec<RustNickelDriftFinding> = candidates
+        .iter()
+        .zip(cached_verdicts)
+        .filter_map(|(cand, verdict_opt)| {
+            let verdict = verdict_opt?;
+            Some(build_rust_nickel_finding_with_counterexample(
+                cand,
+                verdict.equiv_ok,
+                verdict.left_implies_right,
+                verdict.right_implies_left,
+                verdict.counterexample,
+            ))
+        })
+        .collect();
+
+    Ok(RustNickelProbeOutcome {
+        findings,
+        cache_hits,
+        cache_misses,
+    })
+}
+
 fn run_check_rust_nickel_drift(cli: &CliArgs) -> Result<(), String> {
-    reject_sarif(cli, "--check-rust-nickel-drift")?;
     let langs = BTreeSet::from([SourceLanguage::Rust, SourceLanguage::Nickel]);
     let walked = walk_cli_repos(cli, &langs)?;
     let diff_ranges = resolve_diff_ranges_by_repo(cli, &walked.repo_roots)?;
@@ -2163,53 +2275,35 @@ fn run_check_rust_nickel_drift(cli: &CliArgs) -> Result<(), String> {
         });
     }
 
-    let findings: Vec<RustNickelDriftFinding> = if candidates.is_empty() {
-        Vec::new()
+    let outcome = if candidates.is_empty() {
+        RustNickelProbeOutcome {
+            findings: Vec::new(),
+            cache_hits: 0,
+            cache_misses: 0,
+        }
     } else {
         let lean_bin = resolve_lean_binary()?;
-        candidates
-            .par_iter()
-            .enumerate()
-            .map(|(idx, cand)| {
-                let (equiv_ok, _) = run_lean_probe_source(
-                    &lean_bin,
-                    &cand.equiv_probe_lean,
-                    &format!("rn-eq-{idx}"),
-                );
-                if equiv_ok {
-                    return build_rust_nickel_finding(cand, true, true, true, None);
-                }
-                let rust_imp = run_lean_probe_source(
-                    &lean_bin,
-                    &cand.rust_implies_nickel_lean,
-                    &format!("rn-ri-{idx}"),
-                )
-                .0;
-                let nickel_imp = run_lean_probe_source(
-                    &lean_bin,
-                    &cand.nickel_implies_rust_lean,
-                    &format!("rn-ni-{idx}"),
-                )
-                .0;
-                let cex_out = cand.pointwise_cex_lean.as_deref().and_then(|src| {
-                    let (ok, out) = run_lean_probe_source(&lean_bin, src, &format!("rn-cex-{idx}"));
-                    if ok { None } else { Some(out) }
-                });
-                build_rust_nickel_finding(cand, false, rust_imp, nickel_imp, cex_out.as_deref())
-            })
-            .collect()
+        probe_rust_nickel_candidates(&lean_bin, &candidates, &cli.cache)?
     };
+    let findings = outcome.findings;
 
     let proven_equiv = findings
         .iter()
         .filter(|f| f.relation == DriftRelation::ProvenEquivalent)
         .count();
     let drifted = findings.len().saturating_sub(proven_equiv);
+    let high_confidence_weaker = findings
+        .iter()
+        .filter(|f| f.high_confidence && f.relation == DriftRelation::StrictlyWeaker)
+        .count();
 
     let mut out = std::io::stdout().lock();
     match cli.format {
         OutputFormat::Sarif => {
-            return Err("--sarif cannot be combined with --check-rust-nickel-drift".to_owned());
+            let sarif = render_rust_nickel_drift_sarif(&findings);
+            serde_json::to_writer_pretty(&mut out, &sarif)
+                .map_err(|e| format!("failed to write SARIF output: {e}"))?;
+            writeln!(out).map_err(|e| format!("failed to write output: {e}"))?;
         }
         OutputFormat::Json => {
             let payload = serde_json::json!({
@@ -2217,6 +2311,9 @@ fn run_check_rust_nickel_drift(cli: &CliArgs) -> Result<(), String> {
                 "finding_count": findings.len(),
                 "proven_equivalent_count": proven_equiv,
                 "drifted_count": drifted,
+                "high_confidence_weaker_count": high_confidence_weaker,
+                "cache_hits": outcome.cache_hits,
+                "cache_misses": outcome.cache_misses,
                 "findings": findings,
             });
             serde_json::to_writer_pretty(&mut out, &payload)
@@ -2226,10 +2323,11 @@ fn run_check_rust_nickel_drift(cli: &CliArgs) -> Result<(), String> {
         OutputFormat::Human => {
             writeln!(
                 out,
-                "rust-nickel-drift: {} pair(s) checked ({} proven-equivalent, {} drifted)",
+                "rust-nickel-drift: {} pair(s) checked ({} proven-equivalent, {} drifted [{} high-confidence weaker])",
                 findings.len(),
                 proven_equiv,
-                drifted
+                drifted,
+                high_confidence_weaker
             )
             .map_err(|e| format!("failed to write output: {e}"))?;
             for f in &findings {
@@ -2238,6 +2336,11 @@ fn run_check_rust_nickel_drift(cli: &CliArgs) -> Result<(), String> {
                     DriftRelation::StrictlyWeaker => "nickel-strictly-weaker",
                     DriftRelation::StrictlyStronger => "nickel-strictly-stronger",
                     DriftRelation::Incomparable => "incomparable",
+                };
+                let conf = if f.high_confidence {
+                    ""
+                } else {
+                    " [low-confidence]"
                 };
                 let witness = f
                     .full_input_witness
@@ -2251,7 +2354,7 @@ fn run_check_rust_nickel_drift(cli: &CliArgs) -> Result<(), String> {
                     .unwrap_or_default();
                 writeln!(
                     out,
-                    "  [{rel}] Rust {}/{}:{} {} <-> Nickel {}/{}:{} {}{cex}{witness}",
+                    "  [{rel}]{conf} Rust {}/{}:{} {} <-> Nickel {}/{}:{} {}{cex}{witness}",
                     f.rust_site.repo,
                     f.rust_site.path,
                     f.rust_site.line,
@@ -2270,6 +2373,11 @@ fn run_check_rust_nickel_drift(cli: &CliArgs) -> Result<(), String> {
     if cli.fail_on_rust_nickel_drift && drifted > 0 {
         return Err(format!(
             "--fail-on-rust-nickel-drift: found {drifted} drifted Rust <-> Nickel contract pair(s)"
+        ));
+    }
+    if cli.fail_on_weaker_rust_nickel_drift && high_confidence_weaker > 0 {
+        return Err(format!(
+            "--fail-on-weaker-rust-nickel-drift: found {high_confidence_weaker} high-confidence weaker Nickel contract pair(s)"
         ));
     }
     Ok(())

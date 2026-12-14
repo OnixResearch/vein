@@ -114,20 +114,37 @@ pub struct RustNickelDriftFinding {
     pub high_confidence: bool,
 }
 
+/// Compute a deterministic BLAKE3 fingerprint for caching the Lean 4 probe verdict of a
+/// [`RustNickelDriftCandidate`].
+pub fn rust_nickel_probe_fingerprint(candidate: &RustNickelDriftCandidate) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"vein-rust-nickel-probe-v1\0");
+    hasher.update(candidate.equiv_probe_lean.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(candidate.rust_implies_nickel_lean.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(candidate.nickel_implies_rust_lean.as_bytes());
+    hasher.update(b"\0");
+    if let Some(cex) = candidate.pointwise_cex_lean.as_deref() {
+        hasher.update(cex.as_bytes());
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
 /// Classify a [`RustNickelDriftCandidate`] from the pass/fail outcomes of its Lean 4
-/// probes and optional `bv_decide` counterexample output.
-pub fn build_rust_nickel_finding(
+/// probes and an already-parsed optional counterexample string (e.g. from cache).
+pub fn build_rust_nickel_finding_with_counterexample(
     candidate: &RustNickelDriftCandidate,
     equiv_ok: bool,
     rust_implies_nickel_ok: bool,
     nickel_implies_rust_ok: bool,
-    pointwise_cex_output: Option<&str>,
+    parsed_counterexample: Option<String>,
 ) -> RustNickelDriftFinding {
     let relation = classify_drift_probes(equiv_ok, rust_implies_nickel_ok, nickel_implies_rust_ok);
     let counterexample = if relation == DriftRelation::ProvenEquivalent {
         None
     } else {
-        pointwise_cex_output.and_then(parse_bv_decide_counterexample)
+        parsed_counterexample
     };
     let full_input_witness = if relation == DriftRelation::ProvenEquivalent {
         None
@@ -160,6 +177,25 @@ pub fn build_rust_nickel_finding(
         full_input_witness,
         high_confidence,
     }
+}
+
+/// Classify a [`RustNickelDriftCandidate`] from the pass/fail outcomes of its Lean 4
+/// probes and optional `bv_decide` counterexample output.
+pub fn build_rust_nickel_finding(
+    candidate: &RustNickelDriftCandidate,
+    equiv_ok: bool,
+    rust_implies_nickel_ok: bool,
+    nickel_implies_rust_ok: bool,
+    pointwise_cex_output: Option<&str>,
+) -> RustNickelDriftFinding {
+    let parsed = pointwise_cex_output.and_then(parse_bv_decide_counterexample);
+    build_rust_nickel_finding_with_counterexample(
+        candidate,
+        equiv_ok,
+        rust_implies_nickel_ok,
+        nickel_implies_rust_ok,
+        parsed,
+    )
 }
 
 // ---------------------------------------------------------------------------

@@ -541,6 +541,10 @@ struct RawArgs {
     /// Exit non-zero when `--check-rust-nickel-drift` detects any Rust ↔ Nickel policy drift.
     #[arg(long, requires = "check_rust_nickel_drift")]
     fail_on_rust_nickel_drift: bool,
+    /// Exit non-zero when `--check-rust-nickel-drift` detects any high-confidence
+    /// `nickel-strictly-weaker` drift finding (CI regression gate).
+    #[arg(long, requires = "check_rust_nickel_drift")]
+    fail_on_weaker_rust_nickel_drift: bool,
     /// Write synthesized `#[kani::proof]` differential equivalence harnesses and a
     /// `compiler-lab` manifest to DIR during `--find-algo-equiv`.
     #[arg(long, value_name = "DIR", requires = "find_algo_equiv")]
@@ -713,6 +717,8 @@ pub struct CliArgs {
     pub check_rust_nickel_drift: bool,
     /// Exit non-zero on Rust ↔ Nickel policy drift (`--fail-on-rust-nickel-drift`).
     pub fail_on_rust_nickel_drift: bool,
+    /// Exit non-zero on high-confidence `nickel-strictly-weaker` drift (`--fail-on-weaker-rust-nickel-drift`).
+    pub fail_on_weaker_rust_nickel_drift: bool,
     /// Output directory for `#[kani::proof]` differential harnesses (`--emit-kani-harnesses`).
     pub emit_kani_harnesses: Option<PathBuf>,
     /// Charon LLBC / rustc MIR JSON files to ingest (`--mir-json`).
@@ -955,6 +961,7 @@ impl From<RawArgs> for CliArgs {
             diff_base: raw.diff_base,
             check_rust_nickel_drift: raw.check_rust_nickel_drift,
             fail_on_rust_nickel_drift: raw.fail_on_rust_nickel_drift,
+            fail_on_weaker_rust_nickel_drift: raw.fail_on_weaker_rust_nickel_drift,
             emit_kani_harnesses: raw.emit_kani_harnesses,
             mir_json: raw.mir_json,
             consolidate_algo_equiv: raw.consolidate_algo_equiv,
@@ -1710,12 +1717,14 @@ mod tests {
         let rn = parse(&[
             "--check-rust-nickel-drift",
             "--fail-on-rust-nickel-drift",
+            "--fail-on-weaker-rust-nickel-drift",
             "--diff-base",
             "origin/main",
             "/tmp/repo",
         ]);
         assert!(rn.check_rust_nickel_drift);
         assert!(rn.fail_on_rust_nickel_drift);
+        assert!(rn.fail_on_weaker_rust_nickel_drift);
         assert_eq!(rn.diff_base.as_deref(), Some("origin/main"));
 
         let algo = parse(&[
