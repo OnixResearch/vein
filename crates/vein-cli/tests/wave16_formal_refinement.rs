@@ -615,6 +615,11 @@ fn lattice_workflows_pass_import_check_and_include_fixpoint_circuit_breakers() {
     assert!(fleet_text.contains("PRE_HASH"));
     assert!(fleet_text.contains("POST_HASH"));
     assert!(fleet_text.contains("fixpoint circuit breaker tripped"));
+    assert!(fleet_text.contains("rust-nickel-drift-gate"));
+    assert!(fleet_text.contains("--check-rust-nickel-drift"));
+    assert!(fleet_text.contains("--fail-on-rust-nickel-drift"));
+    assert!(fleet_text.contains("VEIN_FAIL_ON_RN_DRIFT"));
+    assert!(fleet_text.contains("rust-nickel-drift.json"));
 
     let Some(lattice) = find_lattice_bin() else {
         return;
@@ -622,7 +627,7 @@ fn lattice_workflows_pass_import_check_and_include_fixpoint_circuit_breakers() {
 
     for (path, expected_name, expected_nodes, expected_edges) in [
         (&gen_proofs, "generate-lean-proofs", "nodes: 5", "edges: 4"),
-        (&fleet_audit, "fleet-seam-audit", "nodes: 10", "edges: 9"),
+        (&fleet_audit, "fleet-seam-audit", "nodes: 11", "edges: 10"),
     ] {
         let out = Command::new(&lattice)
             .args(["import", "--check"])
@@ -645,6 +650,113 @@ fn lattice_workflows_pass_import_check_and_include_fixpoint_circuit_breakers() {
         assert!(stdout.contains(expected_nodes), "{stdout}");
         assert!(stdout.contains(expected_edges), "{stdout}");
     }
+}
+
+#[test]
+fn proof_carrying_consolidation_workflow_passes_lattice_check_and_wires_all_six_stages() {
+    let root = repo_root();
+    let pcc = root.join("workflows/proof-carrying-consolidation.ncl");
+    assert!(pcc.is_file(), "missing {}", pcc.display());
+
+    let pcc_text = fs::read_to_string(&pcc).unwrap();
+    for expected in [
+        "(import \"./shared.ncl\")",
+        "semantic-drift-gate",
+        "--find-semantic-drift --sarif",
+        "--respect-kiln-claims",
+        "--fail-on-weaker-drift",
+        "--diff-base",
+        "semantic-drift.sarif",
+        "rust-nickel-drift-gate",
+        "--check-rust-nickel-drift --json",
+        "--fail-on-rust-nickel-drift",
+        "rust-nickel-drift.json",
+        "algo-consolidate",
+        "--consolidate-algo-equiv --inline-private --adopt-drift --auto-rustfmt --json",
+        "--shared-crate-name",
+        "VEIN_AUTO_APPLY",
+        "consolidate.json",
+        "compiler-lab-audit",
+        "validate vein-equiv --cert",
+        "compiler_lab_audit=skipped",
+        "compiler-lab-audit.json",
+        "VEIN_REQUIRE_CERT",
+        "kamacite-receipt",
+        "validate-vein-proof-cert --cert",
+        "kamacite-receipt.json",
+        "octet-seams-check",
+        "seams --algo-equiv --semantic-drift --json",
+        "octet-seams.json",
+        "VEIN_REQUIRE_OCTET",
+    ] {
+        assert!(
+            pcc_text.contains(expected),
+            "workflows/proof-carrying-consolidation.ncl missing `{expected}`"
+        );
+    }
+
+    // Exercise skip vs fail-closed guards on compiler-lab-audit stage script.
+    let audit_script = extract_stage_script(&pcc_text, "compiler_lab_audit");
+    let tmp = ScratchDir::new("pcc-compiler-lab-audit");
+    let out_dir = tmp.0.join("out");
+    let skip_out = Command::new("sh")
+        .arg("-c")
+        .arg(&audit_script)
+        .env("VEIN_OUT", &out_dir)
+        .env("VEIN_CERT_PATH", "")
+        .env("VEIN_REQUIRE_CERT", "0")
+        .env("COMPILER_LAB_BIN", "compiler-lab")
+        .output()
+        .unwrap();
+    assert!(
+        skip_out.status.success(),
+        "expected clean skip when VEIN_CERT_PATH is unset: stdout={} stderr={}",
+        String::from_utf8_lossy(&skip_out.stdout),
+        String::from_utf8_lossy(&skip_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&skip_out.stdout).contains("compiler_lab_audit=skipped"),
+        "{}",
+        String::from_utf8_lossy(&skip_out.stdout)
+    );
+
+    let req_out = Command::new("sh")
+        .arg("-c")
+        .arg(&audit_script)
+        .env("VEIN_OUT", &out_dir)
+        .env("VEIN_CERT_PATH", "")
+        .env("VEIN_REQUIRE_CERT", "1")
+        .env("COMPILER_LAB_BIN", "compiler-lab")
+        .output()
+        .unwrap();
+    assert!(
+        !req_out.status.success(),
+        "expected non-zero exit when VEIN_REQUIRE_CERT=1 and cert is missing"
+    );
+
+    let Some(lattice) = find_lattice_bin() else {
+        return;
+    };
+    let out = Command::new(&lattice)
+        .args(["import", "--check"])
+        .arg(&pcc)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "lattice import --check failed for {}:\nstdout: {}\nstderr: {}",
+        pcc.display(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("valid: true"), "{stdout}");
+    assert!(
+        stdout.contains("name: proof-carrying-consolidation"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("nodes: 6"), "{stdout}");
+    assert!(stdout.contains("edges: 5"), "{stdout}");
 }
 
 /// Extract the `m%" ... "%` shell script body for a named `shell_config <stage>` block.

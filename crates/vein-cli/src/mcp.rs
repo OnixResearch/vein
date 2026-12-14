@@ -21,6 +21,7 @@
 //! * `vein_index_stats`: index size and cumulative hit/miss counts; `clear` drops it.
 //! * `vein_find_algo_equiv`: bounded e-graph algorithmic equivalence across Rust repos.
 //! * `vein_check_semantic_drift`: semantic-drift candidate discovery with optional Lean 4 verification.
+//! * `vein_check_rust_nickel_drift`: cross-language Rust <-> Nickel contract drift discovery with optional Lean 4 verification.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -39,6 +40,10 @@ use vein_core::intern::compute_shingles_tokens;
 use vein_core::lang::lean_elab::{
     ELAB_LEAN_SCHEMA_VERSION, ElaboratedDeclKind, ElaboratedLeanExport,
     extract_elaborated_lean_json,
+};
+use vein_core::nickel_rust_equiv::{
+    RustNickelDriftCandidate, RustNickelDriftFinding, build_rust_nickel_finding,
+    find_rust_nickel_candidates,
 };
 use vein_core::normalize::FileExtraction;
 use vein_core::octet_api::{
@@ -371,6 +376,7 @@ impl McpServer {
             "vein_index_stats" => self.index_stats(args),
             "vein_find_algo_equiv" => self.find_algo_equiv(args),
             "vein_check_semantic_drift" => self.check_semantic_drift(args),
+            "vein_check_rust_nickel_drift" => self.check_rust_nickel_drift(args),
             other => {
                 return Err(RpcError::new(
                     INVALID_PARAMS,
@@ -1140,6 +1146,106 @@ impl McpServer {
             "elapsed_ms": elapsed_ms(started),
         }))
     }
+
+    fn check_rust_nickel_drift(&mut self, args: &Args) -> Result<Value, String> {
+        let started = Instant::now();
+        check_keys(args, &["repos", "min_nodes", "max_findings", "verify_lean"])?;
+        let repos = repos_arg(args)?;
+        let min_nodes = usize_arg(
+            args,
+            "min_nodes",
+            DEFAULT_ALGO_MIN_NODES,
+            MAX_ALGO_MIN_NODES,
+        )?;
+        let max_findings = usize_arg(
+            args,
+            "max_findings",
+            DEFAULT_DRIFT_MAX_FINDINGS,
+            MAX_DRIFT_FINDINGS_CAP,
+        )?;
+        let verify_lean = bool_arg_default(args, "verify_lean", false)?;
+
+        let languages = BTreeSet::from([SourceLanguage::Rust, SourceLanguage::Nickel]);
+        let views = self
+            .index
+            .refresh_sources_for_languages(&repos, false, &languages)?;
+        let mut rust_sources = Vec::new();
+        let mut nickel_sources = Vec::new();
+        for view in &views {
+            let repo = self.index.repo(&view.key)?;
+            for rel in &view.paths {
+                let Some(file) = repo.files.get(rel) else {
+                    continue;
+                };
+                match SourceLanguage::from_path(rel) {
+                    Some(SourceLanguage::Rust) => {
+                        rust_sources.push((view.name.clone(), rel.clone(), file.text.clone()));
+                    }
+                    Some(SourceLanguage::Nickel) => {
+                        nickel_sources.push((view.name.clone(), rel.clone(), file.text.clone()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let candidates = find_rust_nickel_candidates(&rust_sources, &nickel_sources, min_nodes);
+
+        if verify_lean && let Some(lean_bin) = find_lean_binary() {
+            let findings = if candidates.is_empty() {
+                Vec::new()
+            } else {
+                probe_rust_nickel_candidates_for_mcp(&lean_bin, &candidates)
+            };
+            let proven_equivalent_count = findings
+                .iter()
+                .filter(|f| f.relation == DriftRelation::ProvenEquivalent)
+                .count();
+            let drifted_count = findings.len().saturating_sub(proven_equivalent_count);
+            let shown = &findings[..findings.len().min(max_findings)];
+            return Ok(json!({
+                "mode": "rust-nickel-drift",
+                "rust_files_scanned": rust_sources.len(),
+                "nickel_files_scanned": nickel_sources.len(),
+                "candidate_count": candidates.len(),
+                "verified_lean": true,
+                "finding_count": findings.len(),
+                "proven_equivalent_count": proven_equivalent_count,
+                "drifted_count": drifted_count,
+                "findings": shown,
+                "elapsed_ms": elapsed_ms(started),
+            }));
+        }
+
+        let candidate_summaries: Vec<Value> = candidates
+            .iter()
+            .take(max_findings)
+            .map(|c| {
+                json!({
+                    "rust_site": c.rust_site,
+                    "nickel_site": c.nickel_site,
+                    "signature_key": c.signature_key,
+                    "shared_stems": c.shared_stems,
+                    "rust_ir": c.rust_ir,
+                    "nickel_ir": c.nickel_ir,
+                    "has_pointwise_cex_probe": c.pointwise_cex_lean.is_some(),
+                })
+            })
+            .collect();
+        Ok(json!({
+            "mode": "rust-nickel-drift",
+            "rust_files_scanned": rust_sources.len(),
+            "nickel_files_scanned": nickel_sources.len(),
+            "candidate_count": candidates.len(),
+            "verified_lean": false,
+            "finding_count": 0,
+            "proven_equivalent_count": 0,
+            "drifted_count": 0,
+            "findings": [],
+            "candidates": candidate_summaries,
+            "elapsed_ms": elapsed_ms(started),
+        }))
+    }
 }
 
 fn walk_rust_sources_for_mcp(
@@ -1305,11 +1411,44 @@ fn probe_drift_candidates_for_mcp(
     findings
 }
 
-fn extract_source_for_rel(
-    analyzer: &Analyzer,
-    rel: &str,
-    source: &str,
-) -> Option<FileExtraction> {
+fn probe_rust_nickel_candidates_for_mcp(
+    lean_bin: &Path,
+    candidates: &[RustNickelDriftCandidate],
+) -> Vec<RustNickelDriftFinding> {
+    let mut findings: Vec<RustNickelDriftFinding> = candidates
+        .par_iter()
+        .map(|cand| {
+            let (equiv_ok, _) = run_lean_probe_stdin(lean_bin, &cand.equiv_probe_lean);
+            if equiv_ok {
+                return build_rust_nickel_finding(cand, true, true, true, None);
+            }
+            let rust_imp = run_lean_probe_stdin(lean_bin, &cand.rust_implies_nickel_lean).0;
+            let nickel_imp = run_lean_probe_stdin(lean_bin, &cand.nickel_implies_rust_lean).0;
+            let cex_out = cand.pointwise_cex_lean.as_deref().and_then(|src| {
+                let (ok, out) = run_lean_probe_stdin(lean_bin, src);
+                if ok { None } else { Some(out) }
+            });
+            build_rust_nickel_finding(cand, false, rust_imp, nickel_imp, cex_out.as_deref())
+        })
+        .collect();
+
+    findings.sort_by(|a, b| {
+        let rank = |r: DriftRelation| match r {
+            DriftRelation::StrictlyWeaker => 0u8,
+            DriftRelation::Incomparable => 1u8,
+            DriftRelation::StrictlyStronger => 2u8,
+            DriftRelation::ProvenEquivalent => 3u8,
+        };
+        (rank(a.relation), &a.rust_site, &a.nickel_site).cmp(&(
+            rank(b.relation),
+            &b.rust_site,
+            &b.nickel_site,
+        ))
+    });
+    findings
+}
+
+fn extract_source_for_rel(analyzer: &Analyzer, rel: &str, source: &str) -> Option<FileExtraction> {
     let lang = SourceLanguage::from_path(rel).unwrap_or(SourceLanguage::Rust);
     analyzer.extract_source_for_language(lang, source)
 }
@@ -1453,8 +1592,8 @@ impl McpServerState {
         path: &Path,
         now: SystemTime,
     ) -> Result<&FleetLeafIndex, FleetIndexLoadError> {
-        let canonical = fs::canonicalize(path)
-            .map_err(|e| FleetIndexLoadError::from_io("locate", path, e))?;
+        let canonical =
+            fs::canonicalize(path).map_err(|e| FleetIndexLoadError::from_io("locate", path, e))?;
         let meta = fs::metadata(&canonical)
             .map_err(|e| FleetIndexLoadError::from_io("stat", &canonical, e))?;
         if !meta.is_file() {
@@ -2328,6 +2467,31 @@ fn tool_definitions() -> Value {
                     "max_findings": {
                         "type": "integer", "minimum": 1, "maximum": MAX_DRIFT_FINDINGS_CAP,
                         "description": format!("Maximum findings or candidates returned (default {DEFAULT_DRIFT_MAX_FINDINGS}, capped at {MAX_DRIFT_FINDINGS_CAP}).")
+                    }
+                },
+                "required": ["repos"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "vein_check_rust_nickel_drift",
+            "description": "Discover domain-aligned cross-language Rust validator and Nickel contract predicate pairs across `repos` and optionally verify equivalence, directional drift, and pointwise `bv_decide` counterexamples using Lean 4.",
+            "annotations": read_only,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "repos": repos,
+                    "min_nodes": {
+                        "type": "integer", "minimum": 1, "maximum": MAX_ALGO_MIN_NODES,
+                        "description": format!("Minimum e-graph IR nodes per Rust validator (default {DEFAULT_ALGO_MIN_NODES}, capped at {MAX_ALGO_MIN_NODES}).")
+                    },
+                    "max_findings": {
+                        "type": "integer", "minimum": 1, "maximum": MAX_DRIFT_FINDINGS_CAP,
+                        "description": format!("Maximum findings or candidates returned (default {DEFAULT_DRIFT_MAX_FINDINGS}, capped at {MAX_DRIFT_FINDINGS_CAP}).")
+                    },
+                    "verify_lean": {
+                        "type": "boolean",
+                        "description": "Run synthesized Lean 4 equivalence, implication, and counterexample probes when a `lean` binary is available (default false; falls back cleanly with `verified_lean: false` if disabled or unavailable)."
                     }
                 },
                 "required": ["repos"],
@@ -3681,7 +3845,7 @@ mod tests {
     }
 
     #[test]
-    fn tools_list_exposes_six_read_only_schemas() {
+    fn tools_list_exposes_seven_read_only_schemas() {
         let list = rpc(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}));
         let tools = list["result"]["tools"].as_array().unwrap();
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
@@ -3694,6 +3858,7 @@ mod tests {
                 "vein_index_stats",
                 "vein_find_algo_equiv",
                 "vein_check_semantic_drift",
+                "vein_check_rust_nickel_drift",
             ]
         );
         for tool in tools {
@@ -3737,6 +3902,11 @@ mod tests {
                 drift_props.contains_key(key),
                 "missing {key}: {drift_props:?}"
             );
+        }
+        assert_eq!(tools[6]["inputSchema"]["required"], json!(["repos"]));
+        let rn_props = tools[6]["inputSchema"]["properties"].as_object().unwrap();
+        for key in ["repos", "min_nodes", "max_findings", "verify_lean"] {
+            assert!(rn_props.contains_key(key), "missing {key}: {rn_props:?}");
         }
     }
 
@@ -5780,6 +5950,106 @@ pub fn check_hex_extra(v: &str) -> bool {
         } else {
             assert_eq!(verified["lean_verified"], false, "{verified:#}");
             assert_eq!(verified["finding_count"], 1, "{verified:#}");
+        }
+    }
+
+    #[test]
+    fn check_rust_nickel_drift_tool_discovers_candidates_and_verifies_with_lean() {
+        let root = TempDir::new("mcp-rust-nickel-drift");
+        root.write(
+            "repo-a/src/validators.rs",
+            concat!(
+                "pub fn is_blake3_hex(v: &str) -> bool {\n",
+                "    v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())\n",
+                "}\n",
+                "pub fn is_valid_port(port: u64) -> bool {\n",
+                "    port >= 1 && port <= 65535\n",
+                "}\n",
+            ),
+        );
+        root.write(
+            "repo-a/contracts/policy.ncl",
+            concat!(
+                "let Blake3Hex = std.contract.from_predicate (fun s => std.string.is_match \"^[0-9a-fA-F]{64}$\" s) in\n",
+                "let ValidPort = std.contract.from_predicate (fun p => p >= 1 && p <= 65535) in\n",
+                "{\n",
+                "  Blake3Hex = Blake3Hex,\n",
+                "  ValidPort = ValidPort,\n",
+                "}\n",
+            ),
+        );
+        let repos = json!([root.path_str("repo-a")]);
+
+        // 1. Default mode (`verify_lean: false`) returns candidate summaries without invoking Lean.
+        let mut server = McpServer::new();
+        let (is_err, unverified) = call_on(
+            &mut server,
+            "vein_check_rust_nickel_drift",
+            json!({
+                "repos": repos,
+                "min_nodes": 3,
+                "max_findings": 10,
+            }),
+        );
+        assert!(!is_err, "{unverified}");
+        assert_eq!(unverified["mode"], "rust-nickel-drift", "{unverified:#}");
+        assert_eq!(unverified["verified_lean"], false, "{unverified:#}");
+        assert_eq!(unverified["rust_files_scanned"], 1, "{unverified:#}");
+        assert_eq!(unverified["nickel_files_scanned"], 1, "{unverified:#}");
+        assert_eq!(unverified["candidate_count"], 2, "{unverified:#}");
+        assert_eq!(unverified["proven_equivalent_count"], 0, "{unverified:#}");
+        assert_eq!(unverified["drifted_count"], 0, "{unverified:#}");
+        let cands = unverified["candidates"].as_array().unwrap();
+        assert_eq!(cands.len(), 2, "{unverified:#}");
+        assert!(
+            cands.iter().any(|c| {
+                c["rust_site"]["symbol"] == "is_blake3_hex"
+                    && c["nickel_site"]["symbol"] == "Blake3Hex"
+                    && c["has_pointwise_cex_probe"] == true
+            }),
+            "{unverified:#}"
+        );
+        assert!(
+            cands.iter().any(|c| {
+                c["rust_site"]["symbol"] == "is_valid_port"
+                    && c["nickel_site"]["symbol"] == "ValidPort"
+            }),
+            "{unverified:#}"
+        );
+
+        // 2. Verified mode (`verify_lean: true`): runs Lean 4 when available, else falls back cleanly.
+        let (is_err, verified) = call_on(
+            &mut server,
+            "vein_check_rust_nickel_drift",
+            json!({
+                "repos": repos,
+                "verify_lean": true,
+            }),
+        );
+        assert!(!is_err, "{verified}");
+        assert_eq!(verified["mode"], "rust-nickel-drift", "{verified:#}");
+        assert_eq!(verified["candidate_count"], 2, "{verified:#}");
+        if find_lean_binary().is_some() {
+            assert_eq!(verified["verified_lean"], true, "{verified:#}");
+            assert_eq!(verified["finding_count"], 2, "{verified:#}");
+            assert_eq!(verified["proven_equivalent_count"], 1, "{verified:#}");
+            assert_eq!(verified["drifted_count"], 1, "{verified:#}");
+            let findings = verified["findings"].as_array().unwrap();
+            assert_eq!(findings[0]["rust_site"]["symbol"], "is_blake3_hex");
+            assert_eq!(findings[0]["nickel_site"]["symbol"], "Blake3Hex");
+            assert_eq!(findings[0]["relation"], "strictly-weaker");
+            assert!(
+                findings[0]["counterexample"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty()),
+                "{verified:#}"
+            );
+            assert_eq!(findings[1]["rust_site"]["symbol"], "is_valid_port");
+            assert_eq!(findings[1]["nickel_site"]["symbol"], "ValidPort");
+            assert_eq!(findings[1]["relation"], "proven-equivalent");
+        } else {
+            assert_eq!(verified["verified_lean"], false, "{verified:#}");
+            assert_eq!(verified["candidates"].as_array().unwrap().len(), 2);
         }
     }
 }

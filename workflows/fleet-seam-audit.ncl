@@ -1,7 +1,7 @@
 # Nightly Fleet Seam-Eradication Factory DAG:
 #   scan-and-sarif -> refresh-fleet-index -> ratchet-gate -> tier1-auto-apply
 #     -> schema-drift-audit -> arch-audit -> semantic-drift-gate
-#     -> algo-consolidate-preview -> emit-cairn -> emit-mneme
+#     -> rust-nickel-drift-gate -> algo-consolidate-preview -> emit-cairn -> emit-mneme
 #
 # Validate:  lattice import --check workflows/fleet-seam-audit.ncl
 # Import:    lattice import workflows/fleet-seam-audit.ncl
@@ -31,6 +31,8 @@ let Workflow = (import "./shared.ncl").Workflow in
 # - VEIN_AUTO_APPLY: set to "1" to enable Kiln-claimed Tier 1 auto-apply with `--verify-auto`;
 #   defaults to "0" (dry-run only).
 # - VEIN_FAIL_ON_DRIFT: set to "1" (default) to pass `--fail-on-weaker-drift` to `semantic-drift-gate`.
+# - VEIN_FAIL_ON_RN_DRIFT: set to "1" to pass `--fail-on-rust-nickel-drift` to `rust-nickel-drift-gate`
+#   (defaults to "0" so nightly runs record drift without breaking on existing drift unless enabled).
 # - VEIN_RESPECT_KILN_CLAIMS: set to "1" (default) to pass `--respect-kiln-claims` to drift/consolidation nodes.
 let audit_env = [
   { key = "VEIN_BIN", value = "vein" },
@@ -41,6 +43,7 @@ let audit_env = [
   { key = "VEIN_BASELINE", value = "target/vein-audit/baseline.json" },
   { key = "VEIN_AUTO_APPLY", value = "0" },
   { key = "VEIN_FAIL_ON_DRIFT", value = "1" },
+  { key = "VEIN_FAIL_ON_RN_DRIFT", value = "0" },
   { key = "VEIN_RESPECT_KILN_CLAIMS", value = "1" },
   { key = "VEIN_CLAIM_OWNER", value = "OnixResearch" },
   { key = "VEIN_BASE_REV", value = "" },
@@ -75,14 +78,15 @@ let tier1_auto_apply = 4 in
 let schema_drift_audit = 5 in
 let arch_audit = 6 in
 let semantic_drift_gate = 7 in
-let algo_consolidate_preview = 8 in
-let emit_cairn = 9 in
-let emit_mneme = 10 in
+let rust_nickel_drift_gate = 8 in
+let algo_consolidate_preview = 9 in
+let emit_cairn = 10 in
+let emit_mneme = 11 in
 (
   {
     meta = {
       name = "fleet-seam-audit",
-      description = "Closed-loop nightly fleet architecture factory: incremental SARIF scan, warm fleet leaf index refresh, baseline ratchet gate, gated Kiln-claimed Tier 1 auto-apply with --verify-auto, cross-language Rust/Nickel/TS schema drift audit, architectural coupling/vendor-drift audit, Lean 4 semantic-drift gate, dry-run proof-carrying algorithmic consolidation preview, Tier 2 Cairn proposals, and Mneme workspace command.",
+      description = "Closed-loop nightly fleet architecture factory: incremental SARIF scan, warm fleet leaf index refresh, baseline ratchet gate, gated Kiln-claimed Tier 1 auto-apply with --verify-auto, cross-language Rust/Nickel/TS schema drift audit, architectural coupling/vendor-drift audit, Lean 4 semantic-drift gate, Lean 4 Rust <-> Nickel contract drift gate, dry-run proof-carrying algorithmic consolidation preview, Tier 2 Cairn proposals, and Mneme workspace command.",
       created = "2026-12-07T00:00:00Z",
       modified = "2026-12-14T00:00:00Z",
     },
@@ -94,6 +98,7 @@ let emit_mneme = 10 in
       shell_node schema_drift_audit "schema-drift-audit",
       shell_node arch_audit "arch-audit",
       shell_node semantic_drift_gate "semantic-drift-gate",
+      shell_node rust_nickel_drift_gate "rust-nickel-drift-gate",
       shell_node algo_consolidate_preview "algo-consolidate-preview",
       shell_node emit_cairn "emit-cairn",
       shell_node emit_mneme "emit-mneme",
@@ -105,7 +110,8 @@ let emit_mneme = 10 in
       chain tier1_auto_apply schema_drift_audit,
       chain schema_drift_audit arch_audit,
       chain arch_audit semantic_drift_gate,
-      chain semantic_drift_gate algo_consolidate_preview,
+      chain semantic_drift_gate rust_nickel_drift_gate,
+      chain rust_nickel_drift_gate algo_consolidate_preview,
       chain algo_consolidate_preview emit_cairn,
       chain emit_cairn emit_mneme,
     ],
@@ -349,7 +355,26 @@ let emit_mneme = 10 in
         "$VEIN_BIN" --json $KILN_FLAG --find-semantic-drift $FAIL_FLAG "$@" > "$VEIN_OUT/semantic-drift.json"
         printf 'semantic_drift=%s\n' "$VEIN_OUT/semantic-drift.json"
       "%,
-      # 8. Dry-run proof-carrying algorithmic consolidation preview (never mutates files).
+      # 8. Lean 4 Rust <-> Nickel contract drift gate (non-failing by default unless VEIN_FAIL_ON_RN_DRIFT=1).
+      shell_config rust_nickel_drift_gate 1800 m%"
+        set -eu
+        set -f
+        set -- ${VEIN_REPOS:-}
+        if [ "$#" -eq 0 ]; then
+          printf 'rust-nickel-drift-gate: VEIN_REPOS is empty\n' >&2
+          exit 1
+        fi
+        mkdir -p "$VEIN_OUT"
+        if [ "${VEIN_FAIL_ON_RN_DRIFT:-0}" = "1" ]; then
+          set -- --fail-on-rust-nickel-drift "$@"
+        fi
+        if [ "${VEIN_RESPECT_KILN_CLAIMS:-1}" = "1" ]; then
+          set -- --respect-kiln-claims "$@"
+        fi
+        "$VEIN_BIN" --json --check-rust-nickel-drift "$@" > "$VEIN_OUT/rust-nickel-drift.json"
+        printf 'rust_nickel_drift=%s\n' "$VEIN_OUT/rust-nickel-drift.json"
+      "%,
+      # 9. Dry-run proof-carrying algorithmic consolidation preview (never mutates files).
       shell_config algo_consolidate_preview 1800 m%"
         set -eu
         set -f
@@ -366,7 +391,7 @@ let emit_mneme = 10 in
         "$VEIN_BIN" --json $KILN_FLAG --consolidate-algo-equiv "$@" > "$VEIN_OUT/algo-consolidate.json"
         printf 'algo_consolidate=%s\n' "$VEIN_OUT/algo-consolidate.json"
       "%,
-      # 9. Emit Tier 2 Cairn proposals for remaining structural seams.
+      # 10. Emit Tier 2 Cairn proposals for remaining structural seams.
       shell_config emit_cairn 1800 m%"
         set -eu
         set -f
@@ -378,7 +403,7 @@ let emit_mneme = 10 in
         "$VEIN_BIN" --emit-cairn "$VEIN_OUT/cairn" --max-cairn-proposals 5 %{scan_flags} "$@" > /dev/null
         printf 'cairn=%s\n' "$VEIN_OUT/cairn"
       "%,
-      # 10. Emit Mneme workspace command JSON for fleet tracking.
+      # 11. Emit Mneme workspace command JSON for fleet tracking.
       shell_config emit_mneme 1800 m%"
         set -eu
         set -f
