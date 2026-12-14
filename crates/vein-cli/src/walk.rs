@@ -176,6 +176,20 @@ pub(crate) fn walk_filtered_paths<T>(
     Ok(paths)
 }
 
+fn is_nonfatal_ignore_glob_error(err: &ignore::Error) -> bool {
+    match err {
+        ignore::Error::Partial(inner) => {
+            !inner.is_empty() && inner.iter().all(is_nonfatal_ignore_glob_error)
+        }
+        ignore::Error::WithPath { err, .. } | ignore::Error::WithLineNumber { err, .. } => {
+            is_nonfatal_ignore_glob_error(err)
+        }
+        ignore::Error::WithDepth { err, .. } => is_nonfatal_ignore_glob_error(err),
+        ignore::Error::Glob { .. } | ignore::Error::InvalidDefinition => true,
+        _ => false,
+    }
+}
+
 /// Core directory walk shared by [`walk_filtered_paths`] and [`walk_and_read`].
 fn walk_entries<T>(
     root: &Path,
@@ -234,6 +248,7 @@ fn walk_entries<T>(
     for entry in walker {
         let entry = match entry {
             Ok(entry) => entry,
+            Err(e) if is_nonfatal_ignore_glob_error(&e) => continue,
             Err(e) => {
                 errors.push(format!("failed to walk {}: {e}", root.display()));
                 continue;
@@ -590,5 +605,18 @@ mod tests {
                 "subcrate/src/lib.rs".to_owned(),
             ]
         );
+    }
+
+    #[test]
+    fn malformed_gitignore_glob_does_not_abort_walk() {
+        let root = TempDir::new("bad-gitignore");
+        fs::create_dir_all(root.0.join(".git/info")).unwrap();
+        fs::write(root.0.join(".git/info/exclude"), "{\n}\n/10}\n").unwrap();
+        fs::create_dir_all(root.0.join("src")).unwrap();
+        fs::write(root.0.join("src/lib.rs"), "pub fn ok() -> u32 { 1 }\n").unwrap();
+
+        let files = walk_rs_files(&root.0, &WalkOptions::default()).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].rel_path, "src/lib.rs");
     }
 }
