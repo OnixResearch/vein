@@ -92,7 +92,11 @@ pub use cross_struct::{
 pub use diff::render_unified_diff;
 pub use diff_proof::synthesize_differential_test;
 pub use edits::{apply_file_edits, prune_unused_after_delegation};
-pub(crate) use edits::strip_unused_mut_param_edits;
+pub(crate) use edits::{
+    block_byte_span, first_nonempty_segment, first_sig_token_span, line_col_to_byte_offset,
+    line_indent_at_offset, span_start_byte, strip_unused_mut_param_edits,
+};
+pub(crate) use methods::{qualify, walk_modules};
 pub use lean::{
     DEFAULT_LEAN_MIN_TOKENS, LEAN_MODULE_HEADER, LeanExtractConfig, lean_module_name_from_path,
     plan_lean_extractions, validate_lean_target,

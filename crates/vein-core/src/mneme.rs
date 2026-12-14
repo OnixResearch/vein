@@ -16,8 +16,9 @@ use std::collections::BTreeSet;
 use serde_json::{Value, json};
 
 use crate::cluster::{SeamCategory, SeamCluster, StructuralTypeCluster, TypeMemberRef};
-use crate::index::{AnalysisReport, CloneMatch, CodeUnitRef, ExactMatchKind};
-use crate::normalize::{TypeDeclKind, UnitKind};
+use crate::index::{AnalysisReport, CloneMatch, CodeUnitRef};
+use crate::normalize::TypeDeclKind;
+use crate::vein_shared::{exact_kind_str, type_kind_label, unit_kind_label};
 
 const SIMILAR_STRUCTURE: &str = "similar_structure";
 const MEMBER_OF: &str = "member_of";
@@ -271,14 +272,6 @@ pub struct MnemeLifecycleOutput {
     pub resolved_relations: usize,
 }
 
-fn exact_kind_str(kind: ExactMatchKind) -> &'static str {
-    crate::vein_shared::exact_kind_str(kind)
-}
-
-fn unit_kind_str(kind: UnitKind) -> &'static str {
-    crate::vein_shared::unit_kind_label(kind)
-}
-
 fn relation_lifecycle_id(relation_type: &str, from_rid: &str, to_rid: &str) -> String {
     format!("{relation_type}:{from_rid}:{to_rid}")
 }
@@ -299,14 +292,6 @@ fn seam_category_str(category: SeamCategory) -> &'static str {
         SeamCategory::TraitBoilerplate => "trait-boilerplate",
         SeamCategory::SyncedMirror => "synced-mirror",
         SeamCategory::DependencyReuse => "dependency-reuse",
-    }
-}
-
-fn type_decl_kind_str(kind: TypeDeclKind) -> &'static str {
-    match kind {
-        TypeDeclKind::Struct => "struct",
-        TypeDeclKind::Enum => "enum",
-        TypeDeclKind::Trait => "trait",
     }
 }
 
@@ -345,7 +330,7 @@ fn type_unit_entity(
         member.repo,
         member.path,
         member.name,
-        type_decl_kind_str(kind),
+        type_kind_label(kind),
         member.line
     );
     let record = ctx.record(
@@ -359,7 +344,7 @@ fn type_unit_entity(
                 "properties",
                 dict(vec![
                     ("external-id", st(&ext)),
-                    ("kind", sym(type_decl_kind_str(kind))),
+                    ("kind", sym(type_kind_label(kind))),
                     ("language", sym(language_str(language))),
                     ("line", int(member.line as u64)),
                     ("name", st(&member.name)),
@@ -376,7 +361,7 @@ fn type_unit_entity(
 fn type_shape_cluster_entity(ctx: &RecordContext, c: &StructuralTypeCluster) -> (String, Value) {
     let short = c.shape_blake3.get(..16).unwrap_or(&c.shape_blake3);
     let lang = language_str(c.language);
-    let kind = type_decl_kind_str(c.kind);
+    let kind = type_kind_label(c.kind);
     let ext = format!("type-shape-cluster:{lang}:{kind}:{short}");
     let rid = entity_record_id(&ext);
     let rev = stable_id(&format!("rev:{ext}:{}:v1", c.member_count));
@@ -434,7 +419,7 @@ fn seam_cluster_entity(ctx: &RecordContext, c: &SeamCluster) -> (String, Value) 
                     ("duplicated-lines", int(c.duplicated_lines as u64)),
                     ("exact-kind", sym(exact_kind_str(c.exact_kind))),
                     ("external-id", st(&ext)),
-                    ("kind", sym(unit_kind_str(c.kind))),
+                    ("kind", sym(unit_kind_label(c.kind))),
                     ("member-count", int(c.member_count as u64)),
                     ("repo-count", int(c.repo_count as u64)),
                     ("roi-score", st(&format!("{:.3}", c.roi_score))),
@@ -589,7 +574,8 @@ pub fn build_workspace_command_v2(input: &MnemeLifecycleInput<'_>) -> MnemeLifec
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::index::CloneMatch;
+    use crate::index::{CloneMatch, ExactMatchKind};
+    use crate::normalize::UnitKind;
 
     fn unit(repo: &str, path: &str, symbol: &str, start: usize) -> CodeUnitRef {
         CodeUnitRef {

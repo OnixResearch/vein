@@ -17,6 +17,7 @@ use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use quote::ToTokens;
 use syn::visit::Visit;
 
+use crate::cluster::type_kind_rank;
 use crate::index::{AnalysisConfig, ExactMatchKind, TestPolicy};
 use crate::intern::compute_shingles_tokens;
 use crate::lang::SourceLanguage;
@@ -356,7 +357,7 @@ impl FleetLeafIndex {
         for (idx, entry) in self.type_entries.iter().enumerate() {
             if !entry.shape_hash.is_empty() {
                 self.type_shape_index
-                    .entry((type_decl_kind_key(entry.kind), entry.shape_hash.clone()))
+                    .entry((type_kind_rank(entry.kind), entry.shape_hash.clone()))
                     .or_default()
                     .push(idx);
             }
@@ -577,7 +578,7 @@ impl FleetLeafIndex {
         if !is_nontrivial_shape(shape) {
             return Vec::new();
         }
-        let key = (type_decl_kind_key(shape.kind), shape.shape_blake3.clone());
+        let key = (type_kind_rank(shape.kind), shape.shape_blake3.clone());
         let Some(indices) = self.type_shape_index.get(&key) else {
             return Vec::new();
         };
@@ -645,7 +646,7 @@ fn effective_leaf_min_tokens_for_kind(config: &AnalysisConfig, kind: UnitKind) -
     }
 }
 
-fn admits_test_policy(policy: TestPolicy, is_test: bool) -> bool {
+pub(crate) fn admits_test_policy(policy: TestPolicy, is_test: bool) -> bool {
     match policy {
         TestPolicy::ExcludeTests => !is_test,
         TestPolicy::IncludeTests => true,
@@ -655,14 +656,6 @@ fn admits_test_policy(policy: TestPolicy, is_test: bool) -> bool {
 
 fn is_nontrivial_shape(shape: &TypeShape) -> bool {
     !shape.shape_blake3.is_empty() && (shape.member_count >= 2 || !shape.serde_attrs.is_empty())
-}
-
-fn type_decl_kind_key(kind: TypeDeclKind) -> u8 {
-    match kind {
-        TypeDeclKind::Struct => 0,
-        TypeDeclKind::Enum => 1,
-        TypeDeclKind::Trait => 2,
-    }
 }
 
 fn normalize_repo_slug(s: &str) -> &str {
@@ -954,11 +947,7 @@ fn index_single_crate(
             if shape.is_test || !is_nontrivial_shape(shape) {
                 continue;
             }
-            let key = (
-                type_decl_kind_key(shape.kind),
-                shape.name.clone(),
-                shape.line,
-            );
+            let key = (type_kind_rank(shape.kind), shape.name.clone(), shape.line);
             let Some(type_meta) = meta.types.get(&key) else {
                 continue;
             };
@@ -1062,12 +1051,40 @@ fn index_single_crate(
     (fn_entries, type_entries)
 }
 
-fn normalize_rel_path(path: &str) -> String {
+/// Normalize a repo- or crate-relative path to forward slashes with no leading `./`.
+pub fn normalize_rel_path(path: &str) -> String {
     let mut normalized = path.replace('\\', "/");
     while let Some(stripped) = normalized.strip_prefix("./") {
         normalized = stripped.to_owned();
     }
     normalized
+}
+
+fn floor_utf8_boundary(s: &str, limit: usize) -> usize {
+    let mut cut = limit.min(s.len());
+    while cut > 0 && !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    cut
+}
+
+/// Truncate `s` to at most `max_bytes` UTF-8 bytes without splitting a character.
+///
+/// When `s` exceeds `max_bytes`, appends `"\n... [truncated]"` whenever `max_bytes`
+/// is large enough to hold the suffix, keeping the total byte length `<= max_bytes`.
+pub fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    const SUFFIX: &str = "\n... [truncated]";
+    if max_bytes <= SUFFIX.len() {
+        return s[..floor_utf8_boundary(s, max_bytes)].to_owned();
+    }
+    let cut = floor_utf8_boundary(s, max_bytes - SUFFIX.len());
+    let mut out = String::with_capacity(cut + SUFFIX.len());
+    out.push_str(&s[..cut]);
+    out.push_str(SUFFIX);
+    out
 }
 
 /// Derive crate-internal module segments for a Rust library source file, returning
@@ -1564,7 +1581,7 @@ impl<'ast> Visit<'ast> for FileMetaVisitor {
         let is_public = self.fn_depth == 0 && matches!(node.vis, syn::Visibility::Public(_));
         self.meta.types.insert(
             (
-                type_decl_kind_key(TypeDeclKind::Trait),
+                type_kind_rank(TypeDeclKind::Trait),
                 node.ident.to_string(),
                 node.ident.span().start().line,
             ),
@@ -1615,7 +1632,7 @@ impl<'ast> Visit<'ast> for FileMetaVisitor {
         let is_public = self.fn_depth == 0 && matches!(node.vis, syn::Visibility::Public(_));
         self.meta.types.insert(
             (
-                type_decl_kind_key(TypeDeclKind::Struct),
+                type_kind_rank(TypeDeclKind::Struct),
                 node.ident.to_string(),
                 node.ident.span().start().line,
             ),
@@ -1631,7 +1648,7 @@ impl<'ast> Visit<'ast> for FileMetaVisitor {
         let is_public = self.fn_depth == 0 && matches!(node.vis, syn::Visibility::Public(_));
         self.meta.types.insert(
             (
-                type_decl_kind_key(TypeDeclKind::Enum),
+                type_kind_rank(TypeDeclKind::Enum),
                 node.ident.to_string(),
                 node.ident.span().start().line,
             ),
@@ -2412,5 +2429,27 @@ pub fn hex_nibble(b: u8) -> Option<u8> {
             hits.iter().any(|h| h.best_match.entry.fn_name == "clampIndex"),
             "expected Lean fleet query match: {hits:?}"
         );
+    }
+
+    #[test]
+    fn normalize_rel_path_and_truncate_utf8_bytes_behave_deterministically() {
+        assert_eq!(normalize_rel_path("././src\\lib.rs"), "src/lib.rs");
+        assert_eq!(normalize_rel_path("src/mod.rs"), "src/mod.rs");
+
+        assert_eq!(truncate_utf8_bytes("hello", 10), "hello");
+        assert_eq!(truncate_utf8_bytes("hello", 5), "hello");
+        assert_eq!(truncate_utf8_bytes("hello", 0), "");
+
+        // 4-byte emoji repeated; boundary must never split a char and must stay <= max_bytes.
+        let emojis = "🦀".repeat(20);
+        let truncated = truncate_utf8_bytes(&emojis, 25);
+        assert!(truncated.len() <= 25);
+        assert!(truncated.ends_with("\n... [truncated]"));
+        assert!(truncated.starts_with("🦀🦀"));
+
+        // When max_bytes <= suffix len, truncate cleanly without suffix.
+        let small = truncate_utf8_bytes(&emojis, 6);
+        assert!(small.len() <= 6);
+        assert_eq!(small, "🦀");
     }
 }

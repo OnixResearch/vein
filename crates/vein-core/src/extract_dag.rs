@@ -20,14 +20,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-use proc_macro2::{LineColumn, Span, TokenStream, TokenTree};
+use proc_macro2::{Span, TokenStream, TokenTree};
 use quote::ToTokens;
 use syn::punctuated::Punctuated;
 use syn::visit::Visit;
 
+use crate::cairn::kebab;
 use crate::cluster::{SeamCluster, StructuralTypeCluster, TypeMemberRef};
 use crate::extract::{
-    FileEdit, FileEditKind, apply_file_edits, render_unified_diff, strip_unused_mut_param_edits,
+    FileEdit, FileEditKind, apply_file_edits, block_byte_span, first_nonempty_segment,
+    first_sig_token_span, line_col_to_byte_offset, line_indent_at_offset, qualify,
+    render_unified_diff, span_start_byte, strip_unused_mut_param_edits, walk_modules,
 };
 use crate::index::{AnalysisReport, CodeUnitRef};
 use crate::lang::SourceLanguage;
@@ -557,33 +560,10 @@ pub fn build_extract_dag(
 // Slug, path segment, env var, Nickel, and shell escaping helpers
 // ---------------------------------------------------------------------------
 
-fn kebab_case(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut prev_lower_or_digit = false;
-    for ch in raw.chars() {
-        if ch.is_ascii_alphanumeric() {
-            if ch.is_ascii_uppercase() && prev_lower_or_digit && !out.ends_with('-') {
-                out.push('-');
-            }
-            prev_lower_or_digit = ch.is_ascii_lowercase() || ch.is_ascii_digit();
-            out.push(ch.to_ascii_lowercase());
-        } else {
-            prev_lower_or_digit = false;
-            if !out.is_empty() && !out.ends_with('-') {
-                out.push('-');
-            }
-        }
-    }
-    while out.ends_with('-') {
-        out.pop();
-    }
-    out
-}
-
 fn sanitize_crate_slug(raw: &str, bundle_id: &str, used: &mut BTreeSet<String>) -> String {
     const MAX_SLUG_LEN: usize = 64;
     const BASE_CAP: usize = 55;
-    let mut base = kebab_case(raw);
+    let mut base = kebab(raw);
     if base.is_empty() {
         base = "vein-shared".to_owned();
     }
@@ -640,7 +620,7 @@ fn sanitize_crate_slug(raw: &str, bundle_id: &str, used: &mut BTreeSet<String>) 
 }
 
 fn sanitize_node_label(raw: &str) -> String {
-    let mut label = kebab_case(raw);
+    let mut label = kebab(raw);
     if label.len() > 128 {
         label.truncate(128);
         while label.ends_with('-') {
@@ -972,38 +952,13 @@ fn parse_all_rust_sources(
     out
 }
 
-fn qualify_mod(module: &[String], name: &str) -> String {
-    if module.is_empty() {
-        name.to_owned()
-    } else {
-        format!("{}::{name}", module.join("::"))
-    }
-}
-
-fn walk_modules<'a>(
-    items: &'a [syn::Item],
-    module: &mut Vec<String>,
-    f: &mut impl FnMut(&'a syn::Item, &[String]),
-) {
-    for item in items {
-        f(item, module);
-        if let syn::Item::Mod(m) = item
-            && let Some((_, inner)) = &m.content
-        {
-            module.push(m.ident.to_string());
-            walk_modules(inner, module, f);
-            module.pop();
-        }
-    }
-}
-
 fn find_module_fn<'a>(file: &'a syn::File, unit: &CodeUnitRef) -> Option<&'a syn::ItemFn> {
     let mut exact = Vec::new();
     let mut by_name = Vec::new();
     let leaf = unit.symbol.rsplit("::").next().unwrap_or(&unit.symbol);
     walk_modules(&file.items, &mut Vec::new(), &mut |item, module| {
         if let syn::Item::Fn(f) = item {
-            let qual = qualify_mod(module, &f.sig.ident.to_string());
+            let qual = qualify(module, &f.sig.ident.to_string());
             if qual == unit.symbol && f.sig.ident.span().start().line == unit.start_line {
                 exact.push(f);
             } else if qual == unit.symbol || (module.is_empty() && f.sig.ident == leaf) {
@@ -1056,7 +1011,7 @@ fn find_module_type_with_items<'a>(
         for item in items {
             match item {
                 syn::Item::Struct(s) => {
-                    let qual = qualify_mod(module, &s.ident.to_string());
+                    let qual = qualify(module, &s.ident.to_string());
                     if (qual == member.name || s.ident == leaf)
                         && s.ident.span().start().line == member.line
                     {
@@ -1066,7 +1021,7 @@ fn find_module_type_with_items<'a>(
                     }
                 }
                 syn::Item::Enum(e) => {
-                    let qual = qualify_mod(module, &e.ident.to_string());
+                    let qual = qualify(module, &e.ident.to_string());
                     if (qual == member.name || e.ident == leaf)
                         && e.ident.span().start().line == member.line
                     {
@@ -1107,83 +1062,8 @@ fn find_module_type_with_items<'a>(
     }
 }
 
-fn line_col_to_byte_offset(src: &str, lc: LineColumn) -> Option<usize> {
-    const BOM: char = '\u{feff}';
-    match src.strip_prefix(BOM) {
-        Some(rest) => line_col_to_byte_offset_raw(rest, lc).map(|o| o + BOM.len_utf8()),
-        None => line_col_to_byte_offset_raw(src, lc),
-    }
-}
-
-fn line_col_to_byte_offset_raw(src: &str, lc: LineColumn) -> Option<usize> {
-    if lc.line == 0 {
-        return None;
-    }
-    let mut offset = 0usize;
-    let mut current_line = 1usize;
-    for line in src.split_inclusive('\n') {
-        if current_line == lc.line {
-            let line_no_nl = line.trim_end_matches(['\r', '\n']);
-            let mut chars_seen = 0usize;
-            for (byte_idx, _) in line_no_nl.char_indices() {
-                if chars_seen == lc.column {
-                    return Some(offset + byte_idx);
-                }
-                chars_seen += 1;
-            }
-            if chars_seen == lc.column {
-                return Some(offset + line_no_nl.len());
-            }
-            return None;
-        }
-        offset += line.len();
-        current_line += 1;
-    }
-    if current_line == lc.line && lc.column == 0 {
-        return Some(src.len());
-    }
-    None
-}
-
-fn span_start_byte(src: &str, span: Span, what: &str) -> Result<usize, String> {
-    line_col_to_byte_offset(src, span.start()).ok_or_else(|| format!("unable to map {what} start"))
-}
-
 fn span_end_byte(src: &str, span: Span, what: &str) -> Result<usize, String> {
     line_col_to_byte_offset(src, span.end()).ok_or_else(|| format!("unable to map {what} end"))
-}
-
-fn block_byte_span(src: &str, block: &syn::Block) -> Result<(usize, usize), String> {
-    let start = span_start_byte(src, block.brace_token.span.open(), "block start")?;
-    let end = span_end_byte(src, block.brace_token.span.close(), "block end")?;
-    if start >= end || end > src.len() {
-        return Err("invalid block byte span".to_owned());
-    }
-    let bytes = src.as_bytes();
-    if bytes.get(start) != Some(&b'{') || bytes.get(end - 1) != Some(&b'}') {
-        return Err(format!(
-            "block span {start}..{end} does not delimit `{{...}}`"
-        ));
-    }
-    Ok((start, end))
-}
-
-fn line_indent_at_offset(src: &str, byte_offset: usize) -> String {
-    let prefix = src.get(..byte_offset).unwrap_or(src);
-    let line_start = prefix.rfind('\n').map_or(0, |i| i + 1);
-    prefix[line_start..]
-        .chars()
-        .take_while(|c| *c == ' ' || *c == '\t')
-        .collect()
-}
-
-fn first_sig_token_span(sig: &syn::Signature) -> Span {
-    sig.constness
-        .map(|t| t.span)
-        .or(sig.asyncness.map(|t| t.span))
-        .or(sig.unsafety.map(|t| t.span))
-        .or(sig.abi.as_ref().map(|abi| abi.extern_token.span))
-        .unwrap_or(sig.fn_token.span)
 }
 
 fn attr_ident_name(attr: &syn::Attribute) -> Option<String> {
@@ -1455,14 +1335,6 @@ fn known_import_methods(path: &str) -> Option<&'static [&'static str]> {
         "serde::Deserialize" => Some(&["deserialize"]),
         _ => None,
     }
-}
-
-fn first_nonempty_segment<'a>(prefix: &'a [String], leaf: Option<&'a str>) -> Option<&'a str> {
-    prefix
-        .iter()
-        .map(String::as_str)
-        .find(|s| !s.is_empty())
-        .or(leaf)
 }
 
 fn join_use_path(prefix: &[String], leaf: &str) -> String {

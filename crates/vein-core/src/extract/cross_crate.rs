@@ -1737,17 +1737,67 @@ fn scan_leading_colon_tokens(stream: proc_macro2::TokenStream, out: &mut BTreeSe
     }
 }
 
-/// AST scan over a candidate cross-crate helper's attributes, signature, and body for:
-/// 1. `#[cfg(...)]` / `#[cfg_attr(...)]` attributes (source-crate feature gates do not port).
-/// 2. Leading-`::` absolute paths (`::other_crate::...`) whose root is outside `STD_ROOTS`.
-#[derive(Default)]
-struct CrossCrateAstScan {
-    cfg_attr: Option<String>,
-    external_leading_roots: BTreeSet<String>,
+/// How [`QPathAstScanner`] should proceed after inspecting a macro invocation's path.
+enum MacroHeadAction {
+    /// Visit `node.path` via `Visit::visit_path`, then parse any known macro body.
+    VisitPathAndBody,
+    /// Skip `Visit::visit_path` (already validated by the hook), then parse known macro body.
+    VisitBodyOnly,
+    /// Stop inspecting this macro invocation (e.g. an error was recorded).
+    Stop,
 }
 
-impl CrossCrateAstScan {
+/// Scanner-specific callbacks plugged into the shared [`QPathAstScanner`] AST traversal.
+trait QPathScanHooks {
+    fn stopped(&self) -> bool {
+        false
+    }
+
+    /// Inspect an attribute. Return `true` to run `syn::visit::visit_attribute`, or `false`
+    /// to visit only `node.path()`.
+    fn on_attribute(&mut self, _node: &syn::Attribute) -> bool {
+        true
+    }
+
+    /// Inspect a path. Return `true` to recurse into its path arguments.
+    fn on_path(&mut self, node: &syn::Path) -> bool;
+
+    /// Inspect a method call. Return `true` to recurse into its receiver and arguments.
+    fn on_expr_method_call(&mut self, _node: &syn::ExprMethodCall) -> bool {
+        true
+    }
+
+    /// Validate a macro invocation before [`parse_known_macro`].
+    fn on_macro_head(&mut self, node: &syn::Macro) -> MacroHeadAction;
+
+    /// Handle a macro invocation whose body was not parsed by [`parse_known_macro`].
+    fn on_unparsed_macro(&mut self, node: &syn::Macro, parse_err: Option<String>);
+}
+
+/// Shared `syn::visit::Visit` driver that handles `<Ty>::item` `QSelf` paths, struct/pat
+/// qualified paths, and known std macros (`vec!`, `matches!`, `format!` family) identically
+/// for both cross-crate portability and `#![no_std]` AST scans.
+struct QPathAstScanner<H> {
+    hooks: H,
+}
+
+impl<H: QPathScanHooks> QPathAstScanner<H> {
+    fn new(hooks: H) -> Self {
+        Self { hooks }
+    }
+
+    fn scan_fn(&mut self, func: &syn::ItemFn) {
+        for attr in &func.attrs {
+            self.visit_attribute(attr);
+        }
+        self.visit_signature(&func.sig);
+        self.visit_block(&func.block);
+    }
+
     fn visit_qpath(&mut self, qself: Option<&syn::QSelf>, path: &syn::Path) {
+        if self.hooks.stopped() {
+            return;
+        }
         if let Some(q) = qself {
             self.visit_qself(q);
             if q.position == 0 {
@@ -1794,24 +1844,25 @@ impl CrossCrateAstScan {
     }
 }
 
-impl<'ast> Visit<'ast> for CrossCrateAstScan {
+impl<'ast, H: QPathScanHooks> Visit<'ast> for QPathAstScanner<H> {
     fn visit_attribute(&mut self, node: &'ast syn::Attribute) {
-        if self.cfg_attr.is_none() && is_cfg_attr(node) {
-            self.cfg_attr = Some(node.to_token_stream().to_string());
+        if self.hooks.stopped() {
+            return;
         }
-        self.visit_path(node.path());
+        if self.hooks.on_attribute(node) {
+            syn::visit::visit_attribute(self, node);
+        } else {
+            self.visit_path(node.path());
+        }
     }
 
     fn visit_path(&mut self, node: &'ast syn::Path) {
-        if node.leading_colon.is_some()
-            && let Some(first) = node.segments.first()
-        {
-            let head = first.ident.to_string();
-            if !STD_ROOTS.contains(&head.as_str()) {
-                self.external_leading_roots.insert(head);
-            }
+        if self.hooks.stopped() {
+            return;
         }
-        syn::visit::visit_path(self, node);
+        if self.hooks.on_path(node) {
+            syn::visit::visit_path(self, node);
+        }
     }
 
     fn visit_expr_path(&mut self, node: &'ast syn::ExprPath) {
@@ -1861,14 +1912,67 @@ impl<'ast> Visit<'ast> for CrossCrateAstScan {
         }
     }
 
+    fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+        if self.hooks.stopped() {
+            return;
+        }
+        if self.hooks.on_expr_method_call(node) {
+            syn::visit::visit_expr_method_call(self, node);
+        }
+    }
+
     fn visit_macro(&mut self, node: &'ast syn::Macro) {
-        self.visit_path(&node.path);
+        if self.hooks.stopped() {
+            return;
+        }
+        match self.hooks.on_macro_head(node) {
+            MacroHeadAction::Stop => return,
+            MacroHeadAction::VisitPathAndBody => self.visit_path(&node.path),
+            MacroHeadAction::VisitBodyOnly => {}
+        }
         match parse_known_macro(node) {
             Some(Ok(body)) => self.visit_parsed_macro(&body),
-            Some(Err(_)) | None => {
-                scan_leading_colon_tokens(node.tokens.clone(), &mut self.external_leading_roots);
+            Some(Err(err)) => self.hooks.on_unparsed_macro(node, Some(err)),
+            None => self.hooks.on_unparsed_macro(node, None),
+        }
+    }
+}
+
+/// AST scan over a candidate cross-crate helper's attributes, signature, and body for:
+/// 1. `#[cfg(...)]` / `#[cfg_attr(...)]` attributes (source-crate feature gates do not port).
+/// 2. Leading-`::` absolute paths (`::other_crate::...`) whose root is outside `STD_ROOTS`.
+#[derive(Default)]
+struct CrossCrateAstScan {
+    cfg_attr: Option<String>,
+    external_leading_roots: BTreeSet<String>,
+}
+
+impl QPathScanHooks for CrossCrateAstScan {
+    fn on_attribute(&mut self, node: &syn::Attribute) -> bool {
+        if self.cfg_attr.is_none() && is_cfg_attr(node) {
+            self.cfg_attr = Some(node.to_token_stream().to_string());
+        }
+        false
+    }
+
+    fn on_path(&mut self, node: &syn::Path) -> bool {
+        if node.leading_colon.is_some()
+            && let Some(first) = node.segments.first()
+        {
+            let head = first.ident.to_string();
+            if !STD_ROOTS.contains(&head.as_str()) {
+                self.external_leading_roots.insert(head);
             }
         }
+        true
+    }
+
+    fn on_macro_head(&mut self, _node: &syn::Macro) -> MacroHeadAction {
+        MacroHeadAction::VisitPathAndBody
+    }
+
+    fn on_unparsed_macro(&mut self, node: &syn::Macro, _parse_err: Option<String>) {
+        scan_leading_colon_tokens(node.tokens.clone(), &mut self.external_leading_roots);
     }
 }
 
@@ -1907,12 +2011,9 @@ fn collect_referenced_external_crates(
             ));
         }
     }
-    let mut scan = CrossCrateAstScan::default();
-    for attr in &func.attrs {
-        scan.visit_attribute(attr);
-    }
-    scan.visit_signature(&func.sig);
-    scan.visit_block(&func.block);
+    let mut scanner = QPathAstScanner::new(CrossCrateAstScan::default());
+    scanner.scan_fn(func);
+    let scan = scanner.hooks;
     if let Some(cfg) = scan.cfg_attr {
         return Err(format!(
             "`{name}` carries conditional compilation attribute `{cfg}`, which may depend on source-crate features"
@@ -2297,60 +2398,14 @@ fn validate_and_rewrite_no_std(
                 }
             }
         }
-
-        fn visit_qpath(&mut self, qself: Option<&syn::QSelf>, path: &syn::Path) {
-            if self.error.is_some() {
-                return;
-            }
-            if let Some(q) = qself {
-                self.visit_qself(q);
-                if q.position == 0 {
-                    for seg in &path.segments {
-                        self.visit_path_arguments(&seg.arguments);
-                    }
-                    return;
-                }
-            }
-            self.visit_path(path);
-        }
-
-        fn visit_parsed_macro(&mut self, body: &ParsedMacroBody) {
-            match body {
-                ParsedMacroBody::VecRepeat { elem, len } => {
-                    self.visit_expr(elem);
-                    self.visit_expr(len);
-                }
-                ParsedMacroBody::ExprList(exprs) => {
-                    for expr in exprs {
-                        self.visit_expr(expr);
-                    }
-                }
-                ParsedMacroBody::Matches { expr, pat, guard } => {
-                    self.visit_expr(expr);
-                    self.visit_pat(pat);
-                    if let Some(g) = guard {
-                        self.visit_expr(g);
-                    }
-                }
-                ParsedMacroBody::FormatCall { args, .. } => {
-                    for arg in args {
-                        match arg {
-                            FormatMacroArg::Positional(expr)
-                            | FormatMacroArg::Named { value: expr, .. } => {
-                                self.visit_expr(expr);
-                            }
-                        }
-                    }
-                }
-            }
-        }
     }
 
-    impl<'ast> Visit<'ast> for NoStdAstScan<'_> {
-        fn visit_path(&mut self, node: &'ast syn::Path) {
-            if self.error.is_some() {
-                return;
-            }
+    impl QPathScanHooks for NoStdAstScan<'_> {
+        fn stopped(&self) -> bool {
+            self.error.is_some()
+        }
+
+        fn on_path(&mut self, node: &syn::Path) -> bool {
             if let Some(first) = node.segments.first() {
                 let head = first.ident.to_string();
                 if head == "alloc" && !self.has_alloc {
@@ -2358,7 +2413,7 @@ fn validate_and_rewrite_no_std(
                         "`{}` references `alloc::...`, but `#![no_std]` target crate does not unconditionally declare `extern crate alloc;`",
                         self.fn_name
                     ));
-                    return;
+                    return false;
                 }
                 if head == "std" {
                     let second = node.segments.get(1).map(|s| s.ident.to_string());
@@ -2372,79 +2427,29 @@ fn validate_and_rewrite_no_std(
                                 "`{}` references `std::{sec}`, which is unavailable in `#![no_std]`",
                                 self.fn_name
                             ));
-                            return;
+                            return false;
                         }
                         None => {
                             self.error = Some(format!(
                                 "`{}` references bare `std`, which is unavailable in `#![no_std]`",
                                 self.fn_name
                             ));
-                            return;
+                            return false;
                         }
                     }
                 }
             }
-            syn::visit::visit_path(self, node);
+            true
         }
 
-        fn visit_expr_path(&mut self, node: &'ast syn::ExprPath) {
-            for attr in &node.attrs {
-                self.visit_attribute(attr);
-            }
-            self.visit_qpath(node.qself.as_ref(), &node.path);
-        }
-
-        fn visit_type_path(&mut self, node: &'ast syn::TypePath) {
-            self.visit_qpath(node.qself.as_ref(), &node.path);
-        }
-
-        fn visit_expr_struct(&mut self, node: &'ast syn::ExprStruct) {
-            for attr in &node.attrs {
-                self.visit_attribute(attr);
-            }
-            self.visit_qpath(node.qself.as_ref(), &node.path);
-            for field in &node.fields {
-                self.visit_field_value(field);
-            }
-            if let Some(rest) = &node.rest {
-                self.visit_expr(rest);
-            }
-        }
-
-        fn visit_pat_struct(&mut self, node: &'ast syn::PatStruct) {
-            for attr in &node.attrs {
-                self.visit_attribute(attr);
-            }
-            self.visit_qpath(node.qself.as_ref(), &node.path);
-            for field in &node.fields {
-                self.visit_field_pat(field);
-            }
-            if let Some(rest) = &node.rest {
-                self.visit_pat_rest(rest);
-            }
-        }
-
-        fn visit_pat_tuple_struct(&mut self, node: &'ast syn::PatTupleStruct) {
-            for attr in &node.attrs {
-                self.visit_attribute(attr);
-            }
-            self.visit_qpath(node.qself.as_ref(), &node.path);
-            for elem in &node.elems {
-                self.visit_pat(elem);
-            }
-        }
-
-        fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
-            if self.error.is_some() {
-                return;
-            }
+        fn on_expr_method_call(&mut self, node: &syn::ExprMethodCall) -> bool {
             let method = node.method.to_string();
             if STD_ONLY_FLOAT_METHODS.contains(&method.as_str()) {
                 self.error = Some(format!(
                     "`{}` calls `.{method}()`, which is a `std`-only float math method unavailable in `#![no_std]`",
                     self.fn_name
                 ));
-                return;
+                return false;
             }
             if method == "to_owned" {
                 if !(self.has_alloc
@@ -2454,7 +2459,7 @@ fn validate_and_rewrite_no_std(
                         "`{}` calls `.to_owned()`, which requires `ToOwned` (not in `#![no_std]` prelude)",
                         self.fn_name
                     ));
-                    return;
+                    return false;
                 }
             } else if method == "to_string" {
                 if !(self.has_alloc
@@ -2464,22 +2469,19 @@ fn validate_and_rewrite_no_std(
                         "`{}` calls `.to_string()`, which requires `ToString` (not in `#![no_std]` prelude)",
                         self.fn_name
                     ));
-                    return;
+                    return false;
                 }
             } else if !self.has_alloc && ALLOC_ONLY_SLICE_STR_METHODS.contains(&method.as_str()) {
                 self.error = Some(format!(
                     "`{}` calls `.{method}()`, which is an `alloc`-only slice/str method unavailable in `#![no_std]` without `extern crate alloc;`",
                     self.fn_name
                 ));
-                return;
+                return false;
             }
-            syn::visit::visit_expr_method_call(self, node);
+            true
         }
 
-        fn visit_macro(&mut self, node: &'ast syn::Macro) {
-            if self.error.is_some() {
-                return;
-            }
+        fn on_macro_head(&mut self, node: &syn::Macro) -> MacroHeadAction {
             let segs: Vec<String> = node
                 .path
                 .segments
@@ -2494,7 +2496,7 @@ fn validate_and_rewrite_no_std(
                             "`{}` uses `std`-only macro `{macro_name}!`, which is unavailable in `#![no_std]`",
                             self.fn_name
                         ));
-                        return;
+                        return MacroHeadAction::Stop;
                     }
                     if matches!(*macro_name, "vec" | "format") {
                         let expected_path = if *macro_name == "vec" {
@@ -2509,14 +2511,14 @@ fn validate_and_rewrite_no_std(
                                 "`{}` uses unqualified `{macro_name}!`, which is not in the `#![no_std]` prelude (use `alloc::{macro_name}!` or `use alloc::{macro_name};`)",
                                 self.fn_name
                             ));
-                            return;
+                            return MacroHeadAction::Stop;
                         }
                     } else if !CORE_SAFE_MACROS.contains(macro_name) {
                         self.error = Some(format!(
                             "`{}` uses macro `{macro_name}!`, which is not proven `#![no_std]`-safe",
                             self.fn_name
                         ));
-                        return;
+                        return MacroHeadAction::Stop;
                     }
                 }
                 ["core", macro_name] if CORE_SAFE_MACROS.contains(macro_name) => {}
@@ -2526,7 +2528,7 @@ fn validate_and_rewrite_no_std(
                             "`{}` uses `alloc::{macro_name}!`, but `#![no_std]` target crate does not unconditionally declare `extern crate alloc;`",
                             self.fn_name
                         ));
-                        return;
+                        return MacroHeadAction::Stop;
                     }
                 }
                 ["std", macro_name] if CORE_SAFE_MACROS.contains(macro_name) => {
@@ -2540,55 +2542,55 @@ fn validate_and_rewrite_no_std(
                         self.fn_name,
                         segs.join("::")
                     ));
-                    return;
+                    return MacroHeadAction::Stop;
                 }
             }
-            match parse_known_macro(node) {
-                Some(Ok(body)) => self.visit_parsed_macro(&body),
-                Some(Err(e)) => {
-                    self.error = Some(format!(
-                        "`{}` macro could not be validated for `#![no_std]`: {e}",
-                        self.fn_name
-                    ));
-                }
-                None => {
-                    // Pure core macros like `assert!`/`write!` whose tokens are not parsed by
-                    // `parse_known_macro`: conservatively reject if `std` or `alloc` appears
-                    // in their raw token stream (when `!has_alloc` for `alloc`).
-                    if token_stream_contains_ident(node.tokens.clone(), "std") {
-                        self.error = Some(format!(
-                            "`{}` references `std` inside macro `{}!`, which cannot be safely rewritten for `#![no_std]`",
-                            self.fn_name,
-                            segs.join("::")
-                        ));
-                    } else if !self.has_alloc
-                        && token_stream_contains_ident(node.tokens.clone(), "alloc")
-                    {
-                        self.error = Some(format!(
-                            "`{}` references `alloc` inside macro `{}!`, but `#![no_std]` target crate has no unconditional `extern crate alloc;`",
-                            self.fn_name,
-                            segs.join("::")
-                        ));
-                    }
-                }
+            MacroHeadAction::VisitBodyOnly
+        }
+
+        fn on_unparsed_macro(&mut self, node: &syn::Macro, parse_err: Option<String>) {
+            if let Some(e) = parse_err {
+                self.error = Some(format!(
+                    "`{}` macro could not be validated for `#![no_std]`: {e}",
+                    self.fn_name
+                ));
+                return;
+            }
+            let macro_path = node
+                .path
+                .segments
+                .iter()
+                .map(|s| s.ident.to_string())
+                .collect::<Vec<_>>()
+                .join("::");
+            // Pure core macros like `assert!`/`write!` whose tokens are not parsed by
+            // `parse_known_macro`: conservatively reject if `std` or `alloc` appears
+            // in their raw token stream (when `!has_alloc` for `alloc`).
+            if token_stream_contains_ident(node.tokens.clone(), "std") {
+                self.error = Some(format!(
+                    "`{}` references `std` inside macro `{macro_path}!`, which cannot be safely rewritten for `#![no_std]`",
+                    self.fn_name
+                ));
+            } else if !self.has_alloc && token_stream_contains_ident(node.tokens.clone(), "alloc") {
+                self.error = Some(format!(
+                    "`{}` references `alloc` inside macro `{macro_path}!`, but `#![no_std]` target crate has no unconditional `extern crate alloc;`",
+                    self.fn_name
+                ));
             }
         }
     }
 
     let name_str = name.to_string();
-    let mut scan = NoStdAstScan {
+    let mut scanner = QPathAstScanner::new(NoStdAstScan {
         src: ctx.src,
         fn_name: &name_str,
         has_alloc,
         env: ctx.env,
         span_rewrites: BTreeMap::new(),
         error: None,
-    };
-    for attr in &ctx.func.attrs {
-        scan.visit_attribute(attr);
-    }
-    scan.visit_signature(&ctx.func.sig);
-    scan.visit_block(&ctx.func.block);
+    });
+    scanner.scan_fn(ctx.func);
+    let scan = scanner.hooks;
     if let Some(err) = scan.error {
         return Err(err);
     }

@@ -39,6 +39,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::index::{CodeUnitRef, CrossRepoPolicy, DepMatchScope, ExactMatchKind, SourceRole};
 use crate::lang::SourceLanguage;
 use crate::normalize::{TypeDeclKind, UnitKind};
+use crate::vein_shared::kind_strength;
 
 /// Minimum average cross-edge Jaccard for merging communities beyond two cores.
 pub const MIN_COMMUNITY_AVG_JACCARD: f64 = 0.45;
@@ -323,10 +324,6 @@ pub fn crate_prefix(path: &str) -> &str {
         return &path[..pos];
     }
     path.rfind('/').map_or("", |pos| &path[..pos])
-}
-
-fn kind_strength(kind: ExactMatchKind) -> u8 {
-    crate::vein_shared::kind_strength(kind)
 }
 
 fn member_order(a: &CodeUnitRef, b: &CodeUnitRef) -> std::cmp::Ordering {
@@ -661,7 +658,7 @@ pub struct StructuralTypeCluster {
     pub language: Option<SourceLanguage>,
 }
 
-fn type_kind_rank(kind: TypeDeclKind) -> u8 {
+pub(crate) fn type_kind_rank(kind: TypeDeclKind) -> u8 {
     match kind {
         TypeDeclKind::Struct => 0,
         TypeDeclKind::Enum => 1,

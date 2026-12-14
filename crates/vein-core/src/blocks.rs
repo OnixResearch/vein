@@ -359,7 +359,7 @@ impl<'ast> Visit<'ast> for BlockWalker<'ast> {
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn block_kind(expr: &syn::Expr) -> Option<&'static str> {
+pub(crate) fn block_kind(expr: &syn::Expr) -> Option<&'static str> {
     match expr {
         syn::Expr::Block(_) => Some("block"),
         syn::Expr::Match(_) => Some("match"),

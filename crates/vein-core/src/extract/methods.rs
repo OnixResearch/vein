@@ -30,7 +30,7 @@ pub(super) struct ImplMethod<'a> {
     pub module: Vec<String>,
 }
 
-fn qualify(module: &[String], name: &str) -> String {
+pub(crate) fn qualify(module: &[String], name: &str) -> String {
     if module.is_empty() {
         name.to_owned()
     } else {
@@ -39,7 +39,7 @@ fn qualify(module: &[String], name: &str) -> String {
 }
 
 /// Walk `items` and every inline `mod` nested in them (never function bodies).
-fn walk_modules<'a>(
+pub(crate) fn walk_modules<'a>(
     items: &'a [syn::Item],
     module: &mut Vec<String>,
     f: &mut impl FnMut(&'a syn::Item, &[String]),

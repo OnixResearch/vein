@@ -11,6 +11,7 @@ use super::equivalence::{
 };
 use super::resolve::FileImportEnv;
 use super::{FileEdit, FileEditKind};
+use crate::vein_shared::is_relative_head;
 
 /// Header line written at the top of a newly created extraction target module.
 pub(super) const TARGET_MODULE_HEADER: &str =
@@ -368,7 +369,7 @@ fn ensure_imports(content: &mut String, imports: &BTreeSet<&str>) -> Result<(), 
 }
 
 /// Byte span `[open_brace, close_brace_end)` of a function body block in `src`.
-pub(super) fn block_byte_span(src: &str, block: &syn::Block) -> Result<(usize, usize), String> {
+pub(crate) fn block_byte_span(src: &str, block: &syn::Block) -> Result<(usize, usize), String> {
     let start = span_start_byte(src, block.brace_token.span.open(), "block start")?;
     let end = line_col_to_byte_offset(src, block.brace_token.span.close().end())
         .ok_or_else(|| "unable to map block end offset".to_owned())?;
@@ -441,7 +442,7 @@ pub(crate) fn strip_unused_mut_param_edits(
     edits
 }
 
-fn span_start_byte(src: &str, span: Span, what: &str) -> Result<usize, String> {
+pub(crate) fn span_start_byte(src: &str, span: Span, what: &str) -> Result<usize, String> {
     line_col_to_byte_offset(src, span.start()).ok_or_else(|| format!("unable to map {what} offset"))
 }
 
@@ -449,7 +450,7 @@ fn span_start_byte(src: &str, span: Span, what: &str) -> Result<usize, String> {
 ///
 /// `syn::parse_file` strips a leading UTF-8 BOM before lexing, so spans are relative to
 /// the BOM-less text; the BOM's bytes are added back to the result.
-pub(super) fn line_col_to_byte_offset(src: &str, lc: LineColumn) -> Option<usize> {
+pub(crate) fn line_col_to_byte_offset(src: &str, lc: LineColumn) -> Option<usize> {
     const BOM: char = '\u{feff}';
     match src.strip_prefix(BOM) {
         Some(rest) => line_col_to_byte_offset_raw(rest, lc).map(|o| o + BOM.len_utf8()),
@@ -457,7 +458,7 @@ pub(super) fn line_col_to_byte_offset(src: &str, lc: LineColumn) -> Option<usize
     }
 }
 
-fn line_col_to_byte_offset_raw(src: &str, lc: LineColumn) -> Option<usize> {
+pub(crate) fn line_col_to_byte_offset_raw(src: &str, lc: LineColumn) -> Option<usize> {
     if lc.line == 0 {
         return None;
     }
@@ -488,7 +489,7 @@ fn line_col_to_byte_offset_raw(src: &str, lc: LineColumn) -> Option<usize> {
 }
 
 /// Leading whitespace of the line containing `byte_offset`.
-pub(super) fn line_indent_at_offset(src: &str, byte_offset: usize) -> String {
+pub(crate) fn line_indent_at_offset(src: &str, byte_offset: usize) -> String {
     let prefix = src.get(..byte_offset).unwrap_or(src);
     let line_start = prefix.rfind('\n').map_or(0, |i| i + 1);
     prefix[line_start..]
@@ -498,7 +499,7 @@ pub(super) fn line_indent_at_offset(src: &str, byte_offset: usize) -> String {
 }
 
 /// Span of the first token of a signature (`const`/`async`/`unsafe`/`extern`/`fn`).
-pub(super) fn first_sig_token_span(sig: &syn::Signature) -> Span {
+pub(crate) fn first_sig_token_span(sig: &syn::Signature) -> Span {
     sig.constness
         .map(|t| t.span)
         .or(sig.asyncness.map(|t| t.span))
@@ -669,27 +670,15 @@ pub(super) fn collect_needed_uses(
 }
 
 fn referenced_idents(func: &syn::ItemFn) -> BTreeSet<String> {
-    fn walk(stream: TokenStream, out: &mut BTreeSet<String>) {
-        for tree in stream {
-            match tree {
-                TokenTree::Ident(id) => {
-                    out.insert(id.to_string());
-                }
-                TokenTree::Group(g) => walk(g.stream(), out),
-                TokenTree::Punct(_) | TokenTree::Literal(_) => {}
-            }
-        }
-    }
     let mut out = BTreeSet::new();
-    walk(func.to_token_stream(), &mut out);
+    collect_stream_idents(func.to_token_stream(), &mut out);
     out
 }
 
-fn is_relative_head(seg: &str) -> bool {
-    crate::vein_shared::is_relative_head(seg)
-}
-
-fn first_nonempty_segment<'a>(prefix: &'a [String], leaf: Option<&'a str>) -> Option<&'a str> {
+pub(crate) fn first_nonempty_segment<'a>(
+    prefix: &'a [String],
+    leaf: Option<&'a str>,
+) -> Option<&'a str> {
     prefix
         .iter()
         .map(String::as_str)

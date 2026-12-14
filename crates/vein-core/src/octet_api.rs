@@ -19,17 +19,18 @@ use std::collections::BTreeMap;
 use crate::Analyzer;
 use crate::cluster::canonical_unit_order;
 use crate::fleet_index::{
-    FleetExtractionMatch, FleetLeafIndex, FleetTypeEntry,
+    FleetExtractionMatch, FleetLeafIndex, FleetTypeEntry, admits_test_policy,
     extract_source_for_fleet_query_for_language,
 };
 use crate::index::{
     AnalysisConfig, AnalysisReport, BlockDetectionPolicy, CloneMatch, CodeUnitRef, CrossRepoPolicy,
-    ExactMatchKind, TestPolicy, classify_exact,
+    ExactMatchKind, classify_exact,
 };
 use crate::intern::compute_shingles_tokens;
 use crate::lang::SourceLanguage;
-use crate::normalize::{FileExtraction, TypeDeclKind, UnitKind};
+use crate::normalize::{FileExtraction, TypeDeclKind};
 use crate::types::TypeShape;
+use crate::vein_shared::{exact_kind_str, kind_strength, type_kind_label, unit_kind_label};
 
 /// Rule for units whose normalized ASTs are identical, literals included.
 pub const RULE_EXACT_CLONE: &str = "vein/exact-clone";
@@ -107,7 +108,7 @@ impl OctetSeamCheckConfig {
 
 /// Whether `snippet` parses as a Rust file containing at least one top-level `fn` item
 /// with a `self` receiver (which must be wrapped in an `impl` block to extract as a
-/// [`UnitKind::Method`]).
+/// [`crate::normalize::UnitKind::Method`]).
 ///
 /// Uses `syn::parse_file` directly so doc comments, string literals, generic `Fn(...)`
 /// bounds, and arbitrary `self` receiver types are handled by the real Rust grammar.
@@ -350,7 +351,7 @@ fn collect_fleet_index_diagnostics(
 
     if config.include_type_shapes {
         for shape in &extracted.type_shapes {
-            if !admits(config.analysis.test_policy, shape.is_test) {
+            if !admits_test_policy(config.analysis.test_policy, shape.is_test) {
                 continue;
             }
             if let Some(best) = index
@@ -437,7 +438,7 @@ fn fleet_code_diagnostic(
             "duplicates owned leaf crate helper `{}` ({}; jaccard={jaccard:.2}) — \
              delegate to `{}(...)` (add `{}` dependency if needed) instead of reimplementing",
             entry.qualified_path,
-            crate::vein_shared::exact_kind_str(kind),
+            exact_kind_str(kind),
             entry.qualified_path,
             entry.package_name,
         ),
@@ -481,14 +482,6 @@ struct IndexedUnit {
     shingles: Vec<u64>,
 }
 
-fn admits(policy: TestPolicy, is_test: bool) -> bool {
-    match policy {
-        TestPolicy::ExcludeTests => !is_test,
-        TestPolicy::IncludeTests => true,
-        TestPolicy::TestsOnly => is_test,
-    }
-}
-
 /// Mirror of [`Analyzer::ingest_extraction`] filtering, with the test policy applied
 /// up front.
 fn push_units(
@@ -499,7 +492,7 @@ fn push_units(
     pool: &mut Vec<IndexedUnit>,
 ) {
     for unit in &extracted.units {
-        if !admits(cfg.test_policy, unit.is_test) {
+        if !admits_test_policy(cfg.test_policy, unit.is_test) {
             continue;
         }
         let shingles = compute_shingles_tokens(&unit.normalized_tokens, cfg.shingle_width);
@@ -527,10 +520,6 @@ fn push_units(
             shingles,
         });
     }
-}
-
-fn kind_strength(kind: ExactMatchKind) -> u8 {
-    crate::vein_shared::kind_strength(kind)
 }
 
 fn candidate_match_order(a: &CloneMatch, b: &CloneMatch) -> Ordering {
@@ -650,7 +639,7 @@ fn push_shapes(
         extracted
             .type_shapes
             .iter()
-            .filter(|s| admits(cfg.test_policy, s.is_test))
+            .filter(|s| admits_test_policy(cfg.test_policy, s.is_test))
             .filter(|s| {
                 !s.shape_blake3.is_empty() && (s.member_count >= 2 || !s.serde_attrs.is_empty())
             })
@@ -712,14 +701,6 @@ fn candidate_type_diagnostics(
             )
         })
         .collect()
-}
-
-fn unit_kind_label(kind: UnitKind) -> &'static str {
-    crate::vein_shared::unit_kind_label(kind)
-}
-
-fn type_kind_label(kind: TypeDeclKind) -> &'static str {
-    crate::vein_shared::type_kind_label(kind)
 }
 
 fn code_diagnostic(

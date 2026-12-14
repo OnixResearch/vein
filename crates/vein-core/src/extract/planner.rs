@@ -1409,18 +1409,6 @@ fn collect_module_fns<'f>(
     }
 }
 
-fn stmt_block_kind(expr: &syn::Expr) -> Option<&'static str> {
-    match expr {
-        syn::Expr::Block(_) => Some("block"),
-        syn::Expr::Match(_) => Some("match"),
-        syn::Expr::ForLoop(_) => Some("for"),
-        syn::Expr::While(_) => Some("while"),
-        syn::Expr::Loop(_) => Some("loop"),
-        syn::Expr::If(_) => Some("if"),
-        _ => None,
-    }
-}
-
 /// Statement-position block expressions of one kind spanning exactly `lines`.
 struct BlockStmtFinder<'ast, 'k> {
     kind: &'k str,
@@ -1431,7 +1419,7 @@ struct BlockStmtFinder<'ast, 'k> {
 impl<'ast> syn::visit::Visit<'ast> for BlockStmtFinder<'ast, '_> {
     fn visit_stmt(&mut self, stmt: &'ast syn::Stmt) {
         if let syn::Stmt::Expr(expr, _) = stmt
-            && stmt_block_kind(expr) == Some(self.kind)
+            && crate::blocks::block_kind(expr) == Some(self.kind)
             && node_pos_span(expr).is_some_and(|(start, end)| (start.0, end.0) == self.lines)
         {
             self.found.push(expr);

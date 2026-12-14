@@ -12,10 +12,10 @@ use std::fmt::Write as _;
 
 use crate::cluster::{SeamCategory, SeamCluster, StructuralTypeCluster};
 use crate::index::{AnalysisReport, ExactMatchKind};
-use crate::normalize::{TypeDeclKind, UnitKind};
 use crate::unit_graph::{
     ResolvedExternalDep, SharedLibBundle, UnitGraph, UnitId, UnitPlacementRecommendation,
 };
+use crate::vein_shared::{type_kind_label, unit_kind_label};
 use crate::workspace::{SharedCrateRecommendation, WorkspaceGraph};
 
 const SLUG_PREFIX: &str = "vein-extract";
@@ -125,7 +125,7 @@ fn type_roi(c: &StructuralTypeCluster) -> u64 {
 
 /// Lowercase kebab-case: camelCase boundaries and every non-alphanumeric run become a
 /// single `-`; no leading or trailing dash.
-fn kebab(text: &str) -> String {
+pub(crate) fn kebab(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut prev_lower_or_digit = false;
     for ch in text.chars() {
@@ -265,14 +265,6 @@ fn exact_kind_label(kind: ExactMatchKind) -> &'static str {
         ExactMatchKind::LiteralParameterized => "literal-parameterized clones",
         ExactMatchKind::NearClone => "near clones",
     }
-}
-
-fn unit_kind_label(kind: UnitKind) -> &'static str {
-    crate::vein_shared::unit_kind_label(kind)
-}
-
-fn type_kind_label(kind: TypeDeclKind) -> &'static str {
-    crate::vein_shared::type_kind_label(kind)
 }
 
 /// One duplicate site rendered into the markdown.
@@ -1183,6 +1175,7 @@ mod tests {
     use super::*;
     use crate::cluster::TypeMemberRef;
     use crate::index::CodeUnitRef;
+    use crate::normalize::{TypeDeclKind, UnitKind};
 
     fn unit(repo: &str, path: &str, symbol: &str) -> CodeUnitRef {
         CodeUnitRef {
