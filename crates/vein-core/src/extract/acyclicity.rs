@@ -12,7 +12,7 @@
 //! - [`delegation_is_acyclic`] refines Theorem 2 + Theorem 5
 //!   (`VeinAcyclicity.delegation_with_bfs_guard_preserves_acyclic`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Executable bounded BFS reachability checker refining `VeinAcyclicity.canReach`.
 ///
@@ -122,6 +122,118 @@ pub fn delegation_is_acyclic(
     canon: usize,
 ) -> bool {
     !would_create_cycle(edges, bound, dup, canon)
+}
+
+/// Deterministically intern all vertices in `adj` (keys and neighbors) plus `extra_nodes`
+/// into `0..n` in sorted `Ord` order, returning `(index, edges, bound)` where every vertex
+/// in `edges` is strictly below `bound = index.len()`.
+fn intern_adj<'a, K: Ord>(
+    adj: &'a BTreeMap<K, BTreeSet<K>>,
+    extra_nodes: &[&'a K],
+) -> (BTreeMap<&'a K, usize>, Vec<(usize, usize)>, usize) {
+    let mut nodes: BTreeSet<&'a K> = BTreeSet::new();
+    for (u, neighbors) in adj {
+        nodes.insert(u);
+        for v in neighbors {
+            nodes.insert(v);
+        }
+    }
+    for &k in extra_nodes {
+        nodes.insert(k);
+    }
+
+    let index: BTreeMap<&'a K, usize> = nodes
+        .into_iter()
+        .enumerate()
+        .map(|(idx, k)| (k, idx))
+        .collect();
+
+    let mut edges = Vec::new();
+    for (u, neighbors) in adj {
+        if let Some(&u_id) = index.get(u) {
+            for v in neighbors {
+                if let Some(&v_id) = index.get(v) {
+                    edges.push((u_id, v_id));
+                }
+            }
+        }
+    }
+
+    let bound = index.len();
+    (index, edges, bound)
+}
+
+/// Keyed-graph adapter for [`can_reach`].
+///
+/// Deterministically interns all vertices of `adj` (plus `src` and `dst`) into `0..n` and
+/// delegates directly to the verified integer kernel [`can_reach`]. Returns `true` iff
+/// `dst` is reachable from `src` in `>= 1` directed edges of `adj`.
+pub fn adj_can_reach<K: Ord>(adj: &BTreeMap<K, BTreeSet<K>>, src: &K, dst: &K) -> bool {
+    let (index, edges, bound) = intern_adj(adj, &[src, dst]);
+    let (Some(&src_id), Some(&dst_id)) = (index.get(src), index.get(dst)) else {
+        return false;
+    };
+    can_reach(&edges, bound, src_id, dst_id)
+}
+
+/// Keyed-graph adapter for [`would_create_cycle`].
+///
+/// Deterministically interns all vertices of `adj` (plus `from` and `to`) into `0..n` and
+/// delegates directly to the verified integer kernel [`would_create_cycle`]. Returns `true`
+/// iff adding directed edge `from -> to` would introduce a cycle.
+pub fn adj_would_create_cycle<K: Ord>(adj: &BTreeMap<K, BTreeSet<K>>, from: &K, to: &K) -> bool {
+    let (index, edges, bound) = intern_adj(adj, &[from, to]);
+    let (Some(&from_id), Some(&to_id)) = (index.get(from), index.get(to)) else {
+        return from == to;
+    };
+    would_create_cycle(&edges, bound, from_id, to_id)
+}
+
+/// Keyed-graph adapter for [`delegation_is_acyclic`].
+///
+/// Deterministically interns all vertices of `adj` (plus `dup` and `canon`) into `0..n` and
+/// delegates directly to the verified integer kernel [`delegation_is_acyclic`]. Returns
+/// `true` iff delegating `dup -> canon` preserves acyclicity.
+pub fn adj_delegation_is_acyclic<K: Ord>(
+    adj: &BTreeMap<K, BTreeSet<K>>,
+    dup: &K,
+    canon: &K,
+) -> bool {
+    let (index, edges, bound) = intern_adj(adj, &[dup, canon]);
+    let (Some(&dup_id), Some(&canon_id)) = (index.get(dup), index.get(canon)) else {
+        return dup != canon;
+    };
+    delegation_is_acyclic(&edges, bound, dup_id, canon_id)
+}
+
+/// Keyed-graph adapter for [`import_dag_addition_is_acyclic`].
+///
+/// Deterministically interns all vertices of `adj` (plus `target`, `consumers`, and
+/// `target_imports`) into `0..n` and delegates directly to the verified integer kernel
+/// [`import_dag_addition_is_acyclic`].
+pub fn adj_import_dag_addition_is_acyclic<K: Ord>(
+    adj: &BTreeMap<K, BTreeSet<K>>,
+    target: &K,
+    consumers: &BTreeSet<K>,
+    target_imports: &BTreeSet<K>,
+) -> bool {
+    let mut extra: Vec<&K> = Vec::with_capacity(1 + consumers.len() + target_imports.len());
+    extra.push(target);
+    extra.extend(consumers.iter());
+    extra.extend(target_imports.iter());
+    let (index, edges, bound) = intern_adj(adj, &extra);
+    let Some(&target_id) = index.get(target) else {
+        return false;
+    };
+    let consumer_ids: Vec<usize> = consumers
+        .iter()
+        .filter_map(|c| index.get(c).copied())
+        .collect();
+    let import_ids: Vec<usize> = target_imports
+        .iter()
+        .filter_map(|d| index.get(d).copied())
+        .collect();
+    import_dag_addition_is_acyclic(&edges, bound, target_id, &consumer_ids, &import_ids)
 }
 
 #[cfg(test)]
@@ -260,5 +372,187 @@ mod tests {
         assert!(can_reach(&edges, 6, 3, 5));
         assert!(!would_create_cycle(&edges, 6, 2, 3));
         assert!(delegation_is_acyclic(&edges, 6, 2, 3));
+    }
+
+    fn build_adj<K: Ord + Clone>(edges: &[(K, K)]) -> BTreeMap<K, BTreeSet<K>> {
+        let mut adj: BTreeMap<K, BTreeSet<K>> = BTreeMap::new();
+        for (u, v) in edges {
+            adj.entry(u.clone()).or_default().insert(v.clone());
+        }
+        adj
+    }
+
+    #[test]
+    fn adj_adapters_agree_with_integer_kernel_on_chains_diamonds_and_cycles() {
+        // Transitive chain: 0 -> 1 -> 2 -> 3
+        let chain_edges = [(0usize, 1), (1, 2), (2, 3)];
+        let chain_adj = build_adj(&chain_edges);
+        for u in 0..5 {
+            for v in 0..5 {
+                assert_eq!(
+                    adj_can_reach(&chain_adj, &u, &v),
+                    can_reach(&chain_edges, 5, u, v),
+                    "can_reach mismatch on chain ({u}, {v})"
+                );
+                assert_eq!(
+                    adj_would_create_cycle(&chain_adj, &u, &v),
+                    would_create_cycle(&chain_edges, 5, u, v),
+                    "would_create_cycle mismatch on chain ({u}, {v})"
+                );
+                assert_eq!(
+                    adj_delegation_is_acyclic(&chain_adj, &u, &v),
+                    delegation_is_acyclic(&chain_edges, 5, u, v),
+                    "delegation_is_acyclic mismatch on chain ({u}, {v})"
+                );
+            }
+        }
+
+        // Diamond DAG: a -> b, a -> c, b -> d, c -> d (note `d` is only in neighbor sets)
+        let diamond_edges = [(0usize, 1), (0, 2), (1, 3), (2, 3)];
+        let diamond_names = ["a", "b", "c", "d", "ghost"];
+        let diamond_adj = build_adj(&[("a", "b"), ("a", "c"), ("b", "d"), ("c", "d")]);
+        for (i, &u) in diamond_names.iter().enumerate() {
+            for (j, &v) in diamond_names.iter().enumerate() {
+                assert_eq!(
+                    adj_can_reach(&diamond_adj, &u, &v),
+                    can_reach(&diamond_edges, 5, i, j),
+                    "can_reach mismatch on diamond ({u}, {v})"
+                );
+                assert_eq!(
+                    adj_would_create_cycle(&diamond_adj, &u, &v),
+                    would_create_cycle(&diamond_edges, 5, i, j),
+                    "would_create_cycle mismatch on diamond ({u}, {v})"
+                );
+                assert_eq!(
+                    adj_delegation_is_acyclic(&diamond_adj, &u, &v),
+                    delegation_is_acyclic(&diamond_edges, 5, i, j),
+                    "delegation_is_acyclic mismatch on diamond ({u}, {v})"
+                );
+            }
+        }
+
+        // 3-cycle: x -> y -> z -> x
+        let cycle_edges = [(0usize, 1), (1, 2), (2, 0)];
+        let cycle_adj = build_adj(&[("x", "y"), ("y", "z"), ("z", "x")]);
+        let cycle_names = ["x", "y", "z", "outside"];
+        for (i, &u) in cycle_names.iter().enumerate() {
+            for (j, &v) in cycle_names.iter().enumerate() {
+                assert_eq!(
+                    adj_can_reach(&cycle_adj, &u, &v),
+                    can_reach(&cycle_edges, 4, i, j),
+                    "can_reach mismatch on cycle ({u}, {v})"
+                );
+                assert_eq!(
+                    adj_would_create_cycle(&cycle_adj, &u, &v),
+                    would_create_cycle(&cycle_edges, 4, i, j),
+                    "would_create_cycle mismatch on cycle ({u}, {v})"
+                );
+                assert_eq!(
+                    adj_delegation_is_acyclic(&cycle_adj, &u, &v),
+                    delegation_is_acyclic(&cycle_edges, 4, i, j),
+                    "delegation_is_acyclic mismatch on cycle ({u}, {v})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn adj_adapters_handle_empty_graphs_unknown_nodes_and_self_loops() {
+        let empty: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let a = "a".to_owned();
+        let b = "b".to_owned();
+
+        assert!(!adj_can_reach(&empty, &a, &a));
+        assert!(!adj_can_reach(&empty, &a, &b));
+        assert!(adj_would_create_cycle(&empty, &a, &a));
+        assert!(!adj_would_create_cycle(&empty, &a, &b));
+        assert!(!adj_delegation_is_acyclic(&empty, &a, &a));
+        assert!(adj_delegation_is_acyclic(&empty, &a, &b));
+
+        // Explicit self-loop: a -> a
+        let self_loop = build_adj(&[("a", "a")]);
+        assert!(adj_can_reach(&self_loop, &"a", &"a"));
+        assert!(!adj_can_reach(&self_loop, &"a", &"unknown"));
+        assert!(!adj_can_reach(&self_loop, &"unknown", &"a"));
+        assert!(!adj_can_reach(&self_loop, &"unknown", &"unknown"));
+        assert!(adj_would_create_cycle(&self_loop, &"unknown", &"unknown"));
+        assert!(!adj_would_create_cycle(&self_loop, &"unknown", &"a"));
+        assert!(!adj_delegation_is_acyclic(
+            &self_loop, &"unknown", &"unknown"
+        ));
+        assert!(adj_delegation_is_acyclic(&self_loop, &"unknown", &"a"));
+
+        // Empty graph import-DAG check with unknown nodes:
+        let empty_str: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        assert!(adj_import_dag_addition_is_acyclic(
+            &empty_str,
+            &"shared",
+            &BTreeSet::from(["c1", "c2"]),
+            &BTreeSet::from(["d1", "d2"]),
+        ));
+        // Unknown consumer overlapping unknown target_import must fail closed.
+        assert!(!adj_import_dag_addition_is_acyclic(
+            &empty_str,
+            &"shared",
+            &BTreeSet::from(["c1", "overlap"]),
+            &BTreeSet::from(["overlap"]),
+        ));
+        // Unknown target overlapping unknown consumer or target_import must fail closed.
+        assert!(!adj_import_dag_addition_is_acyclic(
+            &empty_str,
+            &"shared",
+            &BTreeSet::from(["shared"]),
+            &BTreeSet::new(),
+        ));
+        assert!(!adj_import_dag_addition_is_acyclic(
+            &empty_str,
+            &"shared",
+            &BTreeSet::from(["c1"]),
+            &BTreeSet::from(["shared"]),
+        ));
+    }
+
+    #[test]
+    fn adj_import_dag_addition_agrees_with_integer_kernel_on_all_preconditions() {
+        // Base acyclic DAG:
+        //   0 (app_a) -> 2 (core)
+        //   1 (app_b) -> 2 (core)
+        //   2 (core)  -> 3 (leaf)
+        //   4 (shared) is fresh (not in `adj`)
+        let edges = [(0usize, 2), (1, 2), (2, 3)];
+        let bound = 5;
+        let names = ["app_a", "app_b", "core", "leaf", "shared"];
+        let adj = build_adj(&[("app_a", "core"), ("app_b", "core"), ("core", "leaf")]);
+
+        let cases: &[(usize, &[usize], &[usize], bool)] = &[
+            // Safe hoisting into fresh target
+            (4, &[0, 1], &[2, 3], true),
+            // Precondition 1: target in consumers
+            (4, &[0, 4], &[3], false),
+            // Precondition 2: target in target_imports
+            (4, &[0], &[4], false),
+            // Precondition 3: target reaches a consumer (app_a -> core -> leaf)
+            (0, &[3], &[], false),
+            // Precondition 4: target_import reaches target (app_a -> core -> leaf)
+            (3, &[4], &[0], false),
+            // Precondition 5a: target_import == consumer (core)
+            (4, &[0, 2], &[2], false),
+            // Precondition 5b: target_import reaches consumer (app_a -> core -> leaf)
+            (4, &[3], &[0], false),
+        ];
+
+        for &(target, consumers, imports, expected) in cases {
+            let int_res = import_dag_addition_is_acyclic(&edges, bound, target, consumers, imports);
+            let consumer_set: BTreeSet<&str> = consumers.iter().map(|&i| names[i]).collect();
+            let import_set: BTreeSet<&str> = imports.iter().map(|&i| names[i]).collect();
+            let adj_res = adj_import_dag_addition_is_acyclic(
+                &adj,
+                &names[target],
+                &consumer_set,
+                &import_set,
+            );
+            assert_eq!(int_res, expected);
+            assert_eq!(adj_res, int_res);
+        }
     }
 }

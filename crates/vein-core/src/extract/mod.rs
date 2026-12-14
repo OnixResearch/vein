@@ -82,7 +82,9 @@ use std::collections::BTreeSet;
 use crate::index::{CodeUnitRef, ExactMatchKind};
 
 pub use acyclicity::{
-    can_reach, delegation_is_acyclic, import_dag_addition_is_acyclic, would_create_cycle,
+    adj_can_reach, adj_delegation_is_acyclic, adj_import_dag_addition_is_acyclic,
+    adj_would_create_cycle, can_reach, delegation_is_acyclic, import_dag_addition_is_acyclic,
+    would_create_cycle,
 };
 pub use anti_unify::{ClosureUnification, LiftedOp, anti_unify_with_closures};
 pub use block_extract::{

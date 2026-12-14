@@ -1,11 +1,12 @@
 //! Match triage, canonical root selection, and Tier 1 action construction.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 
 use quote::ToTokens;
 use syn::visit::Visit;
 
+use super::acyclicity::{adj_can_reach, adj_delegation_is_acyclic};
 use super::anti_unify::{
     AntiUnification, anti_unify, anti_unify_with_closures, anti_unify_with_inferred, helper_name,
     idents_in, node_byte_span, node_pos_span, render_helper,
@@ -741,11 +742,14 @@ impl<'a> Planner<'a> {
             .or_insert_with(|| build_impl_call_graph(canon.imp));
         let canon_name = canon.method.sig.ident.to_string();
         let dup_name = dup.method.sig.ident.to_string();
-        let canon_reaches_dup = self.impl_call_reaches(&impl_key, &canon_name, &dup_name);
+        let canon_reaches_dup = !self.impl_delegation_is_acyclic(&impl_key, &dup_name, &canon_name);
         let (eff_canon_ref, eff_canon, eff_dup_ref, eff_dup, eff_dup_sig, eff_canon_name, eff_dup_name) =
             if canon_reaches_dup {
                 let dup_reaches_canon = self.impl_call_reaches(&impl_key, &dup_name, &canon_name);
-                if !dup_reaches_canon && self.can_flip_same_file(&canonical_ref, &duplicate_ref) {
+                if !dup_reaches_canon
+                    && self.impl_delegation_is_acyclic(&impl_key, &canon_name, &dup_name)
+                    && self.can_flip_same_file(&canonical_ref, &duplicate_ref)
+                {
                     (
                         &duplicate_ref,
                         &dup,
@@ -1206,12 +1210,41 @@ impl<'a> Planner<'a> {
         Ok(())
     }
 
+    /// Whether delegating `dup -> canon` preserves acyclicity in `key`'s intra-file
+    /// call graph (Theorem 2 of `VeinAcyclicity.lean`).
+    fn file_delegation_is_acyclic(&self, key: &SourceKey, dup: &str, canon: &str) -> bool {
+        let dup_key = dup.to_owned();
+        let canon_key = canon.to_owned();
+        match self.file_call_graphs.get(key) {
+            Some(graph) => adj_delegation_is_acyclic(graph, &dup_key, &canon_key),
+            None => dup != canon,
+        }
+    }
+
     /// Whether `from` transitively reaches `target` in `key`'s intra-file call graph
     /// (existing direct calls ∪ planned same-file delegations).
     fn file_call_reaches(&self, key: &SourceKey, from: &str, target: &str) -> bool {
+        let from_key = from.to_owned();
+        let target_key = target.to_owned();
         self.file_call_graphs
             .get(key)
-            .is_some_and(|graph| graph_reaches(graph, from, target))
+            .is_some_and(|graph| adj_can_reach(graph, &from_key, &target_key))
+    }
+
+    /// Whether delegating `dup -> canon` preserves acyclicity in `impl_key`'s
+    /// intra-`impl` method call graph (Theorem 2 of `VeinAcyclicity.lean`).
+    fn impl_delegation_is_acyclic(
+        &self,
+        impl_key: &(SourceKey, (usize, usize)),
+        dup: &str,
+        canon: &str,
+    ) -> bool {
+        let dup_key = dup.to_owned();
+        let canon_key = canon.to_owned();
+        match self.impl_call_graphs.get(impl_key) {
+            Some(graph) => adj_delegation_is_acyclic(graph, &dup_key, &canon_key),
+            None => dup != canon,
+        }
     }
 
     /// Whether `from` transitively reaches `target` in `impl_key`'s intra-`impl` method
@@ -1222,9 +1255,11 @@ impl<'a> Planner<'a> {
         from: &str,
         target: &str,
     ) -> bool {
+        let from_key = from.to_owned();
+        let target_key = target.to_owned();
         self.impl_call_graphs
             .get(impl_key)
-            .is_some_and(|graph| graph_reaches(graph, from, target))
+            .is_some_and(|graph| adj_can_reach(graph, &from_key, &target_key))
     }
 
     /// Whether a same-file / same-impl pair `(canon, dup)` may safely flip direction to
@@ -1283,9 +1318,12 @@ impl<'a> Planner<'a> {
         let key = (canon.unit.repo.clone(), canon.unit.path.clone());
         let canon_sym = canon.unit.symbol.as_str();
         let dup_sym = dup.unit.symbol.as_str();
-        if self.file_call_reaches(&key, canon_sym, dup_sym) {
+        if !self.file_delegation_is_acyclic(&key, dup_sym, canon_sym) {
             let dup_reaches_canon = self.file_call_reaches(&key, dup_sym, canon_sym);
-            if !dup_reaches_canon && self.can_flip_same_file(canon.unit, dup.unit) {
+            if !dup_reaches_canon
+                && self.file_delegation_is_acyclic(&key, canon_sym, dup_sym)
+                && self.can_flip_same_file(canon.unit, dup.unit)
+            {
                 return self.commit_same_file_rewrite(dup, canon);
             }
             let extra = if dup_reaches_canon {
@@ -2189,38 +2227,6 @@ pub(super) fn parse_dep_repo_id(repo: &str) -> (Option<String>, Option<String>) 
 // ---------------------------------------------------------------------------
 // Intra-file & intra-impl call graphs for delegation-cycle prevention
 // ---------------------------------------------------------------------------
-
-/// Whether `from` reaches `target` in one or more directed edges of `graph`
-/// (deterministic BFS, matching `Reach` in `proofs/VeinAcyclicity.lean`).
-fn graph_reaches(graph: &CallGraph, from: &str, target: &str) -> bool {
-    let mut visited: BTreeSet<&str> = BTreeSet::new();
-    let mut queue: VecDeque<&str> = VecDeque::new();
-    if let Some(neighbors) = graph.get(from) {
-        for next in neighbors {
-            let s = next.as_str();
-            if s == target {
-                return true;
-            }
-            if visited.insert(s) {
-                queue.push_back(s);
-            }
-        }
-    }
-    while let Some(curr) = queue.pop_front() {
-        if let Some(neighbors) = graph.get(curr) {
-            for next in neighbors {
-                let s = next.as_str();
-                if s == target {
-                    return true;
-                }
-                if visited.insert(s) {
-                    queue.push_back(s);
-                }
-            }
-        }
-    }
-    false
-}
 
 /// Unique `(line, column)` key for an `impl` block within its file.
 fn impl_span_key(imp: &syn::ItemImpl) -> (usize, usize) {

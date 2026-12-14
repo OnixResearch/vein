@@ -332,7 +332,14 @@ impl UnitGraph {
 
     /// Whether adding a dependency edge `from -> to` would introduce a cycle.
     pub fn would_create_cycle(&self, from: &UnitId, to: &UnitId) -> bool {
-        from == to || self.transitive_deps(to).contains(from)
+        let mut adj: BTreeMap<&UnitId, BTreeSet<&UnitId>> = BTreeMap::new();
+        for (id, node) in &self.nodes {
+            let entry = adj.entry(id).or_default();
+            for edge in &node.direct_deps {
+                entry.insert(&edge.target);
+            }
+        }
+        crate::extract::adj_would_create_cycle(&adj, &from, &to)
     }
 
     /// Recommend where duplicated code across `consumers` should live:

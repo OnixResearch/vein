@@ -146,7 +146,14 @@ impl WorkspaceGraph {
 
     /// Whether adding the edge `from -> to` would make the crate graph cyclic.
     pub fn would_create_cycle(&self, repo: &str, from: &str, to: &str) -> bool {
-        from == to || self.depends_on(repo, to, from)
+        let mut adj: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        for krate in self.crates.values().filter(|c| c.repo == repo) {
+            let entry = adj.entry(krate.name.as_str()).or_default();
+            for dep in &krate.local_deps {
+                entry.insert(dep.as_str());
+            }
+        }
+        crate::extract::adj_would_create_cycle(&adj, &from, &to)
     }
 
     /// Recommend where code duplicated between the crates owning `left_path` and

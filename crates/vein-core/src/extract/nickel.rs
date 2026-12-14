@@ -34,6 +34,7 @@ use crate::cluster::synced_mirror_root;
 use crate::index::{CodeUnitRef, ExactMatchKind};
 use crate::normalize::UnitKind;
 
+use super::acyclicity::{adj_can_reach, adj_import_dag_addition_is_acyclic};
 use super::diff::render_unified_diff;
 use super::edits::apply_file_edits;
 use super::{
@@ -689,33 +690,6 @@ fn build_nickel_import_graph(
     graph
 }
 
-/// Return `true` if `src` can reach `dst` in `>= 1` directed `import` hops in `graph`.
-fn can_reach_nickel_file(graph: &BTreeMap<String, BTreeSet<String>>, src: &str, dst: &str) -> bool {
-    let mut visited: BTreeSet<&str> = BTreeSet::new();
-    let mut stack: Vec<&str> = Vec::new();
-    if let Some(neighbors) = graph.get(src) {
-        for n in neighbors {
-            stack.push(n.as_str());
-        }
-    }
-    while let Some(curr) = stack.pop() {
-        if curr == dst {
-            return true;
-        }
-        if !visited.insert(curr) {
-            continue;
-        }
-        if let Some(neighbors) = graph.get(curr) {
-            for n in neighbors {
-                if !visited.contains(n.as_str()) {
-                    stack.push(n.as_str());
-                }
-            }
-        }
-    }
-    false
-}
-
 /// If `target` directly or transitively imports `consumer`, return `(first_hop, is_direct)`.
 fn find_nickel_cycle_hop(
     graph: &BTreeMap<String, BTreeSet<String>>,
@@ -726,8 +700,9 @@ fn find_nickel_cycle_hop(
     if deps.contains(consumer) {
         return Some((consumer.to_owned(), true));
     }
+    let consumer_key = consumer.to_owned();
     for dep in deps {
-        if can_reach_nickel_file(graph, dep, consumer) {
+        if adj_can_reach(graph, dep, &consumer_key) {
             return Some((dep.clone(), false));
         }
     }
@@ -977,12 +952,20 @@ impl Planner<'_, '_> {
                 let occ_rhs = pf.rhs_toks(occ.binding);
                 for (raw_path, resolved) in collect_relative_imports_with_raw(&from_norm, occ_rhs) {
                     if let Ok(target_norm) = self.ctx.target.map(normalize_repo_path) {
+                        if adj_import_dag_addition_is_acyclic(
+                            self.import_graph,
+                            &target_norm,
+                            &consumer_paths,
+                            &BTreeSet::from([resolved.clone()]),
+                        ) {
+                            continue;
+                        }
                         if resolved == target_norm {
                             return Some(format!(
                                 "`{name}` contains `import` (`{raw_path}`), which would create a self import cycle (`{target_norm}` -> `{target_norm}`)"
                             ));
                         }
-                        if can_reach_nickel_file(self.import_graph, &resolved, &target_norm) {
+                        if adj_can_reach(self.import_graph, &resolved, &target_norm) {
                             return Some(format!(
                                 "`{name}` contains `import` (`{raw_path}`), which would create a transitive import cycle (`{target_norm}` -> `{resolved}` -> ... -> `{target_norm}`)"
                             ));
@@ -994,7 +977,7 @@ impl Planner<'_, '_> {
                                 "`{name}` contains `import` (`{raw_path}`), which would create a direct import cycle (`{consumer}` -> `{target_label}` -> `{resolved}`)"
                             ));
                         }
-                        if can_reach_nickel_file(self.import_graph, &resolved, consumer) {
+                        if adj_can_reach(self.import_graph, &resolved, consumer) {
                             return Some(format!(
                                 "`{name}` contains `import` (`{raw_path}`), which would create a transitive import cycle (`{consumer}` -> `{target_label}` -> `{resolved}` -> ... -> `{consumer}`)"
                             ));
@@ -1024,7 +1007,8 @@ impl Planner<'_, '_> {
             return;
         };
         let target = normalize_repo_path(raw_target);
-        let target_self_cycle = can_reach_nickel_file(self.import_graph, &target, &target);
+        let target_self_cycle = adj_can_reach(self.import_graph, &target, &target);
+        let empty_imports: BTreeSet<String> = BTreeSet::new();
 
         let mut drops: Vec<(String, Occ, String)> = Vec::new();
         for (name, group) in live.iter() {
@@ -1033,27 +1017,43 @@ impl Planner<'_, '_> {
                     continue;
                 };
                 let consumer = normalize_repo_path(f.path);
-                if consumer == target {
-                    drops.push((
-                        name.clone(),
-                        occ,
-                        format!(
-                            "import cycle: consumer `{consumer}` is the shared target module `{target}`"
-                        ),
-                    ));
-                } else if let Some((via, is_direct)) =
-                    find_nickel_cycle_hop(self.import_graph, &target, &consumer)
-                {
-                    let detail = if is_direct {
-                        format!(
-                            "importing `{target}` from `{consumer}` would create a direct import cycle (`{consumer}` -> `{target}` -> `{via}`)"
-                        )
+                let consumers = BTreeSet::from([consumer.clone()]);
+                if !adj_import_dag_addition_is_acyclic(
+                    self.import_graph,
+                    &target,
+                    &consumers,
+                    &empty_imports,
+                ) {
+                    if consumer == target {
+                        drops.push((
+                            name.clone(),
+                            occ,
+                            format!(
+                                "import cycle: consumer `{consumer}` is the shared target module `{target}`"
+                            ),
+                        ));
+                    } else if let Some((via, is_direct)) =
+                        find_nickel_cycle_hop(self.import_graph, &target, &consumer)
+                    {
+                        let detail = if is_direct {
+                            format!(
+                                "importing `{target}` from `{consumer}` would create a direct import cycle (`{consumer}` -> `{target}` -> `{via}`)"
+                            )
+                        } else {
+                            format!(
+                                "importing `{target}` from `{consumer}` would create a transitive import cycle (`{consumer}` -> `{target}` -> `{via}` -> ... -> `{consumer}`)"
+                            )
+                        };
+                        drops.push((name.clone(), occ, detail));
                     } else {
-                        format!(
-                            "importing `{target}` from `{consumer}` would create a transitive import cycle (`{consumer}` -> `{target}` -> `{via}` -> ... -> `{consumer}`)"
-                        )
-                    };
-                    drops.push((name.clone(), occ, detail));
+                        drops.push((
+                            name.clone(),
+                            occ,
+                            format!(
+                                "importing `{target}` from `{consumer}` would create an import cycle (`{consumer}` -> `{target}` -> ... -> `{consumer}`)"
+                            ),
+                        ));
+                    }
                 } else if target_self_cycle {
                     drops.push((
                         name.clone(),

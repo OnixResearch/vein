@@ -22,6 +22,9 @@ use crate::lang::SourceLanguage;
 use crate::lang::lean::extract_lean;
 use crate::normalize::{UnitKind, Visibility};
 
+use super::acyclicity::{
+    adj_can_reach, adj_delegation_is_acyclic, adj_import_dag_addition_is_acyclic,
+};
 use super::diff::render_unified_diff;
 use super::edits::apply_file_edits;
 use super::lean_anti_unify::{
@@ -345,51 +348,63 @@ impl LeanImportGraphState {
         consumer_mods: &BTreeSet<String>,
         group_new_imports: &BTreeSet<String>,
     ) -> Option<String> {
+        let target_key = import_mod.to_owned();
+        let candidate_target_imports: BTreeSet<String> = self
+            .target_imports
+            .iter()
+            .chain(group_new_imports.iter())
+            .cloned()
+            .collect();
+
+        if adj_import_dag_addition_is_acyclic(
+            &self.graph,
+            &target_key,
+            consumer_mods,
+            &candidate_target_imports,
+        ) {
+            return None;
+        }
+
         for c in consumer_mods {
             if c == import_mod {
                 return Some(format!(
                     "import cycle: consumer module `{c}` is the shared target module `{import_mod}`"
                 ));
             }
-            if can_reach_node(&self.graph, import_mod, c) {
+            if adj_can_reach(&self.graph, &target_key, c) {
                 return Some(format!(
                     "import cycle: existing shared target `{import_mod}` already transitively imports consumer `{c}` (`{c}` -> `{import_mod}` -> ... -> `{c}`)"
                 ));
             }
         }
 
-        let candidate_target_imports: BTreeSet<&str> = self
-            .target_imports
-            .iter()
-            .chain(group_new_imports.iter())
-            .map(String::as_str)
-            .collect();
-
-        for d in candidate_target_imports {
+        for d in &candidate_target_imports {
             if d == import_mod {
                 return Some(format!(
                     "import cycle: shared target `{import_mod}` would import itself"
                 ));
             }
-            if can_reach_node(&self.graph, d, import_mod) {
+            if adj_can_reach(&self.graph, d, &target_key) {
                 return Some(format!(
                     "import cycle: adding `import {d}` to `{import_mod}` would reach back to `{import_mod}` (`{import_mod}` -> `{d}` -> ... -> `{import_mod}`)"
                 ));
             }
             for c in consumer_mods {
-                if d == c.as_str() {
+                if d == c {
                     return Some(format!(
                         "direct import cycle: extracting into `{import_mod}` requires `import {d}` while consumer `{c}` imports `{import_mod}` (`{c}` -> `{import_mod}` -> `{d}`)"
                     ));
                 }
-                if can_reach_node(&self.graph, d, c) {
+                if adj_can_reach(&self.graph, d, c) {
                     return Some(format!(
                         "transitive import cycle: extracting into `{import_mod}` requires `import {d}` which transitively imports consumer `{c}` (`{c}` -> `{import_mod}` -> `{d}` -> ... -> `{c}`)"
                     ));
                 }
             }
         }
-        None
+        Some(format!(
+            "import cycle: extracting into shared target `{import_mod}` would violate import-DAG acyclicity"
+        ))
     }
 
     fn record_accepted(
@@ -2146,7 +2161,7 @@ fn plan_same_file_lean_delegation(
         };
         // Theorem 2 (`VeinAcyclicity.delegation_preserves_acyclic`): refuse delegating
         // `dup -> canonical` when `canonical` already transitively reaches `dup`.
-        if can_reach_node(file_graph, &canonical.name, &dup.name) {
+        if !adj_delegation_is_acyclic(file_graph, &dup.name, &canonical.name) {
             plan.manual_plans.push(ManualExtractionPlan {
                 left: decl_to_unit_ref(canonical),
                 right: decl_to_unit_ref(dup),
@@ -2223,33 +2238,6 @@ fn plan_same_file_lean_delegation(
 // ---------------------------------------------------------------------------------------
 // Acyclicity, terminal-delegation (Lyapunov), and target-reuse helpers
 // ---------------------------------------------------------------------------------------
-
-/// Return `true` if `src` can reach `dst` in `>= 1` directed edges in `graph`.
-fn can_reach_node(graph: &BTreeMap<String, BTreeSet<String>>, src: &str, dst: &str) -> bool {
-    let mut visited: BTreeSet<&str> = BTreeSet::new();
-    let mut stack: Vec<&str> = Vec::new();
-    if let Some(neighbors) = graph.get(src) {
-        for n in neighbors {
-            stack.push(n.as_str());
-        }
-    }
-    while let Some(curr) = stack.pop() {
-        if curr == dst {
-            return true;
-        }
-        if !visited.insert(curr) {
-            continue;
-        }
-        if let Some(neighbors) = graph.get(curr) {
-            for n in neighbors {
-                if !visited.contains(n.as_str()) {
-                    stack.push(n.as_str());
-                }
-            }
-        }
-    }
-    false
-}
 
 /// Parse Lean module names imported by a single `import ...` line (supporting optional
 /// `public`/`private`/`meta` modifiers, `import all`, multiple modules per line, and
