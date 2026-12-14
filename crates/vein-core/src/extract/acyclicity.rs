@@ -1,9 +1,12 @@
-//! Canonical pure acyclicity guards refining `proofs/VeinAcyclicity.lean`.
+//! Canonical pure acyclicity guards refining `proofs/VeinAcyclicity.lean`,
+//! `proofs/VeinInterning.lean`, and `verification/acyclicity_proofs.rs`.
 //!
 //! Every function in this module is a 1-to-1 executable Rust refinement of the
-//! formally verified definitions and preconditions in `VeinAcyclicity.lean`:
+//! formally verified definitions and preconditions in `VeinAcyclicity.lean`,
+//! `VeinInterning.lean`, and `verification/acyclicity_proofs.rs`:
 //! - [`can_reach`] refines `VeinAcyclicity.canReach` (Theorems 5a/5b:
-//!   `bfs_guard_sound`, `can_reach_iff_reach`).
+//!   `bfs_guard_sound`, `can_reach_iff_reach`) using the deterministic `Vec<u8>`
+//!   0/1 frontier representation verified by Vermilion in `verification/acyclicity_proofs.rs`.
 //! - [`would_create_cycle`] refines `VeinAcyclicity.wouldCreateCycle`
 //!   (`would_create_cycle_sound`).
 //! - [`import_dag_addition_is_acyclic`] refines the preconditions of Theorem 1
@@ -11,10 +14,45 @@
 //!   `import_dag_cycle_if_back_reach`).
 //! - [`delegation_is_acyclic`] refines Theorem 2 + Theorem 5
 //!   (`VeinAcyclicity.delegation_with_bfs_guard_preserves_acyclic`).
+//! - [`adj_can_reach`], [`adj_would_create_cycle`], [`adj_delegation_is_acyclic`], and
+//!   [`adj_import_dag_addition_is_acyclic`] lift the integer kernel to arbitrary `Ord`
+//!   keyed graphs via the vertex interning bijection verified in `proofs/VeinInterning.lean`
+//!   (`intern_injective`, `intern_bounded`, `intern_edges_iff`, `intern_nodes_bounded`,
+//!   `intern_reach_iff`, `adj_would_create_cycle_sound`, `adj_import_dag_addition_sound`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Executable bounded BFS reachability checker refining `VeinAcyclicity.canReach`.
+/// Single-hop scan for step 1 (`src -> v`), mirroring `first_step_exec` in
+/// `verification/acyclicity_proofs.rs`.
+fn first_step(edges: &[(usize, usize)], frontier: &mut [u8], src: usize) {
+    for &(u, v) in edges {
+        if u == src && v < frontier.len() {
+            frontier[v] = 1u8;
+        }
+    }
+}
+
+/// One synchronous BFS frontier sweep over `edges`: reads reachability from `frontier`
+/// and marks newly discovered out-neighbors in `next_frontier`, matching
+/// `VeinAcyclicity.expandFrontier` and the `Vec<u8>` 0/1 frontier array verified in
+/// `verification/acyclicity_proofs.rs`. Returns `true` iff any new vertex was discovered.
+fn expand_frontier(edges: &[(usize, usize)], frontier: &[u8], next_frontier: &mut [u8]) -> bool {
+    let mut changed = false;
+    for &(u, v) in edges {
+        if u < frontier.len()
+            && frontier[u] != 0u8
+            && v < next_frontier.len()
+            && next_frontier[v] == 0u8
+        {
+            next_frontier[v] = 1u8;
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Executable bounded BFS reachability checker refining `VeinAcyclicity.canReach` and
+/// unified with the `Vec<u8>` 0/1 frontier kernel verified in `verification/acyclicity_proofs.rs`.
 ///
 /// Returns `true` iff `dst` is reachable from `src` in at least `1` and at most `bound`
 /// directed edges along `edges`.
@@ -24,38 +62,45 @@ use std::collections::{BTreeMap, BTreeSet};
 /// iff `dst` is transitively reachable from `src` in `EdgeGraph edges` (zero false
 /// negatives and zero false positives).
 pub fn can_reach(edges: &[(usize, usize)], bound: usize, src: usize, dst: usize) -> bool {
-    if bound == 0 {
+    if bound == 0 || edges.is_empty() {
         return false;
     }
 
-    let mut reached = BTreeSet::new();
+    let mut max_vertex = 0usize;
     for &(u, v) in edges {
-        if u == src {
-            if v == dst {
-                return true;
-            }
-            reached.insert(v);
+        if u > max_vertex {
+            max_vertex = u;
+        }
+        if v > max_vertex {
+            max_vertex = v;
         }
     }
+    if src > max_vertex || dst > max_vertex {
+        return false;
+    }
+    let Some(len) = max_vertex.checked_add(1) else {
+        return false;
+    };
 
-    let mut wave = reached.clone();
+    let mut frontier = vec![0u8; len];
+    first_step(edges, &mut frontier, src);
+    if frontier[dst] != 0u8 {
+        return true;
+    }
+
+    let mut next_frontier = frontier.clone();
     for _ in 0..(bound - 1) {
-        if wave.is_empty() {
+        let changed = expand_frontier(edges, &frontier, &mut next_frontier);
+        if next_frontier[dst] != 0u8 {
+            return true;
+        }
+        if !changed {
             break;
         }
-        let mut next_wave = BTreeSet::new();
-        for &(u, v) in edges {
-            if wave.contains(&u) && reached.insert(v) {
-                if v == dst {
-                    return true;
-                }
-                next_wave.insert(v);
-            }
-        }
-        wave = next_wave;
+        frontier.copy_from_slice(&next_frontier);
     }
 
-    false
+    frontier[dst] != 0u8
 }
 
 /// Executable cycle guard refining `VeinAcyclicity.wouldCreateCycle`.
@@ -554,5 +599,35 @@ mod tests {
             assert_eq!(int_res, expected);
             assert_eq!(adj_res, int_res);
         }
+    }
+
+    #[test]
+    fn vec_u8_frontier_handles_out_of_bound_vertices_and_exact_synchronous_hops() {
+        // 10-node chain: 0 -> 1 -> 2 -> ... -> 9 (9 hops)
+        let chain10: Vec<(usize, usize)> = (0..9).map(|i| (i, i + 1)).collect();
+        assert!(!can_reach(&chain10, 0, 0, 1));
+        for hops in 1..=9 {
+            assert!(can_reach(&chain10, hops, 0, hops));
+            if hops < 9 {
+                // Synchronous BFS must never cascade multiple hops within a single sweep.
+                assert!(!can_reach(&chain10, hops, 0, hops + 1));
+            }
+        }
+        assert!(can_reach(&chain10, 9, 0, 9));
+        assert!(!can_reach(&chain10, 8, 0, 9));
+
+        // Vertices >= bound (still present in edges) must match `VeinAcyclicity.canReach`.
+        let shifted = [(5, 6), (6, 7), (7, 8)];
+        assert!(!can_reach(&shifted, 0, 5, 6));
+        assert!(can_reach(&shifted, 1, 5, 6));
+        assert!(!can_reach(&shifted, 1, 5, 7));
+        assert!(can_reach(&shifted, 2, 5, 7));
+        assert!(!can_reach(&shifted, 2, 5, 8));
+        assert!(can_reach(&shifted, 3, 5, 8));
+
+        // Vertices completely absent from edges (> max_vertex).
+        assert!(!can_reach(&shifted, 10, 5, 99));
+        assert!(!can_reach(&shifted, 10, 99, 6));
+        assert!(!can_reach(&shifted, 10, 99, 100));
     }
 }
