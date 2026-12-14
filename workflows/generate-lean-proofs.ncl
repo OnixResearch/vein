@@ -9,54 +9,14 @@
 #              --env SHARED_LEAN_MODULE="lean/VeinShared.lean" \
 #              --env LEAN_MODULES="BoundedCache.Proofs" \
 #              --env VEIN_BIN="vein"
-let Port = { id | Number, label | String, type_tag | String } in
-let Node = {
-  id | Number,
-  label | String,
-  x | Number,
-  y | Number,
-  input_ports | Array Port,
-  output_ports | Array Port,
-} in
-let Edge = { source | Number, target | Number } in
-let EnvVar = { key | String, value | String } in
-let SecretEnvVar = {
-  name | String,
-  provider | String,
-  key | String,
-  field | Array String,
-} in
-let NodeConfig = {
-  node_id | Number,
-  kind | String,
-  command | String,
-  cwd | Array String,
-  env | Array EnvVar,
-  secret_env | Array SecretEnvVar,
-  http_method | String,
-  url | String,
-  headers | Array EnvVar,
-  body | Array String,
-  file_operation | String,
-  file_path | String,
-  file_content | Array String,
-  overwrite | Bool,
-  allowed_roots | Array String,
-  timeout_secs | Number,
-  pipe_stdin | Bool,
-} in
-let Meta = {
-  name | String,
-  description | String,
-  created | String,
-  modified | String,
-} in
-let Workflow = {
-  meta | Meta,
-  nodes | Array Node,
-  edges | Array Edge,
-  configs | Array NodeConfig,
-} in
+let Port = (import "./shared.ncl").Port in
+let Node = (import "./shared.ncl").Node in
+let Edge = (import "./shared.ncl").Edge in
+let EnvVar = (import "./shared.ncl").EnvVar in
+let SecretEnvVar = (import "./shared.ncl").SecretEnvVar in
+let NodeConfig = (import "./shared.ncl").NodeConfig in
+let Meta = (import "./shared.ncl").Meta in
+let Workflow = (import "./shared.ncl").Workflow in
 
 let proof_env = [
   { key = "VEIN_BIN", value = "vein" },
@@ -67,42 +27,10 @@ let proof_env = [
   { key = "FAIL_ON_DRIFT", value = "1" },
 ] in
 
-let shell_node = fun n name =>
-  {
-    id = n,
-    label = name,
-    x = (n - 1) * 260,
-    y = 0,
-    input_ports = [{ id = 10 * n, label = "stdin", type_tag = "string" }],
-    output_ports = [
-      { id = 10 * n + 1, label = "stdout", type_tag = "string" },
-      { id = 10 * n + 2, label = "stderr", type_tag = "string" },
-      { id = 10 * n + 3, label = "exit", type_tag = "exitcode" },
-    ],
-  }
+let shell_node = (import "./shared.ncl").shell_node
 in
-let chain = fun from to => { source = 10 * from + 1, target = 10 * to } in
-let shell_config = fun n timeout script =>
-  {
-    node_id = n,
-    kind = "shell",
-    command = script,
-    cwd = [],
-    env = proof_env,
-    secret_env = [],
-    http_method = "",
-    url = "",
-    headers = [],
-    body = [],
-    file_operation = "",
-    file_path = "",
-    file_content = [],
-    overwrite = false,
-    allowed_roots = [],
-    timeout_secs = timeout,
-    pipe_stdin = n > 1,
-  }
-in
+let chain = (import "./shared.ncl").chain in
+let shell_config = (import "./shared.ncl").shell_config_with proof_env false in
 
 let schema_drift_gate = 1 in
 let algo_equiv_lean_synth = 2 in

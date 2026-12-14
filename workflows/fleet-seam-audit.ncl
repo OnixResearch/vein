@@ -13,54 +13,14 @@
 # Each node writes its artifact under $VEIN_OUT and prints a concise status line on stdout,
 # feeding the next node's stdin to order the DAG. A failing node (including a ratchet
 # regression, which makes `vein --baseline` exit non-zero) stops every downstream node.
-let Port = { id | Number, label | String, type_tag | String } in
-let Node = {
-  id | Number,
-  label | String,
-  x | Number,
-  y | Number,
-  input_ports | Array Port,
-  output_ports | Array Port,
-} in
-let Edge = { source | Number, target | Number } in
-let EnvVar = { key | String, value | String } in
-let SecretEnvVar = {
-  name | String,
-  provider | String,
-  key | String,
-  field | Array String,
-} in
-let NodeConfig = {
-  node_id | Number,
-  kind | String,
-  command | String,
-  cwd | Array String,
-  env | Array EnvVar,
-  secret_env | Array SecretEnvVar,
-  http_method | String,
-  url | String,
-  headers | Array EnvVar,
-  body | Array String,
-  file_operation | String,
-  file_path | String,
-  file_content | Array String,
-  overwrite | Bool,
-  allowed_roots | Array String,
-  timeout_secs | Number,
-  pipe_stdin | Bool,
-} in
-let Meta = {
-  name | String,
-  description | String,
-  created | String,
-  modified | String,
-} in
-let Workflow = {
-  meta | Meta,
-  nodes | Array Node,
-  edges | Array Edge,
-  configs | Array NodeConfig,
-} in
+let Port = (import "./shared.ncl").Port in
+let Node = (import "./shared.ncl").Node in
+let Edge = (import "./shared.ncl").Edge in
+let EnvVar = (import "./shared.ncl").EnvVar in
+let SecretEnvVar = (import "./shared.ncl").SecretEnvVar in
+let NodeConfig = (import "./shared.ncl").NodeConfig in
+let Meta = (import "./shared.ncl").Meta in
+let Workflow = (import "./shared.ncl").Workflow in
 
 # Defaults for every node; override any of them with `lattice run --env KEY=VALUE`.
 # - VEIN_REPOS: space-separated list of repository directories to scan/audit.
@@ -99,28 +59,8 @@ let shell_node = fun n name =>
   }
 in
 # Pipe node `from`'s stdout into node `to`'s stdin.
-let chain = fun from to => { source = 10 * from + 1, target = 10 * to } in
-let shell_config = fun n timeout script =>
-  {
-    node_id = n,
-    kind = "shell",
-    command = script,
-    cwd = [],
-    env = audit_env,
-    secret_env = [],
-    http_method = "",
-    url = "",
-    headers = [],
-    body = [],
-    file_operation = "",
-    file_path = "",
-    file_content = [],
-    overwrite = false,
-    allowed_roots = [],
-    timeout_secs = timeout,
-    pipe_stdin = true,
-  }
-in
+let chain = (import "./shared.ncl").chain in
+let shell_config = (import "./shared.ncl").shell_config_with audit_env true in
 
 let scan_and_sarif = 1 in
 let refresh_fleet_index = 2 in
