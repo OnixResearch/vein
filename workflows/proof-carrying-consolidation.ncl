@@ -129,7 +129,7 @@ let octet_seams_check = 6 in
         if [ "${VEIN_RESPECT_KILN_CLAIMS:-1}" = "1" ]; then
           set -- --respect-kiln-claims "$@"
         fi
-        "$VEIN_BIN" --check-rust-nickel-drift --json "$@" > "$VEIN_OUT/rust-nickel-drift.json"
+        "$VEIN_BIN" --check-rust-nickel-drift --json --emit-lean-certs "$VEIN_OUT/RustNickelEquivCerts.lean" "$@" > "$VEIN_OUT/rust-nickel-drift.json"
         printf 'rust_nickel_drift=%s\n' "$VEIN_OUT/rust-nickel-drift.json"
       "%,
       # 3. Proof-carrying algorithmic consolidation (dry-run by default; --apply only when VEIN_AUTO_APPLY=1).
@@ -159,20 +159,32 @@ let octet_seams_check = 6 in
         set -eu
         set -f
         mkdir -p "$VEIN_OUT"
+        RN_CERT_PATH="$VEIN_OUT/RustNickelEquivCerts.lean"
+        AUDITED=0
         if [ -n "${VEIN_CERT_PATH:-}" ] && [ -f "$VEIN_CERT_PATH" ]; then
           if command -v "$COMPILER_LAB_BIN" >/dev/null 2>&1 || [ -x "$COMPILER_LAB_BIN" ]; then
-            "$COMPILER_LAB_BIN" validate vein-equiv --cert "$VEIN_CERT_PATH" --json > "$VEIN_OUT/compiler-lab-audit.json"
+            "$COMPILER_LAB_BIN" validate vein-equiv --cert "$VEIN_CERT_PATH" --out "$VEIN_OUT/compiler-lab-audit-work" --json > "$VEIN_OUT/compiler-lab-audit.json"
             printf 'compiler_lab_audit=%s\n' "$VEIN_OUT/compiler-lab-audit.json"
+            AUDITED=1
           elif [ "${VEIN_REQUIRE_CERT:-0}" = "1" ]; then
             printf 'compiler-lab-audit: %s not found on PATH (VEIN_REQUIRE_CERT=1)\n' "$COMPILER_LAB_BIN" >&2
             exit 1
-          else
-            printf 'compiler_lab_audit=skipped\n'
           fi
-        elif [ "${VEIN_REQUIRE_CERT:-0}" = "1" ]; then
+        elif [ "${VEIN_REQUIRE_CERT:-0}" = "1" ] && [ ! -f "$RN_CERT_PATH" ]; then
           printf 'compiler-lab-audit: VEIN_CERT_PATH is unset or missing (VEIN_REQUIRE_CERT=1)\n' >&2
           exit 1
-        else
+        fi
+        if [ -f "$RN_CERT_PATH" ]; then
+          if command -v "$COMPILER_LAB_BIN" >/dev/null 2>&1 || [ -x "$COMPILER_LAB_BIN" ]; then
+            "$COMPILER_LAB_BIN" validate vein-equiv --cert "$RN_CERT_PATH" --out "$VEIN_OUT/compiler-lab-rn-audit-work" --json > "$VEIN_OUT/compiler-lab-rn-audit.json"
+            printf 'compiler_lab_rn_audit=%s\n' "$VEIN_OUT/compiler-lab-rn-audit.json"
+            AUDITED=1
+          elif [ "${VEIN_REQUIRE_CERT:-0}" = "1" ]; then
+            printf 'compiler-lab-audit: %s not found on PATH (VEIN_REQUIRE_CERT=1)\n' "$COMPILER_LAB_BIN" >&2
+            exit 1
+          fi
+        fi
+        if [ "$AUDITED" = "0" ]; then
           printf 'compiler_lab_audit=skipped\n'
         fi
       "%,

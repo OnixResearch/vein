@@ -68,7 +68,8 @@ use vein_core::lang::lean_elab::LEAN_ELAB_DUMPER_SCRIPT;
 use vein_core::nickel_rust_equiv::{
     NickelTighteningPlan, RustNickelDriftCandidate, RustNickelDriftFinding,
     build_rust_nickel_finding_with_counterexample, find_rust_nickel_candidates_from_groups,
-    plan_rust_nickel_tightening, rust_nickel_probe_fingerprint,
+    plan_rust_nickel_tightening, render_rust_nickel_equiv_certs_bundle,
+    rust_nickel_probe_fingerprint,
 };
 use vein_core::octet_api::{
     OctetSeamCheckConfig, OctetSeamDiagnostic, check_sources_against_fleet_index,
@@ -2138,6 +2139,109 @@ fn resolve_external_tool(name: &str, fallback_target_rel: &str) -> Option<PathBu
     None
 }
 
+fn run_compiler_lab_audit(cert_abs: &Path) -> Result<Option<serde_json::Value>, String> {
+    let clab = resolve_external_tool(
+        "compiler-lab",
+        ".cache/compiler-lab-target-w23/debug/compiler-lab",
+    )
+    .ok_or_else(|| {
+        "`compiler-lab` binary not found in PATH or ~/.local/bin for --verify-compiler-lab"
+            .to_owned()
+    })?;
+    static AUDIT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = AUDIT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_out =
+        std::env::temp_dir().join(format!("vein-clab-audit-{}-{seq}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_out);
+    let out = Command::new(&clab)
+        .args(["validate", "vein-equiv", "--cert"])
+        .arg(cert_abs)
+        .arg("--out")
+        .arg(&tmp_out)
+        .arg("--json")
+        .output()
+        .map_err(|e| format!("failed to run {}: {e}", clab.display()))?;
+    let _ = fs::remove_dir_all(&tmp_out);
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        return Err(format!(
+            "compiler-lab validate vein-equiv failed ({}): {} {}",
+            out.status,
+            stderr.trim(),
+            stdout.trim()
+        ));
+    }
+    Ok(serde_json::from_slice(&out.stdout).ok())
+}
+
+fn run_kamacite_proof_cert_receipt(
+    cert_abs: &Path,
+    lean_bin: &Path,
+    summary_json: &serde_json::Value,
+    receipt_out: &Path,
+) -> Result<String, String> {
+    let kamacite = resolve_external_tool(
+        "kamacite-validate",
+        ".cache/kamacite-target-w23/debug/kamacite-validate",
+    )
+    .or_else(|| resolve_external_tool("kamacite", ".cache/kamacite-target-w23/debug/kamacite"))
+    .ok_or_else(|| {
+        "`kamacite-validate` binary not found in PATH or ~/.local/bin for --emit-kamacite-receipt"
+            .to_owned()
+    })?;
+    let lean_ver = Command::new(lean_bin)
+        .arg("--version")
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.lines().next().unwrap_or("unknown").trim().to_owned())
+        .unwrap_or_else(|| "unknown".to_owned());
+    if let Some(parent) = receipt_out.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "failed to create parent directory for {}: {e}",
+                receipt_out.display()
+            )
+        })?;
+    }
+    static RECEIPT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = RECEIPT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let summary_tmp = std::env::temp_dir().join(format!(
+        "vein-kamacite-summary-{}-{seq}.json",
+        std::process::id()
+    ));
+    fs::write(
+        &summary_tmp,
+        serde_json::to_vec_pretty(summary_json)
+            .map_err(|e| format!("failed to serialize kamacite summary: {e}"))?,
+    )
+    .map_err(|e| format!("failed to write temp kamacite summary: {e}"))?;
+    let k_out = Command::new(&kamacite)
+        .args(["validate-vein-proof-cert", "--cert"])
+        .arg(cert_abs)
+        .arg("--summary")
+        .arg(&summary_tmp)
+        .args(["--lean-version", &lean_ver, "--out"])
+        .arg(receipt_out)
+        .output()
+        .map_err(|e| format!("failed to run {}: {e}", kamacite.display()))?;
+    let _ = fs::remove_file(&summary_tmp);
+    if !k_out.status.success() {
+        let stderr = String::from_utf8_lossy(&k_out.stderr);
+        let stdout = String::from_utf8_lossy(&k_out.stdout);
+        return Err(format!(
+            "kamacite validate-vein-proof-cert failed ({}): {} {}",
+            k_out.status,
+            stderr.trim(),
+            stdout.trim()
+        ));
+    }
+    Ok(receipt_out.to_string_lossy().into_owned())
+}
+
 struct RustNickelProbeOutcome {
     findings: Vec<RustNickelDriftFinding>,
     cache_hits: usize,
@@ -2426,9 +2530,13 @@ fn run_check_rust_nickel_drift(cli: &CliArgs) -> Result<(), String> {
     if cli.fix_rust_nickel_drift {
         let planned = plan_rust_nickel_tightening(&findings, &nickel_sources);
         if !planned.is_empty() {
-            let lean_bin = match lean_bin_opt {
-                Some(bin) => bin,
-                None => resolve_lean_binary()?,
+            let lean_bin = match &lean_bin_opt {
+                Some(bin) => bin.clone(),
+                None => {
+                    let bin = resolve_lean_binary()?;
+                    lean_bin_opt = Some(bin.clone());
+                    bin
+                }
             };
             verified_plans =
                 verify_nickel_tightening_plans(&lean_bin, planned, &rust_sources, min_nodes);
@@ -2481,6 +2589,72 @@ fn run_check_rust_nickel_drift(cli: &CliArgs) -> Result<(), String> {
         .filter(|f| f.high_confidence && f.relation == DriftRelation::StrictlyWeaker)
         .count();
 
+    let mut lean_cert_path: Option<String> = None;
+    let mut lean_cert_theorem_count = 0usize;
+    let mut compiler_lab_audit: Option<serde_json::Value> = None;
+    let mut kamacite_receipt_path: Option<String> = None;
+
+    if let Some(cert_out) = &cli.emit_lean_certs {
+        if let Some((bundle, count)) = render_rust_nickel_equiv_certs_bundle(&candidates, &findings)
+        {
+            if let Some(parent) = cert_out.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent).map_err(|e| {
+                    format!(
+                        "failed to create parent directory for {}: {e}",
+                        cert_out.display()
+                    )
+                })?;
+            }
+            fs::write(cert_out, &bundle)
+                .map_err(|e| format!("failed to write {}: {e}", cert_out.display()))?;
+            lean_cert_path = Some(cert_out.to_string_lossy().into_owned());
+            lean_cert_theorem_count = count;
+
+            if cli.verify_compiler_lab {
+                compiler_lab_audit = run_compiler_lab_audit(cert_out)?;
+            }
+            if let Some(receipt_out) = &cli.emit_kamacite_receipt {
+                let lean_bin = match &lean_bin_opt {
+                    Some(bin) => bin.clone(),
+                    None => resolve_lean_binary()?,
+                };
+                let summary_json = serde_json::json!({
+                    "shared_crate_name": "rust-nickel-equiv",
+                    "consolidated_classes": 0,
+                    "lean_verified_members": count,
+                    "rewritten_functions": 0,
+                    "inlined_wrappers": 0,
+                    "adopted_drift_functions": 0,
+                    "emitted_witness_tests": 0,
+                    "drift_findings": &findings,
+                    "rust_nickel_verified": proven_equiv,
+                    "rust_nickel_drifted": drifted,
+                });
+                kamacite_receipt_path = Some(run_kamacite_proof_cert_receipt(
+                    cert_out,
+                    &lean_bin,
+                    &summary_json,
+                    receipt_out,
+                )?);
+            }
+        } else {
+            if cli.verify_compiler_lab {
+                return Err(
+                    "--verify-compiler-lab requires at least one ProvenEquivalent Rust <-> Nickel pair to emit a Lean 4 certificate"
+                        .to_owned(),
+                );
+            }
+            if cli.emit_kamacite_receipt.is_some() {
+                return Err(
+                    "--emit-kamacite-receipt requires at least one ProvenEquivalent Rust <-> Nickel pair to emit a Lean 4 certificate"
+                        .to_owned(),
+                );
+            }
+        }
+    }
+
     let mut out = std::io::stdout().lock();
     match cli.format {
         OutputFormat::Sarif => {
@@ -2500,6 +2674,26 @@ fn run_check_rust_nickel_drift(cli: &CliArgs) -> Result<(), String> {
                 "cache_misses": outcome.cache_misses,
                 "findings": findings,
             });
+            if cli.emit_lean_certs.is_some()
+                && let Some(obj) = payload.as_object_mut()
+            {
+                obj.insert(
+                    "lean_cert_path".to_owned(),
+                    serde_json::json!(&lean_cert_path),
+                );
+                obj.insert(
+                    "lean_cert_theorem_count".to_owned(),
+                    serde_json::json!(lean_cert_theorem_count),
+                );
+                obj.insert(
+                    "compiler_lab_audit".to_owned(),
+                    serde_json::json!(&compiler_lab_audit),
+                );
+                obj.insert(
+                    "kamacite_receipt_path".to_owned(),
+                    serde_json::json!(&kamacite_receipt_path),
+                );
+            }
             if cli.fix_rust_nickel_drift
                 && let Some(obj) = payload.as_object_mut()
             {
@@ -2574,6 +2768,21 @@ fn run_check_rust_nickel_drift(cli: &CliArgs) -> Result<(), String> {
                     f.nickel_site.symbol,
                 )
                 .map_err(|e| format!("failed to write output: {e}"))?;
+            }
+            if let Some(cert_p) = &lean_cert_path {
+                writeln!(
+                    out,
+                    "  lean-certs: {cert_p} ({lean_cert_theorem_count} theorem(s))"
+                )
+                .map_err(|e| format!("failed to write output: {e}"))?;
+            }
+            if compiler_lab_audit.is_some() {
+                writeln!(out, "  compiler-lab-audit: passed")
+                    .map_err(|e| format!("failed to write output: {e}"))?;
+            }
+            if let Some(receipt_p) = &kamacite_receipt_path {
+                writeln!(out, "  kamacite-receipt: {receipt_p}")
+                    .map_err(|e| format!("failed to write output: {e}"))?;
             }
             if cli.fix_rust_nickel_drift {
                 let mode_label = if apply { "apply" } else { "dry-run" };
@@ -3054,36 +3263,7 @@ fn run_consolidate_algo_equiv(cli: &CliArgs) -> Result<(), String> {
                 "--verify-compiler-lab requires `--apply` so `{cert_rel}` exists on disk"
             ));
         };
-        let clab = resolve_external_tool(
-            "compiler-lab",
-            ".cache/compiler-lab-target-w23/debug/compiler-lab",
-        )
-        .ok_or_else(|| {
-            "`compiler-lab` binary not found in PATH or ~/.local/bin for --verify-compiler-lab"
-                .to_owned()
-        })?;
-        let tmp_out = std::env::temp_dir().join(format!("vein-clab-audit-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&tmp_out);
-        let out = Command::new(&clab)
-            .args(["validate", "vein-equiv", "--cert"])
-            .arg(&cert_abs)
-            .arg("--out")
-            .arg(&tmp_out)
-            .arg("--json")
-            .output()
-            .map_err(|e| format!("failed to run {}: {e}", clab.display()))?;
-        let _ = fs::remove_dir_all(&tmp_out);
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr);
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            return Err(format!(
-                "compiler-lab validate vein-equiv failed ({}): {} {}",
-                out.status,
-                stderr.trim(),
-                stdout.trim()
-            ));
-        }
-        compiler_lab_report = serde_json::from_slice(&out.stdout).ok();
+        compiler_lab_report = run_compiler_lab_audit(&cert_abs)?;
     }
 
     let mut kamacite_receipt_path: Option<String> = None;
@@ -3105,24 +3285,6 @@ fn run_consolidate_algo_equiv(cli: &CliArgs) -> Result<(), String> {
                 "--emit-kamacite-receipt requires `--apply` so `{cert_rel}` exists on disk"
             ));
         };
-        let kamacite = resolve_external_tool(
-            "kamacite-validate",
-            ".cache/kamacite-target-w23/debug/kamacite-validate",
-        )
-        .or_else(|| resolve_external_tool("kamacite", ".cache/kamacite-target-w23/debug/kamacite"))
-        .ok_or_else(|| {
-            "`kamacite-validate` binary not found in PATH or ~/.local/bin for --emit-kamacite-receipt"
-                .to_owned()
-        })?;
-        let lean_ver = Command::new(&lean_bin)
-            .arg("--version")
-            .output()
-            .ok()
-            .and_then(|o| String::from_utf8(o.stdout).ok())
-            .map(|s| s.lines().next().unwrap_or("unknown").trim().to_owned())
-            .unwrap_or_else(|| "unknown".to_owned());
-        let summary_tmp =
-            std::env::temp_dir().join(format!("vein-kamacite-summary-{}.json", std::process::id()));
         let summary_json = serde_json::json!({
             "shared_crate_name": built.shared_crate_name,
             "consolidated_classes": built.consolidated_classes,
@@ -3133,33 +3295,12 @@ fn run_consolidate_algo_equiv(cli: &CliArgs) -> Result<(), String> {
             "emitted_witness_tests": built.emitted_witness_tests,
             "drift_findings": drift_findings,
         });
-        fs::write(
-            &summary_tmp,
-            serde_json::to_vec_pretty(&summary_json)
-                .map_err(|e| format!("failed to serialize kamacite summary: {e}"))?,
-        )
-        .map_err(|e| format!("failed to write temp kamacite summary: {e}"))?;
-        let k_out = Command::new(&kamacite)
-            .args(["validate-vein-proof-cert", "--cert"])
-            .arg(&cert_abs)
-            .arg("--summary")
-            .arg(&summary_tmp)
-            .args(["--lean-version", &lean_ver, "--out"])
-            .arg(receipt_out)
-            .output()
-            .map_err(|e| format!("failed to run {}: {e}", kamacite.display()))?;
-        let _ = fs::remove_file(&summary_tmp);
-        if !k_out.status.success() {
-            let stderr = String::from_utf8_lossy(&k_out.stderr);
-            let stdout = String::from_utf8_lossy(&k_out.stdout);
-            return Err(format!(
-                "kamacite validate-vein-proof-cert failed ({}): {} {}",
-                k_out.status,
-                stderr.trim(),
-                stdout.trim()
-            ));
-        }
-        kamacite_receipt_path = Some(receipt_out.to_string_lossy().into_owned());
+        kamacite_receipt_path = Some(run_kamacite_proof_cert_receipt(
+            &cert_abs,
+            &lean_bin,
+            &summary_json,
+            receipt_out,
+        )?);
     }
 
     let mut out = std::io::stdout().lock();

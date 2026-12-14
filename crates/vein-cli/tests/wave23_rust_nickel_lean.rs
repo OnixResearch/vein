@@ -672,3 +672,264 @@ pub fn is_mixed_token_id(v: &str) -> bool {
     assert_eq!(recheck_json["drifted_count"], 0);
     assert_eq!(recheck_json["high_confidence_weaker_count"], 0);
 }
+
+#[test]
+fn cli_emit_lean_certs_passes_compiler_lab_3_axiom_audit_and_kamacite_receipt() {
+    let lean_bin = find_real_lean_binary()
+        .expect("expected Lean 4 binary in $HOME/.elan/bin/lean or PATH for Wave 26 certs test");
+    let scratch = ScratchDir::new("cli-w26-rn-certs");
+    let repo = scratch.0.join("demo");
+    fs::create_dir_all(&repo).unwrap();
+    scratch.put(
+        "demo/src/validators.rs",
+        r#"
+pub fn is_blake3_hex(v: &str) -> bool {
+    v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+pub fn is_canonical_digest(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix("b3:") else {
+        return false;
+    };
+    rest.len() == 64 && rest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+pub fn is_valid_segment(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 64 && s != "." && s != ".."
+}
+
+pub fn is_valid_port(p: u32) -> bool {
+    p >= 1 && p <= 65535
+}
+"#,
+    );
+    scratch.put(
+        "demo/contracts.ncl",
+        r#"
+{
+  Blake3Hex = std.contract.from_predicate (fun s => std.string.is_match "^[0-9a-f]{64}$" s),
+  CanonicalDigest = std.contract.from_predicate (fun s => std.string.is_match "^b3:[0-9a-f]{64}$" s),
+  ValidSegment = std.contract.from_predicate (fun s =>
+    std.is_string s && std.string.length s > 0 && std.string.length s <= 64 && s != "." && s != ".."
+  ),
+  ValidPort = std.contract.from_predicate (fun x => x >= 1 && x <= 65535),
+}
+"#,
+    );
+
+    let cert_path = scratch.0.join("out/RustNickelEquivCerts.lean");
+    let receipt_path = scratch.0.join("out/kamacite-rn-receipt.json");
+    let cache_dir = scratch.0.join("cache");
+    let bin = env!("CARGO_BIN_EXE_vein");
+
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let clab_dir = home.join(".cache/compiler-lab-target-w23/debug");
+    let kamacite_dir = home.join(".cache/kamacite-target-w23/debug");
+    let has_clab = clab_dir.join("compiler-lab").is_file();
+    let has_kamacite = kamacite_dir.join("kamacite-validate").is_file();
+
+    let mut path_entries: Vec<PathBuf> = Vec::new();
+    if has_clab {
+        path_entries.push(clab_dir);
+    }
+    if has_kamacite {
+        path_entries.push(kamacite_dir);
+    }
+    if let Some(existing_path) = std::env::var_os("PATH") {
+        path_entries.extend(std::env::split_paths(&existing_path));
+    }
+    let joined_path = std::env::join_paths(&path_entries).unwrap();
+
+    let mut cmd = Command::new(bin);
+    cmd.env("XDG_CACHE_HOME", &cache_dir)
+        .env("PATH", &joined_path)
+        .args(["--check-rust-nickel-drift", "--json", "--emit-lean-certs"])
+        .arg(&cert_path);
+    if has_clab {
+        cmd.arg("--verify-compiler-lab");
+    }
+    if has_kamacite {
+        cmd.arg("--emit-kamacite-receipt").arg(&receipt_path);
+    }
+    cmd.arg(&repo);
+
+    let out = cmd.output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "--emit-lean-certs failed:\nstdout={stdout}\nstderr={stderr}"
+    );
+    let json: serde_json::Value = serde_json::from_str(&stdout).expect("valid JSON");
+    assert_eq!(json["proven_equivalent_count"], 4, "{json:#}");
+    assert_eq!(json["drifted_count"], 0, "{json:#}");
+    assert_eq!(
+        json["lean_cert_path"].as_str(),
+        Some(cert_path.to_string_lossy().as_ref())
+    );
+    assert_eq!(json["lean_cert_theorem_count"], 4);
+
+    let cert_src = fs::read_to_string(&cert_path).expect("read RustNickelEquivCerts.lean");
+    assert!(
+        check_lean_proof_soundness_tokens(&cert_src).is_ok(),
+        "emitted bundle must have zero sorry/axiom:\n{cert_src}"
+    );
+    assert_eq!(cert_src.matches("import Std.Tactic.BVDecide").count(), 1);
+    assert_eq!(
+        cert_src
+            .matches("set_option linter.unusedVariables false")
+            .count(),
+        1
+    );
+
+    // Direct Lean 4 kernel check on the emitted bundle.
+    let lean_out = Command::new(&lean_bin).arg(&cert_path).output().unwrap();
+    assert!(
+        lean_out.status.success(),
+        "Lean 4 failed on RustNickelEquivCerts.lean:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&lean_out.stdout),
+        String::from_utf8_lossy(&lean_out.stderr)
+    );
+
+    if has_clab {
+        let audit = &json["compiler_lab_audit"];
+        assert_eq!(audit["passed"], serde_json::json!(true), "{audit:#}");
+        assert_eq!(
+            audit["axiom_audit_passed"],
+            serde_json::json!(true),
+            "{audit:#}"
+        );
+        assert_eq!(audit["theorem_count"], serde_json::json!(4), "{audit:#}");
+        assert_eq!(
+            audit["unapproved_axioms"],
+            serde_json::json!([]),
+            "every proven theorem must stay strictly within [propext, Classical.choice, Quot.sound]: {audit:#}"
+        );
+        let allowed = ["propext", "Classical.choice", "Quot.sound"];
+        for ax in audit["observed_axioms"].as_array().unwrap() {
+            let name = ax.as_str().unwrap();
+            assert!(
+                allowed.contains(&name),
+                "unexpected axiom `{name}` in compiler-lab audit: {audit:#}"
+            );
+        }
+    }
+
+    if has_kamacite {
+        assert_eq!(
+            json["kamacite_receipt_path"].as_str(),
+            Some(receipt_path.to_string_lossy().as_ref())
+        );
+        assert!(receipt_path.is_file(), "kamacite receipt must be written");
+        let receipt: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&receipt_path).unwrap()).unwrap();
+        assert_eq!(receipt["passed"], serde_json::json!(true), "{receipt:#}");
+        assert_eq!(
+            receipt["receipt"]["schema_version"],
+            "kamacite.vein-proof-cert-receipt.v1"
+        );
+        let proj = &receipt["receipt"]["valence_projection"];
+        assert_eq!(proj["sorry_count"], 0, "{receipt:#}");
+        assert_eq!(proj["custom_axiom_count"], 0, "{receipt:#}");
+        assert_eq!(proj["rust_nickel_verified"], 4, "{receipt:#}");
+        assert_eq!(proj["rust_nickel_drifted"], 0, "{receipt:#}");
+    }
+}
+
+#[test]
+fn cli_fix_rust_nickel_drift_tightens_timeout_lower_bound_and_stable_id_quantifier() {
+    let _lean_bin = find_real_lean_binary()
+        .expect("expected Lean 4 binary in $HOME/.elan/bin/lean or PATH for Wave 26 fix test");
+    let scratch = ScratchDir::new("cli-w26-fix-timeout-stable-id");
+    let repo = scratch.0.join("demo");
+    fs::create_dir_all(&repo).unwrap();
+    scratch.put(
+        "demo/src/limits.rs",
+        r#"
+pub fn is_valid_timeout(t: u64) -> bool {
+    t > 0 && t <= 3600
+}
+
+pub fn is_stable_id(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+"#,
+    );
+    let ncl_original = concat!(
+        "{\n",
+        "  Timeout = std.contract.from_predicate (fun x => x >= 0 && x <= 3600),\n",
+        "  StableId = std.contract.from_predicate (fun s => std.string.is_match \"^[a-z0-9_-]*$\" s),\n",
+        "}\n",
+    );
+    let ncl_path = scratch.put("demo/contracts.ncl", ncl_original);
+    let cache_dir = scratch.0.join("cache");
+    let bin = env!("CARGO_BIN_EXE_vein");
+
+    // 1. Apply `--fix-rust-nickel-drift --apply`: Lean-verifies & writes both fixes.
+    let applied = Command::new(bin)
+        .env("XDG_CACHE_HOME", &cache_dir)
+        .args([
+            "--check-rust-nickel-drift",
+            "--fix-rust-nickel-drift",
+            "--apply",
+            "--json",
+        ])
+        .arg(&repo)
+        .output()
+        .unwrap();
+    assert!(
+        applied.status.success(),
+        "apply fix failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&applied.stdout),
+        String::from_utf8_lossy(&applied.stderr)
+    );
+    let applied_json: serde_json::Value =
+        serde_json::from_slice(&applied.stdout).expect("valid apply JSON");
+    assert_eq!(applied_json["fix_mode"], "apply");
+    assert_eq!(applied_json["applied"], true);
+    assert_eq!(
+        applied_json["planned_fixes"].as_array().map(Vec::len),
+        Some(2),
+        "expected 2 Lean-verified tightening plans (Timeout + StableId): {applied_json:#}"
+    );
+
+    let updated_ncl = fs::read_to_string(&ncl_path).unwrap();
+    assert!(
+        updated_ncl.contains("x > 0 && x <= 3600"),
+        "Timeout must be tightened to `> 0`:\n{updated_ncl}"
+    );
+    assert!(
+        updated_ncl.contains("\"^[a-z0-9_-]+$\""),
+        "StableId must be tightened to `]+$`:\n{updated_ncl}"
+    );
+
+    // 2. Recheck with `--fail-on-weaker-rust-nickel-drift` must exit 0 with 2 ProvenEquivalent!
+    let recheck = Command::new(bin)
+        .env("XDG_CACHE_HOME", &cache_dir)
+        .args([
+            "--check-rust-nickel-drift",
+            "--fail-on-weaker-rust-nickel-drift",
+            "--json",
+        ])
+        .arg(&repo)
+        .output()
+        .unwrap();
+    assert!(
+        recheck.status.success(),
+        "recheck after tightening must exit 0:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&recheck.stdout),
+        String::from_utf8_lossy(&recheck.stderr)
+    );
+    let recheck_json: serde_json::Value =
+        serde_json::from_slice(&recheck.stdout).expect("valid recheck JSON");
+    assert_eq!(recheck_json["finding_count"], 2, "{recheck_json:#}");
+    assert_eq!(
+        recheck_json["proven_equivalent_count"], 2,
+        "{recheck_json:#}"
+    );
+    assert_eq!(recheck_json["drifted_count"], 0, "{recheck_json:#}");
+    assert_eq!(
+        recheck_json["high_confidence_weaker_count"], 0,
+        "{recheck_json:#}"
+    );
+}
