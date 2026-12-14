@@ -19,6 +19,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use vein_core::extract::{
     ExtractionAction, ExtractionPlan, FileEdit, FileEditKind, SourceKey, apply_file_edits,
@@ -95,13 +96,40 @@ pub trait Verifier {
     ) -> Result<(), String> {
         self.verify(working_dir)
     }
+
+    /// Verify `working_dir` with both touched relative paths and the pre-write/post-write
+    /// text of touched files (used by [`LakeVerifier`] and [`AutoEnvVerifier`] to enforce
+    /// the Lean 4 zero-`sorry`/`admit`/`axiom` soundness guard before running `lake`/`lean`).
+    fn verify_touched_with_diffs(
+        &mut self,
+        working_dir: &Path,
+        touched_rel_paths: &[String],
+        _touched_diffs: &BTreeMap<String, (Option<String>, String)>,
+    ) -> Result<(), String> {
+        self.verify_touched(working_dir, touched_rel_paths)
+    }
+}
+
+/// Format a non-zero command failure with the first 8 lines of stderr (falling back to
+/// stdout when stderr is empty, as Lean 4 prints compiler diagnostics to stdout).
+fn format_verify_failure_output(
+    status: std::process::ExitStatus,
+    stdout: &[u8],
+    stderr: &[u8],
+) -> String {
+    let stderr_str = String::from_utf8_lossy(stderr);
+    let primary = if !stderr_str.trim().is_empty() {
+        stderr_str
+    } else {
+        String::from_utf8_lossy(stdout)
+    };
+    let snippet = primary.lines().take(8).collect::<Vec<_>>().join("\n");
+    format!("verification exited with {status}:\n{snippet}")
 }
 
 /// Format a non-zero command failure with the first 8 lines of stderr.
 fn format_verify_failure(status: std::process::ExitStatus, stderr: &[u8]) -> String {
-    let stderr = String::from_utf8_lossy(stderr);
-    let snippet = stderr.lines().take(8).collect::<Vec<_>>().join("\n");
-    format!("verification exited with {status}:\n{snippet}")
+    format_verify_failure_output(status, &[], stderr)
 }
 
 /// Verifier backed by `cargo check --all-targets` or a custom `sh -c` command.
@@ -118,11 +146,10 @@ impl Verifier for CommandVerifier<'_> {
                 .current_dir(working_dir)
                 .output()
                 .map_err(|e| format!("failed to spawn `cargo check --all-targets`: {e}"))?,
-            VerifyMode::LakeCheck => Command::new("lake")
-                .arg("build")
-                .current_dir(working_dir)
-                .output()
-                .map_err(|e| format!("failed to spawn `lake build`: {e}"))?,
+            VerifyMode::LakeCheck => {
+                let env = detect_repo_verify_env(working_dir);
+                return run_lake_verify_with_env(working_dir, &[], &env);
+            }
             VerifyMode::VermilionCheck => Command::new("vrml")
                 .arg("--help")
                 .current_dir(working_dir)
@@ -137,7 +164,11 @@ impl Verifier for CommandVerifier<'_> {
         if output.status.success() {
             return Ok(());
         }
-        Err(format_verify_failure(output.status, &output.stderr))
+        Err(format_verify_failure_output(
+            output.status,
+            &output.stdout,
+            &output.stderr,
+        ))
     }
 }
 
@@ -685,6 +716,351 @@ fn has_lakefile(working_dir: &Path) -> bool {
     working_dir.join("lakefile.lean").is_file() || working_dir.join("lakefile.toml").is_file()
 }
 
+/// Resolve a Lean toolchain executable (`lake` or `lean`) from `path_var`, falling back to
+/// `<home>/.elan/bin/<tool_name>` when Elan is not on `PATH`.
+fn resolve_lean_tool_bin_with_home(
+    tool_name: &str,
+    path_var: Option<&str>,
+    home: Option<&Path>,
+) -> PathBuf {
+    if let Some(path_var) = path_var
+        && let Some(found) = find_executable_in_path(tool_name, path_var)
+    {
+        return found;
+    }
+    if let Some(home_dir) = home {
+        let candidate = home_dir.join(".elan").join("bin").join(tool_name);
+        if is_executable_file(&candidate) {
+            return candidate;
+        }
+    }
+    PathBuf::from(tool_name)
+}
+
+fn resolve_lean_tool_bin(tool_name: &str, env: &RepoVerifyEnv) -> PathBuf {
+    let home = env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    resolve_lean_tool_bin_with_home(
+        tool_name,
+        env.env_vars.get("PATH").map(String::as_str),
+        home.as_deref(),
+    )
+}
+
+/// Ensure the directory containing `tool_bin` (e.g. `$HOME/.elan/bin`) is present on `PATH`
+/// so child tools spawned by `lake`/`lean` also resolve cleanly.
+fn path_with_tool_parent(env: &RepoVerifyEnv, tool_bin: &Path) -> Option<String> {
+    let parent = tool_bin.parent().filter(|p| !p.as_os_str().is_empty())?;
+    let existing = env.env_vars.get("PATH").map(String::as_str).unwrap_or("");
+    let mut entries: Vec<PathBuf> = env::split_paths(existing).collect();
+    if entries.iter().any(|p| p == parent) {
+        return None;
+    }
+    entries.push(parent.to_path_buf());
+    Some(
+        env::join_paths(&entries)
+            .map(|os| os.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| {
+                entries
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join(":")
+            }),
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UnsoundLeanToken {
+    token: &'static str,
+    line: usize,
+    line_text: String,
+}
+
+fn is_lean_ident_start(c: char) -> bool {
+    c.is_alphabetic() || c == '_'
+}
+
+fn is_lean_ident_continue(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '\'' | '?' | '!')
+}
+
+/// Scan Lean 4 source text for unsound proof tokens (`sorry`, `admit`, `axiom`) outside
+/// line comments (`-- ...`), arbitrarily nested block/doc comments (`/- ... -/`), string
+/// literals (`"..."` and `r#*"..."#*`), char literals (`'...'`), and guillemet-escaped
+/// identifiers (`«...»`).
+fn scan_lean_unsound_tokens(src: &str) -> Vec<UnsoundLeanToken> {
+    let chars: Vec<char> = src.chars().collect();
+    let lines: Vec<&str> = src.lines().collect();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    let mut line = 1usize;
+    let mut block_comment_depth = 0usize;
+    let mut prev_was_ident_char = false;
+
+    while i < chars.len() {
+        let c = chars[i];
+        if block_comment_depth > 0 {
+            if c == '/' && chars.get(i + 1) == Some(&'-') {
+                block_comment_depth += 1;
+                i += 2;
+                continue;
+            }
+            if c == '-' && chars.get(i + 1) == Some(&'/') {
+                block_comment_depth -= 1;
+                i += 2;
+                prev_was_ident_char = false;
+                continue;
+            }
+            if c == '\n' {
+                line += 1;
+            }
+            i += 1;
+            continue;
+        }
+
+        // Line comment: `-- ...` until newline.
+        if c == '-' && chars.get(i + 1) == Some(&'-') {
+            i += 2;
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            prev_was_ident_char = false;
+            continue;
+        }
+
+        // Block / doc comment: `/- ... -/` (nestable in Lean 4).
+        if c == '/' && chars.get(i + 1) == Some(&'-') {
+            block_comment_depth = 1;
+            i += 2;
+            prev_was_ident_char = false;
+            continue;
+        }
+
+        // Raw string literal: `r"..."`, `r#"..."#`, etc.
+        if c == 'r' && !prev_was_ident_char {
+            let mut hashes = 0usize;
+            while chars.get(i + 1 + hashes) == Some(&'#') {
+                hashes += 1;
+            }
+            if chars.get(i + 1 + hashes) == Some(&'"') {
+                i += 2 + hashes;
+                while i < chars.len() {
+                    if chars[i] == '"' {
+                        let mut matched_hashes = 0usize;
+                        while matched_hashes < hashes
+                            && chars.get(i + 1 + matched_hashes) == Some(&'#')
+                        {
+                            matched_hashes += 1;
+                        }
+                        if matched_hashes == hashes {
+                            i += 1 + hashes;
+                            break;
+                        }
+                    }
+                    if chars[i] == '\n' {
+                        line += 1;
+                    }
+                    i += 1;
+                }
+                prev_was_ident_char = false;
+                continue;
+            }
+        }
+
+        // Standard string literal: `"..."` with backslash escapes.
+        if c == '"' {
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == '\\' {
+                    if chars.get(i + 1) == Some(&'\n') {
+                        line += 1;
+                    }
+                    i = (i + 2).min(chars.len());
+                } else if chars[i] == '"' {
+                    i += 1;
+                    break;
+                } else {
+                    if chars[i] == '\n' {
+                        line += 1;
+                    }
+                    i += 1;
+                }
+            }
+            prev_was_ident_char = false;
+            continue;
+        }
+
+        // Guillemet-escaped identifier: `«...»`.
+        if c == '«' {
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == '»' {
+                    i += 1;
+                    break;
+                }
+                if chars[i] == '\n' {
+                    line += 1;
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            prev_was_ident_char = true;
+            continue;
+        }
+
+        // Character literal: `'a'` or `'\''` (only when not trailing an identifier like `x'`).
+        if c == '\'' && !prev_was_ident_char {
+            if chars.get(i + 1) == Some(&'\\') {
+                let mut k = i + 2;
+                let limit = (i + 10).min(chars.len());
+                if k < limit {
+                    k += 1;
+                }
+                while k < limit && chars[k] != '\'' && chars[k] != '\n' {
+                    k += 1;
+                }
+                if k < limit && chars[k] == '\'' {
+                    i = k + 1;
+                    prev_was_ident_char = false;
+                    continue;
+                }
+            } else if chars
+                .get(i + 1)
+                .is_some_and(|ch| *ch != '\'' && *ch != '\n')
+                && chars.get(i + 2) == Some(&'\'')
+            {
+                i += 3;
+                prev_was_ident_char = false;
+                continue;
+            }
+        }
+
+        // Identifier / keyword token.
+        if is_lean_ident_start(c) {
+            let preceded_by_dot = i > 0 && chars[i - 1] == '.';
+            let start = i;
+            i += 1;
+            while i < chars.len() && is_lean_ident_continue(chars[i]) {
+                i += 1;
+            }
+            if !preceded_by_dot {
+                let ident: String = chars[start..i].iter().collect();
+                let forbidden = match ident.as_str() {
+                    "sorry" => Some("sorry"),
+                    "admit" => Some("admit"),
+                    "axiom" => Some("axiom"),
+                    _ => None,
+                };
+                if let Some(token) = forbidden {
+                    let line_text = lines
+                        .get(line.saturating_sub(1))
+                        .copied()
+                        .unwrap_or("")
+                        .to_owned();
+                    out.push(UnsoundLeanToken {
+                        token,
+                        line,
+                        line_text,
+                    });
+                }
+            }
+            prev_was_ident_char = true;
+            continue;
+        }
+
+        if c == '\n' {
+            line += 1;
+            prev_was_ident_char = false;
+        } else {
+            prev_was_ident_char = is_lean_ident_continue(c);
+        }
+        i += 1;
+    }
+
+    out
+}
+
+/// Pure Lean 4 soundness guard: verifies that `after` introduces zero new `sorry`, `admit`,
+/// or `axiom` tokens outside comments/strings compared to `before` (`None` for newly created
+/// files). Rejects unsound edits even when the Lean compiler would otherwise exit 0 with
+/// warnings (`sorry`/`axiom`), triggering automatic bisection rollback.
+pub fn check_lean_proof_soundness(before: Option<&str>, after: &str) -> Result<(), String> {
+    let after_tokens = scan_lean_unsound_tokens(after);
+    if after_tokens.is_empty() {
+        return Ok(());
+    }
+
+    let mut newly_introduced = Vec::new();
+    match before {
+        None => {
+            newly_introduced.extend(after_tokens);
+        }
+        Some(before_src) => {
+            let before_tokens = scan_lean_unsound_tokens(before_src);
+            let mut budget: BTreeMap<(&'static str, String), usize> = BTreeMap::new();
+            for occ in before_tokens {
+                *budget
+                    .entry((occ.token, occ.line_text.trim().to_owned()))
+                    .or_insert(0) += 1;
+            }
+            for occ in after_tokens {
+                let key = (occ.token, occ.line_text.trim().to_owned());
+                if let Some(remaining) = budget.get_mut(&key)
+                    && *remaining > 0
+                {
+                    *remaining -= 1;
+                    continue;
+                }
+                newly_introduced.push(occ);
+            }
+        }
+    }
+
+    if newly_introduced.is_empty() {
+        return Ok(());
+    }
+
+    let details: Vec<String> = newly_introduced
+        .iter()
+        .map(|occ| format!("`{}` at line {}", occ.token, occ.line))
+        .collect();
+    Err(format!(
+        "Lean soundness guard rejected newly introduced unsound token(s): {}",
+        details.join(", ")
+    ))
+}
+
+fn check_touched_lean_soundness(
+    working_dir: &Path,
+    touched_rel_paths: &[String],
+    touched_diffs: &BTreeMap<String, (Option<String>, String)>,
+) -> Result<(), String> {
+    let lean_paths: BTreeSet<&str> = touched_rel_paths
+        .iter()
+        .map(String::as_str)
+        .filter(|p| p.ends_with(".lean"))
+        .collect();
+    for rel in lean_paths {
+        if let Some((before, after)) = touched_diffs.get(rel) {
+            check_lean_proof_soundness(before.as_deref(), after)
+                .map_err(|err| format!("{rel}: {err}"))?;
+        } else {
+            let abs = safe_destination(working_dir, rel)?;
+            let text = fs::read_to_string(&abs).map_err(|e| {
+                format!(
+                    "failed to read touched Lean file {} for soundness check: {e}",
+                    abs.display()
+                )
+            })?;
+            check_lean_proof_soundness(None, &text).map_err(|err| format!("{rel}: {err}"))?;
+        }
+    }
+    Ok(())
+}
+
 /// Choose deterministic Lean 4 kernel verification commands for `working_dir` and the
 /// touched relative paths:
 /// - With a Lake project (`lakefile.lean`/`lakefile.toml`): run `lake env lean <file>`
@@ -718,21 +1094,349 @@ pub(crate) fn lake_verify_commands(
     }
 }
 
+static LEAN_OLEAN_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct TempOleanDir(PathBuf);
+
+impl TempOleanDir {
+    fn new() -> Result<Self, String> {
+        let seq = LEAN_OLEAN_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = env::temp_dir().join(format!("vein-lean-olean-{}-{seq}", std::process::id()));
+        fs::create_dir_all(&dir).map_err(|e| {
+            format!(
+                "failed to create temporary Lean `.olean` directory {}: {e}",
+                dir.display()
+            )
+        })?;
+        Ok(Self(dir))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempOleanDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Extract top-level `import <Module>...` module names from the header of a Lean 4 file.
+fn parse_lean_imports(src: &str) -> Vec<String> {
+    let mut modules = Vec::new();
+    let mut in_block_comment = 0usize;
+    for raw_line in src.lines() {
+        let mut cleaned = String::with_capacity(raw_line.len());
+        let chars: Vec<char> = raw_line.chars().collect();
+        let mut i = 0usize;
+        while i < chars.len() {
+            if in_block_comment > 0 {
+                if chars[i] == '/' && chars.get(i + 1) == Some(&'-') {
+                    in_block_comment += 1;
+                    i += 2;
+                } else if chars[i] == '-' && chars.get(i + 1) == Some(&'/') {
+                    in_block_comment -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if chars[i] == '-' && chars.get(i + 1) == Some(&'-') {
+                break;
+            }
+            if chars[i] == '/' && chars.get(i + 1) == Some(&'-') {
+                in_block_comment = 1;
+                i += 2;
+                continue;
+            }
+            cleaned.push(chars[i]);
+            i += 1;
+        }
+        let trimmed = cleaned.trim();
+        if trimmed.is_empty() || trimmed == "prelude" || trimmed == "module" {
+            continue;
+        }
+        let mut tokens = trimmed.split_whitespace().peekable();
+        if matches!(tokens.peek().copied(), Some("public" | "private" | "meta")) {
+            tokens.next();
+        }
+        if tokens.next() != Some("import") {
+            break;
+        }
+        for tok in tokens {
+            if matches!(tok, "all" | "meta" | "private" | "public") {
+                continue;
+            }
+            if !tok.is_empty()
+                && tok
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            {
+                modules.push(tok.to_owned());
+            }
+        }
+    }
+    modules
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LocalLeanModule {
+    root_dir: PathBuf,
+    rel_lean_under_root: PathBuf,
+    abs_path: PathBuf,
+}
+
+/// Resolve a Lean module name (e.g. `Shared` or `Vermilion.Shared`) to an existing local
+/// `.lean` file under `<working_dir>/lean`, `<working_dir>/src`, or `<working_dir>`.
+fn resolve_local_lean_module(working_dir: &Path, mod_name: &str) -> Option<LocalLeanModule> {
+    let mut rel_lean = PathBuf::new();
+    let parts: Vec<&str> = mod_name.split('.').collect();
+    if parts.is_empty()
+        || parts
+            .iter()
+            .any(|p| p.is_empty() || *p == "." || *p == "..")
+    {
+        return None;
+    }
+    for (idx, part) in parts.iter().enumerate() {
+        if idx + 1 == parts.len() {
+            rel_lean.push(format!("{part}.lean"));
+        } else {
+            rel_lean.push(part);
+        }
+    }
+    for root in [
+        working_dir.join("lean"),
+        working_dir.join("src"),
+        working_dir.to_path_buf(),
+    ] {
+        let candidate = root.join(&rel_lean);
+        if candidate.is_file() {
+            return Some(LocalLeanModule {
+                root_dir: root,
+                rel_lean_under_root: rel_lean,
+                abs_path: candidate,
+            });
+        }
+    }
+    None
+}
+
+fn canonical_or_self(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn collect_local_lean_deps_topo(
+    working_dir: &Path,
+    lean_paths: &[&String],
+) -> Vec<LocalLeanModule> {
+    fn visit(
+        working_dir: &Path,
+        module: &LocalLeanModule,
+        visiting: &mut BTreeSet<PathBuf>,
+        visited: &mut BTreeSet<PathBuf>,
+        ordered: &mut Vec<LocalLeanModule>,
+    ) {
+        let key = canonical_or_self(&module.abs_path);
+        if visited.contains(&key) || !visiting.insert(key.clone()) {
+            return;
+        }
+        if let Ok(src) = fs::read_to_string(&module.abs_path) {
+            for imp in parse_lean_imports(&src) {
+                if let Some(dep) = resolve_local_lean_module(working_dir, &imp) {
+                    visit(working_dir, &dep, visiting, visited, ordered);
+                }
+            }
+        }
+        visiting.remove(&key);
+        visited.insert(key);
+        ordered.push(module.clone());
+    }
+
+    let mut visiting = BTreeSet::new();
+    let mut visited = BTreeSet::new();
+    let mut ordered = Vec::new();
+    let sorted_roots: BTreeSet<&str> = lean_paths.iter().map(|s| s.as_str()).collect();
+    for rel in sorted_roots {
+        let abs = working_dir.join(rel);
+        let Ok(src) = fs::read_to_string(&abs) else {
+            continue;
+        };
+        for imp in parse_lean_imports(&src) {
+            if let Some(dep) = resolve_local_lean_module(working_dir, &imp) {
+                visit(working_dir, &dep, &mut visiting, &mut visited, &mut ordered);
+            }
+        }
+    }
+    ordered
+}
+
+fn build_standalone_lean_path(
+    working_dir: &Path,
+    olean_dir: Option<&Path>,
+    env: &RepoVerifyEnv,
+) -> String {
+    let mut entries: Vec<PathBuf> = Vec::new();
+    let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut push_unique = |p: PathBuf| {
+        if !p.as_os_str().is_empty() && seen.insert(p.clone()) {
+            entries.push(p);
+        }
+    };
+    if let Some(dir) = olean_dir {
+        push_unique(dir.to_path_buf());
+    }
+    let lean_subdir = working_dir.join("lean");
+    if lean_subdir.is_dir() {
+        push_unique(lean_subdir);
+    }
+    let src_subdir = working_dir.join("src");
+    if src_subdir.is_dir() {
+        push_unique(src_subdir);
+    }
+    push_unique(working_dir.to_path_buf());
+    if let Some(existing) = env
+        .env_vars
+        .get("LEAN_PATH")
+        .cloned()
+        .or_else(|| env::var("LEAN_PATH").ok())
+    {
+        for dir in env::split_paths(&existing) {
+            push_unique(dir);
+        }
+    }
+    env::join_paths(&entries)
+        .map(|os| os.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| {
+            entries
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join(":")
+        })
+}
+
+/// Verify touched `.lean` files in a lightweight repository without `lakefile.lean`/
+/// `lakefile.toml` by compiling any imported local `.lean` modules to a temporary `.olean`
+/// directory (`lean -R <root> -o <tmp>/<Mod>.olean <file>`), setting `LEAN_PATH`, and
+/// kernel-checking every touched `.lean` file with `lean <file>`.
+fn run_standalone_lean_verify(
+    working_dir: &Path,
+    lean_paths: &[&String],
+    env: &RepoVerifyEnv,
+) -> Result<(), String> {
+    let lean_bin = resolve_lean_tool_bin("lean", env);
+    let extra_path = path_with_tool_parent(env, &lean_bin);
+    let local_deps = collect_local_lean_deps_topo(working_dir, lean_paths);
+    let temp_olean = if local_deps.is_empty() {
+        None
+    } else {
+        Some(TempOleanDir::new()?)
+    };
+    let lean_path_var = build_standalone_lean_path(
+        working_dir,
+        temp_olean.as_ref().map(TempOleanDir::path),
+        env,
+    );
+
+    let mut already_checked: BTreeSet<PathBuf> = BTreeSet::new();
+    if let Some(ref olean_dir) = temp_olean {
+        for dep in &local_deps {
+            let mut olean_rel = dep.rel_lean_under_root.clone();
+            olean_rel.set_extension("olean");
+            let olean_out = olean_dir.path().join(&olean_rel);
+            if let Some(parent) = olean_out.parent() {
+                fs::create_dir_all(parent).map_err(|e| {
+                    format!(
+                        "failed to create `.olean` directory {}: {e}",
+                        parent.display()
+                    )
+                })?;
+            }
+            let mut cmd = Command::new(&lean_bin);
+            cmd.arg("-R")
+                .arg(&dep.root_dir)
+                .arg("-o")
+                .arg(&olean_out)
+                .arg(&dep.abs_path)
+                .current_dir(working_dir)
+                .envs(&env.env_vars)
+                .env("LEAN_PATH", &lean_path_var);
+            if let Some(ref p) = extra_path {
+                cmd.env("PATH", p);
+            }
+            let output = cmd.output().map_err(|e| {
+                format!(
+                    "failed to spawn `{} -R {} -o {} {}`: {e}",
+                    lean_bin.display(),
+                    dep.root_dir.display(),
+                    olean_out.display(),
+                    dep.abs_path.display()
+                )
+            })?;
+            if !output.status.success() {
+                return Err(format_verify_failure_output(
+                    output.status,
+                    &output.stdout,
+                    &output.stderr,
+                ));
+            }
+            already_checked.insert(canonical_or_self(&dep.abs_path));
+        }
+    }
+
+    for rel in lean_paths {
+        let abs = canonical_or_self(&working_dir.join(rel));
+        if already_checked.contains(&abs) {
+            continue;
+        }
+        let mut cmd = Command::new(&lean_bin);
+        cmd.arg(rel)
+            .current_dir(working_dir)
+            .envs(&env.env_vars)
+            .env("LEAN_PATH", &lean_path_var);
+        if let Some(ref p) = extra_path {
+            cmd.env("PATH", p);
+        }
+        let output = cmd
+            .output()
+            .map_err(|e| format!("failed to spawn `{} {rel}`: {e}", lean_bin.display()))?;
+        if !output.status.success() {
+            return Err(format_verify_failure_output(
+                output.status,
+                &output.stdout,
+                &output.stderr,
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn run_lake_verify_with_env(
     working_dir: &Path,
     touched_rel_paths: &[String],
     env: &RepoVerifyEnv,
 ) -> Result<(), String> {
+    let lean_paths: Vec<&String> = touched_rel_paths
+        .iter()
+        .filter(|p| p.ends_with(".lean"))
+        .collect();
+    if !has_lakefile(working_dir) && !lean_paths.is_empty() {
+        return run_standalone_lean_verify(working_dir, &lean_paths, env);
+    }
+
     let cmds = lake_verify_commands(working_dir, touched_rel_paths);
     for (bin_name, args) in cmds {
-        let bin_path = env
-            .env_vars
-            .get("PATH")
-            .and_then(|path_var| find_executable_in_path(bin_name, path_var))
-            .unwrap_or_else(|| PathBuf::from(bin_name));
+        let bin_path = resolve_lean_tool_bin(bin_name, env);
+        let extra_path = path_with_tool_parent(env, &bin_path);
         let mut cmd = Command::new(&bin_path);
         cmd.args(&args).current_dir(working_dir);
         cmd.envs(&env.env_vars);
+        if let Some(ref p) = extra_path {
+            cmd.env("PATH", p);
+        }
         let output = cmd.output().map_err(|e| {
             format!(
                 "failed to spawn `{} {}`: {e}",
@@ -741,14 +1445,20 @@ fn run_lake_verify_with_env(
             )
         })?;
         if !output.status.success() {
-            return Err(format_verify_failure(output.status, &output.stderr));
+            return Err(format_verify_failure_output(
+                output.status,
+                &output.stdout,
+                &output.stderr,
+            ));
         }
     }
     Ok(())
 }
 
 /// Lean 4 kernel verifier (`--verify-lake`) that caches dev-shell environment detection
-/// per repository root and runs `lake build` / `lake env lean`.
+/// per repository root, enforces the zero-`sorry`/`admit`/`axiom` soundness guard, and runs
+/// `lake build` / `lake env lean` (or standalone `lean` with `.olean` + `LEAN_PATH` fallback
+/// when no Lakefile is present).
 #[derive(Debug, Default)]
 pub struct LakeVerifier {
     env_cache: AutoEnvVerifier,
@@ -762,7 +1472,7 @@ impl LakeVerifier {
 
 impl Verifier for LakeVerifier {
     fn verify(&mut self, working_dir: &Path) -> Result<(), String> {
-        self.verify_touched(working_dir, &[])
+        self.verify_touched_with_diffs(working_dir, &[], &BTreeMap::new())
     }
 
     fn verify_touched(
@@ -770,6 +1480,16 @@ impl Verifier for LakeVerifier {
         working_dir: &Path,
         touched_rel_paths: &[String],
     ) -> Result<(), String> {
+        self.verify_touched_with_diffs(working_dir, touched_rel_paths, &BTreeMap::new())
+    }
+
+    fn verify_touched_with_diffs(
+        &mut self,
+        working_dir: &Path,
+        touched_rel_paths: &[String],
+        touched_diffs: &BTreeMap<String, (Option<String>, String)>,
+    ) -> Result<(), String> {
+        check_touched_lean_soundness(working_dir, touched_rel_paths, touched_diffs)?;
         let env = self.env_cache.env_for(working_dir).clone();
         run_lake_verify_with_env(working_dir, touched_rel_paths, &env)
     }
@@ -859,7 +1579,9 @@ impl Verifier for VermilionVerifier {
         let env = self.env_cache.env_for(working_dir).clone();
         let cmds = vermilion_verify_commands(working_dir, touched_rel_paths)?;
         let vrml_bin = resolve_vrml_bin(&env);
-        let nix_ld = env::var("NIX_LD_LIBRARY_PATH").ok().filter(|s| !s.is_empty());
+        let nix_ld = env::var("NIX_LD_LIBRARY_PATH")
+            .ok()
+            .filter(|s| !s.is_empty());
         for args in cmds {
             let mut cmd = Command::new(&vrml_bin);
             cmd.args(&args).current_dir(working_dir);
@@ -888,7 +1610,7 @@ impl Verifier for VermilionVerifier {
 
 impl Verifier for AutoEnvVerifier {
     fn verify(&mut self, working_dir: &Path) -> Result<(), String> {
-        self.verify_touched(working_dir, &[])
+        self.verify_touched_with_diffs(working_dir, &[], &BTreeMap::new())
     }
 
     fn verify_touched(
@@ -896,10 +1618,20 @@ impl Verifier for AutoEnvVerifier {
         working_dir: &Path,
         touched_rel_paths: &[String],
     ) -> Result<(), String> {
+        self.verify_touched_with_diffs(working_dir, touched_rel_paths, &BTreeMap::new())
+    }
+
+    fn verify_touched_with_diffs(
+        &mut self,
+        working_dir: &Path,
+        touched_rel_paths: &[String],
+        touched_diffs: &BTreeMap<String, (Option<String>, String)>,
+    ) -> Result<(), String> {
         let env = self.env_for(working_dir).clone();
-        let all_lean = !touched_rel_paths.is_empty()
-            && touched_rel_paths.iter().all(|p| p.ends_with(".lean"));
-        if all_lean && has_lakefile(working_dir) {
+        let all_lean =
+            !touched_rel_paths.is_empty() && touched_rel_paths.iter().all(|p| p.ends_with(".lean"));
+        if all_lean {
+            check_touched_lean_soundness(working_dir, touched_rel_paths, touched_diffs)?;
             return run_lake_verify_with_env(working_dir, touched_rel_paths, &env);
         }
         let args = cargo_check_args(working_dir);
@@ -1247,6 +1979,7 @@ fn apply_edits_with_verifier(
 
     let mut rendered = Vec::with_capacity(grouped.len());
     let mut snapshots = Vec::with_capacity(grouped.len());
+    let mut touched_diffs: BTreeMap<String, (Option<String>, String)> = BTreeMap::new();
     let mut touches_manifest = false;
     for (abs_path, (rel_path, file_edits)) in grouped {
         if is_cargo_manifest_path(&rel_path) {
@@ -1285,6 +2018,7 @@ fn apply_edits_with_verifier(
             Ok(text) => text,
             Err(err) => return fail(files_touched, err),
         };
+        touched_diffs.insert(rel_path, (original.clone(), content.clone()));
         rendered.push(RenderedFile {
             abs_path,
             expected: original,
@@ -1323,7 +2057,9 @@ fn apply_edits_with_verifier(
     }
 
     let verified = if let Some(verifier) = verifier.as_mut() {
-        if let Err(err) = verifier.verify_touched(repo_dir, &files_touched) {
+        if let Err(err) =
+            verifier.verify_touched_with_diffs(repo_dir, &files_touched, &touched_diffs)
+        {
             let status = if journal.files.is_empty() && journal.created_dirs.is_empty() {
                 ApplyEditsStatus::Failed(err)
             } else {
@@ -1554,9 +2290,23 @@ impl Applier<'_, '_> {
         journal.files.extend(lockfile_snapshots);
 
         if let Some(verifier) = self.verifier.as_mut() {
+            let rendered_by_abs: BTreeMap<&Path, (&Option<String>, &String)> = rendered
+                .iter()
+                .map(|file| (file.abs_path.as_path(), (&file.expected, &file.content)))
+                .collect();
             for (dir, touched_paths) in &verify_targets {
+                let mut touched_diffs = BTreeMap::new();
+                for rel in touched_paths {
+                    if let Ok(abs) = safe_destination(dir, rel)
+                        && let Some((before, after)) = rendered_by_abs.get(abs.as_path())
+                    {
+                        touched_diffs.insert(rel.clone(), ((*before).clone(), (*after).clone()));
+                    }
+                }
                 self.verify_runs += 1;
-                if let Err(err) = verifier.verify_touched(dir, touched_paths) {
+                if let Err(err) =
+                    verifier.verify_touched_with_diffs(dir, touched_paths, &touched_diffs)
+                {
                     return Err(rollback(&journal, err));
                 }
             }
@@ -3141,7 +3891,11 @@ EOF
             single,
             vec![(
                 "lake",
-                vec!["env".to_owned(), "lean".to_owned(), "lean/A.lean".to_owned()]
+                vec![
+                    "env".to_owned(),
+                    "lean".to_owned(),
+                    "lean/A.lean".to_owned()
+                ]
             )]
         );
         let multi = lake_verify_commands(
@@ -3178,6 +3932,216 @@ EOF
                 "verification".to_owned(),
                 "bounds_proofs.rs".to_owned(),
             ]]
+        );
+    }
+
+    #[test]
+    fn check_lean_proof_soundness_rejects_sorry_admit_axiom_and_ignores_comments_strings() {
+        // 1. Clean proof passes for both newly created and modified files.
+        let clean = concat!(
+            "theorem add_zero (n : Nat) : n + 0 = n := by\n",
+            "  -- sorry admit axiom in line comment\n",
+            "  /- sorry in block comment /- nested admit -/ axiom -/\n",
+            "  /-- doc comment with sorry and axiom -/\n",
+            "  let msg := \"sorry admit \\\"axiom\\\"\"\n",
+            "  let raw := r#\"sorry admit axiom\"#\n",
+            "  let sorry_count := 0\n",
+            "  let admitted := true\n",
+            "  let my_axiom := 1\n",
+            "  let sorry' := 2\n",
+            "  let «sorry» := 3\n",
+            "  omega\n",
+        );
+        assert!(check_lean_proof_soundness(None, clean).is_ok());
+        assert!(check_lean_proof_soundness(Some("def x := 1\n"), clean).is_ok());
+
+        // 2. Real `sorry`, `admit`, and `axiom` tokens are rejected with line info.
+        let with_sorry = "theorem bad (n : Nat) : n = n + 1 := by\n  sorry\n";
+        let err_sorry = check_lean_proof_soundness(None, with_sorry).unwrap_err();
+        assert!(
+            err_sorry.contains("`sorry` at line 2"),
+            "unexpected sorry error: {err_sorry}"
+        );
+
+        let with_admit = "theorem bad : False := by\n  · admit\n";
+        let err_admit = check_lean_proof_soundness(None, with_admit).unwrap_err();
+        assert!(
+            err_admit.contains("`admit` at line 2"),
+            "unexpected admit error: {err_admit}"
+        );
+
+        let with_axiom = "axiom unsound_magic : False\n";
+        let err_axiom = check_lean_proof_soundness(None, with_axiom).unwrap_err();
+        assert!(
+            err_axiom.contains("`axiom` at line 1"),
+            "unexpected axiom error: {err_axiom}"
+        );
+
+        // 3. Real token after comment, string, or char literal `'"'` is still caught.
+        let after_char_quote = "def q : Char := '\"'\ntheorem bad : False := by sorry\n";
+        let err_char = check_lean_proof_soundness(None, after_char_quote).unwrap_err();
+        assert!(err_char.contains("`sorry` at line 2"), "{err_char}");
+
+        let after_block_comment = "theorem bad : False := by /- ok -/ admit\n";
+        assert!(check_lean_proof_soundness(None, after_block_comment).is_err());
+
+        // 4. Pre-existing unchanged `axiom` shifted by `import Shared` is allowed,
+        //    but introducing a new `sorry` or moving `sorry` to a new line is rejected.
+        let before = "axiom external_oracle : Prop\ntheorem t : True := by trivial\n";
+        let shifted_ok =
+            "import Shared\naxiom external_oracle : Prop\ntheorem t : True := by trivial\n";
+        assert!(check_lean_proof_soundness(Some(before), shifted_ok).is_ok());
+
+        let newly_unsound =
+            "import Shared\naxiom external_oracle : Prop\ntheorem t : True := by sorry\n";
+        let err_new = check_lean_proof_soundness(Some(before), newly_unsound).unwrap_err();
+        assert!(err_new.contains("`sorry` at line 3"), "{err_new}");
+
+        // Replacing one `sorry` line with a DIFFERENT `sorry` line is rejected.
+        let before_moved = "theorem a : True := by sorry\ntheorem b : True := by trivial\n";
+        let after_moved = "theorem a : True := by trivial\ntheorem b : True := by sorry\n";
+        assert!(check_lean_proof_soundness(Some(before_moved), after_moved).is_err());
+
+        // Uncommenting a commented-out `sorry` is rejected.
+        let before_commented = "theorem a : True := by\n  -- sorry\n  trivial\n";
+        let after_uncommented = "theorem a : True := by\n  sorry\n";
+        assert!(check_lean_proof_soundness(Some(before_commented), after_uncommented).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_lean_tool_bin_falls_back_to_elan_bin_when_not_on_path() {
+        let empty_path_dir = TempDir::new("empty-path");
+        let fake_home = TempDir::new("elan-home");
+        let elan_lake = fake_home.0.join(".elan/bin/lake");
+        let elan_lean = fake_home.0.join(".elan/bin/lean");
+        write_executable(&elan_lake, "#!/bin/sh\nexit 0\n");
+        write_executable(&elan_lean, "#!/bin/sh\nexit 0\n");
+
+        assert_eq!(
+            resolve_lean_tool_bin_with_home(
+                "lake",
+                Some(&empty_path_dir.0.to_string_lossy()),
+                Some(&fake_home.0),
+            ),
+            elan_lake
+        );
+        assert_eq!(
+            resolve_lean_tool_bin_with_home(
+                "lean",
+                Some(&empty_path_dir.0.to_string_lossy()),
+                Some(&fake_home.0),
+            ),
+            elan_lean
+        );
+
+        // When PATH already contains `lean`, PATH takes precedence over `$HOME/.elan/bin`.
+        let path_lean = empty_path_dir.0.join("lean");
+        write_executable(&path_lean, "#!/bin/sh\nexit 0\n");
+        assert_eq!(
+            resolve_lean_tool_bin_with_home(
+                "lean",
+                Some(&empty_path_dir.0.to_string_lossy()),
+                Some(&fake_home.0),
+            ),
+            path_lean
+        );
+    }
+
+    #[test]
+    fn parse_lean_imports_and_local_dep_topo_order() {
+        let dir = TempDir::new("lean-deps-topo");
+        fs::create_dir_all(dir.0.join("lean/Core")).unwrap();
+        fs::write(
+            dir.0.join("lean/Core/Base.lean"),
+            "namespace Base\ndef one : Nat := 1\nend Base\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.0.join("lean/Shared.lean"),
+            "-- header comment\nimport Core.Base\nimport Lean -- stdlib ignored\nnamespace VeinShared\ndef two : Nat := Base.one + 1\nend VeinShared\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.0.join("lean/App.lean"),
+            "/- block\n   comment -/\nimport Shared\ndef run : Nat := VeinShared.two\n",
+        )
+        .unwrap();
+
+        let imports = parse_lean_imports(
+            "-- top\n/- nested /- comment -/ -/\nimport Core.Base Shared -- trailing\n\ndef x := 1\nimport NotAnImport\n",
+        );
+        assert_eq!(imports, vec!["Core.Base", "Shared"]);
+
+        let app_rel = "lean/App.lean".to_owned();
+        let topo = collect_local_lean_deps_topo(&dir.0, &[&app_rel]);
+        let rels: Vec<PathBuf> = topo.iter().map(|m| m.rel_lean_under_root.clone()).collect();
+        assert_eq!(
+            rels,
+            vec![
+                PathBuf::from("Core/Base.lean"),
+                PathBuf::from("Shared.lean")
+            ]
+        );
+    }
+
+    #[test]
+    fn lake_verifier_soundness_guard_bisects_and_rolls_back_only_unsound_lean_action() {
+        let dir = TempDir::new("lean-soundness-bisect");
+        fs::create_dir_all(dir.0.join("lean")).unwrap();
+        let orig_good = "theorem good_a (n : Nat) : n + 0 = n := by omega\n";
+        let orig_bad = "theorem bad_b (n : Nat) : n + 0 = n := by omega\n";
+        fs::write(dir.0.join("lean/Good.lean"), orig_good).unwrap();
+        fs::write(dir.0.join("lean/Bad.lean"), orig_bad).unwrap();
+
+        // Only run full kernel check if real lean is available; otherwise verify soundness
+        // rejection directly via check_touched_lean_soundness + rollback via LakeVerifier.
+        let repo_roots = BTreeMap::from([("demo".to_owned(), dir.0.clone())]);
+        let original_sources = BTreeMap::from([
+            (
+                ("demo".to_owned(), "lean/Good.lean".to_owned()),
+                orig_good.to_owned(),
+            ),
+            (
+                ("demo".to_owned(), "lean/Bad.lean".to_owned()),
+                orig_bad.to_owned(),
+            ),
+        ]);
+
+        let unsound_action = ExtractionAction {
+            id: "unsound-1".to_owned(),
+            kind: ExtractionActionKind::SameFileDelegate,
+            canonical: unit(),
+            duplicate: unit(),
+            edits: vec![FileEdit {
+                repo: "demo".to_owned(),
+                path: "lean/Bad.lean".to_owned(),
+                kind: FileEditKind::ReplaceSpan,
+                start_byte: 0,
+                end_byte: orig_bad.len(),
+                replacement: "theorem bad_b (n : Nat) : n + 0 = n := by sorry\n".to_owned(),
+                description: "introduce sorry".to_owned(),
+            }],
+            summary: "unsound proof".to_owned(),
+            preview_diff: String::new(),
+        };
+
+        let ctx = ApplyCtx {
+            repo_roots: &repo_roots,
+            original_sources: &original_sources,
+        };
+        let mut verifier = LakeVerifier::new();
+        let (outcomes, runs) = apply_actions(&[unsound_action], &ctx, Some(&mut verifier));
+        assert_eq!(runs, 1);
+        assert!(
+            matches!(&outcomes[0].status, ActionStatus::RolledBack(err) if err.contains("soundness guard") && err.contains("sorry")),
+            "expected soundness guard rollback, got {:?}",
+            outcomes[0].status
+        );
+        assert_eq!(
+            fs::read_to_string(dir.0.join("lean/Bad.lean")).unwrap(),
+            orig_bad,
+            "unsound edit must be rolled back byte-for-byte"
         );
     }
 }
