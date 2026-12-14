@@ -32,7 +32,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rayon::prelude::*;
 use serde_json::{Map, Value, json};
-use vein_core::algo_equiv::find_algorithmic_equivalences;
+use vein_core::algo_equiv::{
+    IndexedAlgoEntry, IndexedAlgoFn, find_algorithmic_equivalences_from_groups,
+    group_indexed_algo_functions, index_algo_functions_in_file,
+};
 use vein_core::extract::check_lean_proof_soundness_tokens;
 use vein_core::fleet_index::{DEFAULT_MIN_LEAF_FN_TOKENS, FleetExtractionMatch, FleetLeafIndex};
 use vein_core::index::AnalysisConfig;
@@ -43,7 +46,7 @@ use vein_core::lang::lean_elab::{
 };
 use vein_core::nickel_rust_equiv::{
     RustNickelDriftCandidate, RustNickelDriftFinding, build_rust_nickel_finding,
-    find_rust_nickel_candidates,
+    find_rust_nickel_candidates_from_groups, plan_rust_nickel_tightening,
 };
 use vein_core::normalize::FileExtraction;
 use vein_core::octet_api::{
@@ -53,7 +56,7 @@ use vein_core::octet_api::{
 };
 use vein_core::semantic_drift::{
     DriftCandidate, DriftRelation, SemanticDriftConfig, SemanticDriftFinding,
-    classify_drift_probes, find_semantic_drift_candidates, is_high_confidence_drift,
+    classify_drift_probes, find_semantic_drift_candidates_from_groups, is_high_confidence_drift,
     parse_bv_decide_counterexample, synthesize_full_input_witness,
 };
 use vein_core::workspace::WorkspaceGraph;
@@ -1017,7 +1020,8 @@ impl McpServer {
         )?;
 
         let sources = walk_rust_sources_for_mcp(&repos, include_tests, excludes)?;
-        let matches = find_algorithmic_equivalences(&sources, min_nodes);
+        let groups = parallel_index_algo_groups(&sources, min_nodes);
+        let matches = find_algorithmic_equivalences_from_groups(groups);
         let non_syntactic_count = matches.iter().filter(|m| !m.syntactic_match).count();
         let lean_proof_synthesized_count =
             matches.iter().filter(|m| m.lean_proof.is_some()).count();
@@ -1086,7 +1090,8 @@ impl McpServer {
             min_nodes,
             min_similarity,
         };
-        let candidates = find_semantic_drift_candidates(&sources, &cfg);
+        let groups = parallel_index_algo_groups(&sources, cfg.min_nodes);
+        let candidates = find_semantic_drift_candidates_from_groups(&groups, &cfg);
 
         if verify_lean && let Some(lean_bin) = find_lean_binary() {
             let findings = if candidates.is_empty() {
@@ -1189,7 +1194,12 @@ impl McpServer {
             }
         }
 
-        let candidates = find_rust_nickel_candidates(&rust_sources, &nickel_sources, min_nodes);
+        let candidates = if nickel_sources.is_empty() {
+            Vec::new()
+        } else {
+            let rust_groups = parallel_index_algo_groups(&rust_sources, min_nodes);
+            find_rust_nickel_candidates_from_groups(rust_groups, &nickel_sources)
+        };
 
         if verify_lean && let Some(lean_bin) = find_lean_binary() {
             let findings = if candidates.is_empty() {
@@ -1202,6 +1212,11 @@ impl McpServer {
                 .filter(|f| f.relation == DriftRelation::ProvenEquivalent)
                 .count();
             let drifted_count = findings.len().saturating_sub(proven_equivalent_count);
+            let high_confidence_weaker_count = findings
+                .iter()
+                .filter(|f| f.high_confidence && f.relation == DriftRelation::StrictlyWeaker)
+                .count();
+            let planned_fixes = plan_rust_nickel_tightening(&findings, &nickel_sources);
             let shown = &findings[..findings.len().min(max_findings)];
             return Ok(json!({
                 "mode": "rust-nickel-drift",
@@ -1212,6 +1227,8 @@ impl McpServer {
                 "finding_count": findings.len(),
                 "proven_equivalent_count": proven_equivalent_count,
                 "drifted_count": drifted_count,
+                "high_confidence_weaker_count": high_confidence_weaker_count,
+                "planned_fixes": planned_fixes,
                 "findings": shown,
                 "elapsed_ms": elapsed_ms(started),
             }));
@@ -1241,11 +1258,24 @@ impl McpServer {
             "finding_count": 0,
             "proven_equivalent_count": 0,
             "drifted_count": 0,
+            "high_confidence_weaker_count": 0,
+            "planned_fixes": [],
             "findings": [],
             "candidates": candidate_summaries,
             "elapsed_ms": elapsed_ms(started),
         }))
     }
+}
+
+fn parallel_index_algo_groups(
+    rust_sources: &[(String, String, String)],
+    min_nodes: usize,
+) -> BTreeMap<(usize, String), Vec<IndexedAlgoFn>> {
+    let entries: Vec<IndexedAlgoEntry> = rust_sources
+        .par_iter()
+        .flat_map_iter(|(repo, path, src)| index_algo_functions_in_file(repo, path, src, min_nodes))
+        .collect();
+    group_indexed_algo_functions(entries)
 }
 
 fn walk_rust_sources_for_mcp(
@@ -2475,7 +2505,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "vein_check_rust_nickel_drift",
-            "description": "Discover domain-aligned cross-language Rust validator and Nickel contract predicate pairs across `repos` and optionally verify equivalence, directional drift, and pointwise `bv_decide` counterexamples using Lean 4.",
+            "description": "Discover domain-aligned cross-language Rust validator and Nickel contract predicate pairs across `repos` and optionally verify equivalence, directional drift, pointwise `bv_decide` counterexamples, and read-only Nickel tightening plans using Lean 4.",
             "annotations": read_only,
             "inputSchema": {
                 "type": "object",
@@ -5967,17 +5997,15 @@ pub fn check_hex_extra(v: &str) -> bool {
                 "}\n",
             ),
         );
-        root.write(
-            "repo-a/contracts/policy.ncl",
-            concat!(
-                "let Blake3Hex = std.contract.from_predicate (fun s => std.string.is_match \"^[0-9a-fA-F]{64}$\" s) in\n",
-                "let ValidPort = std.contract.from_predicate (fun p => p >= 1 && p <= 65535) in\n",
-                "{\n",
-                "  Blake3Hex = Blake3Hex,\n",
-                "  ValidPort = ValidPort,\n",
-                "}\n",
-            ),
+        let ncl_original = concat!(
+            "let Blake3Hex = std.contract.from_predicate (fun s => std.string.is_match \"^[0-9a-fA-F]{64}$\" s) in\n",
+            "let ValidPort = std.contract.from_predicate (fun p => p >= 1 && p <= 65535) in\n",
+            "{\n",
+            "  Blake3Hex = Blake3Hex,\n",
+            "  ValidPort = ValidPort,\n",
+            "}\n",
         );
+        root.write("repo-a/contracts/policy.ncl", ncl_original);
         let repos = json!([root.path_str("repo-a")]);
 
         // 1. Default mode (`verify_lean: false`) returns candidate summaries without invoking Lean.
@@ -5999,6 +6027,11 @@ pub fn check_hex_extra(v: &str) -> bool {
         assert_eq!(unverified["candidate_count"], 2, "{unverified:#}");
         assert_eq!(unverified["proven_equivalent_count"], 0, "{unverified:#}");
         assert_eq!(unverified["drifted_count"], 0, "{unverified:#}");
+        assert_eq!(
+            unverified["high_confidence_weaker_count"], 0,
+            "{unverified:#}"
+        );
+        assert_eq!(unverified["planned_fixes"], json!([]), "{unverified:#}");
         let cands = unverified["candidates"].as_array().unwrap();
         assert_eq!(cands.len(), 2, "{unverified:#}");
         assert!(
@@ -6034,6 +6067,27 @@ pub fn check_hex_extra(v: &str) -> bool {
             assert_eq!(verified["finding_count"], 2, "{verified:#}");
             assert_eq!(verified["proven_equivalent_count"], 1, "{verified:#}");
             assert_eq!(verified["drifted_count"], 1, "{verified:#}");
+            assert_eq!(verified["high_confidence_weaker_count"], 1, "{verified:#}");
+            let planned_fixes = verified["planned_fixes"].as_array().unwrap();
+            assert_eq!(planned_fixes.len(), 1, "{verified:#}");
+            assert_eq!(planned_fixes[0]["symbol"], "Blake3Hex", "{verified:#}");
+            assert_eq!(
+                planned_fixes[0]["path"], "contracts/policy.ncl",
+                "{verified:#}"
+            );
+            assert_eq!(
+                planned_fixes[0]["old_regex"], "^[0-9a-fA-F]{64}$",
+                "{verified:#}"
+            );
+            assert_eq!(
+                planned_fixes[0]["new_regex"], "^[0-9a-f]{64}$",
+                "{verified:#}"
+            );
+            // MCP is strictly read-only: planning fixes must not mutate disk.
+            assert_eq!(
+                fs::read_to_string(root.0.join("repo-a/contracts/policy.ncl")).unwrap(),
+                ncl_original
+            );
             let findings = verified["findings"].as_array().unwrap();
             assert_eq!(findings[0]["rust_site"]["symbol"], "is_blake3_hex");
             assert_eq!(findings[0]["nickel_site"]["symbol"], "Blake3Hex");

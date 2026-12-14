@@ -39,6 +39,9 @@ crates/vein-core/src/
   types.rs          structural type-shape fingerprinting (structs, enums, traits, serde, aliases)
   scope.rs          lexical scope & item-path context shared by normalize.rs and blocks.rs
   semantic.rs       SemanticOracle: type aliases, inherent/prelude-safe methods, literal typing
+  algo_equiv.rs     bounded e-graph algorithmic equivalence engine (`AlgoExpr` + canonical IR/hash)
+  semantic_drift.rs same-signature non-equivalent Rust drift discovery & `bv_decide` witness parser
+  nickel_rust_equiv.rs cross-language Rust <-> Nickel equivalence/drift Lean 4 probes & tightening plans
   lang/
     mod.rs          SourceLanguage, per-language dispatch, shared lexer/unit-extraction support
     lean.rs         Lean 4 frontend (statement/proof split, section `variable` telescope,
@@ -76,6 +79,10 @@ crates/vein-core/src/
     planner.rs      plan_extractions, canonical root selection, policy dispatch, delegation calls
     diff.rs         render_unified_diff
     lean.rs         Lean 4 shared-module extractor (`--extract-lean`) + proof tactic-macro plans
+    lean_proof.rs   direct Lean 4 equivalence proof synthesizer for pure Rust functions (0 `sorry`/axiom)
+    algo_consolidate.rs proof-carrying algorithmic consolidation planner & Lean-gated `FileEdit` builder
+    kani_proof.rs   Kani differential equivalence & panic-freedom harness + `compiler-lab` manifest builder
+    mir_bridge.rs   Charon LLBC / rustc MIR JSON ingestion & MIR-level algorithmic equivalence finder
     nickel.rs       Nickel lexer + `let`-chain scoping; duplicated top-level bindings ->
                     one shared `.ncl` record module (`--extract-nickel`), Tier 2 otherwise
     vermilion_proof.rs Verus + Vermilion equivalence proof harness synthesizer for pure Rust fns
@@ -84,6 +91,7 @@ crates/vein-cli/src/
   cli.rs            clap parser -> resolved CliArgs (ExtractMode, VerifyMode, OutputFormat,
                     FeatureRequests, `--lang` set, `--extract-lean`, `--verify-lake`,
                     `--verify-vermilion`, `--lean-elab-json`, `--emit-lean-dumper`, ...)
+  git_diff.rs       PR-diff line-range resolver (`--diff-base <REV>`) for diff-scoped findings
   walk.rs           ignore::WalkBuilder walk (.gitignore, hidden, symlinks, skips) + rayon reads;
                     (SourceFile, SourceLanguage) pairs for `--lang` and `Cargo.toml` manifests
   cache.rs          content-addressed FileExtraction cache keyed by settings + language
@@ -93,8 +101,9 @@ crates/vein-cli/src/
   mcp.rs            read-only JSON-RPC 2.0 stdio MCP server (`vein mcp`, multi-language)
 crates/vein-core/tests/  proptest invariants (proptest_invariants.rs)
 crates/vein-cli/tests/   end-to-end binary tests (extract, apply_safety, cache_workspace, same_repo,
-                         wave3, wave4_6, wave7 `--extract-nickel`, wave13_lean)
-workflows/               Lattice Nickel workflows (fleet-seam-audit.ncl, verify-vermilion-core.ncl)
+                         wave3, wave4_6, wave7 `--extract-nickel`, wave13_lean, wave23_rust_nickel_lean)
+workflows/               Lattice Nickel workflows (fleet-seam-audit.ncl, verify-vermilion-core.ncl,
+                         proof-carrying-consolidation.ncl)
 ```
 
 ## Commands

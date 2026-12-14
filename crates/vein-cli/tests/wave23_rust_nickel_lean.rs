@@ -1027,3 +1027,171 @@ pub fn is_blake3_hex_mixed(s: &str) -> bool {
         "expected uppercase hex counterexample byte ('A'..'F') in `{cex}`"
     );
 }
+
+#[test]
+fn cli_emit_kamacite_receipt_is_bit_for_bit_identical_across_different_checkout_dirs() {
+    let _lean_bin = find_real_lean_binary()
+        .expect("expected Lean 4 binary in $HOME/.elan/bin/lean or PATH for Kamacite repro test");
+
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let kamacite_dir = home
+        .as_ref()
+        .map(|h| h.join(".cache/kamacite-target-w23/debug"))
+        .filter(|dir| dir.join("kamacite-validate").is_file());
+    let has_kamacite_in_path = std::env::var_os("PATH").is_some_and(|path_var| {
+        std::env::split_paths(&path_var).any(|dir| dir.join("kamacite-validate").is_file())
+    });
+    if kamacite_dir.is_none() && !has_kamacite_in_path {
+        eprintln!("skipping: `kamacite-validate` binary not found in PATH or ~/.cache");
+        return;
+    }
+
+    let mut path_entries: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = kamacite_dir {
+        path_entries.push(dir);
+    }
+    if let Some(existing_path) = std::env::var_os("PATH") {
+        path_entries.extend(std::env::split_paths(&existing_path));
+    }
+    let joined_path = std::env::join_paths(&path_entries).unwrap();
+
+    let digest_rs = r#"
+pub fn is_blake3_hex(v: &str) -> bool {
+    v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+pub fn is_canonical_digest(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix("b3:") else {
+        return false;
+    };
+    rest.len() == 64 && rest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+"#;
+    let contracts_ncl = r#"
+{
+  Blake3Hex = std.contract.from_predicate (fun s => std.string.is_match "^[0-9a-f]{64}$" s),
+  CanonicalDigest = std.contract.from_predicate (fun s => std.string.is_match "^b3:[0-9a-f]{64}$" s),
+}
+"#;
+
+    let scratch_a = ScratchDir::new("kamacite-repro-checkout-a");
+    let scratch_b = ScratchDir::new("kamacite-repro-checkout-b");
+    let checkout_a = scratch_a.0.join("demo");
+    let checkout_b = scratch_b.0.join("demo");
+    assert_ne!(checkout_a, checkout_b);
+
+    scratch_a.put("demo/src/digest.rs", digest_rs);
+    scratch_a.put("demo/contracts.ncl", contracts_ncl);
+    scratch_b.put("demo/src/digest.rs", digest_rs);
+    scratch_b.put("demo/contracts.ncl", contracts_ncl);
+
+    let bin = env!("CARGO_BIN_EXE_vein");
+    let run_in_checkout = |scratch: &ScratchDir, checkout: &Path| -> (String, serde_json::Value) {
+        let cert_path = checkout.join("proofs/RustNickelEquivCerts.lean");
+        let receipt_path = checkout.join("proofs/receipt.json");
+        let cache_dir = scratch.0.join("cache");
+        let out = Command::new(bin)
+            .env("XDG_CACHE_HOME", &cache_dir)
+            .env("PATH", &joined_path)
+            .args(["--check-rust-nickel-drift", "--emit-lean-certs"])
+            .arg(&cert_path)
+            .arg("--emit-kamacite-receipt")
+            .arg(&receipt_path)
+            .arg(checkout)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "vein --emit-kamacite-receipt failed in {}:\nstdout={}\nstderr={}",
+            checkout.display(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            receipt_path.is_file(),
+            "receipt missing at {}",
+            receipt_path.display()
+        );
+        let raw = fs::read_to_string(&receipt_path).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        (raw, parsed)
+    };
+
+    let (raw_a, receipt_a) = run_in_checkout(&scratch_a, &checkout_a);
+    let (raw_b, receipt_b) = run_in_checkout(&scratch_b, &checkout_b);
+
+    assert_eq!(
+        receipt_a["passed"],
+        serde_json::json!(true),
+        "{receipt_a:#}"
+    );
+    assert_eq!(
+        receipt_b["passed"],
+        serde_json::json!(true),
+        "{receipt_b:#}"
+    );
+
+    assert_eq!(
+        receipt_a["receipt"]["cert_envelope"]["path"].as_str(),
+        Some("proofs/RustNickelEquivCerts.lean"),
+        "checkout_a receipt must record repo-relative logical cert path: {receipt_a:#}"
+    );
+    assert_eq!(
+        receipt_b["receipt"]["cert_envelope"]["path"].as_str(),
+        Some("proofs/RustNickelEquivCerts.lean"),
+        "checkout_b receipt must record repo-relative logical cert path: {receipt_b:#}"
+    );
+    assert_eq!(
+        receipt_a["json_projection"]["cert_envelope"]["path"].as_str(),
+        Some("proofs/RustNickelEquivCerts.lean"),
+        "checkout_a json_projection must record repo-relative logical cert path: {receipt_a:#}"
+    );
+    assert_eq!(
+        receipt_b["json_projection"]["cert_envelope"]["path"].as_str(),
+        Some("proofs/RustNickelEquivCerts.lean"),
+        "checkout_b json_projection must record repo-relative logical cert path: {receipt_b:#}"
+    );
+
+    let id_a = receipt_a["receipt"]["receipt_identity"]["hex"]
+        .as_str()
+        .filter(|s| s.len() == 64)
+        .unwrap_or_else(|| panic!("missing checkout_a receipt_identity.hex: {receipt_a:#}"));
+    let id_b = receipt_b["receipt"]["receipt_identity"]["hex"]
+        .as_str()
+        .filter(|s| s.len() == 64)
+        .unwrap_or_else(|| panic!("missing checkout_b receipt_identity.hex: {receipt_b:#}"));
+    assert_eq!(
+        receipt_a["receipt"]["receipt_identity"], receipt_b["receipt"]["receipt_identity"],
+        "receipt_identity must be identical across different checkout directories:\nA={receipt_a:#}\nB={receipt_b:#}"
+    );
+    assert_eq!(id_a, id_b);
+
+    let val_a = receipt_a["receipt"]["valence_projection_identity"]["hex"]
+        .as_str()
+        .filter(|s| s.len() == 64)
+        .unwrap_or_else(|| {
+            panic!("missing checkout_a valence_projection_identity.hex: {receipt_a:#}")
+        });
+    let val_b = receipt_b["receipt"]["valence_projection_identity"]["hex"]
+        .as_str()
+        .filter(|s| s.len() == 64)
+        .unwrap_or_else(|| {
+            panic!("missing checkout_b valence_projection_identity.hex: {receipt_b:#}")
+        });
+    assert_eq!(
+        receipt_a["receipt"]["valence_projection_identity"],
+        receipt_b["receipt"]["valence_projection_identity"],
+        "valence_projection_identity must be identical across different checkout directories:\nA={receipt_a:#}\nB={receipt_b:#}"
+    );
+    assert_eq!(val_a, val_b);
+
+    assert_eq!(
+        raw_a, raw_b,
+        "Kamacite receipt bytes must be bit-for-bit identical across different checkout directories"
+    );
+    assert!(
+        !raw_a.contains(scratch_a.0.to_string_lossy().as_ref())
+            && !raw_b.contains(scratch_b.0.to_string_lossy().as_ref()),
+        "Kamacite receipt must not leak host/temp checkout directory paths"
+    );
+}
