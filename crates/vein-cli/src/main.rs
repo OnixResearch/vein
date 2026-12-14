@@ -799,10 +799,17 @@ fn plan_lean(
         })
         .map(|(key, text)| (key.clone(), text.clone()))
         .collect();
+    let (parameterize, max_params) = match cli.features.parameterize {
+        ParameterizeMode::Off => (false, vein_core::extract::DEFAULT_LEAN_MAX_PARAMS),
+        ParameterizeMode::Enabled { max_params }
+        | ParameterizeMode::WithClosures { max_params } => (true, max_params),
+    };
     let config = LeanExtractConfig {
         target_module: target.clone(),
         import_module: None,
         min_tokens: cli.min_tokens.unwrap_or(DEFAULT_LEAN_MIN_TOKENS),
+        parameterize,
+        max_params,
     };
     let lean_plan = plan_lean_extractions(&lean_sources, &config);
     plan.actions.extend(lean_plan.actions);

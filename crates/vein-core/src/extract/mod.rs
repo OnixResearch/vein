@@ -68,6 +68,7 @@ mod diff_proof;
 mod edits;
 mod equivalence;
 mod lean;
+mod lean_anti_unify;
 mod lean_proof;
 mod methods;
 mod nickel;
@@ -95,6 +96,10 @@ pub(crate) use edits::strip_unused_mut_param_edits;
 pub use lean::{
     DEFAULT_LEAN_MIN_TOKENS, LEAN_MODULE_HEADER, LeanExtractConfig, lean_module_name_from_path,
     plan_lean_extractions, validate_lean_target,
+};
+pub use lean_anti_unify::{
+    DEFAULT_LEAN_MAX_PARAMS, LeanAntiUnifyResult, LeanHoleParam, LeanLiteralType,
+    anti_unify_lean_decls, anti_unify_lean_pair,
 };
 pub use lean_proof::{
     LEAN_EQUIV_BUNDLE_HEADER, LEAN_EQUIV_HEADER, check_lean_proof_soundness_tokens,
@@ -309,6 +314,10 @@ pub enum ExtractionActionKind {
     NickelContractExtract,
     /// Duplicated top-level Lean declarations lifted into one shared `.lean` module.
     LeanSharedExtract,
+    /// Near-clone Lean declarations anti-unified into a parameterized shared helper.
+    LeanParameterizedExtract,
+    /// Exact repeated Lean `by <tactics>` proof bodies lifted into a shared tactic macro.
+    LeanTacticMacroExtract,
     /// First-party function rewritten to delegate to a `pub fn` in a direct dependency.
     DelegateToDependency,
 }
