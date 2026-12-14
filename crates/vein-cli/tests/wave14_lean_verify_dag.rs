@@ -351,6 +351,89 @@ fn generate_lean_proofs_workflow_has_five_stages_and_passes_lattice_import_check
     assert!(stdout.contains("edges: 4"), "{stdout}");
 }
 
+#[test]
+fn emit_lean_dumper_runs_under_real_lake_and_feeds_vein() {
+    let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) else {
+        return;
+    };
+    let lake_bin = PathBuf::from(&home).join(".elan/bin/lake");
+    if !lake_bin.is_file() {
+        return;
+    }
+
+    let tmp = ScratchDir::new("elab-dumper");
+    tmp.put(
+        "lakefile.lean",
+        "import Lake\nopen Lake DSL\n\npackage dumpTest where\n\nlean_lib DumpTest where\n",
+    );
+    tmp.put(
+        "DumpTest/A.lean",
+        "theorem add_zero_a (n : Nat) : n + 0 = n := by omega\n",
+    );
+    tmp.put(
+        "DumpTest/B.lean",
+        "theorem add_zero_b (m : Nat) : m + 0 = m := by omega\n",
+    );
+
+    let dumper_path = tmp.0.join("vein_elab_dump.lean");
+    let emit_out = exec_vein_with_path(
+        &["--emit-lean-dumper", dumper_path.to_str().unwrap()],
+        None,
+    );
+    assert!(
+        emit_out.status.success(),
+        "--emit-lean-dumper failed: {}",
+        String::from_utf8_lossy(&emit_out.stderr)
+    );
+
+    let elan_dir = PathBuf::from(&home).join(".elan/bin");
+    let cur_path = env::var_os("PATH").unwrap_or_default();
+    let mut dirs = vec![elan_dir];
+    dirs.extend(env::split_paths(&cur_path));
+    let with_elan = env::join_paths(&dirs).unwrap();
+
+    let build_out = Command::new(&lake_bin)
+        .args(["build", "DumpTest.A", "DumpTest.B"])
+        .current_dir(&tmp.0)
+        .env("PATH", &with_elan)
+        .output()
+        .unwrap();
+    assert!(
+        build_out.status.success(),
+        "lake build failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&build_out.stdout),
+        String::from_utf8_lossy(&build_out.stderr)
+    );
+
+    let dump_out = Command::new(&lake_bin)
+        .args([
+            "env",
+            "lean",
+            "--run",
+            dumper_path.to_str().unwrap(),
+            "DumpTest.A",
+            "DumpTest.B",
+        ])
+        .current_dir(&tmp.0)
+        .env("PATH", &with_elan)
+        .output()
+        .unwrap();
+    assert!(
+        dump_out.status.success(),
+        "lake env lean --run dumper failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&dump_out.stdout),
+        String::from_utf8_lossy(&dump_out.stderr)
+    );
+    let elab_json: Value = serde_json::from_slice(&dump_out.stdout).expect("valid elab JSON");
+    assert_eq!(elab_json["schema_version"], 1);
+    let decls = elab_json["decls"].as_array().unwrap();
+    assert!(
+        decls.iter().any(|d| d["name"] == "add_zero_a")
+            && decls.iter().any(|d| d["name"] == "add_zero_b"),
+        "expected both theorems in elaborated dump: {elab_json}"
+    );
+}
+
 fn find_lattice_bin() -> Option<PathBuf> {
     if let Some(path_var) = env::var_os("PATH") {
         for dir in env::split_paths(&path_var) {

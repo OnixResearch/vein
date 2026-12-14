@@ -107,7 +107,7 @@ def main (args : List String) : IO Unit := do
     IO.eprintln "usage: lake env lean --run vein_elab_dump.lean <ModuleName>..."
     IO.Process.exit 1
   initSearchPath (← findSysroot)
-  let imports := args.map fun m => { module := m.toName : Import }
+  let imports := args.toArray.map fun m => { module := m.toName : Import }
   let env ← importModules imports {}
   let mut items : Array Json := #[]
   for modName in args do
