@@ -43,30 +43,7 @@ pub(crate) fn canonical_or_self(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// Truncate `text` to at most `max_bytes` UTF-8 bytes without splitting a character,
-/// appending `"\n... [truncated]"` when truncation occurs and space permits.
-pub(crate) fn bound_utf8_snippet(text: &str, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text.to_owned();
-    }
-    const SUFFIX: &str = "\n... [truncated]";
-    let (budget, append_suffix) = if max_bytes <= SUFFIX.len() {
-        (max_bytes, false)
-    } else {
-        (max_bytes - SUFFIX.len(), true)
-    };
-    let mut cut = budget;
-    while cut > 0 && !text.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    if !append_suffix {
-        return text[..cut].to_owned();
-    }
-    let mut out = String::with_capacity(cut + SUFFIX.len());
-    out.push_str(&text[..cut]);
-    out.push_str(SUFFIX);
-    out
-}
+pub(crate) use vein_core::fleet_index::truncate_utf8_bytes as bound_utf8_snippet;
 
 /// Resolve a stable repository name from its directory (canonicalizing `.`).
 pub fn resolve_repo_name(repo_dir: &Path) -> String {

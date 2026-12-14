@@ -1073,13 +1073,7 @@ fn write_bytes_atomically(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn normalize_crate_rel_path(path: &str) -> String {
-    let mut normalized = path.replace('\\', "/");
-    while let Some(stripped) = normalized.strip_prefix("./") {
-        normalized = stripped.to_owned();
-    }
-    normalized
-}
+use vein_core::fleet_index::normalize_rel_path as normalize_crate_rel_path;
 
 fn run_build_fleet_index(cli: &CliArgs, out_path: &Path) -> Result<(), String> {
     reject_sarif(cli, "--build-fleet-index")?;
