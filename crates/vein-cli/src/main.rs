@@ -35,7 +35,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 
 use vein_core::algo_equiv::find_algorithmic_equivalences;
 use vein_core::arch_seams::{ArchAuditConfig, VendorDriftStatus, run_arch_audit};
@@ -46,9 +46,10 @@ use vein_core::extract::{
     DEFAULT_LEAN_MIN_TOKENS, DEFAULT_NICKEL_MIN_TOKENS, DepDelegationPolicy, ExtractConfig,
     ExtractionActionKind, ExtractionPlan, FileEdit, LeanExtractConfig, ManualPlanReason,
     MethodExtraction, NickelExtractConfig, PrivateInlinePolicy, SemanticInferencePolicy,
-    SourceKey, apply_file_edits, plan_cross_repo_nickel_extraction,
-    plan_extractions_with_unit_graph, plan_lean_extractions, plan_nickel_extractions,
-    render_unified_diff, validate_lean_target, validate_nickel_target,
+    SourceKey, apply_file_edits, check_lean_proof_soundness_tokens,
+    plan_cross_repo_nickel_extraction, plan_extractions_with_unit_graph, plan_lean_extractions,
+    plan_nickel_extractions, render_unified_diff, sanitize_lean_ident, validate_lean_target,
+    validate_nickel_target,
 };
 use vein_core::extract_dag::{ExtractDagConfig, build_extract_dag};
 use vein_core::fleet_index::{FleetLeafIndex, LeafCrateInput, parse_lib_target};
@@ -1816,8 +1817,80 @@ fn run_audit_arch(cli: &CliArgs) -> Result<(), String> {
 }
 
 fn run_find_algo_equiv(cli: &CliArgs) -> Result<(), String> {
+    fn build_emitted_record(
+        match_index: usize,
+        left_symbol: &str,
+        right_symbol: &str,
+        lean_path: Option<String>,
+        verus_path: Option<String>,
+        verified: Option<bool>,
+        error: Option<String>,
+    ) -> serde_json::Value {
+        let mut obj = serde_json::Map::new();
+        obj.insert("match_index".to_owned(), serde_json::json!(match_index));
+        obj.insert("left_symbol".to_owned(), serde_json::json!(left_symbol));
+        obj.insert("right_symbol".to_owned(), serde_json::json!(right_symbol));
+        if let Some(p) = lean_path {
+            obj.insert("lean_path".to_owned(), serde_json::json!(p));
+        }
+        if let Some(p) = verus_path {
+            obj.insert("verus_path".to_owned(), serde_json::json!(p));
+        }
+        if let Some(v) = verified {
+            obj.insert("verified".to_owned(), serde_json::json!(v));
+        }
+        if let Some(e) = error {
+            obj.insert("error".to_owned(), serde_json::json!(e));
+        }
+        serde_json::Value::Object(obj)
+    }
+
+    fn resolve_lean_binary() -> Result<PathBuf, String> {
+        if let Some(path_var) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                let candidate = dir.join("lean");
+                if candidate.is_file() {
+                    return Ok(candidate);
+                }
+            }
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            let elan_lean = PathBuf::from(home).join(".elan/bin/lean");
+            if elan_lean.is_file() {
+                return Ok(elan_lean);
+            }
+        }
+        Err("Lean 4 binary `lean` not found in PATH or $HOME/.elan/bin/lean".to_owned())
+    }
+
+    fn verify_emitted_lean_file(lean_bin: &Path, lean_path: &Path) -> Result<(), String> {
+        let on_disk = fs::read_to_string(lean_path)
+            .map_err(|e| format!("failed to read {}: {e}", lean_path.display()))?;
+        check_lean_proof_soundness_tokens(&on_disk)?;
+        let output = Command::new(lean_bin)
+            .arg(lean_path)
+            .output()
+            .map_err(|e| format!("failed to execute {}: {e}", lean_bin.display()))?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            let detail = match (stderr.is_empty(), stdout.is_empty()) {
+                (false, true) => stderr,
+                (true, false) => stdout,
+                (false, false) => format!("{stderr}\n{stdout}"),
+                (true, true) => format!("exit status {}", output.status),
+            };
+            Err(detail)
+        }
+    }
+
     if cli.format == OutputFormat::Sarif {
         return Err("--sarif cannot be combined with --find-algo-equiv".to_owned());
+    }
+    if cli.verify_mode == VerifyMode::LakeCheck && cli.emit_lean_proofs.is_none() {
+        return Err("--verify-lake with --find-algo-equiv requires --emit-lean-proofs <DIR>".to_owned());
     }
     let file_cfg = load_file_config(cli)?;
     let mut excludes = file_cfg.exclude.clone();
@@ -1838,18 +1911,110 @@ fn run_find_algo_equiv(cli: &CliArgs) -> Result<(), String> {
     let min_nodes = cli.min_tokens.unwrap_or(5);
     let matches = find_algorithmic_equivalences(&sources, min_nodes);
     let non_syntactic = matches.iter().filter(|m| !m.syntactic_match).count();
+
+    let verify_lake = cli.verify_mode == VerifyMode::LakeCheck;
+    let mut emitted_proofs: Option<Vec<serde_json::Value>> = None;
+    let mut verified_count = 0usize;
+    let mut verify_failures: Vec<String> = Vec::new();
+
+    if let Some(out_dir) = &cli.emit_lean_proofs {
+        fs::create_dir_all(out_dir).map_err(|e| {
+            format!(
+                "failed to create Lean proof output directory {}: {e}",
+                out_dir.display()
+            )
+        })?;
+        let has_any_lean = matches.iter().any(|m| m.lean_proof.is_some());
+        let lean_bin = if verify_lake && has_any_lean {
+            Some(resolve_lean_binary()?)
+        } else {
+            None
+        };
+
+        let mut records = Vec::new();
+        for (idx, m) in matches.iter().enumerate() {
+            if m.lean_proof.is_none() && m.vermilion_proof.is_none() {
+                continue;
+            }
+            let stem = format!(
+                "{:03}_{}_{}",
+                idx + 1,
+                sanitize_lean_ident(&m.left_symbol),
+                sanitize_lean_ident(&m.right_symbol)
+            );
+            let mut lean_path_str = None;
+            let mut verus_path_str = None;
+            let mut verified = None;
+            let mut error = None;
+
+            if let Some(lean_src) = &m.lean_proof {
+                let lean_file = out_dir.join(format!("{stem}.lean"));
+                fs::write(&lean_file, lean_src).map_err(|e| {
+                    format!("failed to write Lean proof {}: {e}", lean_file.display())
+                })?;
+                if let Some(bin) = &lean_bin {
+                    match verify_emitted_lean_file(bin, &lean_file) {
+                        Ok(()) => {
+                            verified = Some(true);
+                            verified_count += 1;
+                        }
+                        Err(err) => {
+                            verified = Some(false);
+                            verify_failures.push(format!("{}: {err}", lean_file.display()));
+                            error = Some(err);
+                        }
+                    }
+                }
+                lean_path_str = Some(lean_file.to_string_lossy().into_owned());
+            }
+
+            if let Some(verus_src) = &m.vermilion_proof {
+                let verus_file = out_dir.join(format!("{stem}.verus.rs"));
+                fs::write(&verus_file, verus_src).map_err(|e| {
+                    format!(
+                        "failed to write Verus proof harness {}: {e}",
+                        verus_file.display()
+                    )
+                })?;
+                verus_path_str = Some(verus_file.to_string_lossy().into_owned());
+            }
+
+            records.push(build_emitted_record(
+                idx,
+                &m.left_symbol,
+                &m.right_symbol,
+                lean_path_str,
+                verus_path_str,
+                verified,
+                error,
+            ));
+        }
+        emitted_proofs = Some(records);
+    }
+
     let mut out = std::io::stdout().lock();
     match cli.format {
         OutputFormat::Sarif => {
             return Err("--sarif cannot be combined with --find-algo-equiv".to_owned());
         }
         OutputFormat::Json => {
-            let payload = serde_json::json!({
-                "mode": "algo-equiv",
-                "match_count": matches.len(),
-                "non_syntactic_count": non_syntactic,
-                "matches": matches,
-            });
+            let payload = if let Some(records) = &emitted_proofs {
+                serde_json::json!({
+                    "mode": "algo-equiv",
+                    "match_count": matches.len(),
+                    "non_syntactic_count": non_syntactic,
+                    "matches": matches,
+                    "emitted_proofs": records,
+                    "verified_count": verified_count,
+                })
+            } else {
+                serde_json::json!({
+                    "mode": "algo-equiv",
+                    "match_count": matches.len(),
+                    "non_syntactic_count": non_syntactic,
+                    "matches": matches,
+                })
+            };
             serde_json::to_writer_pretty(&mut out, &payload)
                 .map_err(|e| format!("failed to write JSON output: {e}"))?;
             writeln!(out).map_err(|e| format!("failed to write output: {e}"))?;
@@ -1870,7 +2035,7 @@ fn run_find_algo_equiv(cli: &CliArgs) -> Result<(), String> {
                 };
                 writeln!(
                     out,
-                    "  [{tag}] {}/{}:{} {} ≡ {}/{}:{} {} (proof_test={})",
+                    "  [{tag}] {}/{}:{} {} ≡ {}/{}:{} {} (proof_test={}, lean_proof={})",
                     m.left_repo,
                     m.left_path,
                     m.left_line,
@@ -1879,7 +2044,17 @@ fn run_find_algo_equiv(cli: &CliArgs) -> Result<(), String> {
                     m.right_path,
                     m.right_line,
                     m.right_symbol,
-                    m.proof_test.is_some()
+                    m.proof_test.is_some(),
+                    m.lean_proof.is_some()
+                )
+                .map_err(|e| format!("failed to write output: {e}"))?;
+            }
+            if let Some(records) = &emitted_proofs {
+                writeln!(
+                    out,
+                    "  emitted {} proof artifact(s) (verified_count={})",
+                    records.len(),
+                    verified_count
                 )
                 .map_err(|e| format!("failed to write output: {e}"))?;
             }
@@ -1887,6 +2062,13 @@ fn run_find_algo_equiv(cli: &CliArgs) -> Result<(), String> {
     }
     out.flush()
         .map_err(|e| format!("failed to flush output: {e}"))?;
+    if !verify_failures.is_empty() {
+        return Err(format!(
+            "Lean 4 kernel verification failed for {} emitted proof(s): {}",
+            verify_failures.len(),
+            verify_failures.join("; ")
+        ));
+    }
     Ok(())
 }
 

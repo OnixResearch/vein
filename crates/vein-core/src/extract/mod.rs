@@ -68,6 +68,7 @@ mod diff_proof;
 mod edits;
 mod equivalence;
 mod lean;
+mod lean_proof;
 mod methods;
 mod nickel;
 mod planner;
@@ -94,6 +95,11 @@ pub(crate) use edits::strip_unused_mut_param_edits;
 pub use lean::{
     DEFAULT_LEAN_MIN_TOKENS, LEAN_MODULE_HEADER, LeanExtractConfig, lean_module_name_from_path,
     plan_lean_extractions, validate_lean_target,
+};
+pub use lean_proof::{
+    LEAN_EQUIV_BUNDLE_HEADER, LEAN_EQUIV_HEADER, check_lean_proof_soundness_tokens,
+    sanitize_lean_ident, synthesize_lean_equiv_bundle, synthesize_lean_equiv_theorem,
+    synthesize_lean_equiv_theorem_from_str, synthesize_lean_equiv_theorem_named,
 };
 pub use nickel::{
     CrossRepoNickelPlan, DEFAULT_NICKEL_MIN_TOKENS, NICKEL_MODULE_HEADER, NickelExtractConfig,

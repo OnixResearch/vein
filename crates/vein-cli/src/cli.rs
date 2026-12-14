@@ -514,6 +514,10 @@ struct RawArgs {
     /// Find algorithmically equivalent Rust functions via bounded e-graph saturation.
     #[arg(long)]
     find_algo_equiv: bool,
+    /// Write synthesized Lean 4 equivalence proofs (and Verus harnesses when available) to DIR
+    /// during `--find-algo-equiv` (combinable with `--verify-lake`).
+    #[arg(long, value_name = "DIR", requires = "find_algo_equiv")]
+    emit_lean_proofs: Option<PathBuf>,
     /// Repository directories to scan (or single target repo for `--apply-edits`, defaulting to `.`).
     #[arg(
         value_name = "REPO_DIR",
@@ -597,6 +601,8 @@ pub struct CliArgs {
     pub audit_arch: bool,
     /// Run bounded e-graph algorithmic equivalence detection (`--find-algo-equiv`).
     pub find_algo_equiv: bool,
+    /// Output directory for synthesized Lean 4 equivalence proofs (`--emit-lean-proofs`).
+    pub emit_lean_proofs: Option<PathBuf>,
 }
 
 impl CliArgs {
@@ -798,6 +804,7 @@ impl From<RawArgs> for CliArgs {
             fail_on_schema_drift: raw.fail_on_schema_drift,
             audit_arch: raw.audit_arch,
             find_algo_equiv: raw.find_algo_equiv,
+            emit_lean_proofs: raw.emit_lean_proofs,
         }
     }
 }
@@ -1392,6 +1399,28 @@ mod tests {
         assert_eq!(
             elab.resolved_cross_repo_policy(),
             CrossRepoPolicy::IncludeSameRepo
+        );
+    }
+
+    #[test]
+    fn wave14_emit_lean_proofs_and_verify_lake_flags_parse() {
+        let emit = parse(&[
+            "--json",
+            "--find-algo-equiv",
+            "--emit-lean-proofs",
+            "/tmp/lean-proofs",
+            "--verify-lake",
+            "/tmp/rust-repo",
+        ]);
+        assert!(emit.find_algo_equiv);
+        assert_eq!(emit.emit_lean_proofs, Some(PathBuf::from("/tmp/lean-proofs")));
+        assert_eq!(emit.verify_mode, VerifyMode::LakeCheck);
+        assert_eq!(emit.format, OutputFormat::Json);
+
+        // `--emit-lean-proofs` requires `--find-algo-equiv`.
+        assert!(
+            parse_args_from(["--emit-lean-proofs", "/tmp/out", "/tmp/a"].map(str::to_owned))
+                .is_err()
         );
     }
 }
