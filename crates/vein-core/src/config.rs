@@ -19,9 +19,17 @@
 //! max_new_clusters = 0
 //! fail_on_cluster_growth = true
 //! max_new_type_clusters = 0
+//!
+//! [consolidate]
+//! shared_crate_name = "crunch-digest-core"
+//! exclude_symbols = ["legacy_compat_hex"]
+//! auto_rustfmt = false
+//!
+//! [consolidate.canonical]
+//! is_blake3_hex = "crunch-digest-core::valid_digest"
 //! ```
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::cluster::{
     SeamCluster, StructuralTypeCluster, TypeMemberRef, classify_seam, crate_prefix, roi_score,
@@ -57,6 +65,23 @@ pub struct VeinFileConfig {
     pub include_same_repo: Option<bool>,
     pub allowlist: AllowlistConfig,
     pub ratchet: RatchetPolicy,
+    #[serde(default)]
+    pub consolidate: ConsolidateFileConfig,
+}
+
+/// Declarative consolidation recipe (`[consolidate]` table in `.vein.toml`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ConsolidateFileConfig {
+    /// Preferred name for the synthesized `#![no_std]` shared crate.
+    pub shared_crate_name: Option<String>,
+    /// Maps a domain/symbol name (e.g. `"is_blake3_hex"`) to a preferred canonical name
+    /// (e.g. `"valid_digest"` or `"crunch-digest-core::valid_digest"`).
+    pub canonical: BTreeMap<String, String>,
+    /// Symbol names excluded from consolidation planning.
+    pub exclude_symbols: Vec<String>,
+    /// Whether callers should run `rustfmt` automatically on consolidated output (default `false`).
+    pub auto_rustfmt: bool,
 }
 
 /// Known, accepted duplication that must not be reported.
@@ -127,6 +152,32 @@ impl VeinFileConfig {
         }
         if self.allowlist.symbols.iter().any(|s| s.trim().is_empty()) {
             return Err("invalid .vein.toml: allowlist symbols must be non-empty".to_owned());
+        }
+        if let Some(name) = &self.consolidate.shared_crate_name
+            && name.trim().is_empty()
+        {
+            return Err(
+                "invalid .vein.toml: consolidate.shared_crate_name must be non-empty".to_owned(),
+            );
+        }
+        for (sym, target) in &self.consolidate.canonical {
+            let target_leaf = target.rsplit("::").next().unwrap_or(target).trim();
+            if sym.trim().is_empty() || target.trim().is_empty() || target_leaf.is_empty() {
+                return Err(
+                    "invalid .vein.toml: consolidate.canonical entries must be non-empty"
+                        .to_owned(),
+                );
+            }
+        }
+        if self
+            .consolidate
+            .exclude_symbols
+            .iter()
+            .any(|s| s.trim().is_empty())
+        {
+            return Err(
+                "invalid .vein.toml: consolidate.exclude_symbols must be non-empty".to_owned(),
+            );
         }
         Ok(())
     }
@@ -943,5 +994,80 @@ fail_on_cluster_growth = false
         assert_eq!(inc_dep.clusters[0].member_count, 2);
         assert_eq!(inc_dep.structural_type_clusters.len(), 1);
         assert_eq!(inc_dep.structural_type_clusters[0].member_count, 2);
+    }
+
+    #[test]
+    fn parses_consolidate_recipe_and_preserves_backwards_compat() {
+        let cfg = VeinFileConfig::parse_toml(
+            r#"
+[consolidate]
+shared_crate_name = "crunch-digest-core"
+exclude_symbols = ["legacy_hex_check", "compat_digest"]
+auto_rustfmt = true
+
+[consolidate.canonical]
+is_blake3_hex = "crunch-digest-core::valid_digest"
+is_sha1_hex = "valid_sha1"
+"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            cfg.consolidate.shared_crate_name.as_deref(),
+            Some("crunch-digest-core")
+        );
+        assert_eq!(
+            cfg.consolidate.exclude_symbols,
+            vec!["legacy_hex_check".to_owned(), "compat_digest".to_owned()]
+        );
+        assert!(cfg.consolidate.auto_rustfmt);
+        assert_eq!(
+            cfg.consolidate
+                .canonical
+                .get("is_blake3_hex")
+                .map(String::as_str),
+            Some("crunch-digest-core::valid_digest")
+        );
+        assert_eq!(
+            cfg.consolidate
+                .canonical
+                .get("is_sha1_hex")
+                .map(String::as_str),
+            Some("valid_sha1")
+        );
+
+        // Partial [consolidate] defaults omitted fields cleanly.
+        let partial =
+            VeinFileConfig::parse_toml("[consolidate]\nshared_crate_name = \"core\"\n").unwrap();
+        assert_eq!(
+            partial.consolidate.shared_crate_name.as_deref(),
+            Some("core")
+        );
+        assert!(partial.consolidate.canonical.is_empty());
+        assert!(partial.consolidate.exclude_symbols.is_empty());
+        assert!(!partial.consolidate.auto_rustfmt);
+
+        // Omitting [consolidate] remains 100% backwards-compatible.
+        let legacy = VeinFileConfig::parse_toml("min_fn_tokens = 42\n").unwrap();
+        assert_eq!(legacy.consolidate, ConsolidateFileConfig::default());
+        assert!(!legacy.consolidate.auto_rustfmt);
+    }
+
+    #[test]
+    fn rejects_unknown_and_malformed_consolidate_fields() {
+        let err = VeinFileConfig::parse_toml("[consolidate]\nunknown_knob = true\n").unwrap_err();
+        assert!(err.contains("unknown field"), "{err}");
+
+        for bad in [
+            "[consolidate]\nshared_crate_name = \"  \"\n",
+            "[consolidate]\nexclude_symbols = [\" \"]\n",
+            "[consolidate.canonical]\nis_blake3_hex = \"\"\n",
+            "[consolidate.canonical]\nis_blake3_hex = \"crate::\"\n",
+        ] {
+            assert!(
+                VeinFileConfig::parse_toml(bad).is_err(),
+                "expected error for `{bad}`"
+            );
+        }
     }
 }

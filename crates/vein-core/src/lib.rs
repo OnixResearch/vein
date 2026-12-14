@@ -22,6 +22,7 @@ pub mod intern;
 pub mod lang;
 pub(crate) mod macro_ast;
 pub mod mneme;
+pub mod nickel_rust_equiv;
 pub mod normalize;
 pub mod octet_api;
 pub mod ratchet;

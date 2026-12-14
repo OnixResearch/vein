@@ -531,11 +531,37 @@ struct RawArgs {
     /// high-confidence classification and `--fail-on-weaker-drift` gating.
     #[arg(long, requires = "find_semantic_drift")]
     drift_include_cross_domain: bool,
+    /// Restrict `--find-semantic-drift` or `--find-algo-equiv` to functions touched relative
+    /// to git revision `REV` (plus working-tree edits) for sub-second PR gating.
+    #[arg(long, value_name = "REV")]
+    diff_base: Option<String>,
+    /// Cross-language Rust ↔ Nickel contract semantic equivalence and drift check via Lean 4.
+    #[arg(long)]
+    check_rust_nickel_drift: bool,
+    /// Exit non-zero when `--check-rust-nickel-drift` detects any Rust ↔ Nickel policy drift.
+    #[arg(long, requires = "check_rust_nickel_drift")]
+    fail_on_rust_nickel_drift: bool,
+    /// Write synthesized `#[kani::proof]` differential equivalence harnesses and a
+    /// `compiler-lab` manifest to DIR during `--find-algo-equiv`.
+    #[arg(long, value_name = "DIR", requires = "find_algo_equiv")]
+    emit_kani_harnesses: Option<PathBuf>,
+    /// Ingest one or more Charon LLBC / rustc MIR JSON summary files during `--find-algo-equiv`.
+    #[arg(long, value_name = "JSON_PATH", requires = "find_algo_equiv")]
+    mir_json: Vec<PathBuf>,
     /// Proof-carrying algorithmic consolidation: verify cross-crate pure equivalence classes
     /// in Lean 4, scaffold a `#![no_std]` zero-dependency shared crate, delegate every verified
     /// duplicate, and prune dead `const`/`use` items (dry-run by default; `--apply` writes).
     #[arg(long)]
     consolidate_algo_equiv: bool,
+    /// Format synthesized shared-crate files with `rustfmt` during `--consolidate-algo-equiv --apply`.
+    #[arg(long, requires = "consolidate_algo_equiv")]
+    auto_rustfmt: bool,
+    /// Independently audit emitted `EquivCerts.lean` theorems & axioms using `compiler-lab validate vein-equiv`.
+    #[arg(long, requires = "consolidate_algo_equiv")]
+    verify_compiler_lab: bool,
+    /// Emit a canonical Kamacite Preserves/Valence proof-certificate receipt at PATH via `kamacite validate-vein-proof-cert`.
+    #[arg(long, value_name = "PATH", requires = "consolidate_algo_equiv")]
+    emit_kamacite_receipt: Option<PathBuf>,
     /// Name of the `#![no_std]` shared crate synthesized by `--consolidate-algo-equiv`
     /// (default `vein-shared-core`).
     #[arg(
@@ -681,8 +707,24 @@ pub struct CliArgs {
     pub fail_on_weaker_drift: bool,
     /// Include cross-domain pairs in high-confidence drift gating (`--drift-include-cross-domain`).
     pub drift_include_cross_domain: bool,
+    /// Git base revision for PR-scoped diff filtering (`--diff-base`).
+    pub diff_base: Option<String>,
+    /// Run cross-language Rust ↔ Nickel Lean 4 equivalence & drift check (`--check-rust-nickel-drift`).
+    pub check_rust_nickel_drift: bool,
+    /// Exit non-zero on Rust ↔ Nickel policy drift (`--fail-on-rust-nickel-drift`).
+    pub fail_on_rust_nickel_drift: bool,
+    /// Output directory for `#[kani::proof]` differential harnesses (`--emit-kani-harnesses`).
+    pub emit_kani_harnesses: Option<PathBuf>,
+    /// Charon LLBC / rustc MIR JSON files to ingest (`--mir-json`).
+    pub mir_json: Vec<PathBuf>,
     /// Run proof-carrying algorithmic consolidation (`--consolidate-algo-equiv`).
     pub consolidate_algo_equiv: bool,
+    /// Auto-format synthesized shared crate with `rustfmt` (`--auto-rustfmt`).
+    pub auto_rustfmt: bool,
+    /// Independently audit `EquivCerts.lean` via `compiler-lab validate vein-equiv` (`--verify-compiler-lab`).
+    pub verify_compiler_lab: bool,
+    /// Emit Kamacite Preserves/Valence proof-cert receipt at PATH (`--emit-kamacite-receipt`).
+    pub emit_kamacite_receipt: Option<PathBuf>,
     /// Shared crate name for `--consolidate-algo-equiv` (`--shared-crate-name` or `--into-crate`).
     pub shared_crate_name: Option<String>,
     /// Incrementally consolidate into an already-existing shared crate (`--into-crate`).
@@ -910,7 +952,15 @@ impl From<RawArgs> for CliArgs {
             find_semantic_drift: raw.find_semantic_drift,
             fail_on_weaker_drift: raw.fail_on_weaker_drift,
             drift_include_cross_domain: raw.drift_include_cross_domain,
+            diff_base: raw.diff_base,
+            check_rust_nickel_drift: raw.check_rust_nickel_drift,
+            fail_on_rust_nickel_drift: raw.fail_on_rust_nickel_drift,
+            emit_kani_harnesses: raw.emit_kani_harnesses,
+            mir_json: raw.mir_json,
             consolidate_algo_equiv: raw.consolidate_algo_equiv,
+            auto_rustfmt: raw.auto_rustfmt,
+            verify_compiler_lab: raw.verify_compiler_lab,
+            emit_kamacite_receipt: raw.emit_kamacite_receipt,
             into_existing_crate: raw.into_crate.is_some(),
             shared_crate_name: raw.into_crate.or(raw.shared_crate_name),
             factor_shared_crate: !raw.no_factor_shared,
@@ -1652,6 +1702,58 @@ mod tests {
         assert!(
             parse_args_from(["--fleet-leaf-repo", "/tmp/leaf", "/tmp/repo"].map(str::to_owned))
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn wave23_rust_nickel_diff_base_kani_mir_and_rising_tide_flags_parse() {
+        let rn = parse(&[
+            "--check-rust-nickel-drift",
+            "--fail-on-rust-nickel-drift",
+            "--diff-base",
+            "origin/main",
+            "/tmp/repo",
+        ]);
+        assert!(rn.check_rust_nickel_drift);
+        assert!(rn.fail_on_rust_nickel_drift);
+        assert_eq!(rn.diff_base.as_deref(), Some("origin/main"));
+
+        let algo = parse(&[
+            "--find-algo-equiv",
+            "--emit-kani-harnesses",
+            "/tmp/kani",
+            "--mir-json",
+            "/tmp/mir.json",
+            "/tmp/repo",
+        ]);
+        assert_eq!(algo.emit_kani_harnesses, Some(PathBuf::from("/tmp/kani")));
+        assert_eq!(algo.mir_json, vec![PathBuf::from("/tmp/mir.json")]);
+
+        let cons = parse(&[
+            "--consolidate-algo-equiv",
+            "--auto-rustfmt",
+            "--verify-compiler-lab",
+            "--emit-kamacite-receipt",
+            "/tmp/receipt.json",
+            "/tmp/repo",
+        ]);
+        assert!(cons.auto_rustfmt);
+        assert!(cons.verify_compiler_lab);
+        assert_eq!(
+            cons.emit_kamacite_receipt,
+            Some(PathBuf::from("/tmp/receipt.json"))
+        );
+
+        assert!(
+            parse_args_from(["--fail-on-rust-nickel-drift", "/tmp/repo"].map(str::to_owned))
+                .is_err()
+        );
+        assert!(
+            parse_args_from(["--emit-kani-harnesses", "/tmp/k", "/tmp/repo"].map(str::to_owned))
+                .is_err()
+        );
+        assert!(
+            parse_args_from(["--verify-compiler-lab", "/tmp/repo"].map(str::to_owned)).is_err()
         );
     }
 }

@@ -44,6 +44,10 @@ pub const RULE_TYPE_SHAPE_CLONE: &str = "vein/type-shape-clone";
 pub const RULE_FLEET_LEAF_DUPLICATE: &str = "vein/fleet-leaf-duplicate";
 /// Rule for pure Rust functions proven algorithmically equivalent by bounded e-graph saturation.
 pub const RULE_ALGO_EQUIV: &str = "vein/algo-equiv";
+/// Rule for same-domain pure Rust functions that semantically diverge from their canonical family.
+pub const RULE_SEMANTIC_DRIFT: &str = "vein/semantic-drift";
+/// Rule for Rust validators/contracts that semantically diverge from their Nickel counterpart.
+pub const RULE_RUST_NICKEL_DRIFT: &str = "vein/rust-nickel-drift";
 
 /// Default minimum e-graph IR node count used when [`check_sources_for_seams`] runs
 /// algorithmic equivalence checks (`include_algo_equiv: true`).
@@ -216,6 +220,82 @@ pub fn check_sources_for_algo_equiv(
             has_lean_proof,
             severity,
         ));
+    }
+    out.sort_by(algo_diag_order);
+    out.dedup_by(|later, first| algo_diag_key(later) == algo_diag_key(first));
+    out
+}
+
+/// Pure, zero-I/O semantic-drift lint entry point for `cargo-octet`.
+///
+/// Discovers same-signature, non-equivalent pure Rust function families via
+/// [`crate::semantic_drift::find_semantic_drift_candidates`], filters out intentional
+/// integer-length-only differences ([`crate::semantic_drift::is_length_constant_only_diff`]),
+/// and requires domain-name affinity ([`crate::semantic_drift::has_domain_name_affinity`])
+/// so `cargo-octet` stays zero-false-positive without spawning Lean 4.
+///
+/// Emits deterministic, sorted [`OctetSeamDiagnostic`] entries anchored on each drifting
+/// site with [`RULE_SEMANTIC_DRIFT`].
+pub fn check_sources_for_semantic_drift(
+    sources: &[(String, String, String)],
+    min_nodes: usize,
+    min_similarity: f64,
+    severity: SeamSeverity,
+) -> Vec<OctetSeamDiagnostic> {
+    let config = crate::semantic_drift::SemanticDriftConfig {
+        min_nodes,
+        min_similarity,
+    };
+    let candidates = crate::semantic_drift::find_semantic_drift_candidates(sources, &config);
+    let mut out = Vec::new();
+    for cand in &candidates {
+        if crate::semantic_drift::is_length_constant_only_diff(&cand.canonical_ir, &cand.drift_ir) {
+            continue;
+        }
+        if !crate::semantic_drift::has_domain_name_affinity(
+            &cand.canonical_sites,
+            &cand.drift_sites,
+            &cand.shared_names,
+        ) {
+            continue;
+        }
+        let Some(canonical) = cand.canonical_sites.first() else {
+            continue;
+        };
+        let shared_note = if cand.shared_names.is_empty() {
+            String::new()
+        } else {
+            format!(" (shared name: {})", cand.shared_names.join(", "))
+        };
+        for drift in &cand.drift_sites {
+            out.push(OctetSeamDiagnostic {
+                rule_id: RULE_SEMANTIC_DRIFT.to_owned(),
+                severity,
+                repo: drift.repo.clone(),
+                path: drift.path.clone(),
+                start_line: drift.line,
+                end_line: drift.line,
+                symbol: drift.symbol.clone(),
+                counterpart_repo: canonical.repo.clone(),
+                counterpart_path: canonical.path.clone(),
+                counterpart_symbol: canonical.symbol.clone(),
+                counterpart_start_line: canonical.line,
+                jaccard: cand.token_similarity,
+                message: format!(
+                    "function `{}` semantically diverges from {} canonical site(s) led by `{}` \
+                     at {}:{}:{} (ir_similarity={:.2}){shared_note}; align or delegate to the \
+                     canonical implementation (run `vein --find-semantic-drift` for a Lean 4 \
+                     counterexample witness)",
+                    drift.symbol,
+                    cand.canonical_sites.len(),
+                    canonical.symbol,
+                    canonical.repo,
+                    canonical.path,
+                    canonical.line,
+                    cand.token_similarity,
+                ),
+            });
+        }
     }
     out.sort_by(algo_diag_order);
     out.dedup_by(|later, first| algo_diag_key(later) == algo_diag_key(first));
@@ -1663,5 +1743,121 @@ pub fn verify_hex_b(v: &str) -> bool {
         assert_eq!(parsed.algo_equiv_severity, SeamSeverity::Warning);
         assert!(!parsed.include_algo_equiv);
         assert!(parsed.include_type_shapes);
+    }
+
+    #[test]
+    fn semantic_drift_rule_flags_uppercase_hex_drift_and_is_order_independent() {
+        assert_eq!(RULE_SEMANTIC_DRIFT, "vein/semantic-drift");
+        assert_eq!(RULE_RUST_NICKEL_DRIFT, "vein/rust-nickel-drift");
+
+        let canonical_a = r#"
+pub fn is_blake3_hex(v: &str) -> bool {
+    v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+"#;
+        let canonical_b = r#"
+pub fn valid_digest(v: &str) -> bool {
+    v.len() == 64 && v.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+"#;
+        let drift_uppercase = r#"
+pub fn is_blake3_hex(v: &str) -> bool {
+    v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit())
+}
+"#;
+        let sources = [
+            triple("repo-a", "src/a.rs", canonical_a),
+            triple("repo-b", "src/b.rs", canonical_b),
+            triple("repo-c", "src/drift.rs", drift_uppercase),
+        ];
+        let diags = check_sources_for_semantic_drift(&sources, 3, 0.55, SeamSeverity::Error);
+        assert_eq!(diags.len(), 1, "{diags:#?}");
+        let d = &diags[0];
+        assert_eq!(d.rule_id, RULE_SEMANTIC_DRIFT);
+        assert_eq!(d.severity, SeamSeverity::Error);
+        assert_eq!(d.repo, "repo-c");
+        assert_eq!(d.path, "src/drift.rs");
+        assert_eq!(d.symbol, "is_blake3_hex");
+        assert_eq!(d.counterpart_repo, "repo-a");
+        assert_eq!(d.counterpart_symbol, "is_blake3_hex");
+        assert!(d.message.contains("2 canonical site(s)"), "{}", d.message);
+        assert!(d.message.contains("is_blake3_hex"), "{}", d.message);
+
+        let mut reversed = sources.to_vec();
+        reversed.reverse();
+        assert_eq!(
+            diags,
+            check_sources_for_semantic_drift(&reversed, 3, 0.55, SeamSeverity::Error)
+        );
+    }
+
+    #[test]
+    fn semantic_drift_rule_suppresses_length_constant_only_and_cross_domain_pairs() {
+        // 1. 40-char SHA-1 vs 64-char BLAKE3 length-constant-only diff must be suppressed.
+        let len_64 = r#"
+pub fn is_hex(v: &str) -> bool {
+    v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+"#;
+        let len_40 = r#"
+pub fn is_hex(v: &str) -> bool {
+    v.len() == 40 && v.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+"#;
+        let len_sources = [
+            triple("repo-a", "src/blake3.rs", len_64),
+            triple("repo-b", "src/sha1.rs", len_40),
+        ];
+        let raw_len_cands = crate::semantic_drift::find_semantic_drift_candidates(
+            &len_sources,
+            &crate::semantic_drift::SemanticDriftConfig {
+                min_nodes: 3,
+                min_similarity: 0.55,
+            },
+        );
+        assert!(
+            !raw_len_cands.is_empty(),
+            "precondition: raw candidate discovery should see the 40-vs-64 pair"
+        );
+        assert!(
+            check_sources_for_semantic_drift(&len_sources, 3, 0.55, SeamSeverity::Warning)
+                .is_empty()
+        );
+
+        // 2. Cross-domain pair (`is_valid_derivation_name` vs `identifier`) must be suppressed.
+        let ident_fn = r#"
+pub fn identifier(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+"#;
+        let drv_fn = r#"
+pub fn is_valid_derivation_name(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+"#;
+        let cross_domain_sources = [
+            triple("repo-a", "src/ident.rs", ident_fn),
+            triple("repo-b", "src/drv.rs", drv_fn),
+        ];
+        let raw_cross_cands = crate::semantic_drift::find_semantic_drift_candidates(
+            &cross_domain_sources,
+            &crate::semantic_drift::SemanticDriftConfig {
+                min_nodes: 3,
+                min_similarity: 0.55,
+            },
+        );
+        assert!(
+            !raw_cross_cands.is_empty(),
+            "precondition: raw candidate discovery should see the cross-domain pair"
+        );
+        assert!(
+            check_sources_for_semantic_drift(
+                &cross_domain_sources,
+                3,
+                0.55,
+                SeamSeverity::Warning,
+            )
+            .is_empty()
+        );
     }
 }

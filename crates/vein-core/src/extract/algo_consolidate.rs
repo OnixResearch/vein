@@ -68,6 +68,11 @@ pub struct AlgoConsolidateConfig {
     /// Automatically synthesize parameterized `#![no_std]` base helpers for groups of >=2
     /// non-reused classes differing only by a single integer or `&str` literal (default `true`).
     pub synthesize_param_bases: bool,
+    /// Declarative canonical function name overrides (`member_symbol -> preferred_name` or
+    /// `<crate>::<preferred_name>`).
+    pub canonical_overrides: BTreeMap<String, String>,
+    /// Symbol names excluded from consolidation planning.
+    pub exclude_symbols: BTreeSet<String>,
 }
 
 impl Default for AlgoConsolidateConfig {
@@ -83,6 +88,8 @@ impl Default for AlgoConsolidateConfig {
             emit_proof_cert: true,
             emit_witness_tests: true,
             synthesize_param_bases: true,
+            canonical_overrides: BTreeMap::new(),
+            exclude_symbols: BTreeSet::new(),
         }
     }
 }
@@ -290,30 +297,6 @@ fn extract_simple_param_names(func: &syn::ItemFn) -> Option<Vec<String>> {
     Some(names)
 }
 
-fn fn_references_local_const(func: &syn::ItemFn, consts: &PrimitiveConstMap) -> bool {
-    struct ConstFinder<'a> {
-        consts: &'a PrimitiveConstMap,
-        found: bool,
-    }
-    impl<'ast> Visit<'ast> for ConstFinder<'_> {
-        fn visit_expr_path(&mut self, node: &'ast syn::ExprPath) {
-            if node.qself.is_none()
-                && let Some(id) = node.path.get_ident()
-                && self.consts.contains_key(&id.to_string())
-            {
-                self.found = true;
-            }
-            syn::visit::visit_expr_path(self, node);
-        }
-    }
-    let mut f = ConstFinder {
-        consts,
-        found: false,
-    };
-    f.visit_block(&func.block);
-    f.found
-}
-
 /// Inline unambiguous same-file primitive `const` identifiers inside `block` (respecting
 /// parameter/local shadowing) so the extracted canonical function is 100% self-contained.
 fn inline_primitive_consts_in_block(
@@ -504,27 +487,47 @@ fn inline_consts_expr(
     }
 }
 
-fn choose_canonical_name(members: &[&IndexedAlgoFn], used_names: &mut BTreeSet<String>) -> String {
-    let mut freq: BTreeMap<&str, usize> = BTreeMap::new();
-    for m in members {
-        *freq.entry(m.symbol.as_str()).or_insert(0) += 1;
-    }
-    // Prefer the most frequent descriptive name (length >= 4 preferred over tiny `hex`),
-    // breaking ties by length then lexicographical order.
-    let best = freq
-        .into_iter()
-        .max_by(|(na, ca), (nb, cb)| {
-            let desc_a = na.len() >= 4;
-            let desc_b = nb.len() >= 4;
-            (desc_a, *ca, na.len(), std::cmp::Reverse(*na)).cmp(&(
-                desc_b,
-                *cb,
-                nb.len(),
-                std::cmp::Reverse(*nb),
-            ))
+fn choose_canonical_name(
+    members: &[&IndexedAlgoFn],
+    canonical_overrides: &BTreeMap<String, String>,
+    used_names: &mut BTreeSet<String>,
+) -> String {
+    let mut matching_overrides: Vec<(&str, &str)> = members
+        .iter()
+        .filter_map(|m| {
+            canonical_overrides
+                .get(&m.symbol)
+                .map(|raw| (m.symbol.as_str(), raw.as_str()))
         })
-        .map(|(n, _)| n.to_owned())
-        .unwrap_or_else(|| "shared_fn".to_owned());
+        .collect();
+    matching_overrides.sort_unstable();
+
+    let override_name = matching_overrides.into_iter().find_map(|(_, raw)| {
+        let stripped = raw.rsplit("::").next().unwrap_or(raw).trim();
+        (!stripped.is_empty()).then(|| stripped.to_owned())
+    });
+
+    let best = override_name.unwrap_or_else(|| {
+        let mut freq: BTreeMap<&str, usize> = BTreeMap::new();
+        for m in members {
+            *freq.entry(m.symbol.as_str()).or_insert(0) += 1;
+        }
+        // Prefer the most frequent descriptive name (length >= 4 preferred over tiny `hex`),
+        // breaking ties by length then lexicographical order.
+        freq.into_iter()
+            .max_by(|(na, ca), (nb, cb)| {
+                let desc_a = na.len() >= 4;
+                let desc_b = nb.len() >= 4;
+                (desc_a, *ca, na.len(), std::cmp::Reverse(*na)).cmp(&(
+                    desc_b,
+                    *cb,
+                    nb.len(),
+                    std::cmp::Reverse(*nb),
+                ))
+            })
+            .map(|(n, _)| n.to_owned())
+            .unwrap_or_else(|| "shared_fn".to_owned())
+    });
 
     let mut clean = sanitize_lean_ident(&best);
     if clean.starts_with("v_") && !best.starts_with("v_") {
@@ -543,22 +546,150 @@ fn choose_canonical_name(members: &[&IndexedAlgoFn], used_names: &mut BTreeSet<S
     }
 }
 
+fn fn_is_no_std_clean(func: &syn::ItemFn) -> bool {
+    struct NoStdVisitor {
+        clean: bool,
+    }
+    impl<'ast> Visit<'ast> for NoStdVisitor {
+        fn visit_path(&mut self, node: &'ast syn::Path) {
+            if let Some(first) = node.segments.first() {
+                let head = first.ident.to_string();
+                if matches!(head.as_str(), "std" | "alloc") {
+                    self.clean = false;
+                }
+                if node.segments.len() == 1
+                    && matches!(
+                        head.as_str(),
+                        "String" | "Vec" | "Box" | "HashMap" | "HashSet" | "BTreeMap" | "BTreeSet"
+                    )
+                {
+                    self.clean = false;
+                }
+            }
+            syn::visit::visit_path(self, node);
+        }
+
+        fn visit_macro(&mut self, node: &'ast syn::Macro) {
+            if let Some(last) = node.path.segments.last()
+                && matches!(
+                    last.ident.to_string().as_str(),
+                    "format" | "vec" | "println" | "eprintln" | "print" | "eprint" | "dbg"
+                )
+            {
+                self.clean = false;
+            }
+            syn::visit::visit_macro(self, node);
+        }
+
+        fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+            if matches!(
+                node.method.to_string().as_str(),
+                "to_string" | "to_owned" | "into_string"
+            ) {
+                self.clean = false;
+            }
+            syn::visit::visit_expr_method_call(self, node);
+        }
+    }
+    let mut visitor = NoStdVisitor { clean: true };
+    visitor.visit_item_fn(func);
+    visitor.clean
+}
+
+fn fn_no_for_loop_mutation(func: &syn::ItemFn) -> bool {
+    struct ImperativeVisitor {
+        pure_expr: bool,
+    }
+    impl<'ast> Visit<'ast> for ImperativeVisitor {
+        fn visit_expr_for_loop(&mut self, _: &'ast syn::ExprForLoop) {
+            self.pure_expr = false;
+        }
+        fn visit_expr_while(&mut self, _: &'ast syn::ExprWhile) {
+            self.pure_expr = false;
+        }
+        fn visit_expr_loop(&mut self, _: &'ast syn::ExprLoop) {
+            self.pure_expr = false;
+        }
+        fn visit_expr_assign(&mut self, _: &'ast syn::ExprAssign) {
+            self.pure_expr = false;
+        }
+        fn visit_expr_binary(&mut self, node: &'ast syn::ExprBinary) {
+            if matches!(
+                node.op,
+                syn::BinOp::AddAssign(_)
+                    | syn::BinOp::SubAssign(_)
+                    | syn::BinOp::MulAssign(_)
+                    | syn::BinOp::DivAssign(_)
+                    | syn::BinOp::RemAssign(_)
+                    | syn::BinOp::BitXorAssign(_)
+                    | syn::BinOp::BitAndAssign(_)
+                    | syn::BinOp::BitOrAssign(_)
+                    | syn::BinOp::ShlAssign(_)
+                    | syn::BinOp::ShrAssign(_)
+            ) {
+                self.pure_expr = false;
+            }
+            syn::visit::visit_expr_binary(self, node);
+        }
+        fn visit_pat_ident(&mut self, node: &'ast syn::PatIdent) {
+            if node.mutability.is_some() {
+                self.pure_expr = false;
+            }
+            syn::visit::visit_pat_ident(self, node);
+        }
+    }
+    let mut visitor = ImperativeVisitor { pure_expr: true };
+    visitor.visit_block(&func.block);
+    visitor.pure_expr
+}
+
+fn fn_ast_node_count(func: &syn::ItemFn) -> usize {
+    struct NodeCounter {
+        count: usize,
+    }
+    impl<'ast> Visit<'ast> for NodeCounter {
+        fn visit_expr(&mut self, node: &'ast syn::Expr) {
+            self.count += 1;
+            syn::visit::visit_expr(self, node);
+        }
+        fn visit_stmt(&mut self, node: &'ast syn::Stmt) {
+            self.count += 1;
+            syn::visit::visit_stmt(self, node);
+        }
+        fn visit_pat(&mut self, node: &'ast syn::Pat) {
+            self.count += 1;
+            syn::visit::visit_pat(self, node);
+        }
+    }
+    let mut counter = NodeCounter { count: 0 };
+    counter.visit_block(&func.block);
+    counter.count
+}
+
+fn fn_line_count(func: &syn::ItemFn) -> usize {
+    let start = func.sig.fn_token.span.start().line;
+    let end = func.block.brace_token.span.close().end().line;
+    end.saturating_sub(start).saturating_add(1)
+}
+
 fn pick_prototype<'a>(members: &[&'a IndexedAlgoFn]) -> Option<&'a IndexedAlgoFn> {
     members
         .iter()
         .copied()
         .filter(|m| m.lean_ctx.helpers.is_empty())
         .min_by_key(|m| {
-            let uses_const = fn_references_local_const(&m.item_fn, &m.lean_ctx.consts);
-            let is_pub = matches!(m.item_fn.vis, syn::Visibility::Public(_));
-            let tok_len = m.item_fn.to_token_stream().to_string().len();
+            let is_no_std_clean = fn_is_no_std_clean(&m.item_fn);
+            let no_for_loop_mutation = fn_no_for_loop_mutation(&m.item_fn);
+            let ast_node_count = fn_ast_node_count(&m.item_fn);
+            let line_count = fn_line_count(&m.item_fn);
             (
-                uses_const,
-                !is_pub,
-                tok_len,
+                !is_no_std_clean,
+                !no_for_loop_mutation,
+                ast_node_count,
+                line_count,
+                m.symbol.as_str(),
                 m.path.as_str(),
                 m.line,
-                m.symbol.as_str(),
             )
         })
         .or_else(|| members.first().copied())
@@ -1864,11 +1995,22 @@ fn common_name_stem(names: &[&str]) -> String {
 }
 
 fn choose_fresh_param_name(proto_ast: &syn::ItemFn, preferred: &str) -> String {
+    choose_fresh_param_name_excluding(proto_ast, preferred, &[])
+}
+
+fn choose_fresh_param_name_excluding(
+    proto_ast: &syn::ItemFn,
+    preferred: &str,
+    extra_reserved: &[&str],
+) -> String {
     let mut used = BTreeSet::new();
     if let Some(params) = extract_simple_param_names(proto_ast) {
         used.extend(params);
     }
     collect_stream_idents(proto_ast.block.to_token_stream(), &mut used);
+    for &r in extra_reserved {
+        used.insert(r.to_owned());
+    }
     if !used.contains(preferred) {
         return preferred.to_owned();
     }
@@ -2197,6 +2339,389 @@ fn synthesize_param_bases_for_repo(ctx: &mut ParamSynthContext<'_>) {
         }
 
         // Commit the synthesized base helper and all verified class rewrites.
+        ctx.seen_names.insert(base_name.clone());
+        ctx.current_helpers.insert(base_name.clone(), base_ast);
+        ctx.entries.push(base_entry);
+        ctx.synthesized_bases.push(SynthesizedBaseHelper {
+            repo: ctx.repo.to_owned(),
+            name: base_name.clone(),
+            fn_src: base_fn_src,
+            signature_key: template_sig_key,
+        });
+
+        for (class_idx, unfactored_src, factored_ast, factored_src, new_member_proofs) in
+            verified_rewrites
+        {
+            let cls = &mut ctx.classes[class_idx];
+            cls.unfactored_fn_src = Some(unfactored_src);
+            cls.canonical_fn_src = factored_src;
+            cls.factored_from = Some(base_name.clone());
+            for (member, proof) in cls.members.iter_mut().zip(new_member_proofs) {
+                member.lean_proof = proof;
+            }
+            ctx.current_helpers
+                .insert(cls.canonical_name.clone(), factored_ast);
+            ctx.call_edges
+                .entry(cls.canonical_name.clone())
+                .or_default()
+                .insert(base_name.clone());
+        }
+    }
+
+    // Second pass: 2-hole `(prefix: &str, expected_len: usize)` base synthesis for
+    // remaining unfactored classes differing in BOTH a `strip_prefix`/`starts_with` literal
+    // AND a `.len()` integer literal.
+    synthesize_two_hole_prefix_len_bases_for_repo(ctx);
+}
+
+fn choose_synthesized_two_hole_base_name(names: &[&str], used_names: &BTreeSet<String>) -> String {
+    let stem = common_name_stem(names);
+    let base = format!("{stem}_with_prefix_and_len");
+    let mut clean = sanitize_lean_ident(&base);
+    if clean.starts_with("v_") && !base.starts_with("v_") {
+        clean = base;
+    }
+    if !used_names.contains(&clean) {
+        return clean;
+    }
+    let mut idx = 2usize;
+    loop {
+        let cand = format!("{clean}_{idx}");
+        if !used_names.contains(&cand) {
+            return cand;
+        }
+        idx += 1;
+    }
+}
+
+fn replace_two_replaceable_lits_block(
+    block: &mut syn::Block,
+    first_occ: usize,
+    first_ident: &str,
+    second_occ: usize,
+    second_ident: &str,
+) -> bool {
+    if first_occ == second_occ {
+        return false;
+    }
+    // Replace the higher occurrence index first so the lower occurrence index stays unchanged.
+    let ((hi_occ, hi_ident), (lo_occ, lo_ident)) = if first_occ > second_occ {
+        ((first_occ, first_ident), (second_occ, second_ident))
+    } else {
+        ((second_occ, second_ident), (first_occ, first_ident))
+    };
+    let mut c1 = 0usize;
+    if !replace_nth_replaceable_lit_block(block, hi_occ, &mut c1, hi_ident) {
+        return false;
+    }
+    let mut c2 = 0usize;
+    replace_nth_replaceable_lit_block(block, lo_occ, &mut c2, lo_ident)
+}
+
+fn render_synthesized_two_hole_base_fn(
+    proto_src: &str,
+    prefix_site: &ReplaceableLitSite,
+    len_site: &ReplaceableLitSite,
+    base_name: &str,
+    prefix_param: &str,
+    len_param: &str,
+) -> Option<(syn::ItemFn, String)> {
+    let parsed: syn::ItemFn = syn::parse_str(proto_src).ok()?;
+
+    // Attempt byte-exact rewrite on `proto_src` to preserve readable formatting.
+    if let Some((pfx_start, pfx_end)) = prefix_site.byte_span
+        && let Some((len_start, len_end)) = len_site.byte_span
+        && let Some(ident_start) =
+            line_col_to_byte_offset(proto_src, parsed.sig.ident.span().start())
+        && let Some(ident_end) = line_col_to_byte_offset(proto_src, parsed.sig.ident.span().end())
+        && let Some(close_paren) =
+            line_col_to_byte_offset(proto_src, parsed.sig.paren_token.span.close().start())
+        && ident_end <= close_paren
+        && close_paren < pfx_start
+        && close_paren < len_start
+        && pfx_end <= proto_src.len()
+        && len_end <= proto_src.len()
+        && (pfx_end <= len_start || len_end <= pfx_start)
+    {
+        let param_insert = if parsed.sig.inputs.is_empty() {
+            format!("{prefix_param}: &str, {len_param}: usize")
+        } else if parsed.sig.inputs.trailing_punct() {
+            format!(" {prefix_param}: &str, {len_param}: usize")
+        } else {
+            format!(", {prefix_param}: &str, {len_param}: usize")
+        };
+        let mut edits = vec![
+            (pfx_start, pfx_end, prefix_param.to_owned()),
+            (len_start, len_end, len_param.to_owned()),
+            (close_paren, close_paren, param_insert),
+            (ident_start, ident_end, base_name.to_owned()),
+        ];
+        edits.sort_by_key(|e| std::cmp::Reverse((e.0, e.1)));
+        let mut rendered = proto_src.to_owned();
+        let mut prev_start = usize::MAX;
+        let mut non_overlapping = true;
+        for (start, end, repl) in edits {
+            if end > prev_start {
+                non_overlapping = false;
+                break;
+            }
+            rendered.replace_range(start..end, &repl);
+            prev_start = start;
+        }
+        if non_overlapping && let Ok(reparsed) = syn::parse_str::<syn::ItemFn>(&rendered) {
+            return Some((reparsed, rendered));
+        }
+    }
+
+    // Fallback: AST rewrite + token rendering.
+    let mut cloned = parsed;
+    cloned.attrs.clear();
+    cloned.vis = syn::parse_str::<syn::Visibility>("pub").ok()?;
+    cloned.sig.ident = syn::Ident::new(base_name, proc_macro2::Span::call_site());
+    let pfx_arg: syn::FnArg = syn::parse_str(&format!("{prefix_param}: &str")).ok()?;
+    let len_arg: syn::FnArg = syn::parse_str(&format!("{len_param}: usize")).ok()?;
+    cloned.sig.inputs.push(pfx_arg);
+    cloned.sig.inputs.push(len_arg);
+    if !replace_two_replaceable_lits_block(
+        &mut cloned.block,
+        prefix_site.occ_idx,
+        prefix_param,
+        len_site.occ_idx,
+        len_param,
+    ) {
+        return None;
+    }
+    let rendered = format_canonical_fn(&cloned)?;
+    let reparsed: syn::ItemFn = syn::parse_str(&rendered).ok()?;
+    Some((reparsed, rendered))
+}
+
+#[derive(Clone)]
+struct TwoHoleSynthMember {
+    entry_idx: usize,
+    class_idx: usize,
+    prefix_site: ReplaceableLitSite,
+    len_site: ReplaceableLitSite,
+}
+
+type TwoHoleSynthKey = (String, String, String);
+
+fn synthesize_two_hole_prefix_len_bases_for_repo(ctx: &mut ParamSynthContext<'_>) {
+    let empty_ctx = LeanSynthesisContext::default();
+    let mut grouped: BTreeMap<TwoHoleSynthKey, Vec<TwoHoleSynthMember>> = BTreeMap::new();
+
+    for (entry_idx, entry) in ctx.entries.iter().enumerate() {
+        let Some(class_idx) = entry.class_idx else {
+            continue;
+        };
+        let cls = &ctx.classes[class_idx];
+        if cls.reused_existing || cls.external_crate_name.is_some() || cls.factored_from.is_some() {
+            continue;
+        }
+        let unfactored_src = &cls.canonical_fn_src;
+        let Ok(parsed_src) = syn::parse_str::<syn::ItemFn>(unfactored_src) else {
+            continue;
+        };
+        let mut sites = Vec::new();
+        collect_replaceable_lit_sites_block(unfactored_src, &parsed_src.block, &mut sites);
+        let prefix_sites: Vec<&ReplaceableLitSite> = sites
+            .iter()
+            .filter(|s| s.hint == ParamLitHint::Prefix && s.candidate_types.contains(&"&str"))
+            .collect();
+        let len_sites: Vec<&ReplaceableLitSite> = sites
+            .iter()
+            .filter(|s| s.hint == ParamLitHint::Len && s.candidate_types.contains(&"usize"))
+            .collect();
+        if prefix_sites.is_empty() || len_sites.is_empty() {
+            continue;
+        }
+
+        let pfx_ph = choose_fresh_param_name(&parsed_src, "__vein_hole_prefix");
+        let len_ph = choose_fresh_param_name_excluding(&parsed_src, "__vein_hole_len", &[&pfx_ph]);
+
+        for ps in &prefix_sites {
+            for ls in &len_sites {
+                if ps.occ_idx == ls.occ_idx {
+                    continue;
+                }
+                let mut cand = parsed_src.clone();
+                let Ok(pfx_arg) = syn::parse_str::<syn::FnArg>(&format!("{pfx_ph}: &str")) else {
+                    continue;
+                };
+                let Ok(len_arg) = syn::parse_str::<syn::FnArg>(&format!("{len_ph}: usize")) else {
+                    continue;
+                };
+                cand.sig.inputs.push(pfx_arg);
+                cand.sig.inputs.push(len_arg);
+                if !replace_two_replaceable_lits_block(
+                    &mut cand.block,
+                    ps.occ_idx,
+                    &pfx_ph,
+                    ls.occ_idx,
+                    &len_ph,
+                ) {
+                    continue;
+                }
+                let Some(self_proof) = synthesize_lean_equiv_theorem_with_context(
+                    &cand, &cand, &empty_ctx, &empty_ctx,
+                ) else {
+                    continue;
+                };
+                if check_lean_proof_soundness_tokens(&self_proof).is_err() {
+                    continue;
+                }
+                let Some(template_hash) = algo_hash_for_standalone_fn(&cand) else {
+                    continue;
+                };
+                let Some(template_sig_key) = extract_lean_sig_key(&cand) else {
+                    continue;
+                };
+                let key = (cls.signature_key.clone(), template_sig_key, template_hash);
+                let bucket = grouped.entry(key).or_default();
+                if !bucket.iter().any(|m| m.class_idx == class_idx) {
+                    bucket.push(TwoHoleSynthMember {
+                        entry_idx,
+                        class_idx,
+                        prefix_site: (*ps).clone(),
+                        len_site: (*ls).clone(),
+                    });
+                }
+            }
+        }
+    }
+
+    let mut candidates: Vec<(TwoHoleSynthKey, Vec<TwoHoleSynthMember>)> = grouped
+        .into_iter()
+        .filter(|(_, members)| members.len() >= 2)
+        .collect();
+    candidates.sort_by(|(ka, ma), (kb, mb)| {
+        (std::cmp::Reverse(ma.len()), ka).cmp(&(std::cmp::Reverse(mb.len()), kb))
+    });
+
+    for ((_orig_sig, template_sig_key, template_hash), members) in candidates {
+        let active: Vec<TwoHoleSynthMember> = members
+            .into_iter()
+            .filter(|m| ctx.classes[m.class_idx].factored_from.is_none())
+            .collect();
+        if active.len() < 2 {
+            continue;
+        }
+        let distinct_prefixes: BTreeSet<&str> = active
+            .iter()
+            .map(|m| m.prefix_site.lit_src.as_str())
+            .collect();
+        let distinct_lens: BTreeSet<&str> =
+            active.iter().map(|m| m.len_site.lit_src.as_str()).collect();
+        if distinct_prefixes.len() < 2 || distinct_lens.len() < 2 {
+            continue;
+        }
+        let Some((template_param_types, template_ret_type)) = parse_sig_key(&template_sig_key)
+        else {
+            continue;
+        };
+
+        let already_has_base = ctx.entries.iter().any(|e| {
+            e.algo_hash == template_hash
+                && e.param_types == template_param_types
+                && e.ret_type == template_ret_type
+        });
+        if already_has_base {
+            continue;
+        }
+
+        let Some(proto_member) = active.iter().min_by_key(|m| {
+            let cls = &ctx.classes[m.class_idx];
+            (cls.canonical_fn_src.len(), cls.canonical_name.as_str())
+        }) else {
+            continue;
+        };
+        let proto_src = ctx.classes[proto_member.class_idx].canonical_fn_src.clone();
+        let Ok(proto_parsed) = syn::parse_str::<syn::ItemFn>(&proto_src) else {
+            continue;
+        };
+        let mut group_names: Vec<&str> = active
+            .iter()
+            .map(|m| ctx.classes[m.class_idx].canonical_name.as_str())
+            .collect();
+        group_names.sort_unstable();
+        let base_name = choose_synthesized_two_hole_base_name(&group_names, ctx.seen_names);
+        let prefix_param = choose_fresh_param_name(&proto_parsed, "prefix");
+        let len_param =
+            choose_fresh_param_name_excluding(&proto_parsed, "expected_len", &[&prefix_param]);
+
+        let Some((base_ast, base_fn_src)) = render_synthesized_two_hole_base_fn(
+            &proto_src,
+            &proto_member.prefix_site,
+            &proto_member.len_site,
+            &base_name,
+            &prefix_param,
+            &len_param,
+        ) else {
+            continue;
+        };
+        let Some(base_param_names) = extract_simple_param_names(&base_ast) else {
+            continue;
+        };
+        let base_ir_nodes =
+            lower_item_fn(&base_ast).map_or(base_fn_src.len(), |ir| ir.node_count());
+        let base_entry = SharedFnEntry {
+            name: base_name.clone(),
+            param_names: base_param_names,
+            param_types: template_param_types,
+            ret_type: template_ret_type,
+            algo_hash: template_hash,
+            ir_node_count: base_ir_nodes,
+            unfactored_ast: base_ast.clone(),
+            egraph_self_contained: true,
+            class_idx: None,
+        };
+
+        let mut trial_helpers = ctx.current_helpers.clone();
+        trial_helpers.insert(base_name.clone(), base_ast.clone());
+
+        let mut verified_rewrites: Vec<(usize, String, syn::ItemFn, String, Vec<String>)> =
+            Vec::with_capacity(active.len());
+        let mut all_verified = true;
+        for m in &active {
+            let entry = &ctx.entries[m.entry_idx];
+            let unfactored_src = ctx.classes[m.class_idx].canonical_fn_src.clone();
+            let mut args = entry.param_names.clone();
+            args.push(m.prefix_site.lit_src.clone());
+            args.push(m.len_site.lit_src.clone());
+            let call_expr = format!("{base_name}({})", args.join(", "));
+            let Some((factored_ast, factored_src)) =
+                replace_fn_body_src(&unfactored_src, &call_expr)
+            else {
+                all_verified = false;
+                break;
+            };
+            let verify_input = FactorVerifyInput {
+                fn_name: &entry.name,
+                unfactored_ast: &entry.unfactored_ast,
+                member_asts: &ctx.class_metas[m.class_idx].member_asts,
+                current_helpers: &trial_helpers,
+                call_edges: ctx.call_edges,
+                pre_verified_egraph: false,
+            };
+            let Some(new_member_proofs) =
+                verify_factored_candidate(&verify_input, &base_entry, &factored_ast)
+            else {
+                all_verified = false;
+                break;
+            };
+            verified_rewrites.push((
+                m.class_idx,
+                unfactored_src,
+                factored_ast,
+                factored_src,
+                new_member_proofs,
+            ));
+        }
+
+        if !all_verified || verified_rewrites.len() < 2 {
+            continue;
+        }
+
         ctx.seen_names.insert(base_name.clone());
         ctx.current_helpers.insert(base_name.clone(), base_ast);
         ctx.entries.push(base_entry);
@@ -2561,6 +3086,9 @@ fn plan_algo_consolidation_inner(
                 && existing_pub_fn_names
                     .get(&m.repo)
                     .is_some_and(|names| names.contains(&m.symbol));
+            if !is_existing_shared_pub && config.exclude_symbols.contains(&m.symbol) {
+                continue;
+            }
             if !is_existing_shared_pub
                 && let Some(filter) = &config.symbol_filter
                 && !m.symbol.contains(filter.as_str())
@@ -2745,7 +3273,11 @@ fn plan_algo_consolidation_inner(
                     continue;
                 };
                 let used_names = used_names_per_repo.entry(repo.clone()).or_default();
-                let canonical_name = choose_canonical_name(&outside_members, used_names);
+                let canonical_name = choose_canonical_name(
+                    &outside_members,
+                    &config.canonical_overrides,
+                    used_names,
+                );
                 let proto_src = sources
                     .get(&(proto.repo.clone(), proto.path.clone()))
                     .map(String::as_str);
@@ -6255,5 +6787,250 @@ mod tests {
         assert_eq!(plan_dep_only.classes[0].members.len(), 1);
         assert_eq!(plan_dep_only.classes[0].members[0].crate_name, "b");
         assert_eq!(plan_dep_only.classes[0].skipped.len(), 1);
+    }
+
+    #[test]
+    fn cost_guided_canonical_selector_prefers_concise_no_std_iterator_over_imperative_loop() {
+        let manifests = make_workspace_manifests(&["a", "b"]);
+        let mut sources = BTreeMap::new();
+        // Crate `a` (lexicographically earlier) uses a verbose imperative `for` loop.
+        sources.insert(
+            ("ws".to_owned(), "crates/a/src/lib.rs".to_owned()),
+            concat!(
+                "pub fn is_blake3_hex(v: &str) -> bool {\n",
+                "    if v.len() != 64 {\n",
+                "        return false;\n",
+                "    }\n",
+                "    for b in v.bytes() {\n",
+                "        if !(b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {\n",
+                "            return false;\n",
+                "        }\n",
+                "    }\n",
+                "    true\n",
+                "}\n",
+            )
+            .to_owned(),
+        );
+        // Crate `b` uses a concise `#![no_std]` iterator expression.
+        sources.insert(
+            ("ws".to_owned(), "crates/b/src/lib.rs".to_owned()),
+            concat!(
+                "pub fn is_blake3_hex(v: &str) -> bool {\n",
+                "    v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())\n",
+                "}\n",
+            )
+            .to_owned(),
+        );
+
+        let cfg = AlgoConsolidateConfig {
+            shared_crate_name: "digest-core".to_owned(),
+            ..AlgoConsolidateConfig::default()
+        };
+        let plan = plan_algo_consolidation(&sources, &manifests, &cfg).unwrap();
+        assert_eq!(plan.classes.len(), 1, "{plan:#?}");
+        let canonical_src = &plan.classes[0].canonical_fn_src;
+        assert!(
+            canonical_src.contains("v.bytes().all(") && !canonical_src.contains("for b in"),
+            "cost-guided selector must prefer concise iterator body over imperative for loop:\n{canonical_src}"
+        );
+
+        // Verify individual cost predicates directly.
+        let std_fn: syn::ItemFn =
+            syn::parse_str("pub fn f(s: &str) -> String { std::string::String::from(s) }").unwrap();
+        let no_std_fn: syn::ItemFn =
+            syn::parse_str("pub fn f(s: &str) -> bool { s.len() == 64 }").unwrap();
+        let mut_loop_fn: syn::ItemFn = syn::parse_str(
+            "pub fn f(xs: &[u8]) -> usize { let mut n = 0; for _ in xs { n += 1; } n }",
+        )
+        .unwrap();
+        assert!(!fn_is_no_std_clean(&std_fn));
+        assert!(fn_is_no_std_clean(&no_std_fn));
+        assert!(!fn_no_for_loop_mutation(&mut_loop_fn));
+        assert!(fn_no_for_loop_mutation(&no_std_fn));
+        assert!(fn_ast_node_count(&no_std_fn) < fn_ast_node_count(&mut_loop_fn));
+    }
+
+    #[test]
+    fn canonical_overrides_and_exclude_symbols_control_consolidation() {
+        let manifests = make_workspace_manifests(&["a", "b", "c"]);
+        let mut sources = BTreeMap::new();
+        sources.insert(
+            ("ws".to_owned(), "crates/a/src/lib.rs".to_owned()),
+            concat!(
+                "pub fn is_blake3_hex(v: &str) -> bool {\n",
+                "    v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())\n",
+                "}\n",
+            )
+            .to_owned(),
+        );
+        sources.insert(
+            ("ws".to_owned(), "crates/b/src/lib.rs".to_owned()),
+            concat!(
+                "pub fn check_digest(s: &str) -> bool {\n",
+                "    s.len() == 64 && s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))\n",
+                "}\n",
+            )
+            .to_owned(),
+        );
+        sources.insert(
+            ("ws".to_owned(), "crates/c/src/lib.rs".to_owned()),
+            concat!(
+                "pub fn legacy_excluded_hex(s: &str) -> bool {\n",
+                "    s.len() == 64 && s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))\n",
+                "}\n",
+            )
+            .to_owned(),
+        );
+
+        let mut canonical_overrides = BTreeMap::new();
+        canonical_overrides.insert(
+            "is_blake3_hex".to_owned(),
+            "crunch-digest-core::valid_digest".to_owned(),
+        );
+        let mut exclude_symbols = BTreeSet::new();
+        exclude_symbols.insert("legacy_excluded_hex".to_owned());
+
+        let cfg = AlgoConsolidateConfig {
+            shared_crate_name: "crunch-digest-core".to_owned(),
+            canonical_overrides,
+            exclude_symbols,
+            ..AlgoConsolidateConfig::default()
+        };
+        let plan = plan_algo_consolidation(&sources, &manifests, &cfg).unwrap();
+        assert_eq!(plan.classes.len(), 1, "{plan:#?}");
+        let cls = &plan.classes[0];
+        assert_eq!(cls.canonical_name, "valid_digest");
+        assert!(
+            cls.canonical_fn_src.starts_with("pub fn valid_digest("),
+            "{}",
+            cls.canonical_fn_src
+        );
+        assert_eq!(cls.members.len(), 2);
+        assert!(
+            cls.members
+                .iter()
+                .all(|m| m.symbol != "legacy_excluded_hex"),
+            "excluded symbol must not be consolidated: {:#?}",
+            cls.members
+        );
+    }
+
+    #[test]
+    fn synthesizes_two_hole_prefix_and_len_base_helper_with_lean_proofs() {
+        let manifests = make_workspace_manifests(&["a", "b"]);
+        let mut sources = BTreeMap::new();
+        sources.insert(
+            ("ws".to_owned(), "crates/a/src/lib.rs".to_owned()),
+            concat!(
+                "pub fn is_b3_digest(s: &str) -> bool {\n",
+                "    s.strip_prefix(\"b3:\").is_some_and(|r| r.len() == 64 && r.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))\n",
+                "}\n",
+                "\n",
+                "pub fn is_sha1_digest(s: &str) -> bool {\n",
+                "    s.strip_prefix(\"sha1:\").is_some_and(|r| r.len() == 40 && r.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))\n",
+                "}\n",
+            )
+            .to_owned(),
+        );
+        sources.insert(
+            ("ws".to_owned(), "crates/b/src/lib.rs".to_owned()),
+            concat!(
+                "pub fn is_b3_digest(val: &str) -> bool {\n",
+                "    val.strip_prefix(\"b3:\").is_some_and(|r| r.len() == 64 && r.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)))\n",
+                "}\n",
+                "\n",
+                "pub fn is_sha1_digest(val: &str) -> bool {\n",
+                "    val.strip_prefix(\"sha1:\").is_some_and(|r| r.len() == 40 && r.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)))\n",
+                "}\n",
+            )
+            .to_owned(),
+        );
+
+        let cfg = AlgoConsolidateConfig {
+            shared_crate_name: "digest-core".to_owned(),
+            factor_shared_crate: true,
+            synthesize_param_bases: true,
+            ..AlgoConsolidateConfig::default()
+        };
+        let plan = plan_algo_consolidation(&sources, &manifests, &cfg).unwrap();
+        assert_eq!(plan.classes.len(), 2, "{plan:#?}");
+        assert_eq!(
+            plan.synthesized_bases.len(),
+            1,
+            "expected one 2-hole `(prefix, expected_len)` synthesized base helper: {:#?}",
+            plan.synthesized_bases
+        );
+        let base = &plan.synthesized_bases[0];
+        assert!(
+            base.name.ends_with("_with_prefix_and_len"),
+            "expected `*_with_prefix_and_len`, got `{}`",
+            base.name
+        );
+        assert_eq!(base.signature_key, "(&str, &str, Usize) -> Bool");
+        assert!(
+            base.fn_src.contains("prefix: &str") && base.fn_src.contains("expected_len: usize"),
+            "{}",
+            base.fn_src
+        );
+
+        let by_name: BTreeMap<&str, &ConsolidationClass> = plan
+            .classes
+            .iter()
+            .map(|c| (c.canonical_name.as_str(), c))
+            .collect();
+        assert_eq!(
+            by_name["is_b3_digest"].factored_from.as_deref(),
+            Some(base.name.as_str())
+        );
+        assert_eq!(
+            by_name["is_sha1_digest"].factored_from.as_deref(),
+            Some(base.name.as_str())
+        );
+        assert!(
+            by_name["is_b3_digest"]
+                .canonical_fn_src
+                .contains("\"b3:\", 64)"),
+            "{}",
+            by_name["is_b3_digest"].canonical_fn_src
+        );
+        assert!(
+            by_name["is_sha1_digest"]
+                .canonical_fn_src
+                .contains("\"sha1:\", 40)"),
+            "{}",
+            by_name["is_sha1_digest"].canonical_fn_src
+        );
+
+        for cls in &plan.classes {
+            for m in &cls.members {
+                assert!(
+                    check_lean_proof_soundness_tokens(&m.lean_proof).is_ok(),
+                    "unsound 2-hole proof for {}:\n{}",
+                    m.id,
+                    m.lean_proof
+                );
+            }
+        }
+
+        let all_verified: BTreeSet<String> = plan
+            .classes
+            .iter()
+            .flat_map(|c| c.members.iter().map(|m| m.id.clone()))
+            .collect();
+        let built = build_algo_consolidation_edits(
+            &plan,
+            &all_verified,
+            &BTreeMap::new(),
+            &sources,
+            &manifests,
+        )
+        .unwrap();
+        assert_eq!(built.synthesized_base_helpers, 1);
+        let shared_lib = apply_for_path(&built.edits, "ws", "crates/digest-core/src/lib.rs", None);
+        syn::parse_file(&shared_lib).expect("shared lib.rs with 2-hole base helper must parse");
+        assert!(
+            shared_lib.contains(&format!("pub fn {}", base.name)),
+            "{shared_lib}"
+        );
     }
 }

@@ -7143,7 +7143,7 @@ fn emit_proof_tactic_script(body: &mut String, script_ctx: &ProofScriptContext<'
                 if *r_ty == LeanTy::Scalar(ScalarTy::U8) && l_pred != r_pred && u8_bridges.len() < 8
                 {
                     u8_bridges.push(format!(
-                        "(try rw [show {l_pred} = {r_pred} by funext __vein_y; first | bv_decide (config := {{ acNf := true }}) | bv_decide | grind | decide])"
+                        "(try rw [show {l_pred} = {r_pred} by funext __vein_y; first | (revert __vein_y; decide) | grind | bv_decide (config := {{ acNf := true }}) | bv_decide | decide])"
                     ));
                 }
             }
@@ -7186,7 +7186,7 @@ fn emit_proof_tactic_script(body: &mut String, script_ctx: &ProofScriptContext<'
                     emitted_bridges += 1;
                     let _ = writeln!(
                         body,
-                        "  all_goals try rw [show {l_pred} = {r_pred} by funext __vein_x; first | bv_decide (config := {{ acNf := true }}) | bv_decide | grind | decide]"
+                        "  all_goals try rw [show {l_pred} = {r_pred} by funext __vein_x; first | (revert __vein_x; decide) | grind | bv_decide (config := {{ acNf := true }}) | bv_decide | decide]"
                     );
                 }
             }
@@ -7194,25 +7194,25 @@ fn emit_proof_tactic_script(body: &mut String, script_ctx: &ProofScriptContext<'
         if script_ctx.uses_list_any {
             let _ = writeln!(body, "  all_goals try simp only [Bool.not_not]");
         }
-        let leaf_first = "first | with_reducible rfl | rfl | bv_decide (config := { acNf := true }) | bv_decide | ac_rfl | grind | decide | omega | simp";
+        let leaf_first = "first | with_reducible rfl | rfl | ac_rfl | grind | decide | omega | simp | bv_decide (config := { acNf := true }) | bv_decide";
         let _ = writeln!(body, "  all_goals");
         let _ = writeln!(body, "    first");
         let _ = writeln!(body, "    | with_reducible rfl");
         let _ = writeln!(body, "    | rfl");
-        let _ = writeln!(body, "    | bv_decide (config := {{ acNf := true }})");
-        let _ = writeln!(body, "    | bv_decide");
         let _ = writeln!(body, "    | ac_rfl");
         let _ = writeln!(body, "    | grind");
         let _ = writeln!(body, "    | decide");
         let _ = writeln!(body, "    | omega");
         let _ = writeln!(body, "    | simp");
+        let _ = writeln!(body, "    | bv_decide (config := {{ acNf := true }})");
+        let _ = writeln!(body, "    | bv_decide");
         let _ = writeln!(
             body,
             "    | ({peel_ctors}; try congr 1; all_goals {leaf_first})"
         );
         let _ = writeln!(
             body,
-            "    | (try dsimp only; repeat split; all_goals first | {leaf_first} | (exfalso; first | bv_decide (config := {{ acNf := true }}) | bv_decide | grind | omega) | ({peel_ctors}; try congr 1; all_goals {leaf_first}))"
+            "    | (try dsimp only; repeat split; all_goals first | {leaf_first} | (exfalso; first | grind | omega | bv_decide (config := {{ acNf := true }}) | bv_decide) | ({peel_ctors}; try congr 1; all_goals {leaf_first}))"
         );
         return;
     }
@@ -7222,14 +7222,14 @@ fn emit_proof_tactic_script(body: &mut String, script_ctx: &ProofScriptContext<'
     if !needs_adt_discharge {
         let _ = writeln!(body, "  first");
         let _ = writeln!(body, "  | with_reducible rfl");
-        let _ = writeln!(body, "  | bv_decide (config := {{ acNf := true }})");
-        let _ = writeln!(body, "  | bv_decide");
         let _ = writeln!(body, "  | rfl");
         let _ = writeln!(body, "  | ac_rfl");
         let _ = writeln!(body, "  | grind");
         let _ = writeln!(body, "  | decide");
         let _ = writeln!(body, "  | omega");
         let _ = writeln!(body, "  | simp");
+        let _ = writeln!(body, "  | bv_decide (config := {{ acNf := true }})");
+        let _ = writeln!(body, "  | bv_decide");
         return;
     }
 
@@ -7239,15 +7239,17 @@ fn emit_proof_tactic_script(body: &mut String, script_ctx: &ProofScriptContext<'
         let _ = writeln!(body, "  all_goals");
         "    "
     };
-    let leaf_first = "first | with_reducible rfl | bv_decide (config := { acNf := true }) | bv_decide | rfl | ac_rfl | grind | decide | omega | simp";
+    let leaf_first = "first | with_reducible rfl | rfl | ac_rfl | grind | decide | omega | simp | bv_decide (config := { acNf := true }) | bv_decide";
     let _ = writeln!(body, "{indent}first");
     let _ = writeln!(body, "{indent}| with_reducible rfl");
-    let _ = writeln!(body, "{indent}| bv_decide (config := {{ acNf := true }})");
-    let _ = writeln!(body, "{indent}| bv_decide");
     let _ = writeln!(body, "{indent}| rfl");
     let _ = writeln!(body, "{indent}| ac_rfl");
     let _ = writeln!(body, "{indent}| grind");
     let _ = writeln!(body, "{indent}| decide");
+    let _ = writeln!(body, "{indent}| omega");
+    let _ = writeln!(body, "{indent}| simp");
+    let _ = writeln!(body, "{indent}| bv_decide (config := {{ acNf := true }})");
+    let _ = writeln!(body, "{indent}| bv_decide");
     let _ = writeln!(body, "{indent}| omega");
     let _ = writeln!(body, "{indent}| simp");
     let _ = writeln!(

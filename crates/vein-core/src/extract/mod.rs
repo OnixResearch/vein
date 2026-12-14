@@ -58,6 +58,7 @@
 //! - [`nickel`]: pure Nickel lexer, `let`-chain analysis, and shared-module extraction.
 
 mod acyclicity;
+pub mod algo_consolidate;
 mod anti_unify;
 mod block_extract;
 mod cluster_plan;
@@ -68,11 +69,12 @@ mod diff;
 mod diff_proof;
 mod edits;
 mod equivalence;
+mod kani_proof;
 mod lean;
 mod lean_anti_unify;
 pub(crate) mod lean_proof;
 mod methods;
-pub mod algo_consolidate;
+mod mir_bridge;
 mod nickel;
 mod planner;
 mod resolve;
@@ -110,7 +112,10 @@ pub(crate) use edits::{
     block_byte_span, first_nonempty_segment, first_sig_token_span, line_col_to_byte_offset,
     line_indent_at_offset, span_start_byte, strip_unused_mut_param_edits,
 };
-pub(crate) use methods::{qualify, walk_modules};
+pub use kani_proof::{
+    COMPILER_LAB_EQUIV_SCHEMA_VERSION, KaniEquivHarness, synthesize_compiler_lab_equiv_manifest,
+    synthesize_kani_equiv_harness, synthesize_kani_equiv_harness_from_sources,
+};
 pub use lean::{
     DEFAULT_LEAN_MIN_TOKENS, LEAN_MODULE_HEADER, LeanExtractConfig, lean_module_name_from_path,
     plan_lean_extractions, validate_lean_target,
@@ -124,6 +129,11 @@ pub use lean_proof::{
     check_lean_proof_soundness_tokens, sanitize_lean_ident, synthesize_lean_equiv_bundle,
     synthesize_lean_equiv_theorem, synthesize_lean_equiv_theorem_from_str,
     synthesize_lean_equiv_theorem_named, synthesize_lean_equiv_theorem_with_context,
+};
+pub(crate) use methods::{qualify, walk_modules};
+pub use mir_bridge::{
+    MIR_BRIDGE_SCHEMA_VERSION, MirEquivMatch, MirFunctionSummary, find_mir_equivalences,
+    parse_mir_json,
 };
 pub use nickel::{
     CrossRepoNickelPlan, DEFAULT_NICKEL_MIN_TOKENS, NICKEL_MODULE_HEADER, NickelExtractConfig,

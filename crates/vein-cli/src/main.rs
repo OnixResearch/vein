@@ -26,6 +26,7 @@
 mod cache;
 mod cli;
 mod deps;
+mod git_diff;
 mod kiln;
 mod mcp;
 mod render;
@@ -50,20 +51,25 @@ use vein_core::extract::{
     ExtractionPlan, FileEdit, FleetLeafSource, LeanExtractConfig, ManualPlanReason,
     MethodExtraction, NickelExtractConfig, PrivateInlinePolicy, SemanticInferencePolicy, SourceKey,
     apply_file_edits, build_algo_consolidation_edits_with_witnesses,
-    check_lean_proof_soundness_tokens, plan_algo_consolidation,
-    plan_algo_consolidation_against_fleet, plan_cross_repo_nickel_extraction,
-    plan_extractions_with_unit_graph, plan_lean_extractions, plan_nickel_extractions,
-    render_unified_diff, sanitize_lean_ident, synthesize_lean_equiv_bundle, validate_lean_target,
-    validate_nickel_target,
+    check_lean_proof_soundness_tokens, find_mir_equivalences, parse_mir_json,
+    plan_algo_consolidation, plan_algo_consolidation_against_fleet,
+    plan_cross_repo_nickel_extraction, plan_extractions_with_unit_graph, plan_lean_extractions,
+    plan_nickel_extractions, render_unified_diff, sanitize_lean_ident,
+    synthesize_compiler_lab_equiv_manifest, synthesize_kani_equiv_harness_from_sources,
+    synthesize_lean_equiv_bundle, validate_lean_target, validate_nickel_target,
 };
 use vein_core::extract_dag::{ExtractDagConfig, build_extract_dag};
 use vein_core::fleet_index::{FleetLeafIndex, LeafCrateInput, parse_lib_target};
 use vein_core::index::{AnalysisConfig, AnalysisReport, BlockDetectionPolicy};
 use vein_core::lang::lean_elab::LEAN_ELAB_DUMPER_SCRIPT;
+use vein_core::nickel_rust_equiv::{
+    RustNickelDriftFinding, build_rust_nickel_finding, find_rust_nickel_candidates,
+};
 use vein_core::octet_api::{
     OctetSeamCheckConfig, OctetSeamDiagnostic, check_sources_against_fleet_index,
 };
 use vein_core::ratchet::{BaselineSnapshot, diff_against_baseline};
+use vein_core::sarif::{render_algo_equiv_sarif, render_semantic_drift_sarif};
 use vein_core::schema_drift::{
     SchemaAlignment, SchemaDriftConfig, detect_cross_language_schema_drift,
 };
@@ -2069,10 +2075,210 @@ fn probe_semantic_drift_candidates(
     })
 }
 
+type RepoDiffRanges = BTreeMap<String, BTreeMap<String, Vec<(usize, usize)>>>;
+
+fn resolve_diff_ranges_by_repo(
+    cli: &CliArgs,
+    repo_roots: &BTreeMap<String, PathBuf>,
+) -> Result<Option<RepoDiffRanges>, String> {
+    let Some(base) = cli.diff_base.as_deref() else {
+        return Ok(None);
+    };
+    let mut by_repo = BTreeMap::new();
+    for (repo_name, repo_dir) in repo_roots {
+        let ranges = git_diff::resolve_git_diff_ranges(repo_dir, base)?;
+        by_repo.insert(repo_name.clone(), ranges);
+    }
+    Ok(Some(by_repo))
+}
+
+fn site_matches_diff_filter(
+    diff_ranges: Option<&RepoDiffRanges>,
+    repo: &str,
+    path: &str,
+    line: usize,
+) -> bool {
+    let Some(by_repo) = diff_ranges else {
+        return true;
+    };
+    by_repo
+        .get(repo)
+        .is_some_and(|ranges| git_diff::site_in_diff(ranges, path, line, 40))
+}
+
+fn resolve_external_tool(name: &str, fallback_target_rel: &str) -> Option<PathBuf> {
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let home_dir = PathBuf::from(home);
+        for rel in [
+            format!(".local/bin/{name}"),
+            format!(".cargo/bin/{name}"),
+            fallback_target_rel.to_owned(),
+        ] {
+            let candidate = home_dir.join(rel);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn run_check_rust_nickel_drift(cli: &CliArgs) -> Result<(), String> {
+    reject_sarif(cli, "--check-rust-nickel-drift")?;
+    let langs = BTreeSet::from([SourceLanguage::Rust, SourceLanguage::Nickel]);
+    let walked = walk_cli_repos(cli, &langs)?;
+    let diff_ranges = resolve_diff_ranges_by_repo(cli, &walked.repo_roots)?;
+    let mut rust_sources = Vec::new();
+    let mut nickel_sources = Vec::new();
+    for (lang, repo, path, src) in walked.files {
+        match lang {
+            SourceLanguage::Rust => rust_sources.push((repo, path, src)),
+            SourceLanguage::Nickel => nickel_sources.push((repo, path, src)),
+            _ => {}
+        }
+    }
+    let min_nodes = cli.min_tokens.unwrap_or(3);
+    let mut candidates = find_rust_nickel_candidates(&rust_sources, &nickel_sources, min_nodes);
+    if diff_ranges.is_some() {
+        candidates.retain(|c| {
+            site_matches_diff_filter(
+                diff_ranges.as_ref(),
+                &c.rust_site.repo,
+                &c.rust_site.path,
+                c.rust_site.line,
+            ) || site_matches_diff_filter(
+                diff_ranges.as_ref(),
+                &c.nickel_site.repo,
+                &c.nickel_site.path,
+                c.nickel_site.line,
+            )
+        });
+    }
+
+    let findings: Vec<RustNickelDriftFinding> = if candidates.is_empty() {
+        Vec::new()
+    } else {
+        let lean_bin = resolve_lean_binary()?;
+        candidates
+            .par_iter()
+            .enumerate()
+            .map(|(idx, cand)| {
+                let (equiv_ok, _) = run_lean_probe_source(
+                    &lean_bin,
+                    &cand.equiv_probe_lean,
+                    &format!("rn-eq-{idx}"),
+                );
+                if equiv_ok {
+                    return build_rust_nickel_finding(cand, true, true, true, None);
+                }
+                let rust_imp = run_lean_probe_source(
+                    &lean_bin,
+                    &cand.rust_implies_nickel_lean,
+                    &format!("rn-ri-{idx}"),
+                )
+                .0;
+                let nickel_imp = run_lean_probe_source(
+                    &lean_bin,
+                    &cand.nickel_implies_rust_lean,
+                    &format!("rn-ni-{idx}"),
+                )
+                .0;
+                let cex_out = cand.pointwise_cex_lean.as_deref().and_then(|src| {
+                    let (ok, out) = run_lean_probe_source(&lean_bin, src, &format!("rn-cex-{idx}"));
+                    if ok { None } else { Some(out) }
+                });
+                build_rust_nickel_finding(cand, false, rust_imp, nickel_imp, cex_out.as_deref())
+            })
+            .collect()
+    };
+
+    let proven_equiv = findings
+        .iter()
+        .filter(|f| f.relation == DriftRelation::ProvenEquivalent)
+        .count();
+    let drifted = findings.len().saturating_sub(proven_equiv);
+
+    let mut out = std::io::stdout().lock();
+    match cli.format {
+        OutputFormat::Sarif => {
+            return Err("--sarif cannot be combined with --check-rust-nickel-drift".to_owned());
+        }
+        OutputFormat::Json => {
+            let payload = serde_json::json!({
+                "mode": "rust-nickel-drift",
+                "finding_count": findings.len(),
+                "proven_equivalent_count": proven_equiv,
+                "drifted_count": drifted,
+                "findings": findings,
+            });
+            serde_json::to_writer_pretty(&mut out, &payload)
+                .map_err(|e| format!("failed to write JSON output: {e}"))?;
+            writeln!(out).map_err(|e| format!("failed to write output: {e}"))?;
+        }
+        OutputFormat::Human => {
+            writeln!(
+                out,
+                "rust-nickel-drift: {} pair(s) checked ({} proven-equivalent, {} drifted)",
+                findings.len(),
+                proven_equiv,
+                drifted
+            )
+            .map_err(|e| format!("failed to write output: {e}"))?;
+            for f in &findings {
+                let rel = match f.relation {
+                    DriftRelation::ProvenEquivalent => "proven-equivalent",
+                    DriftRelation::StrictlyWeaker => "nickel-strictly-weaker",
+                    DriftRelation::StrictlyStronger => "nickel-strictly-stronger",
+                    DriftRelation::Incomparable => "incomparable",
+                };
+                let witness = f
+                    .full_input_witness
+                    .as_deref()
+                    .map(|w| format!(" | witness: {w:?}"))
+                    .unwrap_or_default();
+                let cex = f
+                    .counterexample
+                    .as_deref()
+                    .map(|c| format!(" | counterexample: {c}"))
+                    .unwrap_or_default();
+                writeln!(
+                    out,
+                    "  [{rel}] Rust {}/{}:{} {} <-> Nickel {}/{}:{} {}{cex}{witness}",
+                    f.rust_site.repo,
+                    f.rust_site.path,
+                    f.rust_site.line,
+                    f.rust_site.symbol,
+                    f.nickel_site.repo,
+                    f.nickel_site.path,
+                    f.nickel_site.line,
+                    f.nickel_site.symbol,
+                )
+                .map_err(|e| format!("failed to write output: {e}"))?;
+            }
+        }
+    }
+    out.flush()
+        .map_err(|e| format!("failed to flush output: {e}"))?;
+    if cli.fail_on_rust_nickel_drift && drifted > 0 {
+        return Err(format!(
+            "--fail-on-rust-nickel-drift: found {drifted} drifted Rust <-> Nickel contract pair(s)"
+        ));
+    }
+    Ok(())
+}
+
 fn run_find_semantic_drift(cli: &CliArgs) -> Result<(), String> {
-    reject_sarif(cli, "--find-semantic-drift")?;
     let rust_only = BTreeSet::from([SourceLanguage::Rust]);
     let walked = walk_cli_repos(cli, &rust_only)?;
+    let diff_ranges = resolve_diff_ranges_by_repo(cli, &walked.repo_roots)?;
     let kiln_excluded_paths = walked.kiln_excludes;
     let sources: Vec<(String, String, String)> = walked
         .files
@@ -2083,7 +2289,14 @@ fn run_find_semantic_drift(cli: &CliArgs) -> Result<(), String> {
         min_nodes: cli.min_tokens.unwrap_or(3),
         min_similarity: cli.explicit_min_jaccard.unwrap_or(0.55),
     };
-    let candidates = find_semantic_drift_candidates(&sources, &cfg);
+    let mut candidates = find_semantic_drift_candidates(&sources, &cfg);
+    if diff_ranges.is_some() {
+        candidates.retain(|c| {
+            c.drift_sites
+                .iter()
+                .any(|s| site_matches_diff_filter(diff_ranges.as_ref(), &s.repo, &s.path, s.line))
+        });
+    }
     let outcome = if candidates.is_empty() {
         DriftProbeOutcome {
             findings: Vec::new(),
@@ -2121,7 +2334,10 @@ fn run_find_semantic_drift(cli: &CliArgs) -> Result<(), String> {
     let mut out = std::io::stdout().lock();
     match cli.format {
         OutputFormat::Sarif => {
-            return Err("--sarif cannot be combined with --find-semantic-drift".to_owned());
+            let sarif = render_semantic_drift_sarif(&findings);
+            serde_json::to_writer_pretty(&mut out, &sarif)
+                .map_err(|e| format!("failed to write SARIF output: {e}"))?;
+            writeln!(out).map_err(|e| format!("failed to write output: {e}"))?;
         }
         OutputFormat::Json => {
             let payload = serde_json::json!({
@@ -2268,9 +2484,11 @@ fn run_consolidate_algo_equiv(cli: &CliArgs) -> Result<(), String> {
         include_tests: false,
         excludes: walked.excludes,
     };
+    let file_cfg = load_file_config(cli)?;
     let shared_name_hint = cli
         .shared_crate_name
         .clone()
+        .or_else(|| file_cfg.consolidate.shared_crate_name.clone())
         .unwrap_or_else(|| DEFAULT_SHARED_CRATE_NAME.to_owned());
     let existing_cert_rel = format!("crates/{shared_name_hint}/proofs/EquivCerts.lean");
     for (repo_name, repo_dir) in resolve_repo_names(&cli.repos)? {
@@ -2307,7 +2525,10 @@ fn run_consolidate_algo_equiv(cli: &CliArgs) -> Result<(), String> {
         emit_proof_cert: cli.emit_proof_cert,
         emit_witness_tests: cli.emit_witness_tests,
         synthesize_param_bases: cli.synthesize_param_bases,
+        canonical_overrides: file_cfg.consolidate.canonical,
+        exclude_symbols: file_cfg.consolidate.exclude_symbols.into_iter().collect(),
     };
+    let auto_rustfmt = cli.auto_rustfmt || file_cfg.consolidate.auto_rustfmt;
     let plan = if cli.fleet_leaf_repos.is_empty() {
         plan_algo_consolidation(&sources_map, &manifests_map, &config)?
     } else {
@@ -2436,9 +2657,145 @@ fn run_consolidate_algo_equiv(cli: &CliArgs) -> Result<(), String> {
                         .unwrap_or("consolidation apply failed")
                         .to_owned(),
                 );
+            } else if auto_rustfmt {
+                let shared_lib = repo_dir
+                    .join("crates")
+                    .join(&built.shared_crate_name)
+                    .join("src/lib.rs");
+                if shared_lib.is_file() {
+                    let _ = Command::new("rustfmt")
+                        .args(["--edition", "2024"])
+                        .arg(&shared_lib)
+                        .output();
+                }
             }
             apply_outcomes.push(res.to_json());
         }
+    }
+
+    let mut compiler_lab_report: Option<serde_json::Value> = None;
+    if cli.verify_compiler_lab && apply_errors.is_empty() {
+        let Some(cert_rel) = built.proof_cert_path.as_deref() else {
+            return Err(
+                "--verify-compiler-lab requires an emitted EquivCerts.lean certificate (do not pass --no-proof-cert)"
+                    .to_owned(),
+            );
+        };
+        let Some(cert_abs) = repo_roots
+            .values()
+            .map(|r| r.join(cert_rel))
+            .find(|p| p.is_file())
+        else {
+            return Err(format!(
+                "--verify-compiler-lab requires `--apply` so `{cert_rel}` exists on disk"
+            ));
+        };
+        let clab = resolve_external_tool(
+            "compiler-lab",
+            ".cache/compiler-lab-target-w23/debug/compiler-lab",
+        )
+        .ok_or_else(|| {
+            "`compiler-lab` binary not found in PATH or ~/.local/bin for --verify-compiler-lab"
+                .to_owned()
+        })?;
+        let tmp_out = std::env::temp_dir().join(format!("vein-clab-audit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_out);
+        let out = Command::new(&clab)
+            .args(["validate", "vein-equiv", "--cert"])
+            .arg(&cert_abs)
+            .arg("--out")
+            .arg(&tmp_out)
+            .arg("--json")
+            .output()
+            .map_err(|e| format!("failed to run {}: {e}", clab.display()))?;
+        let _ = fs::remove_dir_all(&tmp_out);
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            return Err(format!(
+                "compiler-lab validate vein-equiv failed ({}): {} {}",
+                out.status,
+                stderr.trim(),
+                stdout.trim()
+            ));
+        }
+        compiler_lab_report = serde_json::from_slice(&out.stdout).ok();
+    }
+
+    let mut kamacite_receipt_path: Option<String> = None;
+    if let Some(receipt_out) = &cli.emit_kamacite_receipt
+        && apply_errors.is_empty()
+    {
+        let Some(cert_rel) = built.proof_cert_path.as_deref() else {
+            return Err(
+                "--emit-kamacite-receipt requires an emitted EquivCerts.lean certificate"
+                    .to_owned(),
+            );
+        };
+        let Some(cert_abs) = repo_roots
+            .values()
+            .map(|r| r.join(cert_rel))
+            .find(|p| p.is_file())
+        else {
+            return Err(format!(
+                "--emit-kamacite-receipt requires `--apply` so `{cert_rel}` exists on disk"
+            ));
+        };
+        let kamacite = resolve_external_tool(
+            "kamacite-validate",
+            ".cache/kamacite-target-w23/debug/kamacite-validate",
+        )
+        .or_else(|| resolve_external_tool("kamacite", ".cache/kamacite-target-w23/debug/kamacite"))
+        .ok_or_else(|| {
+            "`kamacite-validate` binary not found in PATH or ~/.local/bin for --emit-kamacite-receipt"
+                .to_owned()
+        })?;
+        let lean_ver = Command::new(&lean_bin)
+            .arg("--version")
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .map(|s| s.lines().next().unwrap_or("unknown").trim().to_owned())
+            .unwrap_or_else(|| "unknown".to_owned());
+        let summary_tmp =
+            std::env::temp_dir().join(format!("vein-kamacite-summary-{}.json", std::process::id()));
+        let summary_json = serde_json::json!({
+            "shared_crate_name": built.shared_crate_name,
+            "consolidated_classes": built.consolidated_classes,
+            "lean_verified_members": verified_ids.len(),
+            "rewritten_functions": built.rewritten_functions,
+            "inlined_wrappers": built.inlined_wrappers,
+            "adopted_drift_functions": built.adopted_drift_functions,
+            "emitted_witness_tests": built.emitted_witness_tests,
+            "drift_findings": drift_findings,
+        });
+        fs::write(
+            &summary_tmp,
+            serde_json::to_vec_pretty(&summary_json)
+                .map_err(|e| format!("failed to serialize kamacite summary: {e}"))?,
+        )
+        .map_err(|e| format!("failed to write temp kamacite summary: {e}"))?;
+        let k_out = Command::new(&kamacite)
+            .args(["validate-vein-proof-cert", "--cert"])
+            .arg(&cert_abs)
+            .arg("--summary")
+            .arg(&summary_tmp)
+            .args(["--lean-version", &lean_ver, "--out"])
+            .arg(receipt_out)
+            .output()
+            .map_err(|e| format!("failed to run {}: {e}", kamacite.display()))?;
+        let _ = fs::remove_file(&summary_tmp);
+        if !k_out.status.success() {
+            let stderr = String::from_utf8_lossy(&k_out.stderr);
+            let stdout = String::from_utf8_lossy(&k_out.stdout);
+            return Err(format!(
+                "kamacite validate-vein-proof-cert failed ({}): {} {}",
+                k_out.status,
+                stderr.trim(),
+                stdout.trim()
+            ));
+        }
+        kamacite_receipt_path = Some(receipt_out.to_string_lossy().into_owned());
     }
 
     let mut out = std::io::stdout().lock();
@@ -2458,6 +2815,8 @@ fn run_consolidate_algo_equiv(cli: &CliArgs) -> Result<(), String> {
                 "factored_classes": factored_classes,
                 "synthesized_base_helpers": built.synthesized_base_helpers,
                 "proof_cert_path": built.proof_cert_path,
+                "compiler_lab_report": compiler_lab_report,
+                "kamacite_receipt_path": kamacite_receipt_path,
                 "emitted_witness_tests": built.emitted_witness_tests,
                 "rewritten_functions": built.rewritten_functions,
                 "inlined_wrappers": built.inlined_wrappers,
@@ -2541,7 +2900,6 @@ fn run_find_algo_equiv(cli: &CliArgs) -> Result<(), String> {
         serde_json::Value::Object(obj)
     }
 
-    reject_sarif(cli, "--find-algo-equiv")?;
     if cli.verify_mode == VerifyMode::LakeCheck && cli.emit_lean_proofs.is_none() {
         return Err(
             "--verify-lake with --find-algo-equiv requires --emit-lean-proofs <DIR>".to_owned(),
@@ -2549,14 +2907,89 @@ fn run_find_algo_equiv(cli: &CliArgs) -> Result<(), String> {
     }
     let rust_only = BTreeSet::from([SourceLanguage::Rust]);
     let walked = walk_cli_repos(cli, &rust_only)?;
-    let sources: Vec<(String, String, String)> = walked
-        .files
-        .into_iter()
-        .map(|(_, repo, path, src)| (repo, path, src))
-        .collect();
+    let diff_ranges = resolve_diff_ranges_by_repo(cli, &walked.repo_roots)?;
+    let mut source_lookup: BTreeMap<(String, String), String> = BTreeMap::new();
+    let mut sources: Vec<(String, String, String)> = Vec::with_capacity(walked.files.len());
+    for (_, repo, path, src) in walked.files {
+        source_lookup.insert((repo.clone(), path.clone()), src.clone());
+        sources.push((repo, path, src));
+    }
     let min_nodes = cli.min_tokens.unwrap_or(5);
-    let matches = find_algorithmic_equivalences(&sources, min_nodes);
+    let mut matches = find_algorithmic_equivalences(&sources, min_nodes);
+    if diff_ranges.is_some() {
+        matches.retain(|m| {
+            site_matches_diff_filter(
+                diff_ranges.as_ref(),
+                &m.left_repo,
+                &m.left_path,
+                m.left_line,
+            ) || site_matches_diff_filter(
+                diff_ranges.as_ref(),
+                &m.right_repo,
+                &m.right_path,
+                m.right_line,
+            )
+        });
+    }
     let non_syntactic = matches.iter().filter(|m| !m.syntactic_match).count();
+
+    let mut mir_equivalences = Vec::new();
+    if !cli.mir_json.is_empty() {
+        let mut all_summaries = Vec::new();
+        for mir_path in &cli.mir_json {
+            let text = fs::read_to_string(mir_path)
+                .map_err(|e| format!("failed to read MIR JSON {}: {e}", mir_path.display()))?;
+            let parsed = parse_mir_json(&text)
+                .map_err(|e| format!("invalid MIR JSON {}: {e}", mir_path.display()))?;
+            all_summaries.extend(parsed);
+        }
+        mir_equivalences = find_mir_equivalences(&all_summaries);
+    }
+
+    let mut emitted_kani_harnesses: Vec<String> = Vec::new();
+    if let Some(kani_dir) = &cli.emit_kani_harnesses {
+        fs::create_dir_all(kani_dir).map_err(|e| {
+            format!(
+                "failed to create Kani harness output directory {}: {e}",
+                kani_dir.display()
+            )
+        })?;
+        let mut pairs = Vec::new();
+        for (idx, m) in matches.iter().enumerate() {
+            let Some(left_src) = source_lookup.get(&(m.left_repo.clone(), m.left_path.clone()))
+            else {
+                continue;
+            };
+            let Some(right_src) = source_lookup.get(&(m.right_repo.clone(), m.right_path.clone()))
+            else {
+                continue;
+            };
+            let Some(harness) = synthesize_kani_equiv_harness_from_sources(
+                left_src,
+                &m.left_symbol,
+                right_src,
+                &m.right_symbol,
+                64,
+            ) else {
+                continue;
+            };
+            let file_name = format!("{:03}_{}.rs", idx + 1, harness.harness_name);
+            let out_file = kani_dir.join(&file_name);
+            fs::write(&out_file, &harness.rust_source)
+                .map_err(|e| format!("failed to write Kani harness {}: {e}", out_file.display()))?;
+            emitted_kani_harnesses.push(out_file.to_string_lossy().into_owned());
+            pairs.push((m.left_symbol.clone(), m.right_symbol.clone()));
+        }
+        let manifest_json =
+            synthesize_compiler_lab_equiv_manifest("", &emitted_kani_harnesses, &pairs);
+        let manifest_path = kani_dir.join("compiler-lab-equiv.json");
+        fs::write(&manifest_path, manifest_json).map_err(|e| {
+            format!(
+                "failed to write compiler-lab manifest {}: {e}",
+                manifest_path.display()
+            )
+        })?;
+    }
 
     let verify_lake = cli.verify_mode == VerifyMode::LakeCheck;
     let mut emitted_proofs: Option<Vec<serde_json::Value>> = None;
@@ -2712,27 +3145,40 @@ fn run_find_algo_equiv(cli: &CliArgs) -> Result<(), String> {
     let mut out = std::io::stdout().lock();
     match cli.format {
         OutputFormat::Sarif => {
-            return Err("--sarif cannot be combined with --find-algo-equiv".to_owned());
+            let sarif = render_algo_equiv_sarif(&matches);
+            serde_json::to_writer_pretty(&mut out, &sarif)
+                .map_err(|e| format!("failed to write SARIF output: {e}"))?;
+            writeln!(out).map_err(|e| format!("failed to write output: {e}"))?;
         }
         OutputFormat::Json => {
-            let payload = if let Some(records) = &emitted_proofs {
-                serde_json::json!({
-                    "mode": "algo-equiv",
-                    "match_count": matches.len(),
-                    "non_syntactic_count": non_syntactic,
-                    "matches": matches,
-                    "emitted_proofs": records,
-                    "verified_count": verified_count,
-                })
-            } else {
-                serde_json::json!({
-                    "mode": "algo-equiv",
-                    "match_count": matches.len(),
-                    "non_syntactic_count": non_syntactic,
-                    "matches": matches,
-                })
-            };
-            serde_json::to_writer_pretty(&mut out, &payload)
+            let mut obj = serde_json::Map::new();
+            obj.insert("mode".to_owned(), serde_json::json!("algo-equiv"));
+            obj.insert("match_count".to_owned(), serde_json::json!(matches.len()));
+            obj.insert(
+                "non_syntactic_count".to_owned(),
+                serde_json::json!(non_syntactic),
+            );
+            obj.insert("matches".to_owned(), serde_json::json!(matches));
+            if let Some(records) = &emitted_proofs {
+                obj.insert("emitted_proofs".to_owned(), serde_json::json!(records));
+                obj.insert(
+                    "verified_count".to_owned(),
+                    serde_json::json!(verified_count),
+                );
+            }
+            if !mir_equivalences.is_empty() {
+                obj.insert(
+                    "mir_equivalences".to_owned(),
+                    serde_json::json!(mir_equivalences),
+                );
+            }
+            if !emitted_kani_harnesses.is_empty() {
+                obj.insert(
+                    "emitted_kani_harnesses".to_owned(),
+                    serde_json::json!(emitted_kani_harnesses),
+                );
+            }
+            serde_json::to_writer_pretty(&mut out, &serde_json::Value::Object(obj))
                 .map_err(|e| format!("failed to write JSON output: {e}"))?;
             writeln!(out).map_err(|e| format!("failed to write output: {e}"))?;
         }
@@ -2837,6 +3283,9 @@ fn run(cli: &CliArgs) -> Result<(), String> {
     }
     if cli.audit_arch {
         return run_audit_arch(cli);
+    }
+    if cli.check_rust_nickel_drift {
+        return run_check_rust_nickel_drift(cli);
     }
     if cli.find_algo_equiv {
         return run_find_algo_equiv(cli);
