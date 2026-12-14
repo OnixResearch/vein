@@ -112,10 +112,10 @@ pub use lean_anti_unify::{
     anti_unify_lean_decls, anti_unify_lean_pair,
 };
 pub use lean_proof::{
-    LEAN_EQUIV_BUNDLE_HEADER, LEAN_EQUIV_HEADER, check_lean_proof_soundness,
+    LEAN_EQUIV_BUNDLE_HEADER, LEAN_EQUIV_HEADER, LeanSynthesisContext, check_lean_proof_soundness,
     check_lean_proof_soundness_tokens, sanitize_lean_ident, synthesize_lean_equiv_bundle,
     synthesize_lean_equiv_theorem, synthesize_lean_equiv_theorem_from_str,
-    synthesize_lean_equiv_theorem_named,
+    synthesize_lean_equiv_theorem_named, synthesize_lean_equiv_theorem_with_context,
 };
 pub use nickel::{
     CrossRepoNickelPlan, DEFAULT_NICKEL_MIN_TOKENS, NICKEL_MODULE_HEADER, NickelExtractConfig,

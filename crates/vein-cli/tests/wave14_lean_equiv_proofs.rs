@@ -345,6 +345,8 @@ fn cli_emit_without_verify_and_verify_without_emit_error_handling() {
             "pub fn g(v: u32, min: u32, max: u32) -> bool { v >= min && v <= max }\n",
             "pub fn str_a(s: &str) -> bool { s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) }\n",
             "pub fn str_b(t: &str) -> bool { !t.bytes().any(|c| !matches!(c, b'0'..=b'9' | b'a'..=b'f')) }\n",
+            "pub fn io_a(msg: &str) -> std::io::Error { std::io::Error::new(std::io::ErrorKind::InvalidData, if msg.is_empty() { \"empty\" } else { msg }) }\n",
+            "pub fn io_b(err: &str) -> std::io::Error { std::io::Error::new(std::io::ErrorKind::InvalidData, if err.len() == 0 { \"empty\" } else { err }) }\n",
         ),
     );
 
@@ -360,7 +362,7 @@ fn cli_emit_without_verify_and_verify_without_emit_error_handling() {
     assert!(stderr.contains("--emit-lean-proofs"), "{stderr}");
 
     // 2. `--find-algo-equiv --emit-lean-proofs <DIR>` without `--verify-lake` writes files cleanly,
-    //    omitting `lean_proof` on non-scalar `&str` matches.
+    //    emitting Lean proofs for scalar and `&str` matches while failing closed on `std::io::Error`.
     let out_dir = root.0.join("emitted-only");
     let report = parse_stdout_json(&exec_vein(&[
         "--json",
@@ -383,11 +385,17 @@ fn cli_emit_without_verify_and_verify_without_emit_error_handling() {
     assert!(
         matches
             .iter()
-            .any(|m| m["left_symbol"] == "str_a" && m.get("lean_proof").is_none()),
-        "non-scalar &str pair must fail-closed and omit lean_proof: {report}"
+            .any(|m| m["left_symbol"] == "str_a" && m["lean_proof"].is_string()),
+        "&str byte-iterator pair should carry lean_proof: {report}"
+    );
+    assert!(
+        matches
+            .iter()
+            .any(|m| m["left_symbol"] == "io_a" && m.get("lean_proof").is_none()),
+        "impure std::io::Error pair must fail-closed and omit lean_proof: {report}"
     );
     let emitted = report["emitted_proofs"].as_array().unwrap();
-    assert_eq!(emitted.len(), 1, "{report}");
+    assert_eq!(emitted.len(), 2, "{report}");
     assert!(Path::new(emitted[0]["lean_path"].as_str().unwrap()).is_file());
     assert!(emitted[0].get("verified").is_none());
 }

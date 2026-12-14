@@ -15,10 +15,14 @@ use std::fmt::Write as _;
 use syn::visit::Visit;
 
 use crate::extract::{
-    synthesize_differential_test, synthesize_lean_equiv_theorem, synthesize_vermilion_equiv_harness,
+    LeanSynthesisContext, synthesize_differential_test, synthesize_lean_equiv_theorem_with_context,
+    synthesize_vermilion_equiv_harness,
 };
 use crate::macro_ast::{ParsedMacroBody, parse_known_macro};
-use crate::normalize::{PrimitiveConstScope, canonicalize_fn_block, extract_syn_file};
+use crate::normalize::{
+    PrimitiveConstMap, PrimitiveConstScope, canonicalize_fn_block, collect_primitive_consts,
+    extract_syn_file,
+};
 use crate::scope::ConstScope;
 
 /// Hard ceiling on e-nodes stored in one [`AlgoEGraph`] instance.
@@ -494,12 +498,14 @@ fn strip_parens_and_refs(mut expr: &syn::Expr) -> &syn::Expr {
 /// uses unsupported constructs (unsafe, async, unsupported macros, side effects, etc.).
 pub fn lower_item_fn(item_fn: &syn::ItemFn) -> Option<AlgoExpr> {
     let empty_helpers = BTreeMap::new();
-    lower_item_fn_with_helpers(item_fn, &empty_helpers)
+    let empty_consts = PrimitiveConstMap::new();
+    lower_item_fn_with_context(item_fn, &empty_helpers, &empty_consts)
 }
 
-fn lower_item_fn_with_helpers(
+fn lower_item_fn_with_context(
     item_fn: &syn::ItemFn,
     helpers: &BTreeMap<String, (usize, AlgoExpr)>,
+    consts: &PrimitiveConstMap,
 ) -> Option<AlgoExpr> {
     if item_fn.attrs.iter().any(is_test_attr) {
         return None;
@@ -514,10 +520,10 @@ fn lower_item_fn_with_helpers(
         return None;
     }
 
-    // Clone and run `vein-core`'s semantic canonicalizer so all ASCII lower-hex predicate
-    // idioms normalize to `::__vein_sem::is_ascii_lower_hex(<subject>)` before lowering.
+    // Clone and run `vein-core`'s semantic canonicalizer so all module-local primitive
+    // constants and ASCII lower-hex predicate idioms normalize before lowering.
     let mut block = (*item_fn.block).clone();
-    let const_scope = PrimitiveConstScope::new(BTreeMap::new());
+    let const_scope = PrimitiveConstScope::new(consts.clone());
     let pattern_consts = ConstScope::default();
     canonicalize_fn_block(sig, &mut block, &const_scope, &pattern_consts);
 
@@ -2044,14 +2050,23 @@ struct IndexedAlgoFn {
     algo_hash: String,
     exact_hash: Option<String>,
     item_fn: syn::ItemFn,
+    lean_ctx: LeanSynthesisContext,
 }
 
-fn collect_non_test_fns<'a>(items: &'a [syn::Item], out: &mut Vec<&'a syn::ItemFn>) {
+fn collect_non_test_fns_with_consts<'a>(
+    items: &'a [syn::Item],
+    outer_consts: &PrimitiveConstMap,
+    out: &mut Vec<(&'a syn::ItemFn, PrimitiveConstMap)>,
+) {
+    let mut local_consts = outer_consts.clone();
+    for (k, v) in collect_primitive_consts(items) {
+        local_consts.insert(k, v);
+    }
     for item in items {
         match item {
             syn::Item::Fn(f) => {
                 if !f.attrs.iter().any(is_test_attr) {
-                    out.push(f);
+                    out.push((f, local_consts.clone()));
                 }
             }
             syn::Item::Mod(m) => {
@@ -2059,12 +2074,56 @@ fn collect_non_test_fns<'a>(items: &'a [syn::Item], out: &mut Vec<&'a syn::ItemF
                     continue;
                 }
                 if let Some((_, inner)) = &m.content {
-                    collect_non_test_fns(inner, out);
+                    collect_non_test_fns_with_consts(inner, &local_consts, out);
                 }
             }
             _ => {}
         }
     }
+}
+
+fn collect_called_idents(block: &syn::Block) -> BTreeSet<String> {
+    struct CalleeCollector(BTreeSet<String>);
+    impl<'ast> Visit<'ast> for CalleeCollector {
+        fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
+            if let syn::Expr::Path(ep) = strip_parens_and_refs(&node.func)
+                && ep.qself.is_none()
+                && let Some(ident) = ep.path.get_ident()
+            {
+                self.0.insert(ident.to_string());
+            }
+            syn::visit::visit_expr_call(self, node);
+        }
+    }
+    let mut v = CalleeCollector(BTreeSet::new());
+    v.visit_block(block);
+    v.0
+}
+
+fn collect_referenced_helpers(
+    root_fn: &syn::ItemFn,
+    all_helpers: &BTreeMap<String, &syn::ItemFn>,
+) -> BTreeMap<String, syn::ItemFn> {
+    let mut picked: BTreeMap<String, syn::ItemFn> = BTreeMap::new();
+    let mut frontier = collect_called_idents(&root_fn.block);
+    let root_name = root_fn.sig.ident.to_string();
+    for _ in 0..MAX_HELPER_INLINE_DEPTH {
+        let mut next = BTreeSet::new();
+        for name in frontier {
+            if name == root_name || picked.contains_key(&name) {
+                continue;
+            }
+            if let Some(&helper_fn) = all_helpers.get(&name) {
+                next.extend(collect_called_idents(&helper_fn.block));
+                picked.insert(name, helper_fn.clone());
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        frontier = next;
+    }
+    picked
 }
 
 fn delegate_call_for(callee: &str, target_fn: &syn::ItemFn) -> Option<String> {
@@ -2109,21 +2168,26 @@ pub fn find_algorithmic_equivalences(
         }
 
         let mut fns = Vec::new();
-        collect_non_test_fns(&file.items, &mut fns);
+        let empty_consts = PrimitiveConstMap::new();
+        collect_non_test_fns_with_consts(&file.items, &empty_consts, &mut fns);
 
         // First pass: collect small pure helper functions in this file for bounded inlining.
         let mut helpers: BTreeMap<String, (usize, AlgoExpr)> = BTreeMap::new();
-        for f in &fns {
-            if let Some(ir) = lower_item_fn(f)
+        let mut helper_asts: BTreeMap<String, &syn::ItemFn> = BTreeMap::new();
+        let empty_helpers = BTreeMap::new();
+        for (f, consts) in &fns {
+            if let Some(ir) = lower_item_fn_with_context(f, &empty_helpers, consts)
                 && ir.node_count() <= 32
             {
-                helpers.insert(f.sig.ident.to_string(), (f.sig.inputs.len(), ir));
+                let name = f.sig.ident.to_string();
+                helpers.insert(name.clone(), (f.sig.inputs.len(), ir));
+                helper_asts.insert(name, *f);
             }
         }
 
         // Second pass: lower every function with same-file helper inlining and saturate.
-        for f in fns {
-            let Some(ir) = lower_item_fn_with_helpers(f, &helpers) else {
+        for (f, consts) in fns {
+            let Some(ir) = lower_item_fn_with_context(f, &helpers, &consts) else {
                 continue;
             };
             if ir.node_count() < min_nodes {
@@ -2136,6 +2200,8 @@ pub fn find_algorithmic_equivalences(
             let line = f.sig.ident.span().start().line;
             let exact_hash = exact_hashes.get(&(symbol.clone(), line)).cloned();
             let param_count = f.sig.inputs.len();
+            let picked_helpers = collect_referenced_helpers(f, &helper_asts);
+            let lean_ctx = LeanSynthesisContext::new(consts, picked_helpers);
 
             groups
                 .entry((param_count, algo_hash.clone()))
@@ -2149,6 +2215,7 @@ pub fn find_algorithmic_equivalences(
                     algo_hash,
                     exact_hash,
                     item_fn: f.clone(),
+                    lean_ctx,
                 });
         }
     }
@@ -2188,7 +2255,12 @@ pub fn find_algorithmic_equivalences(
                     });
                 let vermilion_proof =
                     synthesize_vermilion_equiv_harness(&left.item_fn, &right.item_fn);
-                let lean_proof = synthesize_lean_equiv_theorem(&left.item_fn, &right.item_fn);
+                let lean_proof = synthesize_lean_equiv_theorem_with_context(
+                    &left.item_fn,
+                    &right.item_fn,
+                    &left.lean_ctx,
+                    &right.lean_ctx,
+                );
 
                 matches.push(AlgoEquivalenceMatch {
                     left_repo: left.repo.clone(),

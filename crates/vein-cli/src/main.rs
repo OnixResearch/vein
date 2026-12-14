@@ -37,6 +37,7 @@ use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode};
 
+use rayon::prelude::*;
 use vein_core::algo_equiv::find_algorithmic_equivalences;
 use vein_core::arch_seams::{ArchAuditConfig, VendorDriftStatus, run_arch_audit};
 use vein_core::cairn::{emit_cairn_proposals, emit_unit_graph_cairn_proposals};
@@ -48,8 +49,8 @@ use vein_core::extract::{
     MethodExtraction, NickelExtractConfig, PrivateInlinePolicy, SemanticInferencePolicy,
     SourceKey, apply_file_edits, check_lean_proof_soundness_tokens,
     plan_cross_repo_nickel_extraction, plan_extractions_with_unit_graph, plan_lean_extractions,
-    plan_nickel_extractions, render_unified_diff, sanitize_lean_ident, validate_lean_target,
-    validate_nickel_target,
+    plan_nickel_extractions, render_unified_diff, sanitize_lean_ident,
+    synthesize_lean_equiv_bundle, validate_lean_target, validate_nickel_target,
 };
 use vein_core::extract_dag::{ExtractDagConfig, build_extract_dag};
 use vein_core::fleet_index::{FleetLeafIndex, LeafCrateInput, parse_lib_target};
@@ -1912,14 +1913,22 @@ fn run_find_algo_equiv(cli: &CliArgs) -> Result<(), String> {
                 out_dir.display()
             )
         })?;
-        let has_any_lean = matches.iter().any(|m| m.lean_proof.is_some());
-        let lean_bin = if verify_lake && has_any_lean {
+        let lean_count = matches.iter().filter(|m| m.lean_proof.is_some()).count();
+        let lean_bin = if verify_lake && lean_count > 0 {
             Some(resolve_lean_binary()?)
         } else {
             None
         };
 
-        let mut records = Vec::new();
+        struct EmittedEntry {
+            idx: usize,
+            lean_file: Option<PathBuf>,
+            lean_path: Option<String>,
+            verus_path: Option<String>,
+        }
+
+        // Write every emitted `.lean` and `.verus.rs` file first, collecting verification targets.
+        let mut emitted_entries: Vec<EmittedEntry> = Vec::new();
         for (idx, m) in matches.iter().enumerate() {
             if m.lean_proof.is_none() && m.vermilion_proof.is_none() {
                 continue;
@@ -1930,30 +1939,17 @@ fn run_find_algo_equiv(cli: &CliArgs) -> Result<(), String> {
                 sanitize_lean_ident(&m.left_symbol),
                 sanitize_lean_ident(&m.right_symbol)
             );
+            let mut lean_file_opt = None;
             let mut lean_path_str = None;
             let mut verus_path_str = None;
-            let mut verified = None;
-            let mut error = None;
 
             if let Some(lean_src) = &m.lean_proof {
                 let lean_file = out_dir.join(format!("{stem}.lean"));
                 fs::write(&lean_file, lean_src).map_err(|e| {
                     format!("failed to write Lean proof {}: {e}", lean_file.display())
                 })?;
-                if let Some(bin) = &lean_bin {
-                    match verify_emitted_lean_file(bin, &lean_file) {
-                        Ok(()) => {
-                            verified = Some(true);
-                            verified_count += 1;
-                        }
-                        Err(err) => {
-                            verified = Some(false);
-                            verify_failures.push(format!("{}: {err}", lean_file.display()));
-                            error = Some(err);
-                        }
-                    }
-                }
                 lean_path_str = Some(lean_file.to_string_lossy().into_owned());
+                lean_file_opt = Some(lean_file);
             }
 
             if let Some(verus_src) = &m.vermilion_proof {
@@ -1967,12 +1963,90 @@ fn run_find_algo_equiv(cli: &CliArgs) -> Result<(), String> {
                 verus_path_str = Some(verus_file.to_string_lossy().into_owned());
             }
 
-            records.push(build_emitted_record(
+            emitted_entries.push(EmittedEntry {
                 idx,
+                lean_file: lean_file_opt,
+                lean_path: lean_path_str,
+                verus_path: verus_path_str,
+            });
+        }
+
+        // Optimistic single-bundle Lean 4 kernel verification when verifying >1 proofs
+        // (imports `Std.Tactic.BVDecide` once instead of N times), with automatic parallel
+        // per-file fallback on any bundle failure for exact per-file error attribution.
+        let mut per_idx_verify: BTreeMap<usize, Result<(), String>> = BTreeMap::new();
+        if let Some(bin) = &lean_bin {
+            let bundle_ok = if lean_count > 1 {
+                let all_files_sound = matches.iter().all(|m| {
+                    m.lean_proof
+                        .as_deref()
+                        .is_none_or(|src| check_lean_proof_soundness_tokens(src).is_ok())
+                });
+                if all_files_sound {
+                    let bundle_src = synthesize_lean_equiv_bundle(&matches);
+                    let bundle_tmp = out_dir.join(format!(
+                        ".vein_bundle_verify_{}.lean",
+                        std::process::id()
+                    ));
+                    let verified_bundle = fs::write(&bundle_tmp, &bundle_src)
+                        .ok()
+                        .is_some_and(|()| verify_emitted_lean_file(bin, &bundle_tmp).is_ok());
+                    let _ = fs::remove_file(&bundle_tmp);
+                    verified_bundle
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            if bundle_ok {
+                for entry in &emitted_entries {
+                    if entry.lean_file.is_some() {
+                        per_idx_verify.insert(entry.idx, Ok(()));
+                    }
+                }
+            } else {
+                let lean_jobs: Vec<(usize, PathBuf)> = emitted_entries
+                    .iter()
+                    .filter_map(|e| e.lean_file.as_ref().map(|p| (e.idx, p.clone())))
+                    .collect();
+                let results: Vec<(usize, Result<(), String>)> = lean_jobs
+                    .into_par_iter()
+                    .map(|(idx, path)| (idx, verify_emitted_lean_file(bin, &path)))
+                    .collect();
+                for (idx, res) in results {
+                    per_idx_verify.insert(idx, res);
+                }
+            }
+        }
+
+        let mut records = Vec::with_capacity(emitted_entries.len());
+        for entry in emitted_entries {
+            let m = &matches[entry.idx];
+            let mut verified = None;
+            let mut error = None;
+            if let Some(lean_file) = &entry.lean_file
+                && let Some(res) = per_idx_verify.remove(&entry.idx)
+            {
+                match res {
+                    Ok(()) => {
+                        verified = Some(true);
+                        verified_count += 1;
+                    }
+                    Err(err) => {
+                        verified = Some(false);
+                        verify_failures.push(format!("{}: {err}", lean_file.display()));
+                        error = Some(err);
+                    }
+                }
+            }
+            records.push(build_emitted_record(
+                entry.idx,
                 &m.left_symbol,
                 &m.right_symbol,
-                lean_path_str,
-                verus_path_str,
+                entry.lean_path,
+                entry.verus_path,
                 verified,
                 error,
             ));
