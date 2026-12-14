@@ -16,8 +16,8 @@ use proptest::test_runner::{Config as RunnerConfig, TestRunner};
 use vein_core::Analyzer;
 use vein_core::extract::{
     AutoParameterize, CrossCrateExtraction, ExtractConfig, ExtractionActionKind, FileEdit,
-    FileEditKind, MethodExtraction, PrivateInlinePolicy, SourceKey, apply_file_edits,
-    plan_extractions,
+    FileEditKind, MethodExtraction, PrivateInlinePolicy, SemanticInferencePolicy, SourceKey,
+    apply_file_edits, plan_extractions,
 };
 use vein_core::index::{AnalysisConfig, BlockDetectionPolicy, CrossRepoPolicy};
 use vein_core::octet_api::{
@@ -656,4 +656,202 @@ fn base_duplicate_case_extracts_with_bom_and_unicode_names() {
     };
     let kinds = RefCell::new(BTreeSet::new());
     assert_eq!(check_case(&case, &kinds), Ok(1));
+}
+
+// ---------------------------------------------------------------------------
+// 4. Two-pass extraction idempotency
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct IdempotencyCase {
+    names: (Vec<&'static str>, Vec<&'static str>),
+    ret: usize,
+    literal_divergent: bool,
+    lit: u32,
+    cross_file: bool,
+    three_way: bool,
+}
+
+fn idempotent_dup_fn(
+    name: &str,
+    names: &[&'static str],
+    ret: usize,
+    lit: u32,
+) -> String {
+    let [p, q, acc, item] = [names[0], names[1], names[2], names[3]];
+    let ret_expr = RETURNS[ret]
+        .replace("{acc}", acc)
+        .replace("{p}", p)
+        .replace("{q}", q)
+        .replace("{{", "{")
+        .replace("}}", "}");
+    format!(
+        "pub fn {name}({p}: &[u32], {q}: u32) -> u32 {{\n\
+         \x20   let mut {acc} = {q};\n\
+         \x20   for {item} in {p}.iter() {{\n\
+         \x20       {acc} = {acc}.wrapping_mul({lit}u32).wrapping_add(*{item});\n\
+         \x20       if {acc} > 1000u32 {{\n\
+         \x20           {acc} ^= {item}.rotate_left(3);\n\
+         \x20       }}\n\
+         \x20   }}\n\
+         \x20   {ret_expr}\n\
+         }}\n"
+    )
+}
+
+fn idempotency_case_strategy() -> impl Strategy<Value = IdempotencyCase> {
+    (
+        (names_strategy(), names_strategy()),
+        0..RETURNS.len(),
+        any::<bool>(),
+        2u32..100,
+        any::<bool>(),
+        any::<bool>(),
+    )
+        .prop_map(
+            |(names, ret, literal_divergent, lit, cross_file, three_way)| IdempotencyCase {
+                names,
+                ret,
+                literal_divergent,
+                lit,
+                cross_file,
+                three_way,
+            },
+        )
+}
+
+fn apply_plan_to_sources(
+    sources: &BTreeMap<SourceKey, String>,
+    actions: &[vein_core::extract::ExtractionAction],
+) -> Result<BTreeMap<SourceKey, String>, String> {
+    let mut by_file: BTreeMap<SourceKey, Vec<&FileEdit>> = BTreeMap::new();
+    for edit in actions.iter().flat_map(|a| a.edits.iter()) {
+        by_file
+            .entry((edit.repo.clone(), edit.path.clone()))
+            .or_default()
+            .push(edit);
+    }
+    let mut next = sources.clone();
+    for (key, file_edits) in by_file {
+        let original = sources.get(&key).map(String::as_str);
+        let updated = apply_file_edits(original, &file_edits)?;
+        syn::parse_file(&updated)
+            .map_err(|e| format!("pass-1 rewritten {key:?} does not parse: {e}\n{updated}"))?;
+        next.insert(key, updated);
+    }
+    Ok(next)
+}
+
+fn run_idempotency_case(case: &IdempotencyCase) -> Result<usize, String> {
+    let dup_lit = if case.literal_divergent {
+        case.lit + 1
+    } else {
+        case.lit
+    };
+    let mut sources = BTreeMap::new();
+    if case.cross_file {
+        let mut lib = String::from("pub mod a;\npub mod b;\n");
+        if case.three_way && !case.literal_divergent {
+            lib.push_str("pub mod c;\n");
+        }
+        sources.insert(("repo".to_owned(), "src/lib.rs".to_owned()), lib);
+        sources.insert(
+            ("repo".to_owned(), "src/a.rs".to_owned()),
+            idempotent_dup_fn("calc_a", &case.names.0, case.ret, case.lit),
+        );
+        sources.insert(
+            ("repo".to_owned(), "src/b.rs".to_owned()),
+            idempotent_dup_fn("calc_b", &case.names.1, case.ret, dup_lit),
+        );
+        if case.three_way && !case.literal_divergent {
+            sources.insert(
+                ("repo".to_owned(), "src/c.rs".to_owned()),
+                idempotent_dup_fn("calc_c", &case.names.0, case.ret, case.lit),
+            );
+        }
+    } else {
+        let mut lib = idempotent_dup_fn("calc_a", &case.names.0, case.ret, case.lit);
+        lib.push('\n');
+        lib.push_str(&idempotent_dup_fn(
+            "calc_b",
+            &case.names.1,
+            case.ret,
+            dup_lit,
+        ));
+        if case.three_way && !case.literal_divergent {
+            lib.push('\n');
+            lib.push_str(&idempotent_dup_fn(
+                "calc_c",
+                &case.names.0,
+                case.ret,
+                case.lit,
+            ));
+        }
+        sources.insert(("repo".to_owned(), "src/lib.rs".to_owned()), lib);
+    }
+
+    // Low token threshold ensures delegating wrappers emitted in Pass 1 are still
+    // indexed and matched on Pass 2, actively exercising the terminal-wrapper guard.
+    let analysis_cfg = AnalysisConfig {
+        min_fn_tokens: 8,
+        min_file_tokens: 60,
+        min_shared_shingles: 2,
+        cross_repo: CrossRepoPolicy::IncludeSameRepo,
+        ..AnalysisConfig::default()
+    };
+    let extract_cfg = ExtractConfig {
+        extract_to: case.cross_file.then(|| "src/vein_shared.rs".to_owned()),
+        auto_parameterize: AutoParameterize::Enabled { max_params: 3 },
+        semantic_inference: SemanticInferencePolicy::Enabled,
+        ..ExtractConfig::default()
+    };
+
+    let analyze = |srcs: &BTreeMap<SourceKey, String>| {
+        let mut an = Analyzer::new(analysis_cfg.clone());
+        for ((repo, path), src) in srcs {
+            an.ingest_source(repo, path, src);
+        }
+        let report = an.finish();
+        plan_extractions(&report, srcs, &extract_cfg)
+    };
+
+    let pass1 = analyze(&sources);
+    if pass1.actions.is_empty() {
+        return Err(format!(
+            "expected Pass 1 to extract duplicates, got 0 actions (manual={:?})",
+            pass1.manual_plans
+        ));
+    }
+    let after_pass1 = apply_plan_to_sources(&sources, &pass1.actions)?;
+    let pass2 = analyze(&after_pass1);
+    if !pass2.actions.is_empty() {
+        return Err(format!(
+            "expected 0 actions on Pass 2 (2-pass idempotency), got {} action(s):\n{:#?}\nsources after pass 1:\n{:#?}",
+            pass2.actions.len(),
+            pass2.actions,
+            after_pass1
+        ));
+    }
+    Ok(pass1.actions.len())
+}
+
+#[test]
+fn two_pass_extraction_is_idempotent_for_exact_and_literal_divergent_clones() {
+    let mut runner = TestRunner::new(RunnerConfig {
+        cases: 96,
+        ..RunnerConfig::default()
+    });
+    let total_pass1_actions = Cell::new(0usize);
+    let result = runner.run(&idempotency_case_strategy(), |case| {
+        let n = run_idempotency_case(&case).map_err(TestCaseError::fail)?;
+        total_pass1_actions.set(total_pass1_actions.get() + n);
+        Ok(())
+    });
+    if let Err(e) = result {
+        panic!("{e}");
+    }
+    assert!(
+        total_pass1_actions.get() >= 96,
+        "expected every generated case to perform Pass-1 extraction"
+    );
 }

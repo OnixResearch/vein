@@ -1906,6 +1906,91 @@ pub(super) fn uses_potentially_ambiguous_trait_calls(func: &syn::ItemFn) -> bool
     uses_method_calls(func) && !all_called_methods_are_std_safe(func)
 }
 
+fn is_simple_ident_expr(expr: &syn::Expr) -> bool {
+    matches!(
+        strip_parens_expr(expr),
+        syn::Expr::Path(ep)
+            if ep.attrs.is_empty()
+                && ep.qself.is_none()
+                && ep.path.leading_colon.is_none()
+                && ep.path.segments.len() == 1
+                && ep.path.segments[0].arguments.is_none()
+    )
+}
+
+fn is_simple_literal_expr(expr: &syn::Expr) -> bool {
+    match strip_parens_expr(expr) {
+        syn::Expr::Lit(el) => el.attrs.is_empty(),
+        syn::Expr::Unary(u) if u.attrs.is_empty() && matches!(u.op, syn::UnOp::Neg(_)) => {
+            matches!(strip_parens_expr(&u.expr), syn::Expr::Lit(el) if el.attrs.is_empty())
+        }
+        _ => false,
+    }
+}
+
+fn is_thin_forwarding_arg(expr: &syn::Expr) -> bool {
+    let inner = strip_parens_expr(expr);
+    if is_simple_ident_expr(inner) || is_simple_literal_expr(inner) {
+        return true;
+    }
+    if let syn::Expr::Reference(r) = inner
+        && r.attrs.is_empty()
+    {
+        let target = strip_parens_expr(&r.expr);
+        return is_simple_ident_expr(target) || is_simple_literal_expr(target);
+    }
+    false
+}
+
+/// If `func`'s entire body is a single thin delegation call — one tail expression (or
+/// single `return` statement) invoking a direct path callee `callee(args...)` (optionally
+/// wrapped in `unsafe { ... }`, `.await`, or grouping parens) where every argument is a
+/// simple identifier, literal, or reference to a simple identifier/literal — return the
+/// callee path.
+pub(super) fn thin_delegation_callee(func: &syn::ItemFn) -> Option<&syn::Path> {
+    let [syn::Stmt::Expr(first, _)] = func.block.stmts.as_slice() else {
+        return None;
+    };
+    let mut expr = first;
+    loop {
+        match expr {
+            syn::Expr::Paren(p) if p.attrs.is_empty() => expr = p.expr.as_ref(),
+            syn::Expr::Group(g) if g.attrs.is_empty() => expr = g.expr.as_ref(),
+            syn::Expr::Await(a) if a.attrs.is_empty() => expr = a.base.as_ref(),
+            syn::Expr::Return(r) if r.attrs.is_empty() => expr = r.expr.as_deref()?,
+            syn::Expr::Unsafe(u) if u.attrs.is_empty() => {
+                let [syn::Stmt::Expr(inner, _)] = u.block.stmts.as_slice() else {
+                    return None;
+                };
+                expr = inner;
+            }
+            _ => break,
+        }
+    }
+    let syn::Expr::Call(call) = expr else {
+        return None;
+    };
+    if !call.attrs.is_empty() {
+        return None;
+    }
+    let syn::Expr::Path(ep) = strip_parens_expr(&call.func) else {
+        return None;
+    };
+    if !ep.attrs.is_empty() || ep.qself.is_some() {
+        return None;
+    }
+    if !call.args.iter().all(is_thin_forwarding_arg) {
+        return None;
+    }
+    Some(&ep.path)
+}
+
+/// Whether `func` is a thin delegation wrapper (single tail-expression or `return` direct
+/// call forwarding only simple identifiers, literals, or references to parameters).
+pub(super) fn is_thin_delegation_wrapper(func: &syn::ItemFn) -> bool {
+    thin_delegation_callee(func).is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2405,5 +2490,39 @@ mod tests {
         assert!(all_called_methods_are_std_safe(&parse(
             "fn f(s: &str) -> bool { s.bytes().all(|b| b.is_ascii_digit()) }"
         )));
+    }
+
+    #[test]
+    fn thin_delegation_wrapper_detects_forwarding_calls_and_rejects_logic() {
+        let parse = |src: &str| -> syn::ItemFn { syn::parse_str(src).unwrap() };
+        for wrapper in [
+            "pub fn a(x: u32, y: u32) -> u32 { vein_shared::f(x, 16, y) }",
+            "pub fn a(x: u32) -> u32 { return crate::vein_shared::f(x, \"hi\", -1); }",
+            "pub fn a(x: &[u8]) -> usize { self::sum_a(x) }",
+            "pub fn a(x: u32, y: &mut u32) -> u32 { helper(&x, &mut y, true) }",
+            "pub async unsafe fn a(x: usize) -> usize { unsafe { self::run_a(x) }.await }",
+            "pub fn a<K, V>(x: &BTreeMap<K, V>) -> usize { crate::vein_shared::merge::<K, V>(x) }",
+            "fn a(x: u32) -> u32 { helper(x) }",
+        ] {
+            assert!(
+                is_thin_delegation_wrapper(&parse(wrapper)),
+                "expected thin delegation wrapper: `{wrapper}`"
+            );
+        }
+        for non_wrapper in [
+            "fn a(x: u32) -> u32 { x + 1 }",
+            "fn a(x: u32) -> u32 { helper(x + 1) }",
+            "fn a(x: u32) -> u32 { let y = x; helper(y) }",
+            "fn a(x: u32) -> u32 { if x > 0 { helper(x) } else { 0 } }",
+            "fn a(x: u32) -> u32 { helper(other(x)) }",
+            "fn a(x: u32) -> u32 { helper(|v| v + x) }",
+            "fn a(x: u32) -> u32 { loop { break helper(x); } }",
+            "fn a(x: &[u8]) -> usize { x.len() }",
+        ] {
+            assert!(
+                !is_thin_delegation_wrapper(&parse(non_wrapper)),
+                "expected non-wrapper: `{non_wrapper}`"
+            );
+        }
     }
 }
