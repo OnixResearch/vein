@@ -1,21 +1,25 @@
 //! Pure, zero-I/O direct Lean 4 equivalence proof synthesizer.
 //!
-//! Given two pure scalar Rust functions (`left` and `right`) over Rust's primitive scalar
-//! fragment (`bool`, `u8`, `u16`, `u32`, `u64`, `i8`, `i16`, `i32`, `i64`, `usize`, `isize`),
-//! translates both functions into typed Lean 4 definitions (`Bool`, `UInt8`..`UInt64`,
-//! `Int8`..`Int64`) and emits a self-contained Lean 4 equivalence theorem proved by kernel
-//! decision procedures (`rfl` / `decide` / `bv_decide` / `omega` / `simp`) with **zero
-//! `sorry` and zero `axiom`**.
+//! Given two pure Rust functions (`left` and `right`) over Rust's pure scalar and ADT
+//! fragment (`bool`, `char`, `()`, `u8`, `u16`, `u32`, `u64`, `usize`, `i8`, `i16`, `i32`,
+//! `i64`, `isize`, `Option<T>`, `Result<T, E>`, and arbitrary nested tuples `(T1, T2, ...)`),
+//! translates both functions into typed Lean 4 definitions (`Bool`, `Char`, `Unit`,
+//! `UInt8`..`UInt64`, `Int8`..`Int64`, `Option`, `Except`, `Prod`) and emits a
+//! self-contained Lean 4 equivalence theorem proved by structural case splitting and kernel
+//! decision procedures (`rfl` / `ac_rfl` / `grind` / `decide` / `bv_decide` / `omega` /
+//! `simp`) with **zero `sorry` and zero `axiom`**.
 //!
-//! Strictly fail-closed: returns `None` for any construct outside the pure scalar fragment
-//! (references, mutability, loops, external calls, unsupported macros, generics, `async`,
-//! `unsafe`, `#[cfg]`, ambiguous literal types, or mismatched signatures).
+//! Strictly fail-closed: returns `None` for any construct outside the pure scalar/ADT
+//! fragment (references, mutability, loops, external calls, unsupported macros, generics,
+//! `async`, `unsafe`, `#[cfg]`, ambiguous literal/constructor types, or mismatched
+//! signatures).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use super::diff_proof::has_disallowed_cfg_or_unsafe;
 use crate::algo_equiv::{AlgoEquivalenceMatch, extract_single_return_from_block};
+use crate::macro_ast::{ParsedMacroBody, parse_known_macro};
 use crate::normalize::strip_parens_expr;
 
 /// Lean 4 header comment for standalone synthesized equivalence proof files.
@@ -30,6 +34,12 @@ pub const LEAN_EQUIV_BUNDLE_HEADER: &str =
 /// Lean 4 proof terms outside comments and string literals.
 const FORBIDDEN_SOUNDNESS_TOKENS: &[&str] = &["sorry", "admit", "axiom", "sorryAx"];
 
+/// Maximum decision-tree expansion steps while compiling a `match` / `if let` matrix.
+const MAX_MATCH_MATRIX_STEPS: usize = 256;
+
+/// Maximum leaf goals produced by automatic top-level `rcases` splitting on sum/Bool params.
+const MAX_CASE_SPLIT_BRANCHES: usize = 16;
+
 /// Lean 4 reserved keywords, built-in type names, and internal synthesis identifiers that
 /// must be escaped when used as Rust parameter or local variable names.
 const LEAN_RESERVED_IDENTS: &[&str] = &[
@@ -37,6 +47,11 @@ const LEAN_RESERVED_IDENTS: &[&str] = &[
     "Sort",
     "Type",
     "Bool",
+    "Char",
+    "Unit",
+    "Option",
+    "Except",
+    "Prod",
     "UInt8",
     "UInt16",
     "UInt32",
@@ -51,6 +66,10 @@ const LEAN_RESERVED_IDENTS: &[&str] = &[
     "Int",
     "true",
     "false",
+    "some",
+    "none",
+    "ok",
+    "error",
     "def",
     "abbrev",
     "theorem",
@@ -112,15 +131,33 @@ const LEAN_RESERVED_IDENTS: &[&str] = &[
     "omega",
     "simp",
     "rfl",
+    "ac_rfl",
+    "grind",
     "unfold",
+    "cases",
+    "rcases",
+    "first",
+    "split",
+    "repeat",
+    "all_goals",
+    "dsimp",
+    "exfalso",
+    "apply",
+    "congrArg",
+    "with_reducible",
     "__vein_left",
     "__vein_right",
 ];
 
-/// Supported Rust scalar primitive types.
+// ---------------------------------------------------------------------------
+// Recursive Pure Lean 4 Type Model
+// ---------------------------------------------------------------------------
+
+/// Supported Rust primitive scalar types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum ScalarTy {
     Bool,
+    Char,
     U8,
     U16,
     U32,
@@ -137,6 +174,7 @@ impl ScalarTy {
     fn from_name(name: &str) -> Option<Self> {
         match name {
             "bool" => Some(Self::Bool),
+            "char" => Some(Self::Char),
             "u8" => Some(Self::U8),
             "u16" => Some(Self::U16),
             "u32" => Some(Self::U32),
@@ -151,22 +189,12 @@ impl ScalarTy {
         }
     }
 
-    fn from_syn(ty: &syn::Type) -> Option<Self> {
-        let syn::Type::Path(tp) = ty else {
-            return None;
-        };
-        if tp.qself.is_some() {
-            return None;
-        }
-        let ident = tp.path.get_ident()?.to_string();
-        Self::from_name(&ident)
-    }
-
-    /// Fixed-width Lean 4 scalar type supported natively by `Std.Tactic.BVDecide`.
+    /// Fixed-width Lean 4 scalar type name.
     /// `usize`/`isize` map to 64-bit `UInt64`/`Int64`.
     fn lean_name(self) -> &'static str {
         match self {
             Self::Bool => "Bool",
+            Self::Char => "Char",
             Self::U8 => "UInt8",
             Self::U16 => "UInt16",
             Self::U32 => "UInt32",
@@ -179,7 +207,7 @@ impl ScalarTy {
     }
 
     fn is_int(self) -> bool {
-        self != Self::Bool
+        !matches!(self, Self::Bool | Self::Char)
     }
 
     fn is_signed(self) -> bool {
@@ -191,7 +219,7 @@ impl ScalarTy {
 
     fn width_bits(self) -> Option<u8> {
         match self {
-            Self::Bool => None,
+            Self::Bool | Self::Char => None,
             Self::U8 | Self::I8 => Some(8),
             Self::U16 | Self::I16 => Some(16),
             Self::U32 | Self::I32 => Some(32),
@@ -201,7 +229,7 @@ impl ScalarTy {
 
     fn int_bounds(self) -> Option<(i128, i128)> {
         match self {
-            Self::Bool => None,
+            Self::Bool | Self::Char => None,
             Self::U8 => Some((0, i128::from(u8::MAX))),
             Self::U16 => Some((0, i128::from(u16::MAX))),
             Self::U32 => Some((0, i128::from(u32::MAX))),
@@ -229,6 +257,8 @@ impl ScalarTy {
 
     /// Emit a Lean 4 scalar cast matching exact Rust `as` cast semantics:
     /// - `bool -> int`: `if e then 1 else 0`
+    /// - `char -> int`: `e.val` (u32) then resize/reinterpret
+    /// - `u8 -> char`: `Char.ofNat e.toNat`
     /// - unsigned widening: zero-extension (`toUInt<W>`)
     /// - signed widening: sign-extension (`toInt<W>`)
     /// - narrowing: two's-complement truncation
@@ -239,6 +269,17 @@ impl ScalarTy {
         }
         if dst == Self::Bool {
             return None;
+        }
+        if dst == Self::Char {
+            return if src == Self::U8 {
+                Some(format!("(Char.ofNat ({expr}).toNat)"))
+            } else {
+                None
+            };
+        }
+        if src == Self::Char {
+            let as_u32 = format!("({expr}).val");
+            return Self::emit_cast(&as_u32, Self::U32, dst);
         }
         if src == Self::Bool {
             return Some(format!(
@@ -272,6 +313,265 @@ impl ScalarTy {
             Some(format!("({value} : {})", self.lean_name()))
         }
     }
+
+    fn emit_min_lit(self) -> Option<String> {
+        let (min, _) = self.int_bounds()?;
+        self.emit_int_lit(min)
+    }
+
+    fn emit_max_lit(self) -> Option<String> {
+        let (_, max) = self.int_bounds()?;
+        self.emit_int_lit(max)
+    }
+}
+
+/// Recursive pure Rust type supported by the Lean 4 equivalence proof synthesizer.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum LeanTy {
+    Unit,
+    Scalar(ScalarTy),
+    Option(Box<LeanTy>),
+    Result {
+        ok: Box<LeanTy>,
+        err: Box<LeanTy>,
+    },
+    /// Tuple with 2 or more elements, lowered to right-associated Lean `Prod`.
+    Tuple(Vec<LeanTy>),
+}
+
+impl LeanTy {
+    fn from_syn(ty: &syn::Type) -> Option<Self> {
+        match ty {
+            syn::Type::Paren(p) => Self::from_syn(&p.elem),
+            syn::Type::Group(g) => Self::from_syn(&g.elem),
+            syn::Type::Tuple(tt) => {
+                if tt.elems.is_empty() {
+                    Some(Self::Unit)
+                } else if tt.elems.len() == 1 {
+                    None
+                } else {
+                    let mut elems = Vec::with_capacity(tt.elems.len());
+                    for elem in &tt.elems {
+                        elems.push(Self::from_syn(elem)?);
+                    }
+                    Some(Self::Tuple(elems))
+                }
+            }
+            syn::Type::Path(tp) => {
+                if tp.qself.is_some() {
+                    return None;
+                }
+                if let Some(ident) = tp.path.get_ident() {
+                    return ScalarTy::from_name(&ident.to_string()).map(Self::Scalar);
+                }
+                let segs: Vec<String> = tp
+                    .path
+                    .segments
+                    .iter()
+                    .map(|s| s.ident.to_string())
+                    .collect();
+                let last = tp.path.segments.last()?;
+                let syn::PathArguments::AngleBracketed(ab) = &last.arguments else {
+                    return None;
+                };
+                let type_args: Vec<&syn::Type> = ab
+                    .args
+                    .iter()
+                    .map(|a| match a {
+                        syn::GenericArgument::Type(t) => Some(t),
+                        _ => None,
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+
+                if is_option_type_segments(&segs) && type_args.len() == 1 {
+                    return Some(Self::Option(Box::new(Self::from_syn(type_args[0])?)));
+                }
+                if is_result_type_segments(&segs) && type_args.len() == 2 {
+                    return Some(Self::Result {
+                        ok: Box::new(Self::from_syn(type_args[0])?),
+                        err: Box::new(Self::from_syn(type_args[1])?),
+                    });
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn as_scalar(&self) -> Option<ScalarTy> {
+        match self {
+            Self::Scalar(s) => Some(*s),
+            _ => None,
+        }
+    }
+
+    fn is_adt(&self) -> bool {
+        !matches!(self, Self::Scalar(_))
+    }
+
+    fn supports_try(&self) -> bool {
+        matches!(self, Self::Option(_) | Self::Result { .. })
+    }
+
+    /// Render the Lean 4 type expression. Compound types are parenthesized so the output
+    /// is always safe both at top level and as a type constructor argument.
+    fn lean_type(&self) -> String {
+        match self {
+            Self::Unit => "Unit".to_owned(),
+            Self::Scalar(s) => s.lean_name().to_owned(),
+            Self::Option(inner) => format!("(Option {})", inner.lean_type()),
+            // Lean 4 `Except` puts the error type FIRST: `Except E T`.
+            Self::Result { ok, err } => format!("(Except {} {})", err.lean_type(), ok.lean_type()),
+            Self::Tuple(elems) => render_right_assoc_prod_ty(elems),
+        }
+    }
+}
+
+fn render_right_assoc_prod_ty(elems: &[LeanTy]) -> String {
+    match elems {
+        [] => "Unit".to_owned(),
+        [single] => single.lean_type(),
+        [head, tail @ ..] => {
+            format!(
+                "({} × {})",
+                head.lean_type(),
+                render_right_assoc_prod_ty(tail)
+            )
+        }
+    }
+}
+
+/// Emit a Lean 4 right-associated `Prod` projection for Rust tuple index `idx` of an
+/// `arity`-element tuple.
+fn emit_tuple_proj(base: &str, idx: usize, arity: usize) -> Option<String> {
+    if arity < 2 || idx >= arity {
+        return None;
+    }
+    let mut out = format!("({base})");
+    for _ in 0..idx {
+        out.push_str(".2");
+    }
+    if idx + 1 < arity {
+        out.push_str(".1");
+    }
+    Some(out)
+}
+
+/// Emit a right-associated Lean 4 tuple value from translated element expressions.
+fn render_right_assoc_tuple_expr(elems: &[String]) -> String {
+    match elems {
+        [] => "Unit.unit".to_owned(),
+        [single] => single.clone(),
+        [head, tail @ ..] => format!("({head}, {})", render_right_assoc_tuple_expr(tail)),
+    }
+}
+
+fn is_option_type_segments(segs: &[String]) -> bool {
+    matches!(
+        segs.iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .as_slice(),
+        ["Option"] | ["core", "option", "Option"] | ["std", "option", "Option"]
+    )
+}
+
+fn is_result_type_segments(segs: &[String]) -> bool {
+    matches!(
+        segs.iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .as_slice(),
+        ["Result"] | ["core", "result", "Result"] | ["std", "result", "Result"]
+    )
+}
+
+fn is_some_path_segments(segs: &[String]) -> bool {
+    matches!(
+        segs.iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .as_slice(),
+        ["Some"]
+            | ["Option", "Some"]
+            | ["core", "option", "Option", "Some"]
+            | ["std", "option", "Option", "Some"]
+    )
+}
+
+fn is_none_path_segments(segs: &[String]) -> bool {
+    matches!(
+        segs.iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .as_slice(),
+        ["None"]
+            | ["Option", "None"]
+            | ["core", "option", "Option", "None"]
+            | ["std", "option", "Option", "None"]
+    )
+}
+
+fn is_ok_path_segments(segs: &[String]) -> bool {
+    matches!(
+        segs.iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .as_slice(),
+        ["Ok"]
+            | ["Result", "Ok"]
+            | ["core", "result", "Result", "Ok"]
+            | ["std", "result", "Result", "Ok"]
+    )
+}
+
+fn is_err_path_segments(segs: &[String]) -> bool {
+    matches!(
+        segs.iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .as_slice(),
+        ["Err"]
+            | ["Result", "Err"]
+            | ["core", "result", "Result", "Err"]
+            | ["std", "result", "Result", "Err"]
+    )
+}
+
+fn path_segments(path: &syn::Path) -> Vec<String> {
+    path.segments.iter().map(|s| s.ident.to_string()).collect()
+}
+
+/// Extract turbofish `LeanTy` from `Option::<T>::...` or `Result::<T, E>::...` paths.
+fn extract_adt_turbofish_ty(path: &syn::Path) -> Option<LeanTy> {
+    for seg in &path.segments {
+        let name = seg.ident.to_string();
+        let syn::PathArguments::AngleBracketed(ab) = &seg.arguments else {
+            continue;
+        };
+        let type_args: Vec<&syn::Type> = ab
+            .args
+            .iter()
+            .map(|a| match a {
+                syn::GenericArgument::Type(t) => Some(t),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()?;
+        if name == "Option" && type_args.len() == 1 {
+            return Some(LeanTy::Option(Box::new(LeanTy::from_syn(type_args[0])?)));
+        }
+        if name == "Result" && type_args.len() == 2 {
+            return Some(LeanTy::Result {
+                ok: Box::new(LeanTy::from_syn(type_args[0])?),
+                err: Box::new(LeanTy::from_syn(type_args[1])?),
+            });
+        }
+    }
+    None
+}
+
+fn emit_char_lit(ch: char) -> String {
+    format!("(Char.ofNat {})", u32::from(ch))
 }
 
 /// Sanitize an arbitrary symbol string into a clean ASCII Lean 4 identifier that never
@@ -589,18 +889,18 @@ fn simple_immutable_ident_pat(pat: &syn::Pat) -> Option<String> {
     }
 }
 
-fn local_binding_pat(pat: &syn::Pat) -> Option<(String, Option<ScalarTy>)> {
+fn strip_pat_type_and_parens(pat: &syn::Pat) -> Option<(&syn::Pat, Option<LeanTy>)> {
     match pat {
+        syn::Pat::Paren(pp) => strip_pat_type_and_parens(&pp.pat),
         syn::Pat::Type(pt) => {
-            let name = simple_immutable_ident_pat(&pt.pat)?;
-            let ty = ScalarTy::from_syn(&pt.ty)?;
-            Some((name, Some(ty)))
+            let ty = LeanTy::from_syn(&pt.ty)?;
+            Some((&pt.pat, Some(ty)))
         }
-        other => Some((simple_immutable_ident_pat(other)?, None)),
+        other => Some((other, None)),
     }
 }
 
-fn extract_scalar_sig(func: &syn::ItemFn) -> Option<(Vec<(String, ScalarTy)>, ScalarTy)> {
+fn extract_pure_sig(func: &syn::ItemFn) -> Option<(Vec<(String, LeanTy)>, LeanTy)> {
     if has_disallowed_cfg_or_unsafe(func, false) {
         return None;
     }
@@ -614,20 +914,23 @@ fn extract_scalar_sig(func: &syn::ItemFn) -> Option<(Vec<(String, ScalarTy)>, Sc
     {
         return None;
     }
-    let syn::ReturnType::Type(_, ret_ty) = &sig.output else {
-        return None;
+    let ret_ty = match &sig.output {
+        syn::ReturnType::Default => LeanTy::Unit,
+        syn::ReturnType::Type(_, ty) => LeanTy::from_syn(ty)?,
     };
-    let ret_scalar = ScalarTy::from_syn(ret_ty)?;
     let mut params = Vec::with_capacity(sig.inputs.len());
-    for input in &sig.inputs {
+    for (idx, input) in sig.inputs.iter().enumerate() {
         let syn::FnArg::Typed(pt) = input else {
             return None;
         };
-        let pname = simple_immutable_ident_pat(&pt.pat)?;
-        let ty = ScalarTy::from_syn(&pt.ty)?;
+        let pname = match &*pt.pat {
+            syn::Pat::Wild(_) => format!("_unused_{idx}"),
+            other => simple_immutable_ident_pat(other)?,
+        };
+        let ty = LeanTy::from_syn(&pt.ty)?;
         params.push((pname, ty));
     }
-    Some((params, ret_scalar))
+    Some((params, ret_ty))
 }
 
 // ---------------------------------------------------------------------------
@@ -637,23 +940,52 @@ fn extract_scalar_sig(func: &syn::ItemFn) -> Option<(Vec<(String, ScalarTy)>, Sc
 #[derive(Debug, Clone)]
 struct LocalBinding {
     lean_name: String,
-    ty: ScalarTy,
+    ty: LeanTy,
+}
+
+#[derive(Debug, Clone)]
+struct TryStep {
+    val_var: String,
+    scrut_code: String,
+    scrut_ty: LeanTy,
+}
+
+#[derive(Clone, Copy)]
+enum MatchArmBody<'a> {
+    Expr(&'a syn::Expr),
+    Block(&'a syn::Block),
+    Stmts(&'a [syn::Stmt]),
+}
+
+#[derive(Clone)]
+struct MatchRow<'a> {
+    cols: Vec<(String, LeanTy, Option<&'a syn::Pat>)>,
+    bindings: Vec<(String, String, LeanTy)>,
+    body: MatchArmBody<'a>,
 }
 
 struct LeanTranslator {
     scopes: Vec<BTreeMap<String, LocalBinding>>,
     used_lean_names: BTreeSet<String>,
     temp_counter: usize,
-    fn_ret_ty: ScalarTy,
+    fn_ret_ty: LeanTy,
+    try_frames: Vec<Vec<TryStep>>,
+    try_allowed: bool,
+    in_closure: bool,
+    matrix_steps: usize,
 }
 
 impl LeanTranslator {
-    fn new(fn_ret_ty: ScalarTy) -> Self {
+    fn new(fn_ret_ty: LeanTy) -> Self {
         Self {
             scopes: vec![BTreeMap::new()],
             used_lean_names: BTreeSet::new(),
             temp_counter: 0,
             fn_ret_ty,
+            try_frames: Vec::new(),
+            try_allowed: false,
+            in_closure: false,
+            matrix_steps: 0,
         }
     }
 
@@ -686,7 +1018,7 @@ impl LeanTranslator {
         }
     }
 
-    fn bind(&mut self, rust_name: String, ty: ScalarTy) -> String {
+    fn bind(&mut self, rust_name: String, ty: LeanTy) -> String {
         let lean_name = self.alloc_lean_name(&rust_name);
         if let Some(top) = self.scopes.last_mut() {
             top.insert(
@@ -709,29 +1041,207 @@ impl LeanTranslator {
         None
     }
 
-    fn infer_expr_ty(&self, expr: &syn::Expr) -> Option<ScalarTy> {
+    fn wrap_try_steps(&mut self, steps: Vec<TryStep>, mut body: String) -> Option<String> {
+        for step in steps.into_iter().rev() {
+            body = match &step.scrut_ty {
+                LeanTy::Option(_) => format!(
+                    "(match {} with | Option.none => (Option.none : {}) | Option.some {} => {})",
+                    step.scrut_code,
+                    self.fn_ret_ty.lean_type(),
+                    step.val_var,
+                    body
+                ),
+                LeanTy::Result { .. } => {
+                    let err_var = self.fresh_temp("e");
+                    format!(
+                        "(match {} with | Except.error {err_var} => (Except.error {err_var} : {}) | Except.ok {} => {})",
+                        step.scrut_code,
+                        self.fn_ret_ty.lean_type(),
+                        step.val_var,
+                        body
+                    )
+                }
+                _ => return None,
+            };
+        }
+        Some(body)
+    }
+
+    fn with_try_frame<F>(&mut self, allow_try: bool, f: F) -> Option<String>
+    where
+        F: FnOnce(&mut Self) -> Option<String>,
+    {
+        let prev_allowed = self.try_allowed;
+        self.try_allowed = allow_try && !self.in_closure && self.fn_ret_ty.supports_try();
+        self.try_frames.push(Vec::new());
+        let res = f(self);
+        let steps = self.try_frames.pop().unwrap_or_default();
+        self.try_allowed = prev_allowed;
+        let code = res?;
+        self.wrap_try_steps(steps, code)
+    }
+
+    fn with_try_disabled<T, F>(&mut self, f: F) -> T
+    where
+        F: FnOnce(&mut Self) -> T,
+    {
+        let prev = self.try_allowed;
+        self.try_allowed = false;
+        let res = f(self);
+        self.try_allowed = prev;
+        res
+    }
+
+    /// Bind an irrefutable pattern (`_`, `()`, `x`, `(p0, p1, ...)`) against `val_expr`
+    /// of type `ty`, appending `(lean_var, val_expr, ty)` let-bindings to `let_binds`.
+    fn bind_irrefutable_pat(
+        &mut self,
+        pat: &syn::Pat,
+        val_expr: &str,
+        ty: &LeanTy,
+        let_binds: &mut Vec<(String, String, LeanTy)>,
+    ) -> Option<()> {
+        match pat {
+            syn::Pat::Paren(pp) => self.bind_irrefutable_pat(&pp.pat, val_expr, ty, let_binds),
+            syn::Pat::Type(pt) => {
+                let annotated = LeanTy::from_syn(&pt.ty)?;
+                if &annotated != ty {
+                    return None;
+                }
+                self.bind_irrefutable_pat(&pt.pat, val_expr, ty, let_binds)
+            }
+            syn::Pat::Wild(_) => Some(()),
+            syn::Pat::Ident(pi)
+                if pi.by_ref.is_none() && pi.mutability.is_none() && pi.subpat.is_none() =>
+            {
+                let name = pi.ident.to_string();
+                if matches!(ty, LeanTy::Option(_)) && name == "None" {
+                    return None;
+                }
+                let lean_var = self.bind(name, ty.clone());
+                let_binds.push((lean_var, val_expr.to_owned(), ty.clone()));
+                Some(())
+            }
+            syn::Pat::Tuple(pt) => {
+                if pt.elems.is_empty() {
+                    return if *ty == LeanTy::Unit { Some(()) } else { None };
+                }
+                let LeanTy::Tuple(elem_tys) = ty else {
+                    return None;
+                };
+                if pt.elems.len() != elem_tys.len() {
+                    return None;
+                }
+                let arity = elem_tys.len();
+                for (idx, (sub_pat, sub_ty)) in pt.elems.iter().zip(elem_tys.iter()).enumerate() {
+                    let proj = emit_tuple_proj(val_expr, idx, arity)?;
+                    self.bind_irrefutable_pat(sub_pat, &proj, sub_ty, let_binds)?;
+                }
+                Some(())
+            }
+            _ => None,
+        }
+    }
+
+    fn infer_expr_ty(&self, expr: &syn::Expr) -> Option<LeanTy> {
+        self.infer_expr_ty_with_extra(expr, &BTreeMap::new())
+    }
+
+    fn infer_expr_ty_with_extra(
+        &self,
+        expr: &syn::Expr,
+        extra: &BTreeMap<String, LeanTy>,
+    ) -> Option<LeanTy> {
         match expr {
-            syn::Expr::Paren(p) => self.infer_expr_ty(&p.expr),
-            syn::Expr::Group(g) => self.infer_expr_ty(&g.expr),
+            syn::Expr::Paren(p) => self.infer_expr_ty_with_extra(&p.expr, extra),
+            syn::Expr::Group(g) => self.infer_expr_ty_with_extra(&g.expr, extra),
             syn::Expr::Lit(el) => match &el.lit {
-                syn::Lit::Bool(_) => Some(ScalarTy::Bool),
-                syn::Lit::Byte(_) => Some(ScalarTy::U8),
+                syn::Lit::Bool(_) => Some(LeanTy::Scalar(ScalarTy::Bool)),
+                syn::Lit::Char(_) => Some(LeanTy::Scalar(ScalarTy::Char)),
+                syn::Lit::Byte(_) => Some(LeanTy::Scalar(ScalarTy::U8)),
                 syn::Lit::Int(li) => {
                     let suffix = li.suffix();
                     if suffix.is_empty() {
                         None
                     } else {
-                        ScalarTy::from_name(suffix)
+                        ScalarTy::from_name(suffix).map(LeanTy::Scalar)
                     }
                 }
                 _ => None,
             },
-            syn::Expr::Path(ep) if ep.qself.is_none() => {
-                let ident = ep.path.get_ident()?.to_string();
-                self.lookup(&ident).map(|b| b.ty)
+            syn::Expr::Tuple(et) => {
+                if et.elems.is_empty() {
+                    return Some(LeanTy::Unit);
+                }
+                if et.elems.len() == 1 {
+                    return None;
+                }
+                let mut tys = Vec::with_capacity(et.elems.len());
+                for elem in &et.elems {
+                    tys.push(self.infer_expr_ty_with_extra(elem, extra)?);
+                }
+                Some(LeanTy::Tuple(tys))
             }
+            syn::Expr::Field(ef) => {
+                let syn::Member::Unnamed(idx) = &ef.member else {
+                    return None;
+                };
+                let base_ty = self.infer_expr_ty_with_extra(&ef.base, extra)?;
+                let LeanTy::Tuple(elems) = base_ty else {
+                    return None;
+                };
+                elems.get(idx.index as usize).cloned()
+            }
+            syn::Expr::Path(ep) if ep.qself.is_none() => {
+                if let Some(ident) = ep.path.get_ident() {
+                    let name = ident.to_string();
+                    if let Some(ty) = extra.get(&name) {
+                        return Some(ty.clone());
+                    }
+                    return self.lookup(&name).map(|b| b.ty.clone());
+                }
+                let segs = path_segments(&ep.path);
+                if segs.len() == 2
+                    && matches!(segs[1].as_str(), "MIN" | "MAX")
+                    && let Some(st) = ScalarTy::from_name(&segs[0])
+                    && st.is_int()
+                {
+                    return Some(LeanTy::Scalar(st));
+                }
+                if is_none_path_segments(&segs) {
+                    return extract_adt_turbofish_ty(&ep.path);
+                }
+                None
+            }
+            syn::Expr::Call(ec) => {
+                let syn::Expr::Path(ep) = strip_parens_expr(&ec.func) else {
+                    return None;
+                };
+                if ep.qself.is_some() || ec.args.len() != 1 {
+                    return None;
+                }
+                let segs = path_segments(&ep.path);
+                if is_some_path_segments(&segs) {
+                    if let Some(tf) = extract_adt_turbofish_ty(&ep.path) {
+                        return Some(tf);
+                    }
+                    let inner = self.infer_expr_ty_with_extra(&ec.args[0], extra)?;
+                    return Some(LeanTy::Option(Box::new(inner)));
+                }
+                if is_ok_path_segments(&segs) || is_err_path_segments(&segs) {
+                    return extract_adt_turbofish_ty(&ep.path);
+                }
+                None
+            }
+            syn::Expr::Try(et) => match self.infer_expr_ty_with_extra(&et.expr, extra)? {
+                LeanTy::Option(inner) => Some(*inner),
+                LeanTy::Result { ok, .. } => Some(*ok),
+                _ => None,
+            },
             syn::Expr::Unary(u) => match u.op {
-                syn::UnOp::Not(_) | syn::UnOp::Neg(_) => self.infer_expr_ty(&u.expr),
+                syn::UnOp::Not(_) | syn::UnOp::Neg(_) => {
+                    self.infer_expr_ty_with_extra(&u.expr, extra)
+                }
                 _ => None,
             },
             syn::Expr::Binary(b) => match b.op {
@@ -742,8 +1252,10 @@ impl LeanTranslator {
                 | syn::BinOp::Lt(_)
                 | syn::BinOp::Le(_)
                 | syn::BinOp::Gt(_)
-                | syn::BinOp::Ge(_) => Some(ScalarTy::Bool),
-                syn::BinOp::Shl(_) | syn::BinOp::Shr(_) => self.infer_expr_ty(&b.left),
+                | syn::BinOp::Ge(_) => Some(LeanTy::Scalar(ScalarTy::Bool)),
+                syn::BinOp::Shl(_) | syn::BinOp::Shr(_) => {
+                    self.infer_expr_ty_with_extra(&b.left, extra)
+                }
                 syn::BinOp::Add(_)
                 | syn::BinOp::Sub(_)
                 | syn::BinOp::Mul(_)
@@ -752,40 +1264,219 @@ impl LeanTranslator {
                 | syn::BinOp::BitAnd(_)
                 | syn::BinOp::BitOr(_)
                 | syn::BinOp::BitXor(_) => self
-                    .infer_expr_ty(&b.left)
-                    .or_else(|| self.infer_expr_ty(&b.right)),
+                    .infer_expr_ty_with_extra(&b.left, extra)
+                    .or_else(|| self.infer_expr_ty_with_extra(&b.right, extra)),
                 _ => None,
             },
-            syn::Expr::Cast(c) => ScalarTy::from_syn(&c.ty),
+            syn::Expr::Cast(c) => LeanTy::from_syn(&c.ty),
             syn::Expr::If(ie) => {
                 let (_, else_expr) = ie.else_branch.as_ref()?;
-                self.infer_block_ty(&ie.then_branch)
-                    .or_else(|| self.infer_expr_ty(else_expr))
+                if let syn::Expr::Let(el) = strip_parens_expr(&ie.cond) {
+                    let mut then_extra = extra.clone();
+                    if let Some(scrut_ty) = self.infer_expr_ty_with_extra(&el.expr, extra) {
+                        collect_inferred_pat_bindings(&el.pat, &scrut_ty, &mut then_extra);
+                    }
+                    return self
+                        .infer_block_ty_with_extra(&ie.then_branch, &then_extra)
+                        .or_else(|| self.infer_expr_ty_with_extra(else_expr, extra));
+                }
+                self.infer_block_ty_with_extra(&ie.then_branch, extra)
+                    .or_else(|| self.infer_expr_ty_with_extra(else_expr, extra))
             }
-            syn::Expr::Block(eb) if eb.label.is_none() => self.infer_block_ty(&eb.block),
-            syn::Expr::Match(em) => em.arms.iter().find_map(|arm| self.infer_expr_ty(&arm.body)),
-            syn::Expr::MethodCall(mc) => {
-                let m = mc.method.to_string();
-                if matches!(
-                    m.as_str(),
-                    "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "wrapping_neg"
-                ) {
-                    self.infer_expr_ty(&mc.receiver)
+            syn::Expr::Block(eb) if eb.label.is_none() => {
+                self.infer_block_ty_with_extra(&eb.block, extra)
+            }
+            syn::Expr::Match(em) => {
+                let scrut_ty = self.infer_expr_ty_with_extra(&em.expr, extra);
+                for arm in &em.arms {
+                    let mut arm_extra = extra.clone();
+                    if let Some(st) = &scrut_ty {
+                        collect_inferred_pat_bindings(&arm.pat, st, &mut arm_extra);
+                    }
+                    if let Some(ty) = self.infer_expr_ty_with_extra(&arm.body, &arm_extra) {
+                        return Some(ty);
+                    }
+                }
+                None
+            }
+            syn::Expr::Macro(em) => {
+                if let Some(Ok(ParsedMacroBody::Matches { guard: None, .. })) =
+                    parse_known_macro(&em.mac)
+                {
+                    Some(LeanTy::Scalar(ScalarTy::Bool))
                 } else {
                     None
                 }
             }
+            syn::Expr::MethodCall(mc) => self.infer_method_call_ty(mc, extra),
             _ => None,
         }
     }
 
-    fn infer_block_ty(&self, block: &syn::Block) -> Option<ScalarTy> {
+    fn infer_method_call_ty(
+        &self,
+        mc: &syn::ExprMethodCall,
+        extra: &BTreeMap<String, LeanTy>,
+    ) -> Option<LeanTy> {
+        if mc.turbofish.is_some() {
+            return None;
+        }
+        let recv_ty = self.infer_expr_ty_with_extra(&mc.receiver, extra)?;
+        let method = mc.method.to_string();
+        match recv_ty {
+            LeanTy::Scalar(st) => match (method.as_str(), mc.args.len()) {
+                ("wrapping_neg", 0)
+                | ("wrapping_add" | "wrapping_sub" | "wrapping_mul", 1)
+                | ("saturating_add" | "saturating_sub", 1)
+                    if st.is_int() =>
+                {
+                    Some(LeanTy::Scalar(st))
+                }
+                ("min" | "max", 1) | ("clamp", 2) => Some(LeanTy::Scalar(st)),
+                ("checked_add" | "checked_sub", 1) if st.is_int() => {
+                    Some(LeanTy::Option(Box::new(LeanTy::Scalar(st))))
+                }
+                _ => None,
+            },
+            LeanTy::Option(inner) => match (method.as_str(), mc.args.len()) {
+                ("is_some" | "is_none", 0) | ("is_some_and" | "is_none_or", 1) => {
+                    Some(LeanTy::Scalar(ScalarTy::Bool))
+                }
+                ("unwrap_or" | "unwrap_or_else", 1) => Some(*inner),
+                ("ok_or", 1) => {
+                    let err_ty = self.infer_expr_ty_with_extra(&mc.args[0], extra)?;
+                    Some(LeanTy::Result {
+                        ok: inner,
+                        err: Box::new(err_ty),
+                    })
+                }
+                ("ok_or_else", 1) => {
+                    let err_ty = self.infer_zero_arg_closure_ty(&mc.args[0], extra)?;
+                    Some(LeanTy::Result {
+                        ok: inner,
+                        err: Box::new(err_ty),
+                    })
+                }
+                ("map", 1) => {
+                    let out = self.infer_one_arg_closure_ty(&mc.args[0], &inner, extra)?;
+                    Some(LeanTy::Option(Box::new(out)))
+                }
+                ("and_then", 1) => {
+                    let out = self.infer_one_arg_closure_ty(&mc.args[0], &inner, extra)?;
+                    if matches!(out, LeanTy::Option(_)) {
+                        Some(out)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            },
+            LeanTy::Result { ok, err } => match (method.as_str(), mc.args.len()) {
+                ("is_ok" | "is_err", 0) | ("is_ok_and" | "is_err_and", 1) => {
+                    Some(LeanTy::Scalar(ScalarTy::Bool))
+                }
+                ("unwrap_or" | "unwrap_or_else", 1) => Some(*ok),
+                ("ok", 0) => Some(LeanTy::Option(ok)),
+                ("err", 0) => Some(LeanTy::Option(err)),
+                ("map", 1) => {
+                    let out = self.infer_one_arg_closure_ty(&mc.args[0], &ok, extra)?;
+                    Some(LeanTy::Result {
+                        ok: Box::new(out),
+                        err,
+                    })
+                }
+                ("map_err", 1) => {
+                    let out = self.infer_one_arg_closure_ty(&mc.args[0], &err, extra)?;
+                    Some(LeanTy::Result {
+                        ok,
+                        err: Box::new(out),
+                    })
+                }
+                ("and_then", 1) => {
+                    let out = self.infer_one_arg_closure_ty(&mc.args[0], &ok, extra)?;
+                    if matches!(out, LeanTy::Result { .. }) {
+                        Some(out)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            },
+            LeanTy::Unit | LeanTy::Tuple(_) => None,
+        }
+    }
+
+    fn infer_zero_arg_closure_ty(
+        &self,
+        expr: &syn::Expr,
+        extra: &BTreeMap<String, LeanTy>,
+    ) -> Option<LeanTy> {
+        let syn::Expr::Closure(cl) = strip_parens_expr(expr) else {
+            return None;
+        };
+        if !cl.inputs.is_empty() {
+            return None;
+        }
+        if let syn::ReturnType::Type(_, rt) = &cl.output {
+            return LeanTy::from_syn(rt);
+        }
+        self.infer_expr_ty_with_extra(&cl.body, extra)
+    }
+
+    fn infer_one_arg_closure_ty(
+        &self,
+        expr: &syn::Expr,
+        arg_ty: &LeanTy,
+        extra: &BTreeMap<String, LeanTy>,
+    ) -> Option<LeanTy> {
+        let syn::Expr::Closure(cl) = strip_parens_expr(expr) else {
+            return None;
+        };
+        if cl.inputs.len() != 1 {
+            return None;
+        }
+        if let syn::ReturnType::Type(_, rt) = &cl.output {
+            return LeanTy::from_syn(rt);
+        }
+        let mut inner_extra = extra.clone();
+        collect_inferred_pat_bindings(&cl.inputs[0], arg_ty, &mut inner_extra);
+        self.infer_expr_ty_with_extra(&cl.body, &inner_extra)
+    }
+
+    fn infer_block_ty_with_extra(
+        &self,
+        block: &syn::Block,
+        extra: &BTreeMap<String, LeanTy>,
+    ) -> Option<LeanTy> {
+        if block.stmts.is_empty() {
+            return Some(LeanTy::Unit);
+        }
+        let mut local_extra = extra.clone();
+        for stmt in &block.stmts[..block.stmts.len() - 1] {
+            if let syn::Stmt::Local(local) = stmt
+                && let Some(init) = &local.init
+                && init.diverge.is_none()
+            {
+                let (pat, explicit) = match strip_pat_type_and_parens(&local.pat) {
+                    Some(v) => v,
+                    None => continue,
+                };
+                if let Some(ty) =
+                    explicit.or_else(|| self.infer_expr_ty_with_extra(&init.expr, &local_extra))
+                {
+                    collect_inferred_pat_bindings(pat, &ty, &mut local_extra);
+                }
+            }
+        }
         let last = block.stmts.last()?;
         match last {
-            syn::Stmt::Expr(syn::Expr::Return(r), _) => self
-                .infer_expr_ty(r.expr.as_deref()?)
-                .or(Some(self.fn_ret_ty)),
-            syn::Stmt::Expr(e, None) => self.infer_expr_ty(e),
+            syn::Stmt::Expr(syn::Expr::Return(r), _) => match r.expr.as_deref() {
+                Some(e) => self
+                    .infer_expr_ty_with_extra(e, &local_extra)
+                    .or_else(|| Some(self.fn_ret_ty.clone())),
+                None => Some(LeanTy::Unit),
+            },
+            syn::Stmt::Expr(e, None) => self.infer_expr_ty_with_extra(e, &local_extra),
             _ => None,
         }
     }
@@ -795,9 +1486,8 @@ impl LeanTranslator {
         &self,
         var_name: &str,
         rest: &[syn::Stmt],
-        expected_block_ty: ScalarTy,
-    ) -> Option<ScalarTy> {
-        // Direct tail return of `var_name` -> `expected_block_ty`.
+        expected_block_ty: &LeanTy,
+    ) -> Option<LeanTy> {
         if let Some(last) = rest.last() {
             let tail_expr = match last {
                 syn::Stmt::Expr(syn::Expr::Return(r), _) => r.expr.as_deref(),
@@ -807,10 +1497,9 @@ impl LeanTranslator {
             if let Some(e) = tail_expr
                 && is_ident_expr(e, var_name)
             {
-                return Some(expected_block_ty);
+                return Some(expected_block_ty.clone());
             }
         }
-        // Binary operation pairing `var_name` with a typed sibling expression.
         for stmt in rest {
             if let Some(ty) = self.find_binary_peer_ty_in_stmt(var_name, stmt) {
                 return Some(ty);
@@ -819,7 +1508,7 @@ impl LeanTranslator {
         None
     }
 
-    fn find_binary_peer_ty_in_stmt(&self, var_name: &str, stmt: &syn::Stmt) -> Option<ScalarTy> {
+    fn find_binary_peer_ty_in_stmt(&self, var_name: &str, stmt: &syn::Stmt) -> Option<LeanTy> {
         match stmt {
             syn::Stmt::Local(l) => l
                 .init
@@ -830,7 +1519,7 @@ impl LeanTranslator {
         }
     }
 
-    fn find_binary_peer_ty_in_expr(&self, var_name: &str, expr: &syn::Expr) -> Option<ScalarTy> {
+    fn find_binary_peer_ty_in_expr(&self, var_name: &str, expr: &syn::Expr) -> Option<LeanTy> {
         match expr {
             syn::Expr::Paren(p) => self.find_binary_peer_ty_in_expr(var_name, &p.expr),
             syn::Expr::Group(g) => self.find_binary_peer_ty_in_expr(var_name, &g.expr),
@@ -901,16 +1590,20 @@ impl LeanTranslator {
         }
     }
 
-    fn translate_block(&mut self, block: &syn::Block, expected: ScalarTy) -> Option<String> {
+    fn translate_block(&mut self, block: &syn::Block, expected: &LeanTy) -> Option<String> {
         self.push_scope();
         let res = self.translate_stmts(&block.stmts, expected);
         self.pop_scope();
         res
     }
 
-    fn translate_stmts(&mut self, stmts: &[syn::Stmt], expected: ScalarTy) -> Option<String> {
+    fn translate_stmts(&mut self, stmts: &[syn::Stmt], expected: &LeanTy) -> Option<String> {
         if stmts.is_empty() {
-            return None;
+            return if *expected == LeanTy::Unit {
+                Some("Unit.unit".to_owned())
+            } else {
+                None
+            };
         }
         if stmts.len() == 1 {
             return self.translate_tail_stmt(&stmts[0], expected);
@@ -918,82 +1611,222 @@ impl LeanTranslator {
 
         let first = &stmts[0];
         let rest = &stmts[1..];
+        let allow_try = *expected == self.fn_ret_ty;
 
-        // 1. Immutable `let x [: Ty] = init; rest`
+        // 1. `let` statement (immutable binding, tuple destructuring, or `let ... else`)
         if let syn::Stmt::Local(local) = first {
             let init = local.init.as_ref()?;
-            if init.diverge.is_some() {
-                return None;
+            if let Some((_, diverge)) = &init.diverge {
+                return self.translate_let_else(local, &init.expr, diverge, rest, expected);
             }
-            let (var_name, explicit_ty) = local_binding_pat(&local.pat)?;
-            let var_ty = explicit_ty
-                .or_else(|| self.infer_expr_ty(&init.expr))
-                .or_else(|| self.infer_local_ty_from_rest(&var_name, rest, expected))?;
-            let (init_code, actual_ty) = self.translate_expr(&init.expr, Some(var_ty))?;
-            if actual_ty != var_ty {
-                return None;
-            }
-            let lean_var = self.bind(var_name, var_ty);
-            let rest_code = self.translate_stmts(rest, expected)?;
-            return Some(format!(
-                "(let {lean_var} : {} := {init_code}; {rest_code})",
-                var_ty.lean_name()
-            ));
+            return self.with_try_frame(allow_try, |tr| {
+                let (pat, explicit_ty) = strip_pat_type_and_parens(&local.pat)?;
+                let var_ty = explicit_ty
+                    .or_else(|| tr.infer_expr_ty(&init.expr))
+                    .or_else(|| {
+                        let ident = simple_immutable_ident_pat(pat)?;
+                        tr.infer_local_ty_from_rest(&ident, rest, expected)
+                    })?;
+                let (init_code, actual_ty) = tr.translate_expr(&init.expr, Some(&var_ty))?;
+                if actual_ty != var_ty {
+                    return None;
+                }
+                if let Some(simple_name) = simple_immutable_ident_pat(pat) {
+                    if matches!(var_ty, LeanTy::Option(_)) && simple_name == "None" {
+                        return None;
+                    }
+                    let lean_var = tr.bind(simple_name, var_ty.clone());
+                    let rest_code = tr.translate_stmts(rest, expected)?;
+                    return Some(format!(
+                        "(let {lean_var} : {} := {init_code}; {rest_code})",
+                        var_ty.lean_type()
+                    ));
+                }
+                if matches!(pat, syn::Pat::Wild(_)) {
+                    let rest_code = tr.translate_stmts(rest, expected)?;
+                    return Some(rest_code);
+                }
+                let holder = tr.fresh_temp("p");
+                let mut binds = Vec::new();
+                tr.bind_irrefutable_pat(pat, &holder, &var_ty, &mut binds)?;
+                let mut rest_code = tr.translate_stmts(rest, expected)?;
+                for (lvar, expr_code, bty) in binds.into_iter().rev() {
+                    rest_code = format!(
+                        "(let {lvar} : {} := {expr_code}; {rest_code})",
+                        bty.lean_type()
+                    );
+                }
+                Some(format!(
+                    "(let {holder} : {} := {init_code}; {rest_code})",
+                    var_ty.lean_type()
+                ))
+            });
         }
 
-        // 2. Early-return guard statement: `if cond { return val; } rest`
+        // 2. Early-return guard statement:
+        //    `if cond { return val; } rest` or `if let pat = scrut { return val; } rest`
         if let syn::Stmt::Expr(syn::Expr::If(expr_if), _) = first
             && expr_if.else_branch.is_none()
             && let Some(ret_expr) = extract_single_return_from_block(&expr_if.then_branch)
         {
-            let (cond_code, cond_ty) = self.translate_expr(&expr_if.cond, Some(ScalarTy::Bool))?;
-            if cond_ty != ScalarTy::Bool {
+            if *expected != self.fn_ret_ty || self.in_closure {
                 return None;
             }
-            let (ret_code, ret_ty) = self.translate_expr(ret_expr, Some(self.fn_ret_ty))?;
-            if ret_ty != expected {
-                return None;
+            if let syn::Expr::Let(expr_let) = strip_parens_expr(&expr_if.cond) {
+                return self.with_try_frame(true, |tr| {
+                    let scrut_ty = tr.infer_expr_ty(&expr_let.expr)?;
+                    let (scrut_code, actual_ty) =
+                        tr.translate_expr(&expr_let.expr, Some(&scrut_ty))?;
+                    if actual_ty != scrut_ty {
+                        return None;
+                    }
+                    let scrut_var = tr.fresh_temp("m");
+                    let rows = vec![
+                        MatchRow {
+                            cols: vec![(scrut_var.clone(), scrut_ty.clone(), Some(&expr_let.pat))],
+                            bindings: Vec::new(),
+                            body: MatchArmBody::Expr(ret_expr),
+                        },
+                        MatchRow {
+                            cols: vec![(scrut_var.clone(), scrut_ty.clone(), None)],
+                            bindings: Vec::new(),
+                            body: MatchArmBody::Stmts(rest),
+                        },
+                    ];
+                    let compiled = tr.compile_match_matrix(rows, expected)?;
+                    Some(format!(
+                        "(let {scrut_var} : {} := {scrut_code}; {compiled})",
+                        scrut_ty.lean_type()
+                    ))
+                });
             }
-            let rest_code = self.translate_stmts(rest, expected)?;
-            return Some(format!("(if {cond_code} then {ret_code} else {rest_code})"));
+            return self.with_try_frame(true, |tr| {
+                let (cond_code, cond_ty) =
+                    tr.translate_expr(&expr_if.cond, Some(&LeanTy::Scalar(ScalarTy::Bool)))?;
+                if cond_ty != LeanTy::Scalar(ScalarTy::Bool) {
+                    return None;
+                }
+                let ret_code = tr.with_try_frame(true, |inner| {
+                    let fn_ret = inner.fn_ret_ty.clone();
+                    let (code, ret_ty) = inner.translate_expr(ret_expr, Some(&fn_ret))?;
+                    if &ret_ty != expected {
+                        return None;
+                    }
+                    Some(code)
+                })?;
+                let rest_code = tr.translate_stmts(rest, expected)?;
+                Some(format!("(if {cond_code} then {ret_code} else {rest_code})"))
+            });
+        }
+
+        // 3. Semicolon-terminated pure statement (e.g. `check()?; rest` where `check()` returns `Result<(), E>`)
+        if let syn::Stmt::Expr(expr, Some(_)) = first {
+            return self.with_try_frame(allow_try, |tr| {
+                let (_, ty) = tr.translate_expr(expr, Some(&LeanTy::Unit))?;
+                if ty != LeanTy::Unit {
+                    return None;
+                }
+                tr.translate_stmts(rest, expected)
+            });
         }
 
         None
     }
 
-    fn translate_tail_stmt(&mut self, stmt: &syn::Stmt, expected: ScalarTy) -> Option<String> {
+    fn translate_let_else(
+        &mut self,
+        local: &syn::Local,
+        scrutinee: &syn::Expr,
+        diverge: &syn::Expr,
+        rest: &[syn::Stmt],
+        expected: &LeanTy,
+    ) -> Option<String> {
+        if *expected != self.fn_ret_ty || self.in_closure {
+            return None;
+        }
+        let diverge_ret = match diverge {
+            syn::Expr::Block(eb) => extract_single_return_from_block(&eb.block)?,
+            syn::Expr::Return(r) => r.expr.as_deref()?,
+            _ => return None,
+        };
+        let (pat, explicit_ty) = strip_pat_type_and_parens(&local.pat)?;
+        self.with_try_frame(true, |tr| {
+            let scrut_ty = explicit_ty.or_else(|| tr.infer_expr_ty(scrutinee))?;
+            let (scrut_code, actual_ty) = tr.translate_expr(scrutinee, Some(&scrut_ty))?;
+            if actual_ty != scrut_ty {
+                return None;
+            }
+            let scrut_var = tr.fresh_temp("m");
+            let rows = vec![
+                MatchRow {
+                    cols: vec![(scrut_var.clone(), scrut_ty.clone(), Some(pat))],
+                    bindings: Vec::new(),
+                    body: MatchArmBody::Stmts(rest),
+                },
+                MatchRow {
+                    cols: vec![(scrut_var.clone(), scrut_ty.clone(), None)],
+                    bindings: Vec::new(),
+                    body: MatchArmBody::Expr(diverge_ret),
+                },
+            ];
+            let compiled = tr.compile_match_matrix(rows, expected)?;
+            Some(format!(
+                "(let {scrut_var} : {} := {scrut_code}; {compiled})",
+                scrut_ty.lean_type()
+            ))
+        })
+    }
+
+    fn translate_tail_stmt(&mut self, stmt: &syn::Stmt, expected: &LeanTy) -> Option<String> {
+        let allow_try = *expected == self.fn_ret_ty;
         match stmt {
             syn::Stmt::Expr(syn::Expr::Return(ret), _) => {
-                let expr = ret.expr.as_deref()?;
-                let (code, ty) = self.translate_expr(expr, Some(self.fn_ret_ty))?;
-                if ty != expected {
+                if self.in_closure {
                     return None;
                 }
-                Some(code)
+                self.with_try_frame(allow_try, |tr| match ret.expr.as_deref() {
+                    Some(expr) => {
+                        let fn_ret = tr.fn_ret_ty.clone();
+                        let (code, ty) = tr.translate_expr(expr, Some(&fn_ret))?;
+                        if &ty != expected {
+                            return None;
+                        }
+                        Some(code)
+                    }
+                    None => {
+                        if tr.fn_ret_ty == LeanTy::Unit && *expected == LeanTy::Unit {
+                            Some("Unit.unit".to_owned())
+                        } else {
+                            None
+                        }
+                    }
+                })
             }
             syn::Stmt::Expr(syn::Expr::If(expr_if), Some(_)) => {
                 // `if c { return a; } else { return b; };` at tail
-                let (_, else_expr) = expr_if.else_branch.as_ref()?;
-                let (cond_code, cond_ty) =
-                    self.translate_expr(&expr_if.cond, Some(ScalarTy::Bool))?;
-                if cond_ty != ScalarTy::Bool {
-                    return None;
-                }
-                let then_code = self.translate_block(&expr_if.then_branch, expected)?;
-                let (else_code, else_ty) = self.translate_expr(else_expr, Some(expected))?;
-                if else_ty != expected {
-                    return None;
-                }
-                Some(format!(
-                    "(if {cond_code} then {then_code} else {else_code})"
-                ))
+                self.with_try_frame(allow_try, |tr| {
+                    let (code, ty) = tr.translate_if(expr_if, Some(expected))?;
+                    if &ty != expected {
+                        return None;
+                    }
+                    Some(code)
+                })
             }
-            syn::Stmt::Expr(expr, None) => {
-                let (code, ty) = self.translate_expr(expr, Some(expected))?;
-                if ty != expected {
+            syn::Stmt::Expr(expr, None) => self.with_try_frame(allow_try, |tr| {
+                let (code, ty) = tr.translate_expr(expr, Some(expected))?;
+                if &ty != expected {
                     return None;
                 }
                 Some(code)
+            }),
+            syn::Stmt::Expr(expr, Some(_)) if *expected == LeanTy::Unit => {
+                self.with_try_frame(allow_try, |tr| {
+                    let (_, ty) = tr.translate_expr(expr, Some(&LeanTy::Unit))?;
+                    if ty != LeanTy::Unit {
+                        return None;
+                    }
+                    Some("Unit.unit".to_owned())
+                })
             }
             _ => None,
         }
@@ -1002,89 +1835,334 @@ impl LeanTranslator {
     fn translate_expr(
         &mut self,
         expr: &syn::Expr,
-        expected: Option<ScalarTy>,
-    ) -> Option<(String, ScalarTy)> {
+        expected: Option<&LeanTy>,
+    ) -> Option<(String, LeanTy)> {
         match expr {
             syn::Expr::Paren(p) => self.translate_expr(&p.expr, expected),
             syn::Expr::Group(g) => self.translate_expr(&g.expr, expected),
             syn::Expr::Block(eb) if eb.label.is_none() => {
-                let ty = expected.or_else(|| self.infer_block_ty(&eb.block))?;
-                let code = self.translate_block(&eb.block, ty)?;
+                let ty = expected
+                    .cloned()
+                    .or_else(|| self.infer_block_ty_with_extra(&eb.block, &BTreeMap::new()))?;
+                let code = self.translate_block(&eb.block, &ty)?;
                 Some((code, ty))
             }
             syn::Expr::Return(ret) => {
-                let inner = ret.expr.as_deref()?;
-                let (code, ty) = self.translate_expr(inner, Some(self.fn_ret_ty))?;
-                if let Some(exp) = expected
-                    && exp != ty
-                {
+                if self.in_closure {
                     return None;
                 }
-                Some((code, ty))
+                match ret.expr.as_deref() {
+                    Some(inner) => {
+                        let fn_ret = self.fn_ret_ty.clone();
+                        let (code, ty) = self.translate_expr(inner, Some(&fn_ret))?;
+                        if let Some(exp) = expected
+                            && exp != &ty
+                        {
+                            return None;
+                        }
+                        Some((code, ty))
+                    }
+                    None => {
+                        if self.fn_ret_ty != LeanTy::Unit {
+                            return None;
+                        }
+                        if let Some(exp) = expected
+                            && *exp != LeanTy::Unit
+                        {
+                            return None;
+                        }
+                        Some(("Unit.unit".to_owned(), LeanTy::Unit))
+                    }
+                }
             }
             syn::Expr::Lit(el) => self.translate_lit(&el.lit, expected),
-            syn::Expr::Path(ep) if ep.qself.is_none() => {
-                let ident = ep.path.get_ident()?.to_string();
-                let binding = self.lookup(&ident)?;
-                if let Some(exp) = expected
-                    && exp != binding.ty
-                {
-                    return None;
-                }
-                Some((binding.lean_name.clone(), binding.ty))
-            }
+            syn::Expr::Tuple(et) => self.translate_tuple(et, expected),
+            syn::Expr::Field(ef) => self.translate_field(ef, expected),
+            syn::Expr::Path(ep) if ep.qself.is_none() => self.translate_path(ep, expected),
+            syn::Expr::Call(ec) => self.translate_call(ec, expected),
+            syn::Expr::Try(et) => self.translate_try(et, expected),
             syn::Expr::Unary(u) => self.translate_unary(u, expected),
             syn::Expr::Binary(b) => self.translate_binary(b, expected),
             syn::Expr::Cast(c) => self.translate_cast(c, expected),
             syn::Expr::If(ie) => self.translate_if(ie, expected),
             syn::Expr::Match(em) => self.translate_match(em, expected),
-            syn::Expr::MethodCall(mc) => self.translate_wrapping_method(mc, expected),
+            syn::Expr::Macro(em) => self.translate_macro(em, expected),
+            syn::Expr::MethodCall(mc) => self.translate_method_call(mc, expected),
             _ => None,
         }
     }
 
-    fn translate_lit(
+    fn translate_tuple(
+        &mut self,
+        et: &syn::ExprTuple,
+        expected: Option<&LeanTy>,
+    ) -> Option<(String, LeanTy)> {
+        if et.elems.is_empty() {
+            if let Some(exp) = expected
+                && *exp != LeanTy::Unit
+            {
+                return None;
+            }
+            return Some(("Unit.unit".to_owned(), LeanTy::Unit));
+        }
+        if et.elems.len() == 1 {
+            return None;
+        }
+        let exp_elems = match expected {
+            Some(LeanTy::Tuple(elems)) if elems.len() == et.elems.len() => Some(elems),
+            Some(_) => return None,
+            None => None,
+        };
+        let mut codes = Vec::with_capacity(et.elems.len());
+        let mut tys = Vec::with_capacity(et.elems.len());
+        for (idx, elem) in et.elems.iter().enumerate() {
+            let elem_exp = exp_elems.map(|v| &v[idx]);
+            let (code, ty) = self.translate_expr(elem, elem_exp)?;
+            codes.push(code);
+            tys.push(ty);
+        }
+        Some((render_right_assoc_tuple_expr(&codes), LeanTy::Tuple(tys)))
+    }
+
+    fn translate_field(
+        &mut self,
+        ef: &syn::ExprField,
+        expected: Option<&LeanTy>,
+    ) -> Option<(String, LeanTy)> {
+        let syn::Member::Unnamed(idx) = &ef.member else {
+            return None;
+        };
+        let field_idx = idx.index as usize;
+        let base_ty = self.infer_expr_ty(&ef.base)?;
+        let LeanTy::Tuple(elems) = &base_ty else {
+            return None;
+        };
+        let field_ty = elems.get(field_idx)?.clone();
+        if let Some(exp) = expected
+            && exp != &field_ty
+        {
+            return None;
+        }
+        let (base_code, actual_base_ty) = self.translate_expr(&ef.base, Some(&base_ty))?;
+        if actual_base_ty != base_ty {
+            return None;
+        }
+        let proj = emit_tuple_proj(&base_code, field_idx, elems.len())?;
+        Some((proj, field_ty))
+    }
+
+    fn translate_path(
         &self,
-        lit: &syn::Lit,
-        expected: Option<ScalarTy>,
-    ) -> Option<(String, ScalarTy)> {
+        ep: &syn::ExprPath,
+        expected: Option<&LeanTy>,
+    ) -> Option<(String, LeanTy)> {
+        let segs = path_segments(&ep.path);
+
+        // `None` / `Option::None` / `core::option::Option::None` / `std::option::Option::None`
+        if is_none_path_segments(&segs) {
+            let opt_ty = extract_adt_turbofish_ty(&ep.path)
+                .or_else(|| expected.cloned())
+                .filter(|t| matches!(t, LeanTy::Option(_)))?;
+            if let Some(exp) = expected
+                && exp != &opt_ty
+            {
+                return None;
+            }
+            return Some((format!("(Option.none : {})", opt_ty.lean_type()), opt_ty));
+        }
+
+        // Primitive integer bounds: `u32::MAX`, `i64::MIN`, etc.
+        if segs.len() == 2
+            && let Some(st) = ScalarTy::from_name(&segs[0])
+            && st.is_int()
+        {
+            let ty = LeanTy::Scalar(st);
+            if let Some(exp) = expected
+                && exp != &ty
+            {
+                return None;
+            }
+            let lit = match segs[1].as_str() {
+                "MIN" => st.emit_min_lit()?,
+                "MAX" => st.emit_max_lit()?,
+                _ => return None,
+            };
+            return Some((lit, ty));
+        }
+
+        // Local variable or parameter lookup.
+        let ident = ep.path.get_ident()?.to_string();
+        let binding = self.lookup(&ident)?;
+        if let Some(exp) = expected
+            && exp != &binding.ty
+        {
+            return None;
+        }
+        Some((binding.lean_name.clone(), binding.ty.clone()))
+    }
+
+    fn translate_call(
+        &mut self,
+        ec: &syn::ExprCall,
+        expected: Option<&LeanTy>,
+    ) -> Option<(String, LeanTy)> {
+        let syn::Expr::Path(ep) = strip_parens_expr(&ec.func) else {
+            return None;
+        };
+        if ep.qself.is_some() || ec.args.len() != 1 {
+            return None;
+        }
+        let segs = path_segments(&ep.path);
+        let turbofish = extract_adt_turbofish_ty(&ep.path);
+
+        if is_some_path_segments(&segs) {
+            let expected_opt = turbofish.as_ref().or(expected);
+            let inner_exp = match expected_opt {
+                Some(LeanTy::Option(inner)) => Some(inner.as_ref()),
+                Some(_) => return None,
+                None => None,
+            };
+            let (arg_code, arg_ty) = self.translate_expr(&ec.args[0], inner_exp)?;
+            let opt_ty = LeanTy::Option(Box::new(arg_ty));
+            if let Some(exp) = expected
+                && exp != &opt_ty
+            {
+                return None;
+            }
+            return Some((format!("(Option.some {arg_code})"), opt_ty));
+        }
+
+        if is_ok_path_segments(&segs) {
+            let res_ty = turbofish.or_else(|| expected.cloned())?;
+            let LeanTy::Result { ok, .. } = &res_ty else {
+                return None;
+            };
+            if let Some(exp) = expected
+                && exp != &res_ty
+            {
+                return None;
+            }
+            let (arg_code, arg_ty) = self.translate_expr(&ec.args[0], Some(ok))?;
+            if &arg_ty != ok.as_ref() {
+                return None;
+            }
+            return Some((
+                format!("(Except.ok {arg_code} : {})", res_ty.lean_type()),
+                res_ty,
+            ));
+        }
+
+        if is_err_path_segments(&segs) {
+            let res_ty = turbofish.or_else(|| expected.cloned())?;
+            let LeanTy::Result { err, .. } = &res_ty else {
+                return None;
+            };
+            if let Some(exp) = expected
+                && exp != &res_ty
+            {
+                return None;
+            }
+            let (arg_code, arg_ty) = self.translate_expr(&ec.args[0], Some(err))?;
+            if &arg_ty != err.as_ref() {
+                return None;
+            }
+            return Some((
+                format!("(Except.error {arg_code} : {})", res_ty.lean_type()),
+                res_ty,
+            ));
+        }
+
+        None
+    }
+
+    fn translate_try(
+        &mut self,
+        et: &syn::ExprTry,
+        expected: Option<&LeanTy>,
+    ) -> Option<(String, LeanTy)> {
+        if !self.try_allowed || self.in_closure {
+            return None;
+        }
+        let scrut_hint = match (&self.fn_ret_ty, expected) {
+            (LeanTy::Option(_), Some(exp)) => Some(LeanTy::Option(Box::new(exp.clone()))),
+            (LeanTy::Result { err, .. }, Some(exp)) => Some(LeanTy::Result {
+                ok: Box::new(exp.clone()),
+                err: err.clone(),
+            }),
+            _ => None,
+        };
+        let (scrut_code, scrut_ty) = self.translate_expr(&et.expr, scrut_hint.as_ref())?;
+        let val_ty = match (&scrut_ty, &self.fn_ret_ty) {
+            (LeanTy::Option(inner), LeanTy::Option(_)) => inner.as_ref().clone(),
+            (LeanTy::Result { ok, err }, LeanTy::Result { err: fn_err, .. }) if err == fn_err => {
+                ok.as_ref().clone()
+            }
+            _ => return None,
+        };
+        if let Some(exp) = expected
+            && exp != &val_ty
+        {
+            return None;
+        }
+        let val_var = self.fresh_temp("try");
+        let frame = self.try_frames.last_mut()?;
+        frame.push(TryStep {
+            val_var: val_var.clone(),
+            scrut_code,
+            scrut_ty,
+        });
+        Some((val_var, val_ty))
+    }
+
+    fn translate_lit(&self, lit: &syn::Lit, expected: Option<&LeanTy>) -> Option<(String, LeanTy)> {
         match lit {
             syn::Lit::Bool(lb) => {
+                let ty = LeanTy::Scalar(ScalarTy::Bool);
                 if let Some(exp) = expected
-                    && exp != ScalarTy::Bool
+                    && exp != &ty
                 {
                     return None;
                 }
                 let s = if lb.value { "true" } else { "false" };
-                Some((s.to_owned(), ScalarTy::Bool))
+                Some((s.to_owned(), ty))
+            }
+            syn::Lit::Char(lc) => {
+                let ty = LeanTy::Scalar(ScalarTy::Char);
+                if let Some(exp) = expected
+                    && exp != &ty
+                {
+                    return None;
+                }
+                Some((emit_char_lit(lc.value()), ty))
             }
             syn::Lit::Byte(lb) => {
+                let ty = LeanTy::Scalar(ScalarTy::U8);
                 if let Some(exp) = expected
-                    && exp != ScalarTy::U8
+                    && exp != &ty
                 {
                     return None;
                 }
                 let val = i128::from(lb.value());
-                Some((ScalarTy::U8.emit_int_lit(val)?, ScalarTy::U8))
+                Some((ScalarTy::U8.emit_int_lit(val)?, ty))
             }
             syn::Lit::Int(li) => {
                 let suffix = li.suffix();
-                let ty = if suffix.is_empty() {
-                    expected?
+                let st = if suffix.is_empty() {
+                    expected?.as_scalar()?
                 } else {
                     let parsed = ScalarTy::from_name(suffix)?;
                     if let Some(exp) = expected
-                        && exp != parsed
+                        && exp != &LeanTy::Scalar(parsed)
                     {
                         return None;
                     }
                     parsed
                 };
-                if !ty.is_int() {
+                if !st.is_int() {
                     return None;
                 }
                 let val: i128 = li.base10_parse().ok()?;
-                Some((ty.emit_int_lit(val)?, ty))
+                Some((st.emit_int_lit(val)?, LeanTy::Scalar(st)))
             }
             _ => None,
         }
@@ -1093,20 +2171,23 @@ impl LeanTranslator {
     fn translate_unary(
         &mut self,
         unary: &syn::ExprUnary,
-        expected: Option<ScalarTy>,
-    ) -> Option<(String, ScalarTy)> {
+        expected: Option<&LeanTy>,
+    ) -> Option<(String, LeanTy)> {
         match unary.op {
             syn::UnOp::Not(_) => {
                 let (inner_code, inner_ty) = self.translate_expr(&unary.expr, expected)?;
                 if let Some(exp) = expected
-                    && exp != inner_ty
+                    && exp != &inner_ty
                 {
                     return None;
                 }
-                if inner_ty == ScalarTy::Bool {
-                    Some((format!("(!{inner_code})"), ScalarTy::Bool))
-                } else {
+                let st = inner_ty.as_scalar()?;
+                if st == ScalarTy::Bool {
+                    Some((format!("(!{inner_code})"), inner_ty))
+                } else if st.is_int() {
                     Some((format!("(~~~{inner_code})"), inner_ty))
+                } else {
+                    None
                 }
             }
             syn::UnOp::Neg(_) => {
@@ -1118,31 +2199,32 @@ impl LeanTranslator {
                 }) = strip_parens_expr(&unary.expr)
                 {
                     let suffix = li.suffix();
-                    let ty = if suffix.is_empty() {
-                        expected?
+                    let st = if suffix.is_empty() {
+                        expected?.as_scalar()?
                     } else {
                         let parsed = ScalarTy::from_name(suffix)?;
                         if let Some(exp) = expected
-                            && exp != parsed
+                            && exp != &LeanTy::Scalar(parsed)
                         {
                             return None;
                         }
                         parsed
                     };
-                    if !ty.is_signed() {
+                    if !st.is_signed() {
                         return None;
                     }
                     let mag: i128 = li.base10_parse().ok()?;
                     let neg_val = mag.checked_neg()?;
-                    return Some((ty.emit_int_lit(neg_val)?, ty));
+                    return Some((st.emit_int_lit(neg_val)?, LeanTy::Scalar(st)));
                 }
 
                 let (inner_code, inner_ty) = self.translate_expr(&unary.expr, expected)?;
-                if !inner_ty.is_signed() {
+                let st = inner_ty.as_scalar()?;
+                if !st.is_signed() {
                     return None;
                 }
                 if let Some(exp) = expected
-                    && exp != inner_ty
+                    && exp != &inner_ty
                 {
                     return None;
                 }
@@ -1155,18 +2237,21 @@ impl LeanTranslator {
     fn translate_binary(
         &mut self,
         bin: &syn::ExprBinary,
-        expected: Option<ScalarTy>,
-    ) -> Option<(String, ScalarTy)> {
+        expected: Option<&LeanTy>,
+    ) -> Option<(String, LeanTy)> {
+        let bool_ty = LeanTy::Scalar(ScalarTy::Bool);
         match bin.op {
             syn::BinOp::And(_) | syn::BinOp::Or(_) => {
                 if let Some(exp) = expected
-                    && exp != ScalarTy::Bool
+                    && exp != &bool_ty
                 {
                     return None;
                 }
-                let (l_code, l_ty) = self.translate_expr(&bin.left, Some(ScalarTy::Bool))?;
-                let (r_code, r_ty) = self.translate_expr(&bin.right, Some(ScalarTy::Bool))?;
-                if l_ty != ScalarTy::Bool || r_ty != ScalarTy::Bool {
+                let (l_code, l_ty) = self.translate_expr(&bin.left, Some(&bool_ty))?;
+                // RHS of `&&`/`||` is short-circuiting: forbid `?` inside RHS.
+                let (r_code, r_ty) =
+                    self.with_try_disabled(|tr| tr.translate_expr(&bin.right, Some(&bool_ty)))?;
+                if l_ty != bool_ty || r_ty != bool_ty {
                     return None;
                 }
                 let op = if matches!(bin.op, syn::BinOp::And(_)) {
@@ -1174,46 +2259,70 @@ impl LeanTranslator {
                 } else {
                     "||"
                 };
-                Some((format!("({l_code} {op} {r_code})"), ScalarTy::Bool))
+                Some((format!("({l_code} {op} {r_code})"), bool_ty))
             }
-            syn::BinOp::Eq(_)
-            | syn::BinOp::Ne(_)
-            | syn::BinOp::Lt(_)
-            | syn::BinOp::Le(_)
-            | syn::BinOp::Gt(_)
-            | syn::BinOp::Ge(_) => {
+            syn::BinOp::Eq(_) | syn::BinOp::Ne(_) => {
                 if let Some(exp) = expected
-                    && exp != ScalarTy::Bool
+                    && exp != &bool_ty
                 {
                     return None;
                 }
                 let operand_ty = self
                     .infer_expr_ty(&bin.left)
                     .or_else(|| self.infer_expr_ty(&bin.right))?;
-                let (l_code, l_ty) = self.translate_expr(&bin.left, Some(operand_ty))?;
-                let (r_code, r_ty) = self.translate_expr(&bin.right, Some(operand_ty))?;
+                let (l_code, l_ty) = self.translate_expr(&bin.left, Some(&operand_ty))?;
+                let (r_code, r_ty) = self.translate_expr(&bin.right, Some(&operand_ty))?;
                 if l_ty != operand_ty || r_ty != operand_ty {
                     return None;
                 }
-                let rendered = emit_comparison(bin.op, operand_ty, &l_code, &r_code)?;
-                Some((rendered, ScalarTy::Bool))
+                let eq_code = self.emit_structural_eq(&operand_ty, &l_code, &r_code)?;
+                let rendered = if matches!(bin.op, syn::BinOp::Ne(_)) {
+                    format!("(!{eq_code})")
+                } else {
+                    eq_code
+                };
+                Some((rendered, bool_ty))
             }
-            syn::BinOp::Shl(_) | syn::BinOp::Shr(_) => {
-                let lhs_ty = expected.or_else(|| self.infer_expr_ty(&bin.left))?;
-                if !lhs_ty.is_int() {
+            syn::BinOp::Lt(_) | syn::BinOp::Le(_) | syn::BinOp::Gt(_) | syn::BinOp::Ge(_) => {
+                if let Some(exp) = expected
+                    && exp != &bool_ty
+                {
                     return None;
                 }
-                let (l_code, l_ty) = self.translate_expr(&bin.left, Some(lhs_ty))?;
+                let operand_ty = self
+                    .infer_expr_ty(&bin.left)
+                    .or_else(|| self.infer_expr_ty(&bin.right))?;
+                let st = operand_ty.as_scalar()?;
+                let (l_code, l_ty) = self.translate_expr(&bin.left, Some(&operand_ty))?;
+                let (r_code, r_ty) = self.translate_expr(&bin.right, Some(&operand_ty))?;
+                if l_ty != operand_ty || r_ty != operand_ty {
+                    return None;
+                }
+                let rendered = emit_scalar_comparison(bin.op, st, &l_code, &r_code)?;
+                Some((rendered, bool_ty))
+            }
+            syn::BinOp::Shl(_) | syn::BinOp::Shr(_) => {
+                let lhs_ty = expected
+                    .cloned()
+                    .or_else(|| self.infer_expr_ty(&bin.left))?;
+                let lhs_st = lhs_ty.as_scalar()?;
+                if !lhs_st.is_int() {
+                    return None;
+                }
+                let (l_code, l_ty) = self.translate_expr(&bin.left, Some(&lhs_ty))?;
                 if l_ty != lhs_ty {
                     return None;
                 }
                 // Rust allows shifts by any integer type; Lean requires matching RHS type.
-                let rhs_hint = self.infer_expr_ty(&bin.right).unwrap_or(lhs_ty);
-                let (r_code, r_ty) = self.translate_expr(&bin.right, Some(rhs_hint))?;
-                if !r_ty.is_int() {
+                let rhs_hint = self
+                    .infer_expr_ty(&bin.right)
+                    .unwrap_or_else(|| lhs_ty.clone());
+                let (r_code, r_ty) = self.translate_expr(&bin.right, Some(&rhs_hint))?;
+                let r_st = r_ty.as_scalar()?;
+                if !r_st.is_int() {
                     return None;
                 }
-                let rhs_aligned = ScalarTy::emit_cast(&r_code, r_ty, lhs_ty)?;
+                let rhs_aligned = ScalarTy::emit_cast(&r_code, r_st, lhs_st)?;
                 let op = if matches!(bin.op, syn::BinOp::Shl(_)) {
                     "<<<"
                 } else {
@@ -1227,13 +2336,15 @@ impl LeanTranslator {
             | syn::BinOp::Div(_)
             | syn::BinOp::Rem(_) => {
                 let ty = expected
+                    .cloned()
                     .or_else(|| self.infer_expr_ty(&bin.left))
                     .or_else(|| self.infer_expr_ty(&bin.right))?;
-                if !ty.is_int() {
+                let st = ty.as_scalar()?;
+                if !st.is_int() {
                     return None;
                 }
-                let (l_code, l_ty) = self.translate_expr(&bin.left, Some(ty))?;
-                let (r_code, r_ty) = self.translate_expr(&bin.right, Some(ty))?;
+                let (l_code, l_ty) = self.translate_expr(&bin.left, Some(&ty))?;
+                let (r_code, r_ty) = self.translate_expr(&bin.right, Some(&ty))?;
                 if l_ty != ty || r_ty != ty {
                     return None;
                 }
@@ -1249,21 +2360,26 @@ impl LeanTranslator {
             }
             syn::BinOp::BitAnd(_) | syn::BinOp::BitOr(_) | syn::BinOp::BitXor(_) => {
                 let ty = expected
+                    .cloned()
                     .or_else(|| self.infer_expr_ty(&bin.left))
                     .or_else(|| self.infer_expr_ty(&bin.right))?;
-                let (l_code, l_ty) = self.translate_expr(&bin.left, Some(ty))?;
-                let (r_code, r_ty) = self.translate_expr(&bin.right, Some(ty))?;
+                let st = ty.as_scalar()?;
+                if st == ScalarTy::Char {
+                    return None;
+                }
+                let (l_code, l_ty) = self.translate_expr(&bin.left, Some(&ty))?;
+                let (r_code, r_ty) = self.translate_expr(&bin.right, Some(&ty))?;
                 if l_ty != ty || r_ty != ty {
                     return None;
                 }
-                if ty == ScalarTy::Bool {
+                if st == ScalarTy::Bool {
                     let rendered = match bin.op {
                         syn::BinOp::BitAnd(_) => format!("({l_code} && {r_code})"),
                         syn::BinOp::BitOr(_) => format!("({l_code} || {r_code})"),
                         syn::BinOp::BitXor(_) => format!("(xor {l_code} {r_code})"),
                         _ => return None,
                     };
-                    Some((rendered, ScalarTy::Bool))
+                    Some((rendered, bool_ty))
                 } else {
                     let op = match bin.op {
                         syn::BinOp::BitAnd(_) => "&&&",
@@ -1278,41 +2394,135 @@ impl LeanTranslator {
         }
     }
 
+    /// Emit structural boolean equality on any `LeanTy` (works without requiring `BEq Except`).
+    fn emit_structural_eq(&mut self, ty: &LeanTy, lhs: &str, rhs: &str) -> Option<String> {
+        match ty {
+            LeanTy::Unit => Some("true".to_owned()),
+            LeanTy::Scalar(_) => Some(format!("({lhs} == {rhs})")),
+            LeanTy::Option(inner) => {
+                let lv = self.fresh_temp("eqa");
+                let rv = self.fresh_temp("eqb");
+                let inner_eq = self.emit_structural_eq(inner, &lv, &rv)?;
+                Some(format!(
+                    "(match {lhs}, {rhs} with | Option.none, Option.none => true | Option.some {lv}, Option.some {rv} => {inner_eq} | _, _ => false)"
+                ))
+            }
+            LeanTy::Result { ok, err } => {
+                let lv = self.fresh_temp("eqa");
+                let rv = self.fresh_temp("eqb");
+                let ok_eq = self.emit_structural_eq(ok, &lv, &rv)?;
+                let le = self.fresh_temp("eqea");
+                let re = self.fresh_temp("eqeb");
+                let err_eq = self.emit_structural_eq(err, &le, &re)?;
+                Some(format!(
+                    "(match {lhs}, {rhs} with | Except.ok {lv}, Except.ok {rv} => {ok_eq} | Except.error {le}, Except.error {re} => {err_eq} | _, _ => false)"
+                ))
+            }
+            LeanTy::Tuple(elems) => {
+                let lv = self.fresh_temp("eql");
+                let rv = self.fresh_temp("eqr");
+                let arity = elems.len();
+                let mut parts = Vec::with_capacity(arity);
+                for (idx, elem_ty) in elems.iter().enumerate() {
+                    let lp = emit_tuple_proj(&lv, idx, arity)?;
+                    let rp = emit_tuple_proj(&rv, idx, arity)?;
+                    parts.push(self.emit_structural_eq(elem_ty, &lp, &rp)?);
+                }
+                let ty_str = ty.lean_type();
+                Some(format!(
+                    "(let {lv} : {ty_str} := {lhs}; let {rv} : {ty_str} := {rhs}; ({}))",
+                    parts.join(" && ")
+                ))
+            }
+        }
+    }
+
     fn translate_cast(
         &mut self,
         cast: &syn::ExprCast,
-        expected: Option<ScalarTy>,
-    ) -> Option<(String, ScalarTy)> {
-        let dst_ty = ScalarTy::from_syn(&cast.ty)?;
+        expected: Option<&LeanTy>,
+    ) -> Option<(String, LeanTy)> {
+        let dst_ty = LeanTy::from_syn(&cast.ty)?;
+        let dst_st = dst_ty.as_scalar()?;
         if let Some(exp) = expected
-            && exp != dst_ty
+            && exp != &dst_ty
         {
             return None;
         }
-        let src_hint = self.infer_expr_ty(&cast.expr).or(Some(dst_ty));
-        let (inner_code, src_ty) = self.translate_expr(&cast.expr, src_hint)?;
-        let cast_code = ScalarTy::emit_cast(&inner_code, src_ty, dst_ty)?;
+        let src_hint = self
+            .infer_expr_ty(&cast.expr)
+            .or_else(|| Some(dst_ty.clone()));
+        let (inner_code, src_ty) = self.translate_expr(&cast.expr, src_hint.as_ref())?;
+        let src_st = src_ty.as_scalar()?;
+        let cast_code = ScalarTy::emit_cast(&inner_code, src_st, dst_st)?;
         Some((cast_code, dst_ty))
     }
 
     fn translate_if(
         &mut self,
         if_expr: &syn::ExprIf,
-        expected: Option<ScalarTy>,
-    ) -> Option<(String, ScalarTy)> {
+        expected: Option<&LeanTy>,
+    ) -> Option<(String, LeanTy)> {
         let (_, else_expr) = if_expr.else_branch.as_ref()?;
-        let (cond_code, cond_ty) = self.translate_expr(&if_expr.cond, Some(ScalarTy::Bool))?;
-        if cond_ty != ScalarTy::Bool {
+
+        // `if let pat = scrut { then } else { els }`
+        if let syn::Expr::Let(expr_let) = strip_parens_expr(&if_expr.cond) {
+            let scrut_ty = self.infer_expr_ty(&expr_let.expr)?;
+            let (scrut_code, actual_ty) = self.translate_expr(&expr_let.expr, Some(&scrut_ty))?;
+            if actual_ty != scrut_ty {
+                return None;
+            }
+            let branch_ty = expected
+                .cloned()
+                .or_else(|| {
+                    let mut extra = BTreeMap::new();
+                    collect_inferred_pat_bindings(&expr_let.pat, &scrut_ty, &mut extra);
+                    self.infer_block_ty_with_extra(&if_expr.then_branch, &extra)
+                })
+                .or_else(|| self.infer_expr_ty(else_expr))?;
+            let scrut_var = self.fresh_temp("m");
+            let rows = vec![
+                MatchRow {
+                    cols: vec![(scrut_var.clone(), scrut_ty.clone(), Some(&expr_let.pat))],
+                    bindings: Vec::new(),
+                    body: MatchArmBody::Block(&if_expr.then_branch),
+                },
+                MatchRow {
+                    cols: vec![(scrut_var.clone(), scrut_ty.clone(), None)],
+                    bindings: Vec::new(),
+                    body: MatchArmBody::Expr(else_expr),
+                },
+            ];
+            let compiled = self.compile_match_matrix(rows, &branch_ty)?;
+            return Some((
+                format!(
+                    "(let {scrut_var} : {} := {scrut_code}; {compiled})",
+                    scrut_ty.lean_type()
+                ),
+                branch_ty,
+            ));
+        }
+
+        let bool_ty = LeanTy::Scalar(ScalarTy::Bool);
+        let (cond_code, cond_ty) = self.translate_expr(&if_expr.cond, Some(&bool_ty))?;
+        if cond_ty != bool_ty {
             return None;
         }
         let branch_ty = expected
-            .or_else(|| self.infer_block_ty(&if_expr.then_branch))
+            .cloned()
+            .or_else(|| self.infer_block_ty_with_extra(&if_expr.then_branch, &BTreeMap::new()))
             .or_else(|| self.infer_expr_ty(else_expr))?;
-        let then_code = self.translate_block(&if_expr.then_branch, branch_ty)?;
-        let (else_code, else_ty) = self.translate_expr(else_expr, Some(branch_ty))?;
-        if else_ty != branch_ty {
-            return None;
-        }
+        let branch_allow_try = branch_ty == self.fn_ret_ty && self.try_allowed;
+        let then_code = self.with_try_frame(branch_allow_try, |tr| {
+            tr.translate_block(&if_expr.then_branch, &branch_ty)
+        })?;
+        let else_code = self.with_try_frame(branch_allow_try, |tr| {
+            let (code, else_ty) = tr.translate_expr(else_expr, Some(&branch_ty))?;
+            if else_ty != branch_ty {
+                return None;
+            }
+            Some(code)
+        })?;
         Some((
             format!("(if {cond_code} then {then_code} else {else_code})"),
             branch_ty,
@@ -1322,127 +2532,472 @@ impl LeanTranslator {
     fn translate_match(
         &mut self,
         expr_match: &syn::ExprMatch,
-        expected: Option<ScalarTy>,
-    ) -> Option<(String, ScalarTy)> {
+        expected: Option<&LeanTy>,
+    ) -> Option<(String, LeanTy)> {
         if expr_match.arms.is_empty() {
             return None;
         }
         let scrut_ty = self.infer_expr_ty(&expr_match.expr)?;
         let (scrut_code, actual_scrut_ty) =
-            self.translate_expr(&expr_match.expr, Some(scrut_ty))?;
+            self.translate_expr(&expr_match.expr, Some(&scrut_ty))?;
         if actual_scrut_ty != scrut_ty {
             return None;
         }
-        let arm_ty = expected.or_else(|| {
-            expr_match
-                .arms
-                .iter()
-                .find_map(|arm| self.infer_expr_ty(&arm.body))
+        let arm_ty = expected.cloned().or_else(|| {
+            for arm in &expr_match.arms {
+                let mut extra = BTreeMap::new();
+                collect_inferred_pat_bindings(&arm.pat, &scrut_ty, &mut extra);
+                if let Some(ty) = self.infer_expr_ty_with_extra(&arm.body, &extra) {
+                    return Some(ty);
+                }
+            }
+            None
         })?;
 
         let scrut_var = self.fresh_temp("m");
-        let mut conditional_arms: Vec<(String, String)> = Vec::new();
-        let mut fallback_body: Option<String> = None;
-        let mut covered_bool_true = false;
-        let mut covered_bool_false = false;
-
+        let mut rows = Vec::with_capacity(expr_match.arms.len());
         for arm in &expr_match.arms {
             if arm.guard.is_some() {
                 return None;
             }
-            match classify_match_pat(&arm.pat, scrut_ty, &scrut_var)? {
-                MatchPatKind::Wildcard => {
-                    let (body_code, body_ty) = self.translate_expr(&arm.body, Some(arm_ty))?;
-                    if body_ty != arm_ty {
-                        return None;
-                    }
-                    fallback_body = Some(body_code);
-                    break;
-                }
-                MatchPatKind::Ident(rust_ident) => {
-                    self.push_scope();
-                    let lean_var = self.bind(rust_ident, scrut_ty);
-                    let body_res = self.translate_expr(&arm.body, Some(arm_ty));
-                    self.pop_scope();
-                    let (body_code, body_ty) = body_res?;
-                    if body_ty != arm_ty {
-                        return None;
-                    }
-                    fallback_body = Some(format!(
-                        "(let {lean_var} : {} := {scrut_var}; {body_code})",
-                        scrut_ty.lean_name()
-                    ));
-                    break;
-                }
-                MatchPatKind::Cond {
-                    cond,
-                    bool_true,
-                    bool_false,
-                } => {
-                    covered_bool_true |= bool_true;
-                    covered_bool_false |= bool_false;
-                    let (body_code, body_ty) = self.translate_expr(&arm.body, Some(arm_ty))?;
-                    if body_ty != arm_ty {
-                        return None;
-                    }
-                    conditional_arms.push((cond, body_code));
-                }
-            }
+            rows.push(MatchRow {
+                cols: vec![(scrut_var.clone(), scrut_ty.clone(), Some(&arm.pat))],
+                bindings: Vec::new(),
+                body: MatchArmBody::Expr(&arm.body),
+            });
         }
 
-        let mut chain = match fallback_body {
-            Some(fb) => fb,
-            None if scrut_ty == ScalarTy::Bool && covered_bool_true && covered_bool_false => {
-                // Exhaustive `match b { true => ..., false => ... }` without wildcard.
-                conditional_arms.pop()?.1
-            }
-            None => return None,
-        };
-
-        for (cond, body) in conditional_arms.into_iter().rev() {
-            chain = format!("(if {cond} then {body} else {chain})");
-        }
-
+        let compiled = self.compile_match_matrix(rows, &arm_ty)?;
         Some((
             format!(
-                "(let {scrut_var} : {} := {scrut_code}; {chain})",
-                scrut_ty.lean_name()
+                "(let {scrut_var} : {} := {scrut_code}; {compiled})",
+                scrut_ty.lean_type()
             ),
             arm_ty,
         ))
     }
 
-    fn translate_wrapping_method(
+    fn translate_macro(
+        &mut self,
+        em: &syn::ExprMacro,
+        expected: Option<&LeanTy>,
+    ) -> Option<(String, LeanTy)> {
+        let bool_ty = LeanTy::Scalar(ScalarTy::Bool);
+        if let Some(exp) = expected
+            && exp != &bool_ty
+        {
+            return None;
+        }
+        let Ok(ParsedMacroBody::Matches {
+            expr: scrutinee,
+            pat,
+            guard: None,
+        }) = parse_known_macro(&em.mac)?
+        else {
+            return None;
+        };
+        let scrut_ty = self.infer_expr_ty(&scrutinee)?;
+        let (scrut_code, actual_ty) = self.translate_expr(&scrutinee, Some(&scrut_ty))?;
+        if actual_ty != scrut_ty {
+            return None;
+        }
+        let true_expr: syn::Expr = syn::parse_str("true").ok()?;
+        let false_expr: syn::Expr = syn::parse_str("false").ok()?;
+        let scrut_var = self.fresh_temp("m");
+        let rows = vec![
+            MatchRow {
+                cols: vec![(scrut_var.clone(), scrut_ty.clone(), Some(&pat))],
+                bindings: Vec::new(),
+                body: MatchArmBody::Expr(&true_expr),
+            },
+            MatchRow {
+                cols: vec![(scrut_var.clone(), scrut_ty.clone(), None)],
+                bindings: Vec::new(),
+                body: MatchArmBody::Expr(&false_expr),
+            },
+        ];
+        let compiled = self.compile_match_matrix(rows, &bool_ty)?;
+        Some((
+            format!(
+                "(let {scrut_var} : {} := {scrut_code}; {compiled})",
+                scrut_ty.lean_type()
+            ),
+            bool_ty,
+        ))
+    }
+
+    /// Maranget-style recursive pattern-matrix compiler supporting `Option`, `Result`,
+    /// nested `Tuple`, `Unit`, `Bool`, `Char`, integer literals, ranges, and or-patterns.
+    /// Guarantees exhaustiveness (fails closed with `None` if any branch is uncovered).
+    fn compile_match_matrix<'a>(
+        &mut self,
+        mut rows: Vec<MatchRow<'a>>,
+        arm_ty: &LeanTy,
+    ) -> Option<String> {
+        self.matrix_steps += 1;
+        if self.matrix_steps > MAX_MATCH_MATRIX_STEPS || rows.is_empty() {
+            return None;
+        }
+
+        // Simplify any irrefutable columns (`_`, `()`, non-`None` ident) in row 0.
+        let mut refutable_col = None;
+        {
+            let row0 = &mut rows[0];
+            while !row0.cols.is_empty() {
+                let pat_opt = row0.cols[0].2.map(strip_pat_parens);
+                row0.cols[0].2 = pat_opt;
+                match pat_opt {
+                    None | Some(syn::Pat::Wild(_)) => {
+                        row0.cols.remove(0);
+                    }
+                    Some(syn::Pat::Tuple(pt)) if pt.elems.is_empty() => {
+                        if row0.cols[0].1 != LeanTy::Unit {
+                            return None;
+                        }
+                        row0.cols.remove(0);
+                    }
+                    Some(syn::Pat::Ident(pi))
+                        if pi.by_ref.is_none()
+                            && pi.mutability.is_none()
+                            && pi.subpat.is_none()
+                            && !(matches!(row0.cols[0].1, LeanTy::Option(_))
+                                && pi.ident == "None") =>
+                    {
+                        let (scrut_var, ty, _) = row0.cols.remove(0);
+                        row0.bindings.push((pi.ident.to_string(), scrut_var, ty));
+                    }
+                    _ => {
+                        refutable_col = Some(0);
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Base case: row 0 matched unconditionally!
+        let Some(col_idx) = refutable_col else {
+            let row0 = rows.into_iter().next()?;
+            return self.translate_match_leaf(row0, arm_ty);
+        };
+
+        let (col_var, col_ty, _) = rows[0].cols[col_idx].clone();
+
+        // Dispatch on column type.
+        match &col_ty {
+            LeanTy::Tuple(elem_tys) => {
+                let arity = elem_tys.len();
+                let expanded = expand_or_rows_on_col(rows, &col_var)?;
+                let mut next_rows = Vec::with_capacity(expanded.len());
+                for mut row in expanded {
+                    if let Some(pos) = row.cols.iter().position(|(v, _, _)| v == &col_var) {
+                        let (_, ty, pat_opt) = row.cols.remove(pos);
+                        let pat_opt = pat_opt.map(strip_pat_parens);
+                        match pat_opt {
+                            None | Some(syn::Pat::Wild(_)) => {}
+                            Some(syn::Pat::Ident(pi))
+                                if pi.by_ref.is_none()
+                                    && pi.mutability.is_none()
+                                    && pi.subpat.is_none() =>
+                            {
+                                row.bindings
+                                    .push((pi.ident.to_string(), col_var.clone(), ty));
+                            }
+                            Some(syn::Pat::Tuple(pt)) if pt.elems.len() == arity => {
+                                for (i, (sub_pat, sub_ty)) in
+                                    pt.elems.iter().zip(elem_tys.iter()).enumerate()
+                                {
+                                    let proj = emit_tuple_proj(&col_var, i, arity)?;
+                                    row.cols
+                                        .insert(pos + i, (proj, sub_ty.clone(), Some(sub_pat)));
+                                }
+                            }
+                            _ => return None,
+                        }
+                    }
+                    next_rows.push(row);
+                }
+                self.compile_match_matrix(next_rows, arm_ty)
+            }
+            LeanTy::Option(inner_ty) => {
+                let expanded = expand_or_rows_on_col(rows, &col_var)?;
+                let some_var = self.fresh_temp("v");
+                let mut some_rows = Vec::new();
+                let mut none_rows = Vec::new();
+
+                for mut row in expanded {
+                    let Some(pos) = row.cols.iter().position(|(v, _, _)| v == &col_var) else {
+                        some_rows.push(row.clone());
+                        none_rows.push(row);
+                        continue;
+                    };
+                    let (_, ty, pat_opt) = row.cols.remove(pos);
+                    let pat_opt = pat_opt.map(strip_pat_parens);
+                    match pat_opt {
+                        None | Some(syn::Pat::Wild(_)) => {
+                            some_rows.push(row.clone());
+                            none_rows.push(row);
+                        }
+                        Some(syn::Pat::Ident(pi))
+                            if pi.by_ref.is_none()
+                                && pi.mutability.is_none()
+                                && pi.subpat.is_none() =>
+                        {
+                            if pi.ident == "None" {
+                                none_rows.push(row);
+                            } else {
+                                row.bindings
+                                    .push((pi.ident.to_string(), col_var.clone(), ty));
+                                some_rows.push(row.clone());
+                                none_rows.push(row);
+                            }
+                        }
+                        Some(syn::Pat::Path(pp))
+                            if pp.qself.is_none()
+                                && is_none_path_segments(&path_segments(&pp.path)) =>
+                        {
+                            none_rows.push(row);
+                        }
+                        Some(syn::Pat::TupleStruct(pts))
+                            if pts.qself.is_none()
+                                && pts.elems.len() == 1
+                                && is_some_path_segments(&path_segments(&pts.path)) =>
+                        {
+                            row.cols.insert(
+                                pos,
+                                (
+                                    some_var.clone(),
+                                    inner_ty.as_ref().clone(),
+                                    Some(&pts.elems[0]),
+                                ),
+                            );
+                            some_rows.push(row);
+                        }
+                        _ => return None,
+                    }
+                }
+
+                let some_code = self.compile_match_matrix(some_rows, arm_ty)?;
+                let none_code = self.compile_match_matrix(none_rows, arm_ty)?;
+                Some(format!(
+                    "(match {col_var} with | Option.some {some_var} => {some_code} | Option.none => {none_code})"
+                ))
+            }
+            LeanTy::Result { ok, err } => {
+                let expanded = expand_or_rows_on_col(rows, &col_var)?;
+                let ok_var = self.fresh_temp("v");
+                let err_var = self.fresh_temp("e");
+                let mut ok_rows = Vec::new();
+                let mut err_rows = Vec::new();
+
+                for mut row in expanded {
+                    let Some(pos) = row.cols.iter().position(|(v, _, _)| v == &col_var) else {
+                        ok_rows.push(row.clone());
+                        err_rows.push(row);
+                        continue;
+                    };
+                    let (_, ty, pat_opt) = row.cols.remove(pos);
+                    let pat_opt = pat_opt.map(strip_pat_parens);
+                    match pat_opt {
+                        None | Some(syn::Pat::Wild(_)) => {
+                            ok_rows.push(row.clone());
+                            err_rows.push(row);
+                        }
+                        Some(syn::Pat::Ident(pi))
+                            if pi.by_ref.is_none()
+                                && pi.mutability.is_none()
+                                && pi.subpat.is_none() =>
+                        {
+                            row.bindings
+                                .push((pi.ident.to_string(), col_var.clone(), ty));
+                            ok_rows.push(row.clone());
+                            err_rows.push(row);
+                        }
+                        Some(syn::Pat::TupleStruct(pts))
+                            if pts.qself.is_none() && pts.elems.len() == 1 =>
+                        {
+                            let segs = path_segments(&pts.path);
+                            if is_ok_path_segments(&segs) {
+                                row.cols.insert(
+                                    pos,
+                                    (ok_var.clone(), ok.as_ref().clone(), Some(&pts.elems[0])),
+                                );
+                                ok_rows.push(row);
+                            } else if is_err_path_segments(&segs) {
+                                row.cols.insert(
+                                    pos,
+                                    (err_var.clone(), err.as_ref().clone(), Some(&pts.elems[0])),
+                                );
+                                err_rows.push(row);
+                            } else {
+                                return None;
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+
+                let ok_code = self.compile_match_matrix(ok_rows, arm_ty)?;
+                let err_code = self.compile_match_matrix(err_rows, arm_ty)?;
+                Some(format!(
+                    "(match {col_var} with | Except.ok {ok_var} => {ok_code} | Except.error {err_var} => {err_code})"
+                ))
+            }
+            LeanTy::Scalar(ScalarTy::Bool) => {
+                let expanded = expand_or_rows_on_col(rows, &col_var)?;
+                let mut true_rows = Vec::new();
+                let mut false_rows = Vec::new();
+
+                for mut row in expanded {
+                    let Some(pos) = row.cols.iter().position(|(v, _, _)| v == &col_var) else {
+                        true_rows.push(row.clone());
+                        false_rows.push(row);
+                        continue;
+                    };
+                    let (_, ty, pat_opt) = row.cols.remove(pos);
+                    let pat_opt = pat_opt.map(strip_pat_parens);
+                    match pat_opt {
+                        None | Some(syn::Pat::Wild(_)) => {
+                            true_rows.push(row.clone());
+                            false_rows.push(row);
+                        }
+                        Some(syn::Pat::Ident(pi))
+                            if pi.by_ref.is_none()
+                                && pi.mutability.is_none()
+                                && pi.subpat.is_none() =>
+                        {
+                            row.bindings
+                                .push((pi.ident.to_string(), col_var.clone(), ty));
+                            true_rows.push(row.clone());
+                            false_rows.push(row);
+                        }
+                        Some(syn::Pat::Lit(pl)) => match &pl.lit {
+                            syn::Lit::Bool(lb) if lb.value => true_rows.push(row),
+                            syn::Lit::Bool(lb) if !lb.value => false_rows.push(row),
+                            _ => return None,
+                        },
+                        _ => return None,
+                    }
+                }
+
+                let true_code = self.compile_match_matrix(true_rows, arm_ty)?;
+                let false_code = self.compile_match_matrix(false_rows, arm_ty)?;
+                Some(format!("(if {col_var} then {true_code} else {false_code})"))
+            }
+            LeanTy::Scalar(st) => {
+                let pat = rows[0].cols[col_idx].2?;
+                let cond = emit_scalar_pat_cond(pat, *st, &col_var)?;
+                let mut then_rows = rows.clone();
+                then_rows[0].cols.remove(col_idx);
+                let else_rows = rows.into_iter().skip(1).collect();
+                let then_code = self.compile_match_matrix(then_rows, arm_ty)?;
+                let else_code = self.compile_match_matrix(else_rows, arm_ty)?;
+                Some(format!("(if {cond} then {then_code} else {else_code})"))
+            }
+            LeanTy::Unit => None,
+        }
+    }
+
+    fn translate_match_leaf(&mut self, row: MatchRow<'_>, arm_ty: &LeanTy) -> Option<String> {
+        let allow_try = *arm_ty == self.fn_ret_ty && self.try_allowed;
+        self.push_scope();
+        let mut let_binds = Vec::with_capacity(row.bindings.len());
+        for (rust_name, expr_code, ty) in row.bindings {
+            let lean_name = self.bind(rust_name, ty.clone());
+            let_binds.push((lean_name, expr_code, ty));
+        }
+        let body_res = self.with_try_frame(allow_try, |tr| match row.body {
+            MatchArmBody::Expr(expr) => {
+                let (code, ty) = tr.translate_expr(expr, Some(arm_ty))?;
+                if &ty != arm_ty {
+                    return None;
+                }
+                Some(code)
+            }
+            MatchArmBody::Block(block) => tr.translate_block(block, arm_ty),
+            MatchArmBody::Stmts(stmts) => tr.translate_stmts(stmts, arm_ty),
+        });
+        self.pop_scope();
+        let mut code = body_res?;
+        for (lean_name, expr_code, ty) in let_binds.into_iter().rev() {
+            code = format!(
+                "(let {lean_name} : {} := {expr_code}; {code})",
+                ty.lean_type()
+            );
+        }
+        Some(code)
+    }
+
+    fn translate_method_call(
         &mut self,
         mc: &syn::ExprMethodCall,
-        expected: Option<ScalarTy>,
-    ) -> Option<(String, ScalarTy)> {
+        expected: Option<&LeanTy>,
+    ) -> Option<(String, LeanTy)> {
         if mc.turbofish.is_some() {
             return None;
         }
         let method = mc.method.to_string();
-        let ty = expected.or_else(|| self.infer_expr_ty(&mc.receiver))?;
-        if !ty.is_int() {
+        let recv_hint = self
+            .infer_expr_ty(&mc.receiver)
+            .or_else(|| match method.as_str() {
+                "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "wrapping_neg"
+                | "saturating_add" | "saturating_sub" | "min" | "max" | "clamp" => {
+                    expected.cloned()
+                }
+                "checked_add" | "checked_sub" => match expected {
+                    Some(LeanTy::Option(inner)) => Some(inner.as_ref().clone()),
+                    _ => None,
+                },
+                _ => None,
+            })?;
+        let (recv_code, recv_ty) = self.translate_expr(&mc.receiver, Some(&recv_hint))?;
+        if recv_ty != recv_hint {
             return None;
         }
-        let (recv_code, recv_ty) = self.translate_expr(&mc.receiver, Some(ty))?;
-        if recv_ty != ty {
+
+        let (code, res_ty) = match recv_ty {
+            LeanTy::Scalar(st) => {
+                self.translate_scalar_method(st, &recv_code, &method, &mc.args)?
+            }
+            LeanTy::Option(inner) => {
+                self.translate_option_method(*inner, &recv_code, &method, &mc.args, expected)?
+            }
+            LeanTy::Result { ok, err } => {
+                self.translate_result_method(*ok, *err, &recv_code, &method, &mc.args, expected)?
+            }
+            LeanTy::Unit | LeanTy::Tuple(_) => return None,
+        };
+
+        if let Some(exp) = expected
+            && exp != &res_ty
+        {
             return None;
         }
-        match method.as_str() {
-            "wrapping_neg" if mc.args.is_empty() => {
-                if ty.is_signed() {
+        Some((code, res_ty))
+    }
+
+    fn translate_scalar_method(
+        &mut self,
+        st: ScalarTy,
+        recv_code: &str,
+        method: &str,
+        args: &syn::punctuated::Punctuated<syn::Expr, syn::Token![,]>,
+    ) -> Option<(String, LeanTy)> {
+        let ty = LeanTy::Scalar(st);
+        let ty_name = st.lean_name();
+        match (method, args.len()) {
+            ("wrapping_neg", 0) if st.is_int() => {
+                if st.is_signed() {
                     Some((format!("(-{recv_code})"), ty))
                 } else {
-                    Some((format!("((0 : {}) - {recv_code})", ty.lean_name()), ty))
+                    Some((format!("((0 : {ty_name}) - {recv_code})"), ty))
                 }
             }
-            "wrapping_add" | "wrapping_sub" | "wrapping_mul" if mc.args.len() == 1 => {
-                let (arg_code, arg_ty) = self.translate_expr(&mc.args[0], Some(ty))?;
+            ("wrapping_add" | "wrapping_sub" | "wrapping_mul", 1) if st.is_int() => {
+                let (arg_code, arg_ty) = self.translate_expr(&args[0], Some(&ty))?;
                 if arg_ty != ty {
                     return None;
                 }
-                let op = match method.as_str() {
+                let op = match method {
                     "wrapping_add" => "+",
                     "wrapping_sub" => "-",
                     "wrapping_mul" => "*",
@@ -1450,109 +3005,677 @@ impl LeanTranslator {
                 };
                 Some((format!("({recv_code} {op} {arg_code})"), ty))
             }
+            ("min" | "max", 1) => {
+                let (arg_code, arg_ty) = self.translate_expr(&args[0], Some(&ty))?;
+                if arg_ty != ty {
+                    return None;
+                }
+                let a = self.fresh_temp("a");
+                let b = self.fresh_temp("b");
+                let op = if method == "min" {
+                    syn::BinOp::Le(Default::default())
+                } else {
+                    syn::BinOp::Ge(Default::default())
+                };
+                let cmp = emit_scalar_comparison(op, st, &a, &b)?;
+                Some((
+                    format!(
+                        "(let {a} : {ty_name} := {recv_code}; let {b} : {ty_name} := {arg_code}; if {cmp} then {a} else {b})"
+                    ),
+                    ty,
+                ))
+            }
+            ("clamp", 2) => {
+                let (lo_code, lo_ty) = self.translate_expr(&args[0], Some(&ty))?;
+                let (hi_code, hi_ty) = self.translate_expr(&args[1], Some(&ty))?;
+                if lo_ty != ty || hi_ty != ty {
+                    return None;
+                }
+                let v = self.fresh_temp("v");
+                let lo = self.fresh_temp("lo");
+                let hi = self.fresh_temp("hi");
+                let lt_lo =
+                    emit_scalar_comparison(syn::BinOp::Lt(Default::default()), st, &v, &lo)?;
+                let gt_hi =
+                    emit_scalar_comparison(syn::BinOp::Gt(Default::default()), st, &v, &hi)?;
+                Some((
+                    format!(
+                        "(let {v} : {ty_name} := {recv_code}; let {lo} : {ty_name} := {lo_code}; let {hi} : {ty_name} := {hi_code}; if {lt_lo} then {lo} else if {gt_hi} then {hi} else {v})"
+                    ),
+                    ty,
+                ))
+            }
+            ("saturating_add", 1) if st.is_int() => {
+                let (arg_code, arg_ty) = self.translate_expr(&args[0], Some(&ty))?;
+                if arg_ty != ty {
+                    return None;
+                }
+                let a = self.fresh_temp("a");
+                let b = self.fresh_temp("b");
+                let s = self.fresh_temp("s");
+                let max_lit = st.emit_max_lit()?;
+                if st.is_signed() {
+                    let zero = st.emit_int_lit(0)?;
+                    let min_lit = st.emit_min_lit()?;
+                    Some((
+                        format!(
+                            "(let {a} : {ty_name} := {recv_code}; let {b} : {ty_name} := {arg_code}; let {s} : {ty_name} := ({a} + {b}); if (({b} >= {zero}) && ({s} < {a})) then {max_lit} else if (({b} < {zero}) && ({s} > {a})) then {min_lit} else {s})"
+                        ),
+                        ty,
+                    ))
+                } else {
+                    Some((
+                        format!(
+                            "(let {a} : {ty_name} := {recv_code}; let {b} : {ty_name} := {arg_code}; let {s} : {ty_name} := ({a} + {b}); if ({s} < {a}) then {max_lit} else {s})"
+                        ),
+                        ty,
+                    ))
+                }
+            }
+            ("saturating_sub", 1) if st.is_int() => {
+                let (arg_code, arg_ty) = self.translate_expr(&args[0], Some(&ty))?;
+                if arg_ty != ty {
+                    return None;
+                }
+                let a = self.fresh_temp("a");
+                let b = self.fresh_temp("b");
+                let zero = st.emit_int_lit(0)?;
+                if st.is_signed() {
+                    let d = self.fresh_temp("d");
+                    let min_lit = st.emit_min_lit()?;
+                    let max_lit = st.emit_max_lit()?;
+                    Some((
+                        format!(
+                            "(let {a} : {ty_name} := {recv_code}; let {b} : {ty_name} := {arg_code}; let {d} : {ty_name} := ({a} - {b}); if (({b} < {zero}) && ({d} < {a})) then {max_lit} else if (({b} >= {zero}) && ({d} > {a})) then {min_lit} else {d})"
+                        ),
+                        ty,
+                    ))
+                } else {
+                    Some((
+                        format!(
+                            "(let {a} : {ty_name} := {recv_code}; let {b} : {ty_name} := {arg_code}; if ({a} < {b}) then {zero} else ({a} - {b}))"
+                        ),
+                        ty,
+                    ))
+                }
+            }
+            ("checked_add", 1) if st.is_int() => {
+                let (arg_code, arg_ty) = self.translate_expr(&args[0], Some(&ty))?;
+                if arg_ty != ty {
+                    return None;
+                }
+                let opt_ty = LeanTy::Option(Box::new(ty));
+                let opt_str = opt_ty.lean_type();
+                let a = self.fresh_temp("a");
+                let b = self.fresh_temp("b");
+                let s = self.fresh_temp("s");
+                if st.is_signed() {
+                    let zero = st.emit_int_lit(0)?;
+                    Some((
+                        format!(
+                            "(let {a} : {ty_name} := {recv_code}; let {b} : {ty_name} := {arg_code}; let {s} : {ty_name} := ({a} + {b}); if ((({b} >= {zero}) && ({s} < {a})) || (({b} < {zero}) && ({s} > {a}))) then (Option.none : {opt_str}) else (Option.some {s}))"
+                        ),
+                        opt_ty,
+                    ))
+                } else {
+                    Some((
+                        format!(
+                            "(let {a} : {ty_name} := {recv_code}; let {b} : {ty_name} := {arg_code}; let {s} : {ty_name} := ({a} + {b}); if ({s} < {a}) then (Option.none : {opt_str}) else (Option.some {s}))"
+                        ),
+                        opt_ty,
+                    ))
+                }
+            }
+            ("checked_sub", 1) if st.is_int() => {
+                let (arg_code, arg_ty) = self.translate_expr(&args[0], Some(&ty))?;
+                if arg_ty != ty {
+                    return None;
+                }
+                let opt_ty = LeanTy::Option(Box::new(ty));
+                let opt_str = opt_ty.lean_type();
+                let a = self.fresh_temp("a");
+                let b = self.fresh_temp("b");
+                if st.is_signed() {
+                    let d = self.fresh_temp("d");
+                    let zero = st.emit_int_lit(0)?;
+                    Some((
+                        format!(
+                            "(let {a} : {ty_name} := {recv_code}; let {b} : {ty_name} := {arg_code}; let {d} : {ty_name} := ({a} - {b}); if ((({b} < {zero}) && ({d} < {a})) || (({b} >= {zero}) && ({d} > {a}))) then (Option.none : {opt_str}) else (Option.some {d}))"
+                        ),
+                        opt_ty,
+                    ))
+                } else {
+                    Some((
+                        format!(
+                            "(let {a} : {ty_name} := {recv_code}; let {b} : {ty_name} := {arg_code}; if ({a} < {b}) then (Option.none : {opt_str}) else (Option.some ({a} - {b})))"
+                        ),
+                        opt_ty,
+                    ))
+                }
+            }
             _ => None,
         }
     }
+
+    fn translate_option_method(
+        &mut self,
+        inner: LeanTy,
+        recv_code: &str,
+        method: &str,
+        args: &syn::punctuated::Punctuated<syn::Expr, syn::Token![,]>,
+        expected: Option<&LeanTy>,
+    ) -> Option<(String, LeanTy)> {
+        let bool_ty = LeanTy::Scalar(ScalarTy::Bool);
+        match (method, args.len()) {
+            ("is_some", 0) => Some((format!("({recv_code}).isSome"), bool_ty)),
+            ("is_none", 0) => Some((format!("({recv_code}).isNone"), bool_ty)),
+            ("unwrap_or", 1) => {
+                let (def_code, def_ty) = self.translate_expr(&args[0], Some(&inner))?;
+                if def_ty != inner {
+                    return None;
+                }
+                let v = self.fresh_temp("v");
+                Some((
+                    format!(
+                        "(match {recv_code} with | Option.some {v} => {v} | Option.none => {def_code})"
+                    ),
+                    inner,
+                ))
+            }
+            ("unwrap_or_else", 1) => {
+                let (def_code, def_ty) = self.translate_zero_arg_closure(&args[0], Some(&inner))?;
+                if def_ty != inner {
+                    return None;
+                }
+                let v = self.fresh_temp("v");
+                Some((
+                    format!(
+                        "(match {recv_code} with | Option.some {v} => {v} | Option.none => {def_code})"
+                    ),
+                    inner,
+                ))
+            }
+            ("ok_or", 1) => {
+                let err_hint = match expected {
+                    Some(LeanTy::Result { err, .. }) => Some(err.as_ref()),
+                    _ => None,
+                };
+                let (err_code, err_ty) = self.translate_expr(&args[0], err_hint)?;
+                let res_ty = LeanTy::Result {
+                    ok: Box::new(inner),
+                    err: Box::new(err_ty),
+                };
+                let res_str = res_ty.lean_type();
+                let v = self.fresh_temp("v");
+                Some((
+                    format!(
+                        "(match {recv_code} with | Option.some {v} => (Except.ok {v} : {res_str}) | Option.none => (Except.error {err_code} : {res_str}))"
+                    ),
+                    res_ty,
+                ))
+            }
+            ("ok_or_else", 1) => {
+                let err_hint = match expected {
+                    Some(LeanTy::Result { err, .. }) => Some(err.as_ref()),
+                    _ => None,
+                };
+                let (err_code, err_ty) = self.translate_zero_arg_closure(&args[0], err_hint)?;
+                let res_ty = LeanTy::Result {
+                    ok: Box::new(inner),
+                    err: Box::new(err_ty),
+                };
+                let res_str = res_ty.lean_type();
+                let v = self.fresh_temp("v");
+                Some((
+                    format!(
+                        "(match {recv_code} with | Option.some {v} => (Except.ok {v} : {res_str}) | Option.none => (Except.error {err_code} : {res_str}))"
+                    ),
+                    res_ty,
+                ))
+            }
+            ("is_some_and" | "is_none_or", 1) => {
+                let v = self.fresh_temp("v");
+                let (pred_code, pred_ty) =
+                    self.translate_one_arg_closure(&args[0], &v, &inner, Some(&bool_ty))?;
+                if pred_ty != bool_ty {
+                    return None;
+                }
+                let none_val = if method == "is_some_and" {
+                    "false"
+                } else {
+                    "true"
+                };
+                Some((
+                    format!(
+                        "(match {recv_code} with | Option.some {v} => {pred_code} | Option.none => {none_val})"
+                    ),
+                    bool_ty,
+                ))
+            }
+            ("map", 1) => {
+                let out_hint = match expected {
+                    Some(LeanTy::Option(out)) => Some(out.as_ref()),
+                    _ => None,
+                };
+                let v = self.fresh_temp("v");
+                let (body_code, out_ty) =
+                    self.translate_one_arg_closure(&args[0], &v, &inner, out_hint)?;
+                let res_ty = LeanTy::Option(Box::new(out_ty));
+                let res_str = res_ty.lean_type();
+                Some((
+                    format!(
+                        "(match {recv_code} with | Option.some {v} => (Option.some {body_code}) | Option.none => (Option.none : {res_str}))"
+                    ),
+                    res_ty,
+                ))
+            }
+            ("and_then", 1) => {
+                let v = self.fresh_temp("v");
+                let (body_code, res_ty) =
+                    self.translate_one_arg_closure(&args[0], &v, &inner, expected)?;
+                if !matches!(res_ty, LeanTy::Option(_)) {
+                    return None;
+                }
+                let res_str = res_ty.lean_type();
+                Some((
+                    format!(
+                        "(match {recv_code} with | Option.some {v} => {body_code} | Option.none => (Option.none : {res_str}))"
+                    ),
+                    res_ty,
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    fn translate_result_method(
+        &mut self,
+        ok: LeanTy,
+        err: LeanTy,
+        recv_code: &str,
+        method: &str,
+        args: &syn::punctuated::Punctuated<syn::Expr, syn::Token![,]>,
+        expected: Option<&LeanTy>,
+    ) -> Option<(String, LeanTy)> {
+        let bool_ty = LeanTy::Scalar(ScalarTy::Bool);
+        match (method, args.len()) {
+            ("is_ok", 0) => Some((
+                format!("(match {recv_code} with | Except.ok _ => true | Except.error _ => false)"),
+                bool_ty,
+            )),
+            ("is_err", 0) => Some((
+                format!("(match {recv_code} with | Except.ok _ => false | Except.error _ => true)"),
+                bool_ty,
+            )),
+            ("unwrap_or", 1) => {
+                let (def_code, def_ty) = self.translate_expr(&args[0], Some(&ok))?;
+                if def_ty != ok {
+                    return None;
+                }
+                let v = self.fresh_temp("v");
+                Some((
+                    format!(
+                        "(match {recv_code} with | Except.ok {v} => {v} | Except.error _ => {def_code})"
+                    ),
+                    ok,
+                ))
+            }
+            ("unwrap_or_else", 1) => {
+                let ev = self.fresh_temp("e");
+                let (def_code, def_ty) =
+                    self.translate_one_arg_closure(&args[0], &ev, &err, Some(&ok))?;
+                if def_ty != ok {
+                    return None;
+                }
+                let v = self.fresh_temp("v");
+                Some((
+                    format!(
+                        "(match {recv_code} with | Except.ok {v} => {v} | Except.error {ev} => {def_code})"
+                    ),
+                    ok,
+                ))
+            }
+            ("ok", 0) => {
+                let opt_ty = LeanTy::Option(Box::new(ok));
+                let opt_str = opt_ty.lean_type();
+                let v = self.fresh_temp("v");
+                Some((
+                    format!(
+                        "(match {recv_code} with | Except.ok {v} => (Option.some {v}) | Except.error _ => (Option.none : {opt_str}))"
+                    ),
+                    opt_ty,
+                ))
+            }
+            ("err", 0) => {
+                let opt_ty = LeanTy::Option(Box::new(err));
+                let opt_str = opt_ty.lean_type();
+                let ev = self.fresh_temp("e");
+                Some((
+                    format!(
+                        "(match {recv_code} with | Except.ok _ => (Option.none : {opt_str}) | Except.error {ev} => (Option.some {ev}))"
+                    ),
+                    opt_ty,
+                ))
+            }
+            ("is_ok_and", 1) => {
+                let v = self.fresh_temp("v");
+                let (pred_code, pred_ty) =
+                    self.translate_one_arg_closure(&args[0], &v, &ok, Some(&bool_ty))?;
+                if pred_ty != bool_ty {
+                    return None;
+                }
+                Some((
+                    format!(
+                        "(match {recv_code} with | Except.ok {v} => {pred_code} | Except.error _ => false)"
+                    ),
+                    bool_ty,
+                ))
+            }
+            ("is_err_and", 1) => {
+                let ev = self.fresh_temp("e");
+                let (pred_code, pred_ty) =
+                    self.translate_one_arg_closure(&args[0], &ev, &err, Some(&bool_ty))?;
+                if pred_ty != bool_ty {
+                    return None;
+                }
+                Some((
+                    format!(
+                        "(match {recv_code} with | Except.ok _ => false | Except.error {ev} => {pred_code})"
+                    ),
+                    bool_ty,
+                ))
+            }
+            ("map", 1) => {
+                let out_hint = match expected {
+                    Some(LeanTy::Result { ok: out_ok, .. }) => Some(out_ok.as_ref()),
+                    _ => None,
+                };
+                let v = self.fresh_temp("v");
+                let ev = self.fresh_temp("e");
+                let (body_code, out_ok) =
+                    self.translate_one_arg_closure(&args[0], &v, &ok, out_hint)?;
+                let res_ty = LeanTy::Result {
+                    ok: Box::new(out_ok),
+                    err: Box::new(err),
+                };
+                let res_str = res_ty.lean_type();
+                Some((
+                    format!(
+                        "(match {recv_code} with | Except.ok {v} => (Except.ok {body_code} : {res_str}) | Except.error {ev} => (Except.error {ev} : {res_str}))"
+                    ),
+                    res_ty,
+                ))
+            }
+            ("map_err", 1) => {
+                let out_hint = match expected {
+                    Some(LeanTy::Result { err: out_err, .. }) => Some(out_err.as_ref()),
+                    _ => None,
+                };
+                let v = self.fresh_temp("v");
+                let ev = self.fresh_temp("e");
+                let (body_code, out_err) =
+                    self.translate_one_arg_closure(&args[0], &ev, &err, out_hint)?;
+                let res_ty = LeanTy::Result {
+                    ok: Box::new(ok),
+                    err: Box::new(out_err),
+                };
+                let res_str = res_ty.lean_type();
+                Some((
+                    format!(
+                        "(match {recv_code} with | Except.ok {v} => (Except.ok {v} : {res_str}) | Except.error {ev} => (Except.error {body_code} : {res_str}))"
+                    ),
+                    res_ty,
+                ))
+            }
+            ("and_then", 1) => {
+                let v = self.fresh_temp("v");
+                let ev = self.fresh_temp("e");
+                let (body_code, res_ty) =
+                    self.translate_one_arg_closure(&args[0], &v, &ok, expected)?;
+                let LeanTy::Result { err: out_err, .. } = &res_ty else {
+                    return None;
+                };
+                if out_err.as_ref() != &err {
+                    return None;
+                }
+                let res_str = res_ty.lean_type();
+                Some((
+                    format!(
+                        "(match {recv_code} with | Except.ok {v} => {body_code} | Except.error {ev} => (Except.error {ev} : {res_str}))"
+                    ),
+                    res_ty,
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    fn translate_zero_arg_closure(
+        &mut self,
+        expr: &syn::Expr,
+        expected: Option<&LeanTy>,
+    ) -> Option<(String, LeanTy)> {
+        let syn::Expr::Closure(cl) = strip_parens_expr(expr) else {
+            return None;
+        };
+        if cl.asyncness.is_some()
+            || cl.constness.is_some()
+            || cl.lifetimes.is_some()
+            || !cl.inputs.is_empty()
+        {
+            return None;
+        }
+        let body_exp = match &cl.output {
+            syn::ReturnType::Default => expected.cloned(),
+            syn::ReturnType::Type(_, rt) => {
+                let explicit = LeanTy::from_syn(rt)?;
+                if let Some(exp) = expected
+                    && exp != &explicit
+                {
+                    return None;
+                }
+                Some(explicit)
+            }
+        };
+        let prev_in_closure = self.in_closure;
+        let prev_try_allowed = self.try_allowed;
+        self.in_closure = true;
+        self.try_allowed = false;
+        let res = self.translate_expr(&cl.body, body_exp.as_ref());
+        self.in_closure = prev_in_closure;
+        self.try_allowed = prev_try_allowed;
+        res
+    }
+
+    fn translate_one_arg_closure(
+        &mut self,
+        expr: &syn::Expr,
+        arg_var: &str,
+        arg_ty: &LeanTy,
+        expected: Option<&LeanTy>,
+    ) -> Option<(String, LeanTy)> {
+        let syn::Expr::Closure(cl) = strip_parens_expr(expr) else {
+            return None;
+        };
+        if cl.asyncness.is_some()
+            || cl.constness.is_some()
+            || cl.lifetimes.is_some()
+            || cl.inputs.len() != 1
+        {
+            return None;
+        }
+        let body_exp = match &cl.output {
+            syn::ReturnType::Default => expected.cloned(),
+            syn::ReturnType::Type(_, rt) => {
+                let explicit = LeanTy::from_syn(rt)?;
+                if let Some(exp) = expected
+                    && exp != &explicit
+                {
+                    return None;
+                }
+                Some(explicit)
+            }
+        };
+        let prev_in_closure = self.in_closure;
+        let prev_try_allowed = self.try_allowed;
+        self.in_closure = true;
+        self.try_allowed = false;
+        self.push_scope();
+        let mut let_binds = Vec::new();
+        let bind_ok = self.bind_irrefutable_pat(&cl.inputs[0], arg_var, arg_ty, &mut let_binds);
+        let res = if bind_ok.is_some() {
+            self.translate_expr(&cl.body, body_exp.as_ref())
+        } else {
+            None
+        };
+        self.pop_scope();
+        self.in_closure = prev_in_closure;
+        self.try_allowed = prev_try_allowed;
+        let (mut body_code, body_ty) = res?;
+        for (lvar, expr_code, bty) in let_binds.into_iter().rev() {
+            body_code = format!(
+                "(let {lvar} : {} := {expr_code}; {body_code})",
+                bty.lean_type()
+            );
+        }
+        Some((body_code, body_ty))
+    }
 }
 
-enum MatchPatKind {
-    Wildcard,
-    Ident(String),
-    Cond {
-        cond: String,
-        bool_true: bool,
-        bool_false: bool,
-    },
+// ---------------------------------------------------------------------------
+// Pattern helpers
+// ---------------------------------------------------------------------------
+
+fn strip_pat_parens(mut pat: &syn::Pat) -> &syn::Pat {
+    while let syn::Pat::Paren(pp) = pat {
+        pat = &pp.pat;
+    }
+    pat
 }
 
-fn classify_match_pat(pat: &syn::Pat, scrut_ty: ScalarTy, scrut_var: &str) -> Option<MatchPatKind> {
-    match pat {
-        syn::Pat::Paren(pp) => classify_match_pat(&pp.pat, scrut_ty, scrut_var),
-        syn::Pat::Wild(_) => Some(MatchPatKind::Wildcard),
+fn collect_inferred_pat_bindings(pat: &syn::Pat, ty: &LeanTy, out: &mut BTreeMap<String, LeanTy>) {
+    match strip_pat_parens(pat) {
+        syn::Pat::Type(pt) => {
+            let inner_ty = LeanTy::from_syn(&pt.ty).unwrap_or_else(|| ty.clone());
+            collect_inferred_pat_bindings(&pt.pat, &inner_ty, out);
+        }
         syn::Pat::Ident(pi)
             if pi.by_ref.is_none() && pi.mutability.is_none() && pi.subpat.is_none() =>
         {
-            Some(MatchPatKind::Ident(pi.ident.to_string()))
+            let name = pi.ident.to_string();
+            if !(matches!(ty, LeanTy::Option(_)) && name == "None") {
+                out.insert(name, ty.clone());
+            }
         }
-        syn::Pat::Lit(pl) => {
-            let (lit_code, bool_true, bool_false) = match (&pl.lit, scrut_ty) {
-                (syn::Lit::Bool(lb), ScalarTy::Bool) => {
-                    let s = if lb.value { "true" } else { "false" };
-                    (s.to_owned(), lb.value, !lb.value)
+        syn::Pat::Tuple(pt) => {
+            if let LeanTy::Tuple(elems) = ty
+                && pt.elems.len() == elems.len()
+            {
+                for (sub_pat, sub_ty) in pt.elems.iter().zip(elems.iter()) {
+                    collect_inferred_pat_bindings(sub_pat, sub_ty, out);
                 }
-                (syn::Lit::Byte(lb), ScalarTy::U8) => (
-                    ScalarTy::U8.emit_int_lit(i128::from(lb.value()))?,
-                    false,
-                    false,
-                ),
+            }
+        }
+        syn::Pat::TupleStruct(pts) if pts.qself.is_none() && pts.elems.len() == 1 => {
+            let segs = path_segments(&pts.path);
+            match ty {
+                LeanTy::Option(inner) if is_some_path_segments(&segs) => {
+                    collect_inferred_pat_bindings(&pts.elems[0], inner, out);
+                }
+                LeanTy::Result { ok, .. } if is_ok_path_segments(&segs) => {
+                    collect_inferred_pat_bindings(&pts.elems[0], ok, out);
+                }
+                LeanTy::Result { err, .. } if is_err_path_segments(&segs) => {
+                    collect_inferred_pat_bindings(&pts.elems[0], err, out);
+                }
+                _ => {}
+            }
+        }
+        syn::Pat::Or(po) => {
+            if let Some(first) = po.cases.first() {
+                collect_inferred_pat_bindings(first, ty, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn expand_or_rows_on_col<'a>(rows: Vec<MatchRow<'a>>, col_var: &str) -> Option<Vec<MatchRow<'a>>> {
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        if let Some(pos) = row.cols.iter().position(|(v, _, _)| v == col_var)
+            && let Some(pat) = row.cols[pos].2
+            && let syn::Pat::Or(po) = strip_pat_parens(pat)
+        {
+            if po.cases.is_empty() {
+                return None;
+            }
+            for case in &po.cases {
+                let mut cloned = row.clone();
+                cloned.cols[pos].2 = Some(case);
+                out.push(cloned);
+            }
+            continue;
+        }
+        out.push(row);
+    }
+    Some(out)
+}
+
+fn emit_scalar_pat_cond(pat: &syn::Pat, scrut_ty: ScalarTy, scrut_var: &str) -> Option<String> {
+    match strip_pat_parens(pat) {
+        syn::Pat::Lit(pl) => {
+            let lit_code = match (&pl.lit, scrut_ty) {
+                (syn::Lit::Bool(lb), ScalarTy::Bool) => {
+                    if lb.value { "true" } else { "false" }.to_owned()
+                }
+                (syn::Lit::Char(lc), ScalarTy::Char) => emit_char_lit(lc.value()),
+                (syn::Lit::Byte(lb), ScalarTy::U8) => {
+                    ScalarTy::U8.emit_int_lit(i128::from(lb.value()))?
+                }
                 (syn::Lit::Int(li), ty) if ty.is_int() => {
                     let suffix = li.suffix();
                     if !suffix.is_empty() && ScalarTy::from_name(suffix) != Some(ty) {
                         return None;
                     }
                     let val: i128 = li.base10_parse().ok()?;
-                    (ty.emit_int_lit(val)?, false, false)
+                    ty.emit_int_lit(val)?
                 }
                 _ => return None,
             };
-            Some(MatchPatKind::Cond {
-                cond: format!("({scrut_var} == {lit_code})"),
-                bool_true,
-                bool_false,
-            })
+            Some(format!("({scrut_var} == {lit_code})"))
         }
         syn::Pat::Range(pr) => {
-            if !scrut_ty.is_int() {
-                return None;
-            }
             let start = pr.start.as_deref()?;
             let end = pr.end.as_deref()?;
-            let lo = eval_const_int_pat_expr(start, scrut_ty)?;
-            let hi = eval_const_int_pat_expr(end, scrut_ty)?;
+            let lo = eval_const_scalar_pat_expr(start, scrut_ty)?;
+            let hi = eval_const_scalar_pat_expr(end, scrut_ty)?;
             let hi_op = match pr.limits {
                 syn::RangeLimits::Closed(_) => "<=",
                 syn::RangeLimits::HalfOpen(_) => "<",
             };
-            Some(MatchPatKind::Cond {
-                cond: format!("(({scrut_var} >= {lo}) && ({scrut_var} {hi_op} {hi}))"),
-                bool_true: false,
-                bool_false: false,
-            })
+            Some(format!(
+                "(({scrut_var} >= {lo}) && ({scrut_var} {hi_op} {hi}))"
+            ))
         }
         syn::Pat::Or(po) => {
             if po.cases.is_empty() {
                 return None;
             }
             let mut conds = Vec::with_capacity(po.cases.len());
-            let mut bool_true = false;
-            let mut bool_false = false;
             for case in &po.cases {
-                match classify_match_pat(case, scrut_ty, scrut_var)? {
-                    MatchPatKind::Cond {
-                        cond,
-                        bool_true: bt,
-                        bool_false: bf,
-                    } => {
-                        bool_true |= bt;
-                        bool_false |= bf;
-                        conds.push(cond);
-                    }
-                    MatchPatKind::Wildcard | MatchPatKind::Ident(_) => return None,
-                }
+                conds.push(emit_scalar_pat_cond(case, scrut_ty, scrut_var)?);
             }
-            Some(MatchPatKind::Cond {
-                cond: format!("({})", conds.join(" || ")),
-                bool_true,
-                bool_false,
-            })
+            Some(format!("({})", conds.join(" || ")))
         }
         _ => None,
     }
 }
 
-fn eval_const_int_pat_expr(expr: &syn::Expr, ty: ScalarTy) -> Option<String> {
+fn eval_const_scalar_pat_expr(expr: &syn::Expr, ty: ScalarTy) -> Option<String> {
     match strip_parens_expr(expr) {
         syn::Expr::Lit(el) => match (&el.lit, ty) {
+            (syn::Lit::Char(lc), ScalarTy::Char) => Some(emit_char_lit(lc.value())),
             (syn::Lit::Byte(lb), ScalarTy::U8) => ScalarTy::U8.emit_int_lit(i128::from(lb.value())),
             (syn::Lit::Int(li), ty) if ty.is_int() => {
                 let suffix = li.suffix();
@@ -1583,13 +3706,13 @@ fn eval_const_int_pat_expr(expr: &syn::Expr, ty: ScalarTy) -> Option<String> {
     }
 }
 
-/// Emit a Lean 4 comparison returning `Bool` in the exact `bv_decide`-native fragment.
+/// Emit a Lean 4 scalar comparison returning `Bool` in the exact `bv_decide`-native fragment.
 ///
 /// Key Lean 4.36.0 `bv_decide` invariants:
 /// - `!=` is emitted as `!(lhs == rhs)` because `bv_decide` abstracts `bne` on `Int*`/`UInt*`.
 /// - `Bool` ordering (`<`, `<=`, `>`, `>=`) is lowered directly to propositional connectives
 ///   (`false < true`) because `bv_decide` abstracts `decide (a < b)` on `Bool`.
-fn emit_comparison(op: syn::BinOp, ty: ScalarTy, lhs: &str, rhs: &str) -> Option<String> {
+fn emit_scalar_comparison(op: syn::BinOp, ty: ScalarTy, lhs: &str, rhs: &str) -> Option<String> {
     if ty == ScalarTy::Bool {
         return Some(match op {
             syn::BinOp::Eq(_) => format!("({lhs} == {rhs})"),
@@ -1620,6 +3743,144 @@ fn is_ident_expr(expr: &syn::Expr, name: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// Smart ADT Proof Tactic Generator
+// ---------------------------------------------------------------------------
+
+/// Build an `rcases` pattern for `ty`, destructuring `Unit`, `Tuple`, `Option`, `Result`,
+/// and `Bool` up to `MAX_CASE_SPLIT_BRANCHES` total leaf goals. Returns `(pattern, did_split)`.
+fn build_rcases_pattern(
+    ty: &LeanTy,
+    stem: &str,
+    branches: &mut usize,
+    counter: &mut usize,
+) -> (String, bool) {
+    match ty {
+        LeanTy::Unit => ("⟨⟩".to_owned(), true),
+        LeanTy::Scalar(ScalarTy::Bool) => {
+            if *branches * 2 <= MAX_CASE_SPLIT_BRANCHES {
+                *branches *= 2;
+                ("(_ | _)".to_owned(), true)
+            } else {
+                let id = *counter;
+                *counter += 1;
+                (format!("{stem}_{id}"), false)
+            }
+        }
+        LeanTy::Scalar(_) => {
+            let id = *counter;
+            *counter += 1;
+            (format!("{stem}_{id}"), false)
+        }
+        LeanTy::Tuple(elems) => {
+            let pat = build_tuple_rcases_pattern(elems, stem, branches, counter);
+            (pat, true)
+        }
+        LeanTy::Option(inner) => {
+            if *branches * 2 <= MAX_CASE_SPLIT_BRANCHES {
+                *branches *= 2;
+                let (inner_pat, _) = build_rcases_pattern(inner, stem, branches, counter);
+                (format!("(_ | {inner_pat})"), true)
+            } else {
+                let id = *counter;
+                *counter += 1;
+                (format!("{stem}_{id}"), false)
+            }
+        }
+        LeanTy::Result { ok, err } => {
+            if *branches * 2 <= MAX_CASE_SPLIT_BRANCHES {
+                *branches *= 2;
+                let (err_pat, _) = build_rcases_pattern(err, stem, branches, counter);
+                let (ok_pat, _) = build_rcases_pattern(ok, stem, branches, counter);
+                (format!("({err_pat} | {ok_pat})"), true)
+            } else {
+                let id = *counter;
+                *counter += 1;
+                (format!("{stem}_{id}"), false)
+            }
+        }
+    }
+}
+
+fn build_tuple_rcases_pattern(
+    elems: &[LeanTy],
+    stem: &str,
+    branches: &mut usize,
+    counter: &mut usize,
+) -> String {
+    match elems {
+        [] => "⟨⟩".to_owned(),
+        [single] => build_rcases_pattern(single, stem, branches, counter).0,
+        [head, tail @ ..] => {
+            let (head_pat, _) = build_rcases_pattern(head, stem, branches, counter);
+            let tail_pat = build_tuple_rcases_pattern(tail, stem, branches, counter);
+            format!("⟨{head_pat}, {tail_pat}⟩")
+        }
+    }
+}
+
+fn emit_proof_tactic_script(body: &mut String, params: &[(String, LeanTy)], ret_ty: &LeanTy) {
+    let _ = writeln!(body, "  unfold __vein_left __vein_right");
+
+    let mut branches = 1usize;
+    let mut split_commands = Vec::new();
+    for (idx, (_, ty)) in params.iter().enumerate() {
+        let arg_name = format!("arg_{idx}");
+        let mut counter = 0usize;
+        let (pat, did_split) = build_rcases_pattern(ty, &arg_name, &mut branches, &mut counter);
+        if did_split {
+            if split_commands.is_empty() {
+                split_commands.push(format!("  rcases {arg_name} with {pat}"));
+            } else {
+                split_commands.push(format!("  all_goals rcases {arg_name} with {pat}"));
+            }
+        }
+    }
+
+    let needs_adt_discharge = !split_commands.is_empty() || ret_ty.is_adt();
+    for cmd in &split_commands {
+        let _ = writeln!(body, "{cmd}");
+    }
+
+    if !needs_adt_discharge {
+        let _ = writeln!(body, "  first");
+        let _ = writeln!(body, "  | with_reducible rfl");
+        let _ = writeln!(body, "  | bv_decide (config := {{ acNf := true }})");
+        let _ = writeln!(body, "  | bv_decide");
+        let _ = writeln!(body, "  | rfl");
+        let _ = writeln!(body, "  | ac_rfl");
+        let _ = writeln!(body, "  | grind");
+        let _ = writeln!(body, "  | decide");
+        let _ = writeln!(body, "  | omega");
+        let _ = writeln!(body, "  | simp");
+        return;
+    }
+
+    let indent = if split_commands.is_empty() {
+        "  "
+    } else {
+        let _ = writeln!(body, "  all_goals");
+        "    "
+    };
+    let leaf_first = "first | with_reducible rfl | bv_decide (config := { acNf := true }) | bv_decide | rfl | ac_rfl | grind | decide | omega | simp";
+    let peel_ctors = "repeat (first | apply congrArg Option.some | apply congrArg Except.ok | apply congrArg Except.error | apply congrArg₂ Prod.mk)";
+    let _ = writeln!(body, "{indent}first");
+    let _ = writeln!(body, "{indent}| with_reducible rfl");
+    let _ = writeln!(body, "{indent}| bv_decide (config := {{ acNf := true }})");
+    let _ = writeln!(body, "{indent}| bv_decide");
+    let _ = writeln!(body, "{indent}| rfl");
+    let _ = writeln!(body, "{indent}| ac_rfl");
+    let _ = writeln!(body, "{indent}| grind");
+    let _ = writeln!(body, "{indent}| decide");
+    let _ = writeln!(body, "{indent}| omega");
+    let _ = writeln!(body, "{indent}| simp");
+    let _ = writeln!(body, "{indent}| ({peel_ctors}; all_goals {leaf_first})");
+    let _ = writeln!(
+        body,
+        "{indent}| (try dsimp only; repeat split; all_goals first | {leaf_first} | (exfalso; first | bv_decide (config := {{ acNf := true }}) | bv_decide | grind | omega) | ({peel_ctors}; all_goals {leaf_first}))"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Public Synthesis API
 // ---------------------------------------------------------------------------
 
@@ -1628,8 +3889,8 @@ fn render_lean_equiv_body(
     right: &syn::ItemFn,
     theorem_name: &str,
 ) -> Option<String> {
-    let (left_params, left_ret) = extract_scalar_sig(left)?;
-    let (right_params, right_ret) = extract_scalar_sig(right)?;
+    let (left_params, left_ret) = extract_pure_sig(left)?;
+    let (right_params, right_ret) = extract_pure_sig(right)?;
     if left_ret != right_ret || left_params.len() != right_params.len() {
         return None;
     }
@@ -1639,24 +3900,24 @@ fn render_lean_equiv_body(
         }
     }
 
-    let mut left_tr = LeanTranslator::new(left_ret);
+    let mut left_tr = LeanTranslator::new(left_ret.clone());
     let mut left_lean_params = Vec::with_capacity(left_params.len());
     for (name, ty) in &left_params {
-        let lname = left_tr.bind(name.clone(), *ty);
-        left_lean_params.push(format!("({lname} : {})", ty.lean_name()));
+        let lname = left_tr.bind(name.clone(), ty.clone());
+        left_lean_params.push(format!("({lname} : {})", ty.lean_type()));
     }
-    let left_body = left_tr.translate_block(&left.block, left_ret)?;
+    let left_body = left_tr.translate_block(&left.block, &left_ret)?;
 
-    let mut right_tr = LeanTranslator::new(right_ret);
+    let mut right_tr = LeanTranslator::new(right_ret.clone());
     let mut right_lean_params = Vec::with_capacity(right_params.len());
     for (name, ty) in &right_params {
-        let lname = right_tr.bind(name.clone(), *ty);
-        right_lean_params.push(format!("({lname} : {})", ty.lean_name()));
+        let lname = right_tr.bind(name.clone(), ty.clone());
+        right_lean_params.push(format!("({lname} : {})", ty.lean_type()));
     }
-    let right_body = right_tr.translate_block(&right.block, right_ret)?;
+    let right_body = right_tr.translate_block(&right.block, &right_ret)?;
 
     let thm_ident = sanitize_lean_ident(theorem_name);
-    let ret_lean = left_ret.lean_name();
+    let ret_lean = left_ret.lean_type();
 
     let left_sig_args = if left_lean_params.is_empty() {
         String::new()
@@ -1672,7 +3933,7 @@ fn render_lean_equiv_body(
     let proof_params: Vec<String> = left_params
         .iter()
         .enumerate()
-        .map(|(idx, (_, ty))| format!("(arg_{idx} : {})", ty.lean_name()))
+        .map(|(idx, (_, ty))| format!("(arg_{idx} : {})", ty.lean_type()))
         .collect();
     let proof_args: Vec<String> = (0..left_params.len())
         .map(|idx| format!("arg_{idx}"))
@@ -1701,16 +3962,7 @@ fn render_lean_equiv_body(
     let _ = writeln!(body, "  {right_body}\n");
     let _ = writeln!(body, "theorem {thm_ident}{proof_param_clause} :");
     let _ = writeln!(body, "    {left_call} = {right_call} := by");
-    let _ = writeln!(body, "  unfold __vein_left __vein_right");
-    let _ = writeln!(body, "  first");
-    let _ = writeln!(body, "  | rfl");
-    let _ = writeln!(body, "  | ac_rfl");
-    let _ = writeln!(body, "  | grind");
-    let _ = writeln!(body, "  | decide");
-    let _ = writeln!(body, "  | bv_decide (config := {{ acNf := true }})");
-    let _ = writeln!(body, "  | bv_decide");
-    let _ = writeln!(body, "  | omega");
-    let _ = writeln!(body, "  | simp");
+    emit_proof_tactic_script(&mut body, &left_params, &left_ret);
 
     // Fail-closed self-audit: never emit a proof containing `sorry`/`admit`/`axiom`.
     check_lean_proof_soundness_tokens(&body).ok()?;
@@ -1718,7 +3970,7 @@ fn render_lean_equiv_body(
 }
 
 /// Synthesize a standalone, self-contained Lean 4 equivalence theorem proving
-/// `∀ args, __vein_left args = __vein_right args` for two pure scalar Rust functions.
+/// `∀ args, __vein_left args = __vein_right args` for two pure scalar/ADT Rust functions.
 ///
 /// The emitted file imports `Std.Tactic.BVDecide`, compiles with zero warnings/errors on
 /// Lean 4, and contains zero `sorry` and zero `axiom`.
@@ -1914,6 +4166,111 @@ mod tests {
             // `!=` must be lowered to `!(lhs == rhs)` for bv_decide compatibility.
             assert!(!lean.contains("!="), "unexpected `!=` in:\n{lean}");
         }
+    }
+
+    #[test]
+    fn synthesizes_option_result_tuple_char_unit_and_pure_methods() {
+        let cases = [
+            (
+                "pub fn opt_if_let(x: Option<u32>, d: u32) -> u32 { if let Some(v) = x { v } else { d } }",
+                "pub fn opt_unwrap(x: Option<u32>, d: u32) -> u32 { x.unwrap_or(d) }",
+            ),
+            (
+                "pub fn opt_unwrap_else(x: Option<u32>, d: u32) -> u32 { x.unwrap_or_else(|| d + 1) }",
+                "pub fn opt_match(x: Option<u32>, d: u32) -> u32 { match x { Some(v) => v, None => 1 + d } }",
+            ),
+            (
+                "pub fn opt_is_some(x: Option<u32>) -> bool { x.is_some() }",
+                "pub fn opt_not_none(x: Option<u32>) -> bool { !x.is_none() }",
+            ),
+            (
+                "pub fn opt_ok_or(x: Option<u32>, e: u8) -> Result<u32, u8> { x.ok_or(e) }",
+                "pub fn opt_match_res(x: Option<u32>, e: u8) -> Result<u32, u8> { match x { Some(v) => Ok(v), None => Err(e) } }",
+            ),
+            (
+                "pub fn res_ok_match(r: Result<u32, bool>) -> Option<u32> { match r { Ok(v) => Some(v), Err(_) => None } }",
+                "pub fn res_ok_method(r: Result<u32, bool>) -> Option<u32> { r.ok() }",
+            ),
+            (
+                "pub fn res_err_method(r: Result<u32, bool>) -> Option<bool> { r.err() }",
+                "pub fn res_err_if_let(r: Result<u32, bool>) -> Option<bool> { if let Err(e) = r { Some(e) } else { None } }",
+            ),
+            (
+                "pub fn res_try(a: Result<u32, u8>, b: Result<u32, u8>) -> Result<u32, u8> { let x = a?; let y = b?; Ok(x + y) }",
+                "pub fn res_match(a: Result<u32, u8>, b: Result<u32, u8>) -> Result<u32, u8> { match a { Ok(x) => match b { Ok(y) => Ok(y + x), Err(e) => Err(e) }, Err(e) => Err(e) } }",
+            ),
+            (
+                "pub fn tuple_swap_a(p: (u32, u32)) -> (u32, u32) { let (a, b) = p; (b, a) }",
+                "pub fn tuple_swap_b(p: (u32, u32)) -> (u32, u32) { (p.1, p.0) }",
+            ),
+            (
+                "pub fn triple_a(t: (u32, u16, bool)) -> (bool, u16, u32) { let (a, b, c) = t; (c, b, a) }",
+                "pub fn triple_b(t: (u32, u16, bool)) -> (bool, u16, u32) { (t.2, t.1, t.0) }",
+            ),
+            (
+                "pub fn min_a(a: u32, b: u32) -> u32 { a.min(b) }",
+                "pub fn min_b(a: u32, b: u32) -> u32 { if a <= b { a } else { b } }",
+            ),
+            (
+                "pub fn clamp_a(x: i32, lo: i32, hi: i32) -> i32 { x.clamp(lo, hi) }",
+                "pub fn clamp_b(x: i32, lo: i32, hi: i32) -> i32 { if x < lo { lo } else if x > hi { hi } else { x } }",
+            ),
+            (
+                "pub fn sat_add_a(a: u32, b: u32) -> u32 { a.saturating_add(b) }",
+                "pub fn sat_add_b(a: u32, b: u32) -> u32 { b.saturating_add(a) }",
+            ),
+            (
+                "pub fn chk_add_a(a: i32, b: i32) -> Option<i32> { a.checked_add(b) }",
+                "pub fn chk_add_b(a: i32, b: i32) -> Option<i32> { b.checked_add(a) }",
+            ),
+            (
+                "pub fn char_range_a(c: char) -> bool { !(c < 'a' || c > 'z') }",
+                "pub fn char_range_b(c: char) -> bool { c >= 'a' && c <= 'z' }",
+            ),
+            (
+                "pub fn unit_a(u: ()) -> () { u }",
+                "pub fn unit_b(_: ()) -> () { () }",
+            ),
+        ];
+
+        for (l_src, r_src) in cases {
+            let l = parse_fn(l_src);
+            let r = parse_fn(r_src);
+            let lean = synthesize_lean_equiv_theorem(&l, &r).unwrap_or_else(|| {
+                panic!("expected ADT Lean synthesis for `{l_src}` vs `{r_src}`")
+            });
+            assert!(
+                check_lean_proof_soundness_tokens(&lean).is_ok(),
+                "unsound token in:\n{lean}"
+            );
+            assert!(!lean.contains("!="), "unexpected `!=` in:\n{lean}");
+        }
+    }
+
+    #[test]
+    fn except_type_puts_error_first_and_try_rejects_mismatched_error_types() {
+        let l = parse_fn("pub fn f(r: Result<u32, bool>) -> Result<u32, bool> { r }");
+        let lean = synthesize_lean_equiv_theorem(&l, &l).expect("Result<u32, bool> should lower");
+        assert!(
+            lean.contains("(r : (Except Bool UInt32)) : (Except Bool UInt32)"),
+            "Lean Except must place error type first:\n{lean}"
+        );
+
+        // Mismatched `?` error types (`u8` -> `u16` requires `From`) must fail closed.
+        let bad_try =
+            parse_fn("pub fn f(a: Result<u32, u8>) -> Result<u32, u16> { let x = a?; Ok(x) }");
+        assert!(synthesize_lean_equiv_theorem(&bad_try, &bad_try).is_none());
+
+        // `?` inside a non-return-typed `if` branch must fail closed (never unsoundly hoisted).
+        let bad_cond_try = parse_fn(
+            "pub fn f(c: bool, a: Result<u32, u8>) -> Result<u32, u8> { Ok(if c { a? } else { 0 }) }",
+        );
+        assert!(synthesize_lean_equiv_theorem(&bad_cond_try, &bad_cond_try).is_none());
+
+        // Non-exhaustive match must fail closed.
+        let non_exhaustive =
+            parse_fn("pub fn f(x: Option<u32>) -> u32 { match x { Some(v) => v } }");
+        assert!(synthesize_lean_equiv_theorem(&non_exhaustive, &non_exhaustive).is_none());
     }
 
     #[test]
