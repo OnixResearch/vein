@@ -96,6 +96,10 @@ pub fn plan_extractions_with_unit_graph(
         .iter()
         .map(|(key, file)| (key.clone(), build_file_call_graph(&key.1, file)))
         .collect();
+    let file_indirect_calls: BTreeMap<SourceKey, BTreeSet<String>> = parsed_files
+        .iter()
+        .map(|(key, file)| (key.clone(), build_file_indirect_calls(file)))
+        .collect();
     let cross_crate_active = config.cross_crate == CrossCrateExtraction::Enabled
         || config.create_shared_crate == CreateSharedCratePolicy::Enabled;
     let workspace = (cross_crate_active && !manifests.is_empty())
@@ -122,6 +126,7 @@ pub fn plan_extractions_with_unit_graph(
         claimed: BTreeMap::new(),
         helper_names: BTreeMap::new(),
         file_call_graphs,
+        file_indirect_calls,
         impl_call_graphs: BTreeMap::new(),
     };
     planner.plan_clusters(report);
@@ -196,6 +201,10 @@ pub(super) struct Planner<'a> {
     /// Intra-file call graph (existing direct calls ∪ planned same-file delegations)
     /// over module-level functions, keyed by `(repo, path)`.
     file_call_graphs: BTreeMap<SourceKey, CallGraph>,
+    /// Module-level functions in each file whose body contains an indirect call
+    /// (fn-pointer/closure/local-variable/field callee, const/static callee, or
+    /// non-allowlisted macro), keyed by `(repo, path)`.
+    file_indirect_calls: BTreeMap<SourceKey, BTreeSet<String>>,
     /// Intra-`impl` method call graph (existing calls ∪ planned method delegations),
     /// keyed by `((repo, path), (impl_start_line, impl_start_col))`.
     impl_call_graphs: BTreeMap<(SourceKey, (usize, usize)), CallGraph>,
@@ -1311,28 +1320,102 @@ impl<'a> Planner<'a> {
         segs.len() == target_segs.len() + 1 && segs[..target_segs.len()] == target_segs[..]
     }
 
+    /// Whether `start` or any function syntactically reachable from `start` in `key`
+    /// contains an indirect call (fn pointer, closure/local/field callee, or unknown macro).
+    fn file_has_reachable_indirect_call(&self, key: &SourceKey, start: &str) -> bool {
+        let Some(indirect_fns) = self.file_indirect_calls.get(key) else {
+            return false;
+        };
+        if indirect_fns.is_empty() {
+            return false;
+        }
+        indirect_fns
+            .iter()
+            .any(|w| w == start || self.file_call_reaches(key, start, w))
+    }
+
+    /// Whether `target` or any function that syntactically reaches `target` in `key`
+    /// has its address taken as a value expression in `file`.
+    fn file_has_address_taken_reaching(
+        &self,
+        key: &SourceKey,
+        file: &syn::File,
+        target: &str,
+    ) -> bool {
+        if is_fn_address_taken(file, target) {
+            return true;
+        }
+        let Some(graph) = self.file_call_graphs.get(key) else {
+            return false;
+        };
+        graph.keys().any(|caller| {
+            caller != target
+                && self.file_call_reaches(key, caller, target)
+                && is_fn_address_taken(file, caller)
+        })
+    }
+
+    /// Conservative indirect-call cycle check refining Theorem B2
+    /// (`VeinRatchetAndCalls.conservative_indirect_call_preserves_runtime_acyclic`):
+    /// returns `true` when delegating `dup -> canon` could close a hidden runtime cycle
+    /// because `canon` (or a transitive callee) makes an indirect call while `dup` (or a
+    /// transitive caller reaching `dup`) has its address taken.
+    fn file_has_potential_indirect_cycle(
+        &self,
+        key: &SourceKey,
+        file: &syn::File,
+        dup: &str,
+        canon: &str,
+    ) -> bool {
+        self.file_has_reachable_indirect_call(key, canon)
+            && self.file_has_address_taken_reaching(key, file, dup)
+    }
+
     /// Same-module strict clone: check the intra-file call graph to guarantee acyclicity
-    /// (Theorem 2 of `VeinAcyclicity.lean`), flipping direction when safe or failing closed,
-    /// then inline or delegate the duplicate's body.
+    /// (Theorem 2 of `VeinAcyclicity.lean` and Theorem B2 of `VeinRatchetAndCalls.lean`),
+    /// including the conservative indirect-call / address-taken guard, flipping direction
+    /// when safe or failing closed, then inline or delegate the duplicate's body.
     fn rewrite_same_file(&mut self, canon: &FnSite<'_>, dup: &FnSite<'_>) -> Result<(), String> {
         let key = (canon.unit.repo.clone(), canon.unit.path.clone());
         let canon_sym = canon.unit.symbol.as_str();
         let dup_sym = dup.unit.symbol.as_str();
-        if !self.file_delegation_is_acyclic(&key, dup_sym, canon_sym) {
+        let direct_cycle = !self.file_delegation_is_acyclic(&key, dup_sym, canon_sym);
+        let indirect_cycle = !direct_cycle
+            && self.file_has_potential_indirect_cycle(&key, canon.file, dup_sym, canon_sym);
+        if direct_cycle || indirect_cycle {
             let dup_reaches_canon = self.file_call_reaches(&key, dup_sym, canon_sym);
-            if !dup_reaches_canon
-                && self.file_delegation_is_acyclic(&key, canon_sym, dup_sym)
-                && self.can_flip_same_file(canon.unit, dup.unit)
-            {
+            let flip_direct_ok =
+                !dup_reaches_canon && self.file_delegation_is_acyclic(&key, canon_sym, dup_sym);
+            let flip_indirect_ok =
+                !self.file_has_potential_indirect_cycle(&key, canon.file, canon_sym, dup_sym);
+            if flip_direct_ok && flip_indirect_ok && self.can_flip_same_file(canon.unit, dup.unit) {
                 return self.commit_same_file_rewrite(dup, canon);
+            }
+            if direct_cycle {
+                let extra = if dup_reaches_canon {
+                    format!(" and `{dup_sym}` already reaches `{canon_sym}`")
+                } else if !flip_indirect_ok {
+                    format!(
+                        " and flipping to `{canon_sym} -> {dup_sym}` risks a potential indirect-call / function-pointer cycle"
+                    )
+                } else {
+                    " and delegation direction cannot be flipped safely".to_owned()
+                };
+                return Err(format!(
+                    "delegating `{dup_sym}` to `{canon_sym}` would introduce a mutual-recursion / delegation cycle in the call graph (`{canon_sym}` already reaches `{dup_sym}`{extra})"
+                ));
             }
             let extra = if dup_reaches_canon {
                 format!(" and `{dup_sym}` already reaches `{canon_sym}`")
+            } else if !flip_indirect_ok {
+                format!(
+                    " and flipping to `{canon_sym} -> {dup_sym}` also risks a potential indirect-call / function-pointer cycle"
+                )
             } else {
                 " and delegation direction cannot be flipped safely".to_owned()
             };
             return Err(format!(
-                "delegating `{dup_sym}` to `{canon_sym}` would introduce a mutual-recursion / delegation cycle in the call graph (`{canon_sym}` already reaches `{dup_sym}`{extra})"
+                "delegating `{dup_sym}` to `{canon_sym}` risks a potential indirect-call / function-pointer cycle (`{dup_sym}` or a caller reaching it has its address taken while `{canon_sym}` reaches an indirect call{extra})"
             ));
         }
         self.commit_same_file_rewrite(canon, dup)
@@ -2735,6 +2818,710 @@ impl<'ast> Visit<'ast> for ImplCallCollector<'_> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Conservative indirect-call & address-taken AST guards (VeinRatchetAndCalls)
+// ---------------------------------------------------------------------------
+
+/// Whether `seg` looks like a module path segment rather than a capitalized type/enum name.
+fn is_module_like_segment(seg: &str) -> bool {
+    matches!(seg, "self" | "super" | "crate")
+        || seg
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+}
+
+/// Conservatively scan an unparsed custom macro token stream for `target_ident` appearing
+/// outside an immediate direct-call position (`target_ident(...)`).
+fn tokens_take_fn_address(tokens: proc_macro2::TokenStream, target_ident: &str) -> bool {
+    let mut iter = tokens.into_iter().peekable();
+    while let Some(tt) = iter.next() {
+        match tt {
+            proc_macro2::TokenTree::Ident(id) if id == target_ident => {
+                let followed_by_call_parens = matches!(
+                    iter.peek(),
+                    Some(proc_macro2::TokenTree::Group(g))
+                        if g.delimiter() == proc_macro2::Delimiter::Parenthesis
+                );
+                if !followed_by_call_parens {
+                    return true;
+                }
+            }
+            proc_macro2::TokenTree::Group(g)
+                if tokens_take_fn_address(g.stream(), target_ident) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Detect whether `fn_name` (either a bare function name like `"dup"` or a module-qualified
+/// symbol like `"inner::dup"`) appears as a value expression anywhere in `file` outside direct
+/// call-callee position (`Expr::Call { func }` where `func` is a direct path to `fn_name`),
+/// e.g. `let fp = dup;`, `apply(dup)`, `[dup]`, `Some(dup)`, `vec![dup]`, `S { cb: dup }`.
+pub(crate) fn is_fn_address_taken(file: &syn::File, fn_name: &str) -> bool {
+    let target_segments: Vec<&str> = fn_name.split("::").filter(|s| !s.is_empty()).collect();
+    let Some(&target_ident) = target_segments.last() else {
+        return false;
+    };
+    let mut visitor = AddressTakenVisitor {
+        fn_name,
+        target_ident,
+        target_segments,
+        module: Vec::new(),
+        scopes: Vec::new(),
+        found: false,
+    };
+    for item in &file.items {
+        visitor.visit_item(item);
+        if visitor.found {
+            break;
+        }
+    }
+    visitor.found
+}
+
+struct AddressTakenVisitor<'a> {
+    fn_name: &'a str,
+    target_ident: &'a str,
+    target_segments: Vec<&'a str>,
+    module: Vec<String>,
+    scopes: Vec<BTreeSet<String>>,
+    found: bool,
+}
+
+impl AddressTakenVisitor<'_> {
+    fn push_scope(&mut self) {
+        self.scopes.push(BTreeSet::new());
+    }
+
+    fn pop_scope(&mut self) {
+        self.scopes.pop();
+    }
+
+    fn bind_pat(&mut self, pat: &syn::Pat) {
+        let mut names = Vec::new();
+        pat_idents(pat, &mut names);
+        if let Some(frame) = self.scopes.last_mut() {
+            frame.extend(names);
+        }
+    }
+
+    fn is_shadowed(&self, name: &str) -> bool {
+        self.scopes.iter().rev().any(|frame| frame.contains(name))
+    }
+
+    fn target_module_prefix(&self) -> &[&str] {
+        &self.target_segments[..self.target_segments.len().saturating_sub(1)]
+    }
+
+    fn module_can_name_target_bare(&self) -> bool {
+        let prefix = self.target_module_prefix();
+        if prefix.is_empty() {
+            return true;
+        }
+        self.module.len() >= prefix.len()
+            && self.module[..prefix.len()]
+                .iter()
+                .zip(prefix.iter())
+                .all(|(a, b)| a.as_str() == *b)
+    }
+
+    fn path_matches_target(&self, path: &syn::Path) -> bool {
+        if path.segments.is_empty() {
+            return false;
+        }
+        let segs: Vec<String> = path
+            .segments
+            .iter()
+            .map(|s| s.ident.to_string())
+            .collect();
+        let Some(last) = segs.last() else {
+            return false;
+        };
+        if last.as_str() != self.target_ident {
+            return false;
+        }
+        if segs.len() == 1 {
+            return path.leading_colon.is_none()
+                && !self.is_shadowed(self.target_ident)
+                && self.module_can_name_target_bare();
+        }
+        if !segs[..segs.len() - 1]
+            .iter()
+            .all(|s| is_module_like_segment(s))
+        {
+            return false;
+        }
+        if self.target_segments.len() == 1 {
+            return true;
+        }
+        let resolved = match segs.as_slice() {
+            [head, rest @ ..] if head == "self" && !rest.is_empty() => {
+                Some(qualify(&self.module, &rest.join("::")))
+            }
+            [head, ..] if head == "super" => {
+                let supers = segs.iter().take_while(|s| s.as_str() == "super").count();
+                if supers <= self.module.len() && supers < segs.len() {
+                    let prefix = &self.module[..self.module.len() - supers];
+                    Some(qualify(prefix, &segs[supers..].join("::")))
+                } else {
+                    None
+                }
+            }
+            [head, rest @ ..] if head == "crate" && !rest.is_empty() => Some(rest.join("::")),
+            _ => Some(qualify(&self.module, &segs.join("::"))),
+        };
+        if resolved.as_deref() == Some(self.fn_name) {
+            return true;
+        }
+        segs.len() >= self.target_segments.len()
+            && segs[segs.len() - self.target_segments.len()..]
+                .iter()
+                .zip(self.target_segments.iter())
+                .all(|(a, b)| a.as_str() == *b)
+    }
+
+    fn visit_fn_inputs_and_block(&mut self, sig: &syn::Signature, block: &syn::Block) {
+        self.push_scope();
+        for input in &sig.inputs {
+            if let syn::FnArg::Typed(pt) = input {
+                self.bind_pat(&pt.pat);
+            }
+        }
+        self.visit_block(block);
+        self.pop_scope();
+    }
+
+    fn visit_parsed_macro(&mut self, body: &ParsedMacroBody) {
+        match body {
+            ParsedMacroBody::VecRepeat { elem, len } => {
+                self.visit_expr(elem);
+                self.visit_expr(len);
+            }
+            ParsedMacroBody::ExprList(exprs) => {
+                for expr in exprs {
+                    self.visit_expr(expr);
+                    if self.found {
+                        return;
+                    }
+                }
+            }
+            ParsedMacroBody::Matches { expr, pat, guard } => {
+                self.visit_expr(expr);
+                self.push_scope();
+                self.bind_pat(pat);
+                if let Some(g) = guard {
+                    self.visit_expr(g);
+                }
+                self.pop_scope();
+            }
+            ParsedMacroBody::FormatCall { args, .. } => {
+                for arg in args {
+                    match arg {
+                        FormatMacroArg::Positional(expr)
+                        | FormatMacroArg::Named { value: expr, .. } => {
+                            self.visit_expr(expr);
+                            if self.found {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for AddressTakenVisitor<'_> {
+    fn visit_item(&mut self, node: &'ast syn::Item) {
+        if self.found {
+            return;
+        }
+        match node {
+            syn::Item::Fn(func) => {
+                self.visit_fn_inputs_and_block(&func.sig, &func.block);
+            }
+            syn::Item::Mod(m) => {
+                if let Some((_, items)) = &m.content {
+                    self.module.push(m.ident.to_string());
+                    for item in items {
+                        self.visit_item(item);
+                        if self.found {
+                            break;
+                        }
+                    }
+                    self.module.pop();
+                }
+            }
+            syn::Item::Impl(imp) => {
+                for item in &imp.items {
+                    match item {
+                        syn::ImplItem::Fn(method) => {
+                            self.visit_fn_inputs_and_block(&method.sig, &method.block);
+                        }
+                        syn::ImplItem::Const(c) => self.visit_expr(&c.expr),
+                        syn::ImplItem::Macro(m) => self.visit_macro(&m.mac),
+                        _ => {}
+                    }
+                    if self.found {
+                        break;
+                    }
+                }
+            }
+            syn::Item::Trait(tr) => {
+                for item in &tr.items {
+                    match item {
+                        syn::TraitItem::Fn(method) => {
+                            if let Some(block) = &method.default {
+                                self.visit_fn_inputs_and_block(&method.sig, block);
+                            }
+                        }
+                        syn::TraitItem::Const(c) => {
+                            if let Some((_, expr)) = &c.default {
+                                self.visit_expr(expr);
+                            }
+                        }
+                        syn::TraitItem::Macro(m) => self.visit_macro(&m.mac),
+                        _ => {}
+                    }
+                    if self.found {
+                        break;
+                    }
+                }
+            }
+            syn::Item::Const(c) => self.visit_expr(&c.expr),
+            syn::Item::Static(s) => self.visit_expr(&s.expr),
+            syn::Item::Macro(m) => self.visit_macro(&m.mac),
+            _ => {}
+        }
+    }
+
+    fn visit_block(&mut self, node: &'ast syn::Block) {
+        if self.found {
+            return;
+        }
+        self.push_scope();
+        syn::visit::visit_block(self, node);
+        self.pop_scope();
+    }
+
+    fn visit_local(&mut self, node: &'ast syn::Local) {
+        if self.found {
+            return;
+        }
+        if let Some(init) = &node.init {
+            self.visit_expr(&init.expr);
+            if let Some((_, diverge)) = &init.diverge {
+                self.visit_expr(diverge);
+            }
+        }
+        self.bind_pat(&node.pat);
+    }
+
+    fn visit_expr_closure(&mut self, node: &'ast syn::ExprClosure) {
+        if self.found {
+            return;
+        }
+        self.push_scope();
+        for input in &node.inputs {
+            self.bind_pat(input);
+        }
+        self.visit_expr(&node.body);
+        self.pop_scope();
+    }
+
+    fn visit_expr_for_loop(&mut self, node: &'ast syn::ExprForLoop) {
+        if self.found {
+            return;
+        }
+        self.visit_expr(&node.expr);
+        self.push_scope();
+        self.bind_pat(&node.pat);
+        self.visit_block(&node.body);
+        self.pop_scope();
+    }
+
+    fn visit_arm(&mut self, node: &'ast syn::Arm) {
+        if self.found {
+            return;
+        }
+        self.push_scope();
+        self.bind_pat(&node.pat);
+        if let Some((_, guard)) = &node.guard {
+            self.visit_expr(guard);
+        }
+        self.visit_expr(&node.body);
+        self.pop_scope();
+    }
+
+    fn visit_expr_if(&mut self, node: &'ast syn::ExprIf) {
+        if self.found {
+            return;
+        }
+        self.push_scope();
+        self.visit_expr(&node.cond);
+        self.visit_block(&node.then_branch);
+        self.pop_scope();
+        if let Some((_, else_branch)) = &node.else_branch {
+            self.visit_expr(else_branch);
+        }
+    }
+
+    fn visit_expr_while(&mut self, node: &'ast syn::ExprWhile) {
+        if self.found {
+            return;
+        }
+        self.push_scope();
+        self.visit_expr(&node.cond);
+        self.visit_block(&node.body);
+        self.pop_scope();
+    }
+
+    fn visit_expr_let(&mut self, node: &'ast syn::ExprLet) {
+        if self.found {
+            return;
+        }
+        self.visit_expr(&node.expr);
+        self.bind_pat(&node.pat);
+    }
+
+    fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
+        if self.found {
+            return;
+        }
+        let callee = strip_parens_expr(&node.func);
+        let is_direct_target_call = matches!(
+            callee,
+            syn::Expr::Path(ep) if ep.qself.is_none() && self.path_matches_target(&ep.path)
+        );
+        if !is_direct_target_call {
+            self.visit_expr(&node.func);
+        }
+        for arg in &node.args {
+            if self.found {
+                return;
+            }
+            self.visit_expr(arg);
+        }
+    }
+
+    fn visit_expr_path(&mut self, node: &'ast syn::ExprPath) {
+        if self.found {
+            return;
+        }
+        if node.qself.is_none() && self.path_matches_target(&node.path) {
+            self.found = true;
+        }
+    }
+
+    fn visit_macro(&mut self, node: &'ast syn::Macro) {
+        if self.found {
+            return;
+        }
+        match parse_known_macro(node) {
+            Some(Ok(body)) => self.visit_parsed_macro(&body),
+            Some(Err(_)) | None => {
+                if tokens_take_fn_address(node.tokens.clone(), self.target_ident) {
+                    self.found = true;
+                }
+            }
+        }
+    }
+}
+
+/// Detect whether `item_fn`'s body contains an indirect call — a call whose callee is a
+/// non-path expression (field `(s.cb)(x)`, index `table[i](x)`, deref `(*fp)(x)`, closure,
+/// call result, etc.), a local variable / parameter / closure binding (`f(x)`), or an
+/// invocation of a non-allowlisted macro.
+pub(crate) fn fn_contains_indirect_call(item_fn: &syn::ItemFn) -> bool {
+    let empty = BTreeSet::new();
+    fn_contains_indirect_call_with_statics(item_fn, &empty)
+}
+
+fn fn_contains_indirect_call_with_statics(
+    item_fn: &syn::ItemFn,
+    const_or_static_names: &BTreeSet<String>,
+) -> bool {
+    let mut visitor = IndirectCallVisitor {
+        const_or_static_names,
+        scopes: Vec::new(),
+        found: false,
+    };
+    visitor.visit_fn_body(item_fn);
+    visitor.found
+}
+
+/// Collect the set of module-level functions in `file` whose bodies contain an indirect call
+/// (including calls to module-level `const`/`static` function-pointer items).
+fn build_file_indirect_calls(file: &syn::File) -> BTreeSet<String> {
+    let mut const_or_static_names = BTreeSet::new();
+    let mut entries: Vec<(Vec<String>, &syn::ItemFn)> = Vec::new();
+    walk_modules(&file.items, &mut Vec::new(), &mut |item, module| {
+        match item {
+            syn::Item::Fn(func) => entries.push((module.to_vec(), func)),
+            syn::Item::Const(c) => {
+                const_or_static_names.insert(c.ident.to_string());
+            }
+            syn::Item::Static(s) => {
+                const_or_static_names.insert(s.ident.to_string());
+            }
+            _ => {}
+        }
+    });
+    let mut out = BTreeSet::new();
+    for (module, func) in entries {
+        if fn_contains_indirect_call(func)
+            || (!const_or_static_names.is_empty()
+                && fn_contains_indirect_call_with_statics(func, &const_or_static_names))
+        {
+            out.insert(qualify(&module, &func.sig.ident.to_string()));
+        }
+    }
+    out
+}
+
+struct IndirectCallVisitor<'a> {
+    const_or_static_names: &'a BTreeSet<String>,
+    scopes: Vec<BTreeSet<String>>,
+    found: bool,
+}
+
+impl IndirectCallVisitor<'_> {
+    fn push_scope(&mut self) {
+        self.scopes.push(BTreeSet::new());
+    }
+
+    fn pop_scope(&mut self) {
+        self.scopes.pop();
+    }
+
+    fn bind_pat(&mut self, pat: &syn::Pat) {
+        let mut names = Vec::new();
+        pat_idents(pat, &mut names);
+        if let Some(frame) = self.scopes.last_mut() {
+            frame.extend(names);
+        }
+    }
+
+    fn bind_name(&mut self, name: String) {
+        if let Some(frame) = self.scopes.last_mut() {
+            frame.insert(name);
+        }
+    }
+
+    fn is_local_binding(&self, name: &str) -> bool {
+        self.scopes.iter().rev().any(|frame| frame.contains(name))
+    }
+
+    fn visit_fn_body(&mut self, func: &syn::ItemFn) {
+        self.push_scope();
+        for input in &func.sig.inputs {
+            if let syn::FnArg::Typed(pt) = input {
+                self.bind_pat(&pt.pat);
+            }
+        }
+        self.visit_block(&func.block);
+        self.pop_scope();
+    }
+
+    fn visit_parsed_macro(&mut self, body: &ParsedMacroBody) {
+        match body {
+            ParsedMacroBody::VecRepeat { elem, len } => {
+                self.visit_expr(elem);
+                self.visit_expr(len);
+            }
+            ParsedMacroBody::ExprList(exprs) => {
+                for expr in exprs {
+                    self.visit_expr(expr);
+                    if self.found {
+                        return;
+                    }
+                }
+            }
+            ParsedMacroBody::Matches { expr, pat, guard } => {
+                self.visit_expr(expr);
+                self.push_scope();
+                self.bind_pat(pat);
+                if let Some(g) = guard {
+                    self.visit_expr(g);
+                }
+                self.pop_scope();
+            }
+            ParsedMacroBody::FormatCall { args, .. } => {
+                for arg in args {
+                    match arg {
+                        FormatMacroArg::Positional(expr)
+                        | FormatMacroArg::Named { value: expr, .. } => {
+                            self.visit_expr(expr);
+                            if self.found {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for IndirectCallVisitor<'_> {
+    fn visit_block(&mut self, node: &'ast syn::Block) {
+        if self.found {
+            return;
+        }
+        self.push_scope();
+        syn::visit::visit_block(self, node);
+        self.pop_scope();
+    }
+
+    fn visit_local(&mut self, node: &'ast syn::Local) {
+        if self.found {
+            return;
+        }
+        if let Some(init) = &node.init {
+            self.visit_expr(&init.expr);
+            if let Some((_, diverge)) = &init.diverge {
+                self.visit_expr(diverge);
+            }
+        }
+        self.bind_pat(&node.pat);
+    }
+
+    fn visit_item(&mut self, node: &'ast syn::Item) {
+        if self.found {
+            return;
+        }
+        match node {
+            syn::Item::Fn(nested) => self.visit_fn_body(nested),
+            syn::Item::Const(c) => {
+                self.visit_expr(&c.expr);
+                self.bind_name(c.ident.to_string());
+            }
+            syn::Item::Static(s) => {
+                self.visit_expr(&s.expr);
+                self.bind_name(s.ident.to_string());
+            }
+            syn::Item::Macro(m) => self.visit_macro(&m.mac),
+            _ => {}
+        }
+    }
+
+    fn visit_expr_closure(&mut self, node: &'ast syn::ExprClosure) {
+        if self.found {
+            return;
+        }
+        self.push_scope();
+        for input in &node.inputs {
+            self.bind_pat(input);
+        }
+        self.visit_expr(&node.body);
+        self.pop_scope();
+    }
+
+    fn visit_expr_for_loop(&mut self, node: &'ast syn::ExprForLoop) {
+        if self.found {
+            return;
+        }
+        self.visit_expr(&node.expr);
+        self.push_scope();
+        self.bind_pat(&node.pat);
+        self.visit_block(&node.body);
+        self.pop_scope();
+    }
+
+    fn visit_arm(&mut self, node: &'ast syn::Arm) {
+        if self.found {
+            return;
+        }
+        self.push_scope();
+        self.bind_pat(&node.pat);
+        if let Some((_, guard)) = &node.guard {
+            self.visit_expr(guard);
+        }
+        self.visit_expr(&node.body);
+        self.pop_scope();
+    }
+
+    fn visit_expr_if(&mut self, node: &'ast syn::ExprIf) {
+        if self.found {
+            return;
+        }
+        self.push_scope();
+        self.visit_expr(&node.cond);
+        self.visit_block(&node.then_branch);
+        self.pop_scope();
+        if let Some((_, else_branch)) = &node.else_branch {
+            self.visit_expr(else_branch);
+        }
+    }
+
+    fn visit_expr_while(&mut self, node: &'ast syn::ExprWhile) {
+        if self.found {
+            return;
+        }
+        self.push_scope();
+        self.visit_expr(&node.cond);
+        self.visit_block(&node.body);
+        self.pop_scope();
+    }
+
+    fn visit_expr_let(&mut self, node: &'ast syn::ExprLet) {
+        if self.found {
+            return;
+        }
+        self.visit_expr(&node.expr);
+        self.bind_pat(&node.pat);
+    }
+
+    fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
+        if self.found {
+            return;
+        }
+        let callee = strip_parens_expr(&node.func);
+        match callee {
+            syn::Expr::Path(ep) => {
+                if ep.qself.is_none()
+                    && ep.path.leading_colon.is_none()
+                    && ep.path.segments.len() == 1
+                {
+                    let name = ep.path.segments[0].ident.to_string();
+                    if self.is_local_binding(&name) || self.const_or_static_names.contains(&name) {
+                        self.found = true;
+                        return;
+                    }
+                } else if ep.qself.is_none()
+                    && let Some(last) = ep.path.segments.last()
+                    && self.const_or_static_names.contains(&last.ident.to_string())
+                {
+                    self.found = true;
+                    return;
+                }
+            }
+            _ => {
+                self.found = true;
+                return;
+            }
+        }
+        syn::visit::visit_expr_call(self, node);
+    }
+
+    fn visit_macro(&mut self, node: &'ast syn::Macro) {
+        if self.found {
+            return;
+        }
+        match parse_known_macro(node) {
+            Some(Ok(body)) => self.visit_parsed_macro(&body),
+            Some(Err(_)) | None => {
+                self.found = true;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod acyclicity_tests {
     use super::*;
@@ -2927,5 +3714,246 @@ impl Runner {
         );
         assert!(plan.actions.is_empty(), "{:#?}", plan.actions);
         assert!(plan.manual_plans.is_empty(), "{:#?}", plan.manual_plans);
+    }
+
+    #[test]
+    fn address_taken_helper_distinguishes_value_use_from_direct_calls() {
+        let direct_only = syn::parse_file(
+            r#"
+            pub fn dup(x: u32) -> u32 { x + 1 }
+            pub fn caller(x: u32) -> u32 { dup(x) + self::dup(x) }
+            pub fn shadowed(dup: u32) -> u32 { dup + 1 }
+            #[cfg(test)]
+            mod tests {
+                use super::*;
+                fn t() { assert_eq!(dup(5), 6); }
+            }
+            "#,
+        )
+        .unwrap();
+        assert!(!is_fn_address_taken(&direct_only, "dup"));
+
+        for snippet in [
+            "pub fn dup(x: u32) -> u32 { x } fn f() { let fp = dup; let _ = fp; }",
+            "pub fn dup(x: u32) -> u32 { x } fn f() { let _ = apply(dup); }",
+            "pub fn dup(x: u32) -> u32 { x } fn f() { let _ = [dup]; }",
+            "pub fn dup(x: u32) -> u32 { x } fn f() { let _ = Some(dup); }",
+            "pub fn dup(x: u32) -> u32 { x } fn f() { let _ = vec![dup]; }",
+            "pub fn dup(x: u32) -> u32 { x } static FP: fn(u32) -> u32 = self::dup;",
+        ] {
+            let parsed = syn::parse_file(snippet).unwrap();
+            assert!(
+                is_fn_address_taken(&parsed, "dup"),
+                "expected address-taken in: {snippet}"
+            );
+        }
+    }
+
+    #[test]
+    fn indirect_call_helper_detects_fn_pointers_fields_closures_and_unknown_macros() {
+        let direct_fn: syn::ItemFn = syn::parse_str(
+            r#"pub fn pure_direct(x: u32) -> u32 {
+                let y = helper(x).wrapping_add(1);
+                let v = vec![y, self::other(y)];
+                v[0]
+            }"#,
+        )
+        .unwrap();
+        assert!(!fn_contains_indirect_call(&direct_fn));
+
+        for fn_src in [
+            "pub fn a(x: u32, cb: fn(u32) -> u32) -> u32 { cb(x) }",
+            "pub fn b(x: u32) -> u32 { let f = |n: u32| n + 1; f(x) }",
+            "pub fn c(s: &Holder, x: u32) -> u32 { (s.cb)(x) }",
+            "pub fn d(t: &[fn(u32) -> u32], x: u32) -> u32 { t[0](x) }",
+            "pub fn e(x: u32) -> u32 { custom_dispatch!(x) }",
+        ] {
+            let item: syn::ItemFn = syn::parse_str(fn_src).unwrap();
+            assert!(
+                fn_contains_indirect_call(&item),
+                "expected indirect call in: {fn_src}"
+            );
+        }
+    }
+
+    #[test]
+    fn indirect_call_guard_flips_when_only_dup_is_address_taken() {
+        let src = r#"pub fn alpha(x: u32, cb: fn(u32, fn(u32, u32) -> u32) -> u32) -> u32 {
+    if x == 0 {
+        return 1;
+    }
+    let y = x.wrapping_mul(3).wrapping_add(7);
+    let _ = cb;
+    let g: fn(u32, u32) -> u32 = combine;
+    cb(x - 1, g).wrapping_add(y)
+}
+
+pub fn beta(n: u32, cb: fn(u32, fn(u32, u32) -> u32) -> u32) -> u32 {
+    if n == 0 {
+        return 1;
+    }
+    let z = n.wrapping_mul(3).wrapping_add(7);
+    let _ = cb;
+    let g: fn(u32, u32) -> u32 = combine;
+    cb(n - 1, g).wrapping_add(z)
+}
+
+fn combine(a: u32, b: u32) -> u32 {
+    a.wrapping_add(b)
+}
+
+pub fn make_beta_fp() -> fn(u32, fn(u32, fn(u32, u32) -> u32) -> u32) -> u32 {
+    beta
+}
+"#;
+        let (plan, sources) = analyze_and_plan_small(&[("src/lib.rs", src)], ExtractConfig::default());
+        assert_eq!(plan.actions.len(), 1, "{:#?}", plan.manual_plans);
+        assert_eq!(plan.actions[0].canonical.symbol, "beta");
+        assert_eq!(plan.actions[0].duplicate.symbol, "alpha");
+        let edits: Vec<&FileEdit> = plan.actions[0].edits.iter().collect();
+        let rewritten = apply_file_edits(
+            sources
+                .get(&("demo".to_owned(), "src/lib.rs".to_owned()))
+                .map(String::as_str),
+            &edits,
+        )
+        .unwrap();
+        assert!(rewritten.contains("self::beta(x, cb)"), "{rewritten}");
+        assert!(!rewritten.contains("self::alpha"), "{rewritten}");
+    }
+
+    #[test]
+    fn indirect_call_guard_fails_closed_when_both_are_address_taken() {
+        let src = r#"pub fn alpha(x: u32, cb: fn(u32) -> u32) -> u32 {
+    if x == 0 {
+        return 1;
+    }
+    let y = x.wrapping_mul(5).wrapping_add(11);
+    cb(x - 1).wrapping_add(y)
+}
+
+pub fn beta(n: u32, cb: fn(u32) -> u32) -> u32 {
+    if n == 0 {
+        return 1;
+    }
+    let z = n.wrapping_mul(5).wrapping_add(11);
+    cb(n - 1).wrapping_add(z)
+}
+
+pub fn table() -> [fn(u32, fn(u32) -> u32) -> u32; 2] {
+    [alpha, beta]
+}
+"#;
+        let (plan, _) = analyze_and_plan_small(&[("src/lib.rs", src)], ExtractConfig::default());
+        assert!(plan.actions.is_empty(), "{:#?}", plan.actions);
+        assert!(
+            plan.manual_plans.iter().any(|p| matches!(
+                &p.reason,
+                ManualPlanReason::NotAutoExtractable { detail }
+                    if detail.contains("indirect-call") && detail.contains("cycle")
+            )),
+            "{:#?}",
+            plan.manual_plans
+        );
+    }
+
+    #[test]
+    fn indirect_call_guard_detects_transitive_callee_and_transitive_caller() {
+        let src = r#"pub fn alpha(x: u32, cb: fn(u32) -> u32) -> u32 {
+    if x == 0 {
+        return 1;
+    }
+    let y = x.wrapping_mul(7).wrapping_add(3);
+    relay(x - 1, cb).wrapping_add(y)
+}
+
+pub fn beta(n: u32, cb: fn(u32) -> u32) -> u32 {
+    if n == 0 {
+        return 1;
+    }
+    let z = n.wrapping_mul(7).wrapping_add(3);
+    relay(n - 1, cb).wrapping_add(z)
+}
+
+fn relay(v: u32, cb: fn(u32) -> u32) -> u32 {
+    cb(v)
+}
+
+fn wrap_alpha(x: u32) -> u32 {
+    alpha(x, identity)
+}
+
+fn wrap_beta(x: u32) -> u32 {
+    beta(x, identity)
+}
+
+fn identity(v: u32) -> u32 {
+    v
+}
+
+pub fn hooks() -> [fn(u32) -> u32; 2] {
+    [wrap_alpha, wrap_beta]
+}
+"#;
+        let (plan, _) = analyze_and_plan_small(&[("src/lib.rs", src)], ExtractConfig::default());
+        assert!(plan.actions.is_empty(), "{:#?}", plan.actions);
+        assert!(
+            plan.manual_plans.iter().any(|p| matches!(
+                &p.reason,
+                ManualPlanReason::NotAutoExtractable { detail }
+                    if detail.contains("indirect-call") && detail.contains("cycle")
+            )),
+            "{:#?}",
+            plan.manual_plans
+        );
+    }
+
+    #[test]
+    fn indirect_call_guard_has_no_false_positives_without_both_conditions() {
+        // Case A: address-taken dup, but NO indirect call reachable from canon -> safe!
+        let direct_addr_taken = r#"pub fn alpha(x: u32) -> u32 {
+    let mut acc = x.wrapping_mul(3);
+    acc = acc.wrapping_add(17);
+    acc ^ x.rotate_left(2)
+}
+
+pub fn beta(n: u32) -> u32 {
+    let mut total = n.wrapping_mul(3);
+    total = total.wrapping_add(17);
+    total ^ n.rotate_left(2)
+}
+
+pub fn table() -> [fn(u32) -> u32; 2] {
+    [alpha, beta]
+}
+"#;
+        let (plan, _) =
+            analyze_and_plan_small(&[("src/lib.rs", direct_addr_taken)], ExtractConfig::default());
+        assert_eq!(plan.actions.len(), 1, "{:#?}", plan.manual_plans);
+        assert_eq!(plan.actions[0].canonical.symbol, "alpha");
+        assert_eq!(plan.actions[0].duplicate.symbol, "beta");
+
+        // Case B: indirect call in canon, but NEITHER dup nor any caller is address-taken -> safe!
+        let indirect_no_addr = r#"pub fn alpha(x: u32, cb: fn(u32) -> u32) -> u32 {
+    if x == 0 {
+        return 1;
+    }
+    let y = x.wrapping_mul(5).wrapping_add(11);
+    cb(x - 1).wrapping_add(y)
+}
+
+pub fn beta(n: u32, cb: fn(u32) -> u32) -> u32 {
+    if n == 0 {
+        return 1;
+    }
+    let z = n.wrapping_mul(5).wrapping_add(11);
+    cb(n - 1).wrapping_add(z)
+}
+"#;
+        let (plan, _) =
+            analyze_and_plan_small(&[("src/lib.rs", indirect_no_addr)], ExtractConfig::default());
+        assert_eq!(plan.actions.len(), 1, "{:#?}", plan.manual_plans);
+        assert_eq!(plan.actions[0].canonical.symbol, "alpha");
+        assert_eq!(plan.actions[0].duplicate.symbol, "beta");
     }
 }
