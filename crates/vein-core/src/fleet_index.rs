@@ -980,8 +980,16 @@ fn index_single_crate(
         }
     }
 
+    const MAX_LEAN_SIG_TEMPLATE_BYTES: usize = 4096;
+
     for (source_path, source) in lean_files {
         let extracted = crate::lang::lean::extract_lean(source, min_fn_tokens, usize::MAX);
+        let full_decl_spans: BTreeMap<(&str, usize), usize> = extracted
+            .units
+            .iter()
+            .filter(|u| matches!(u.kind, UnitKind::Function | UnitKind::Method))
+            .map(|u| ((u.symbol_name.as_str(), u.start_line), u.end_line))
+            .collect();
         for unit in &extracted.units {
             let is_stmt = unit.kind == UnitKind::Block && unit.symbol_name.ends_with("#statement");
             if unit.is_test
@@ -1009,13 +1017,26 @@ fn index_single_crate(
                 .filter_map(|t| t.strip_prefix("$p")?.parse::<usize>().ok())
                 .max()
                 .map_or(0, |m| m + 1);
+            let signature = if is_stmt
+                && let Some(base_symbol) = unit.symbol_name.strip_suffix("#statement")
+                && let Some(&full_end_line) = full_decl_spans.get(&(base_symbol, unit.start_line))
+                && let Some(template) = slice_lean_decl_template(
+                    source,
+                    unit.start_line,
+                    full_end_line,
+                    MAX_LEAN_SIG_TEMPLATE_BYTES,
+                ) {
+                format!("lean {} := {template}", unit.symbol_name)
+            } else {
+                format!("lean {} ({source_path})", unit.symbol_name)
+            };
             fn_entries.push(FleetLeafEntry {
                 crate_name: input.crate_name.clone(),
                 package_name: input.package_name.clone(),
                 repo: input.repo.clone(),
                 qualified_path,
                 fn_name,
-                signature: format!("lean {} ({source_path})", unit.symbol_name),
+                signature,
                 param_count,
                 source_path: source_path.clone(),
                 start_line: unit.start_line,
@@ -1085,6 +1106,33 @@ pub fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
     out.push_str(&s[..cut]);
     out.push_str(SUFFIX);
     out
+}
+
+/// Slice 1-based inclusive lines `[start_line..=end_line]` from Lean `source`, trimmed and
+/// bounded to at most `max_bytes` UTF-8 bytes.
+fn slice_lean_decl_template(
+    source: &str,
+    start_line: usize,
+    end_line: usize,
+    max_bytes: usize,
+) -> Option<String> {
+    let start_idx = start_line.saturating_sub(1);
+    let end_idx = end_line.max(start_line);
+    let count = end_idx.saturating_sub(start_idx);
+    if count == 0 || max_bytes == 0 {
+        return None;
+    }
+    let sliced: String = source
+        .lines()
+        .skip(start_idx)
+        .take(count)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let trimmed = sliced.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(truncate_utf8_bytes(trimmed, max_bytes))
 }
 
 /// Derive crate-internal module segments for a Rust library source file, returning
@@ -2399,13 +2447,17 @@ pub fn hex_nibble(b: u8) -> Option<u8> {
             "expected Lean def indexed: {:?}",
             index.entries
         );
+        let stmt_entry = index
+            .entries
+            .iter()
+            .find(|e| e.fn_name == "clamp_nonneg#statement")
+            .unwrap_or_else(|| panic!("expected Lean #statement indexed: {:?}", index.entries));
         assert!(
-            index
-                .entries
-                .iter()
-                .any(|e| e.fn_name == "clamp_nonneg#statement"),
-            "expected Lean #statement indexed: {:?}",
-            index.entries
+            stmt_entry
+                .signature
+                .starts_with("lean clamp_nonneg#statement := theorem clamp_nonneg"),
+            "expected bounded theorem body stored in #statement signature: {}",
+            stmt_entry.signature
         );
         assert!(
             index.type_entries.iter().any(|t| t.name == "SliceView"),

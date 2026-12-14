@@ -707,10 +707,7 @@ impl McpServer {
                             diagnostic.counterpart_start_line,
                         )
                     });
-                McpSimilarResult {
-                    diagnostic,
-                    proof_template,
-                }
+                McpSimilarResult::new(diagnostic, proof_template)
             })
             .collect();
 
@@ -723,12 +720,13 @@ impl McpServer {
                     item.diagnostic.counterpart_path.as_str(),
                 ))
             {
-                item.proof_template = extract_source_proof_template(
+                let template = extract_source_proof_template(
                     src,
                     &item.diagnostic.counterpart_path,
                     &item.diagnostic.counterpart_symbol,
                     item.diagnostic.counterpart_start_line,
                 );
+                item.attach_proof_template(template);
             }
         }
 
@@ -1831,7 +1829,7 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name": "vein_find_similar",
-            "description": "Search before writing: report functions, methods, Lean theorems/goal statements, and Verus specs already in `repos`, `fleet_index`, or `lean_elab_json` that match a snippet (Rust items/method/body, Lean declaration/goal statement, or elaborated `Lean.Expr` S-expression), ranked by similarity. Matched Lean `#statement` / elaborated Lean theorems and Verus `#spec` results include a bounded `proof_template` with the verified proof body.",
+            "description": "Search before writing: report functions, methods, Lean theorems/goal statements, and Verus specs already in `repos`, `fleet_index`, or `lean_elab_json` that match a snippet (Rust items/method/body, Lean declaration/goal statement, or elaborated `Lean.Expr` S-expression), ranked by similarity. Matched Lean `#statement` / elaborated Lean theorems and Verus `#spec` results include a bounded `proof_template` and structured `proof_guidance` (`tactics`, `shared_delegate`, `sound`).",
             "annotations": read_only,
             "inputSchema": {
                 "type": "object",
@@ -2218,23 +2216,355 @@ fn optional_lean_elab_json_arg(args: &Args) -> Result<Vec<PathBuf>, String> {
     )
 }
 
+/// Sorted Lean 4 tactic keywords surfaced in `proof_guidance.tactics`.
+///
+/// Kept strictly sorted in ASCII lexicographic order for `binary_search`.
+/// Intentionally excludes unsound placeholders (`sorry`, `admit`).
+const LEAN_TACTIC_KEYWORDS: &[&str] = &[
+    "ac_rfl",
+    "aesop",
+    "all_goals",
+    "any_goals",
+    "apply",
+    "assumption",
+    "bv_decide",
+    "by_cases",
+    "by_contra",
+    "calc",
+    "cases",
+    "change",
+    "clear",
+    "congr",
+    "constructor",
+    "contradiction",
+    "contrapose",
+    "decide",
+    "done",
+    "dsimp",
+    "exact",
+    "exfalso",
+    "exists",
+    "ext",
+    "field_simp",
+    "first",
+    "focus",
+    "funext",
+    "generalize",
+    "grind",
+    "have",
+    "induction",
+    "injection",
+    "intro",
+    "intros",
+    "linarith",
+    "nlinarith",
+    "nomatch",
+    "norm_num",
+    "obtain",
+    "omega",
+    "positivity",
+    "push_neg",
+    "rcases",
+    "refine",
+    "rename_i",
+    "repeat",
+    "revert",
+    "rewrite",
+    "rfl",
+    "ring",
+    "rintro",
+    "rw",
+    "show",
+    "simp",
+    "simp_all",
+    "simpa",
+    "specialize",
+    "split",
+    "subst",
+    "suffices",
+    "tauto",
+    "trivial",
+    "try",
+    "unfold",
+];
+
+/// Structured proof-synthesis guidance attached to matched Lean `#statement` and Verus `#spec`
+/// results (omitted on non-statement matches for backwards compatibility).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProofGuidance {
+    /// Deterministically sorted Lean 4 tactic keywords and `vein_tactic_*` macros observed inside
+    /// the matched `proof_template`.
+    tactics: Vec<String>,
+    /// Ready-to-use `VeinShared.<name>` delegation hint when the matched theorem lives inside
+    /// `namespace VeinShared` or a `VeinShared.lean` module.
+    shared_delegate: Option<String>,
+    /// Whether `proof_template` is present and free of `sorry` / `admit` / `axiom` / `sorryAx`.
+    sound: bool,
+}
+
+impl ProofGuidance {
+    fn to_json(&self) -> Value {
+        json!({
+            "tactics": self.tactics,
+            "shared_delegate": self.shared_delegate,
+            "sound": self.sound,
+        })
+    }
+}
+
 /// One `vein_find_similar` result: an [`OctetSeamDiagnostic`] plus an optional bounded
-/// verified `proof_template` for matched Lean `#statement` / elaborated theorems and Verus `#spec`s.
+/// verified `proof_template` and `proof_guidance` for matched Lean `#statement` / elaborated
+/// theorems and Verus `#spec`s.
 #[derive(Debug, Clone)]
 struct McpSimilarResult {
     diagnostic: OctetSeamDiagnostic,
     proof_template: Option<String>,
+    proof_guidance: Option<ProofGuidance>,
 }
 
 impl McpSimilarResult {
+    fn new(diagnostic: OctetSeamDiagnostic, proof_template: Option<String>) -> Self {
+        let proof_guidance = build_proof_guidance(&diagnostic, proof_template.as_deref());
+        Self {
+            diagnostic,
+            proof_template,
+            proof_guidance,
+        }
+    }
+
+    fn attach_proof_template(&mut self, proof_template: Option<String>) {
+        self.proof_template = proof_template;
+        self.proof_guidance =
+            build_proof_guidance(&self.diagnostic, self.proof_template.as_deref());
+    }
+
     fn to_json(&self) -> Result<Value, String> {
         let mut val = serde_json::to_value(&self.diagnostic)
             .map_err(|e| format!("failed to encode diagnostic: {e}"))?;
-        if let (Some(template), Some(obj)) = (&self.proof_template, val.as_object_mut()) {
-            obj.insert("proof_template".to_owned(), Value::String(template.clone()));
+        if let Some(obj) = val.as_object_mut() {
+            if let Some(template) = &self.proof_template {
+                obj.insert("proof_template".to_owned(), Value::String(template.clone()));
+            }
+            if let Some(guidance) = &self.proof_guidance {
+                obj.insert("proof_guidance".to_owned(), guidance.to_json());
+            }
         }
         Ok(val)
     }
+}
+
+fn is_statement_diagnostic(diagnostic: &OctetSeamDiagnostic) -> bool {
+    diagnostic.rule_id != RULE_TYPE_SHAPE_CLONE
+        && (diagnostic.counterpart_symbol.ends_with("#statement")
+            || diagnostic.counterpart_symbol.ends_with("#spec"))
+}
+
+fn build_proof_guidance(
+    diagnostic: &OctetSeamDiagnostic,
+    proof_template: Option<&str>,
+) -> Option<ProofGuidance> {
+    if !is_statement_diagnostic(diagnostic) {
+        return None;
+    }
+    let is_lean = diagnostic.counterpart_symbol.ends_with("#statement");
+    let tactics = match (is_lean, proof_template) {
+        (true, Some(tpl)) => extract_lean_tactics(tpl),
+        _ => Vec::new(),
+    };
+    let shared_delegate = if is_lean {
+        extract_shared_delegate(&diagnostic.counterpart_symbol, &diagnostic.counterpart_path)
+    } else {
+        None
+    };
+    let sound = proof_template
+        .is_some_and(|tpl| vein_core::extract::check_lean_proof_soundness(None, tpl).is_ok());
+    Some(ProofGuidance {
+        tactics,
+        shared_delegate,
+        sound,
+    })
+}
+
+fn is_vein_shared_lean_path(path: &str) -> bool {
+    let normalized = path.replace('\\', "/");
+    normalized == "VeinShared.lean" || normalized.ends_with("/VeinShared.lean")
+}
+
+/// Extract a ready-to-use `VeinShared.<name>` delegation hint if the matched Lean theorem lives
+/// inside `namespace VeinShared` (including crate-prefixed fleet-index paths such as
+/// `crate_name::VeinShared::lemma#statement`) or in a `VeinShared.lean` module.
+fn extract_shared_delegate(counterpart_symbol: &str, counterpart_path: &str) -> Option<String> {
+    let base = counterpart_symbol
+        .strip_suffix("#statement")
+        .unwrap_or(counterpart_symbol);
+    let segments: Vec<&str> = base.split("::").filter(|s| !s.is_empty()).collect();
+    if let Some(pos) = segments.iter().position(|&seg| seg == "VeinShared")
+        && pos + 1 < segments.len()
+    {
+        return Some(format!("VeinShared.{}", segments[pos + 1..].join(".")));
+    }
+    if is_vein_shared_lean_path(counterpart_path)
+        && let Some(&leaf) = segments.last()
+    {
+        return Some(format!("VeinShared.{leaf}"));
+    }
+    None
+}
+
+/// Advance past a Lean comment (`-- ...` or nested `/- ... -/`), double-quoted string literal,
+/// char literal (`'c'` / `'\n'`), or guillemet identifier (`«...»`) starting at `i`.
+///
+/// Returns `Some(next_index)` when a non-code construct was consumed.
+fn skip_lean_non_code(bytes: &[u8], i: usize) -> Option<usize> {
+    let b = *bytes.get(i)?;
+    if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
+        let mut j = i + 2;
+        while j < bytes.len() && bytes[j] != b'\n' {
+            j += 1;
+        }
+        return Some(j);
+    }
+    if b == b'/' && bytes.get(i + 1) == Some(&b'-') {
+        let mut j = i + 2;
+        let mut depth = 1usize;
+        while j < bytes.len() && depth > 0 {
+            if bytes[j] == b'/' && bytes.get(j + 1) == Some(&b'-') {
+                depth += 1;
+                j += 2;
+            } else if bytes[j] == b'-' && bytes.get(j + 1) == Some(&b'/') {
+                depth -= 1;
+                j += 2;
+            } else {
+                j += 1;
+            }
+        }
+        return Some(j);
+    }
+    if b == b'"' {
+        let mut j = i + 1;
+        while j < bytes.len() {
+            if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                j += 2;
+                continue;
+            }
+            if bytes[j] == b'"' {
+                return Some(j + 1);
+            }
+            j += 1;
+        }
+        return Some(j);
+    }
+    if b == b'\'' {
+        // Char literal `'c'` or escaped char literal `'\n'` (avoid consuming identifier primes).
+        if bytes.get(i + 1) == Some(&b'\\')
+            && bytes.get(i + 3) == Some(&b'\'')
+            && bytes.get(i + 2).is_some()
+        {
+            return Some(i + 4);
+        }
+        if let Some(&ch) = bytes.get(i + 1)
+            && ch != b'\''
+            && ch != b'\n'
+            && bytes.get(i + 2) == Some(&b'\'')
+        {
+            return Some(i + 3);
+        }
+    }
+    // Guillemet identifier `«...»` (UTF-8 `\xc2\xab` .. `\xc2\xbb`).
+    if b == 0xc2 && bytes.get(i + 1) == Some(&0xab) {
+        let mut j = i + 2;
+        while j < bytes.len() {
+            if bytes[j] == 0xc2 && bytes.get(j + 1) == Some(&0xbb) {
+                return Some(j + 2);
+            }
+            j += 1;
+        }
+        return Some(j);
+    }
+    None
+}
+
+/// If `proof_template` begins with a Lean declaration header (`theorem`, `lemma`, `def`, ...),
+/// return the byte offset immediately after its top-level `:=` so header identifiers are not
+/// mistaken for proof tactics; otherwise return `0`.
+fn lean_proof_body_start(proof_template: &str) -> usize {
+    let trimmed = proof_template.trim_start();
+    let starts_with_decl = matches!(
+        leading_lean_decl_word(trimmed),
+        Some("theorem" | "lemma" | "def" | "abbrev" | "example" | "instance")
+    );
+    if !starts_with_decl {
+        return 0;
+    }
+    let bytes = proof_template.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        if let Some(next) = skip_lean_non_code(bytes, i) {
+            i = next;
+            continue;
+        }
+        match bytes[i] {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b':' if depth == 0 && bytes.get(i + 1) == Some(&b'=') => return i + 2,
+            _ => {}
+        }
+        i += 1;
+    }
+    0
+}
+
+/// Deterministically extract a sorted list of Lean 4 tactic keywords and `vein_tactic_*` macros
+/// observed in the proof body of `proof_template`, ignoring comments, strings, char literals,
+/// guillemet identifiers, and dot-qualified projections (e.g. `Nat.add_zero`, `Eq.subst`).
+fn extract_lean_tactics(proof_template: &str) -> Vec<String> {
+    let start = lean_proof_body_start(proof_template);
+    let body = proof_template.get(start..).unwrap_or(proof_template);
+    let bytes = body.as_bytes();
+    let mut tactics = BTreeSet::new();
+    let mut i = 0usize;
+    let mut after_dot = false;
+
+    while i < bytes.len() {
+        if let Some(next) = skip_lean_non_code(bytes, i) {
+            after_dot = false;
+            i = next;
+            continue;
+        }
+        let b = bytes[i];
+        if b == b'.' {
+            after_dot = true;
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let ident_start = i;
+            i += 1;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric()
+                    || matches!(bytes[i], b'_' | b'\'' | b'?' | b'!'))
+            {
+                i += 1;
+            }
+            if !after_dot && let Some(raw_ident) = body.get(ident_start..i) {
+                if raw_ident.starts_with("vein_tactic_") {
+                    tactics.insert(raw_ident.trim_end_matches(['?', '!']).to_owned());
+                } else {
+                    let base = raw_ident.trim_end_matches(['?', '!']);
+                    if LEAN_TACTIC_KEYWORDS.binary_search(&base).is_ok() {
+                        tactics.insert(base.to_owned());
+                    }
+                }
+            }
+            after_dot = false;
+            continue;
+        }
+        after_dot = false;
+        i += 1;
+    }
+
+    tactics.into_iter().collect()
 }
 
 /// Prepared snippet ready for matching against fleet index, repo corpus, and/or `lean_elab_json`.
@@ -2506,13 +2836,25 @@ fn fleet_match_to_diagnostic(
     }
 }
 
-/// Extract a bounded `proof_template` from a `FleetLeafEntry` created from `--lean-elab-json`.
+/// Extract a bounded `proof_template` from a `FleetLeafEntry` whose `signature` carries a
+/// verified proof body or elaborated `value_expr` (`lean-elab <sym> := <expr>`,
+/// `lean <sym> := <proof>`, `verus <sym> := <proof>`, or a direct Lean/Verus declaration).
 fn extract_fleet_entry_proof_template(
     entry: &vein_core::fleet_index::FleetLeafEntry,
 ) -> Option<String> {
-    let rest = entry.signature.strip_prefix("lean-elab ")?;
-    let (_, value_expr) = rest.split_once(" := ")?;
-    bound_proof_template(value_expr, MAX_PROOF_TEMPLATE_BYTES)
+    for prefix in ["lean-elab ", "lean ", "verus "] {
+        if let Some(rest) = entry.signature.strip_prefix(prefix) {
+            let (_, body) = rest.split_once(" := ")?;
+            return bound_proof_template(body, MAX_PROOF_TEMPLATE_BYTES);
+        }
+    }
+    if entry.qualified_path.ends_with("#statement") && entry.signature.contains(" := ") {
+        return bound_proof_template(&entry.signature, MAX_PROOF_TEMPLATE_BYTES);
+    }
+    if entry.qualified_path.ends_with("#spec") && entry.signature.contains('{') {
+        return bound_proof_template(&entry.signature, MAX_PROOF_TEMPLATE_BYTES);
+    }
+    None
 }
 
 fn query_fleet_index_for_candidate(
@@ -2537,10 +2879,7 @@ fn query_fleet_index_for_candidate(
                 let proof_template = extract_fleet_entry_proof_template(&m.best_match.entry);
                 ranked.push((
                     m.best_match.match_kind,
-                    McpSimilarResult {
-                        diagnostic,
-                        proof_template,
-                    },
+                    McpSimilarResult::new(diagnostic, proof_template),
                 ));
             }
         }
@@ -2595,10 +2934,7 @@ fn query_fleet_index_for_candidate(
                         && e.start_line == diagnostic.counterpart_start_line
                 })
                 .and_then(extract_fleet_entry_proof_template);
-            McpSimilarResult {
-                diagnostic,
-                proof_template,
-            }
+            McpSimilarResult::new(diagnostic, proof_template)
         })
         .collect())
 }
@@ -2698,10 +3034,7 @@ fn query_lean_elab_json_files(
                     diagnostic.counterpart_start_line,
                 ))
                 .cloned();
-            McpSimilarResult {
-                diagnostic,
-                proof_template,
-            }
+            McpSimilarResult::new(diagnostic, proof_template)
         })
         .collect();
     Ok((modules_scanned, results))
@@ -4529,6 +4862,297 @@ mod tests {
         assert_eq!(
             bound_proof_template("   \n\t  ", MAX_PROOF_TEMPLATE_BYTES),
             None
+        );
+    }
+
+    #[test]
+    fn lean_tactic_keywords_table_is_strictly_sorted() {
+        assert!(
+            LEAN_TACTIC_KEYWORDS.windows(2).all(|w| w[0] < w[1]),
+            "LEAN_TACTIC_KEYWORDS must remain strictly sorted for binary_search"
+        );
+        assert!(LEAN_TACTIC_KEYWORDS.binary_search(&"sorry").is_err());
+        assert!(LEAN_TACTIC_KEYWORDS.binary_search(&"admit").is_err());
+    }
+
+    #[test]
+    fn extract_lean_tactics_and_shared_delegate_helpers_are_deterministic() {
+        let thm = concat!(
+            "theorem simp_header_omega (n : Nat) : n + 0 = n := by\n",
+            "  -- linarith in comment must be ignored\n",
+            "  /- nested /- ring -/ aesop comment -/\n",
+            "  let note := \"decide\"\n",
+            "  induction n with\n",
+            "  | zero => rfl\n",
+            "  | succ k ih =>\n",
+            "    rw [Nat.add_succ]\n",
+            "    simp? [ih]\n",
+            "    omega\n",
+        );
+        assert_eq!(
+            extract_lean_tactics(thm),
+            vec!["induction", "omega", "rfl", "rw", "simp"]
+        );
+
+        let macro_thm = "theorem p (n : Nat) : n + 0 = n := by vein_tactic_add_zero\n";
+        assert_eq!(
+            extract_lean_tactics(macro_thm),
+            vec!["vein_tactic_add_zero"]
+        );
+
+        // Bare `by ...` block with a `let :=` inside must keep tactics before `let :=`.
+        let bare_by = "by\n  intro x\n  let k := x + 1\n  exact Eq.rfl\n";
+        assert_eq!(extract_lean_tactics(bare_by), vec!["exact", "intro"]);
+
+        assert_eq!(
+            extract_shared_delegate("VeinShared::add_zero#statement", "lean/Shared.lean"),
+            Some("VeinShared.add_zero".to_owned())
+        );
+        assert_eq!(
+            extract_shared_delegate(
+                "math_lib::VeinShared::Arith::add_zero#statement",
+                "lean/Arith.lean"
+            ),
+            Some("VeinShared.Arith.add_zero".to_owned())
+        );
+        assert_eq!(
+            extract_shared_delegate("math_lib::add_zero#statement", "lean/VeinShared.lean"),
+            Some("VeinShared.add_zero".to_owned())
+        );
+        assert_eq!(
+            extract_shared_delegate("add_zero#statement", "lean/Arith.lean"),
+            None
+        );
+        assert_eq!(
+            extract_shared_delegate(
+                "NotVeinShared::add_zero#statement",
+                "lean/NotVeinShared.lean"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn find_similar_proof_guidance_reports_tactics_shared_delegate_and_soundness() {
+        let dir = TempDir::new("proof-guidance");
+        dir.write(
+            "lean/VeinShared.lean",
+            concat!(
+                "namespace VeinShared\n",
+                "theorem add_zero_shared (x : Nat) : x + 0 = x := by\n",
+                "  induction x with\n",
+                "  | zero => rfl\n",
+                "  | succ k ih =>\n",
+                "    simp [Nat.succ_add, ih]\n",
+                "    omega\n",
+                "end VeinShared\n",
+            ),
+        );
+        dir.write(
+            "lean/Draft.lean",
+            concat!(
+                "theorem mul_one_draft (y : Nat) : y * 1 = y := by\n",
+                "  sorry\n",
+                "\n",
+                "theorem macro_closed (z : Nat) : z + 1 = Nat.succ z := by\n",
+                "  vein_tactic_succ_norm\n",
+            ),
+        );
+
+        let mut server = McpServer::new();
+
+        // 1. Verified theorem inside `namespace VeinShared` -> tactics + shared_delegate + sound: true.
+        let (is_err, shared_res) = call_on(
+            &mut server,
+            "vein_find_similar",
+            json!({
+                "snippet": "theorem goal_add_zero (n : Nat) : n + 0 = n := by sorry",
+                "language": "lean",
+                "unit_filter": "statement",
+                "repos": [dir.path_str("")],
+            }),
+        );
+        assert!(!is_err, "{shared_res}");
+        let hit = &shared_res["results"][0];
+        let guidance = &hit["proof_guidance"];
+        assert_eq!(
+            guidance["tactics"],
+            json!(["induction", "omega", "rfl", "simp"]),
+            "{hit:#}"
+        );
+        assert_eq!(
+            guidance["shared_delegate"],
+            json!("VeinShared.add_zero_shared"),
+            "{hit:#}"
+        );
+        assert_eq!(guidance["sound"], json!(true), "{hit:#}");
+
+        // 2. Unsound `sorry` draft -> sound: false, no shared_delegate, empty tactics.
+        let (is_err, draft_res) = call_on(
+            &mut server,
+            "vein_find_similar",
+            json!({
+                "snippet": "theorem goal_mul_one (m : Nat) : m * 1 = m := by sorry",
+                "language": "lean",
+                "unit_filter": "statement",
+                "repos": [dir.path_str("")],
+            }),
+        );
+        assert!(!is_err, "{draft_res}");
+        let draft_hit = &draft_res["results"][0];
+        assert_eq!(
+            draft_hit["proof_guidance"]["sound"],
+            json!(false),
+            "{draft_hit:#}"
+        );
+        assert_eq!(
+            draft_hit["proof_guidance"]["tactics"],
+            json!([]),
+            "{draft_hit:#}"
+        );
+        assert!(
+            draft_hit["proof_guidance"]["shared_delegate"].is_null(),
+            "{draft_hit:#}"
+        );
+
+        // 3. `vein_tactic_*` macro theorem -> surfaces macro name in tactics + sound: true.
+        let (is_err, macro_res) = call_on(
+            &mut server,
+            "vein_find_similar",
+            json!({
+                "snippet": "theorem goal_succ (a : Nat) : a + 1 = Nat.succ a := by sorry",
+                "language": "lean",
+                "unit_filter": "statement",
+                "repos": [dir.path_str("")],
+            }),
+        );
+        assert!(!is_err, "{macro_res}");
+        let macro_hit = &macro_res["results"][0];
+        assert_eq!(
+            macro_hit["proof_guidance"]["tactics"],
+            json!(["vein_tactic_succ_norm"]),
+            "{macro_hit:#}"
+        );
+        assert_eq!(
+            macro_hit["proof_guidance"]["sound"],
+            json!(true),
+            "{macro_hit:#}"
+        );
+
+        // 4. Non-statement match (`unit_filter: "proof"`) omits `proof_guidance` for backwards compat.
+        let (is_err, proof_res) = call_on(
+            &mut server,
+            "vein_find_similar",
+            json!({
+                "snippet": concat!(
+                    "theorem other (m : Nat) : m + 1 = Nat.succ m := by\n",
+                    "  induction m with\n",
+                    "  | zero => rfl\n",
+                    "  | succ j ih =>\n",
+                    "    simp [Nat.succ_add, ih]\n",
+                    "    omega\n",
+                ),
+                "language": "lean",
+                "unit_filter": "proof",
+                "repos": [dir.path_str("")],
+            }),
+        );
+        assert!(!is_err, "{proof_res}");
+        assert_eq!(proof_res["result_count"], 1, "{proof_res}");
+        assert!(
+            proof_res["results"][0].get("proof_guidance").is_none(),
+            "non-statement matches must omit proof_guidance: {proof_res:#}"
+        );
+    }
+
+    #[test]
+    fn find_similar_fleet_index_surfaces_surface_lean_proof_template_and_guidance() {
+        let dir = TempDir::new("fleet-proof-guidance");
+        let input = vein_core::fleet_index::LeafCrateInput {
+            crate_name: "verified_proofs".to_owned(),
+            package_name: "verified-proofs".to_owned(),
+            repo: "verified-proofs".to_owned(),
+            files: vec![
+                (
+                    "lean/VeinShared.lean".to_owned(),
+                    concat!(
+                        "namespace VeinShared\n",
+                        "theorem zero_add_shared (x : Nat) : 0 + x = x := by\n",
+                        "  induction x with\n",
+                        "  | zero => rfl\n",
+                        "  | succ k ih => simp [Nat.add_succ, ih]\n",
+                        "end VeinShared\n",
+                    )
+                    .to_owned(),
+                ),
+                (
+                    "lean/Unsound.lean".to_owned(),
+                    "theorem sub_self_draft (x : Nat) : x - x = 0 := by\n  sorry\n".to_owned(),
+                ),
+            ],
+        };
+        let cfg = AnalysisConfig {
+            min_fn_tokens: 6,
+            ..AnalysisConfig::default()
+        };
+        let index = FleetLeafIndex::build(&[input], &cfg);
+        let index_path = dir.0.join("verified-fleet-index.json");
+        fs::write(&index_path, index.to_json_bytes().unwrap()).unwrap();
+
+        let mut server = McpServer::new();
+        let (is_err, res) = call_on(
+            &mut server,
+            "vein_find_similar",
+            json!({
+                "snippet": "theorem goal (n : Nat) : 0 + n = n := by sorry",
+                "language": "lean",
+                "unit_filter": "statement",
+                "fleet_index": index_path.to_str().unwrap(),
+            }),
+        );
+        assert!(!is_err, "{res}");
+        assert_eq!(res["fleet_index_matches"], 1, "{res}");
+        let hit = &res["results"][0];
+        assert!(
+            hit["proof_template"]
+                .as_str()
+                .unwrap()
+                .contains("theorem zero_add_shared"),
+            "{hit:#}"
+        );
+        assert_eq!(
+            hit["proof_guidance"]["tactics"],
+            json!(["induction", "rfl", "simp"]),
+            "{hit:#}"
+        );
+        assert_eq!(
+            hit["proof_guidance"]["shared_delegate"],
+            json!("VeinShared.zero_add_shared"),
+            "{hit:#}"
+        );
+        assert_eq!(hit["proof_guidance"]["sound"], json!(true), "{hit:#}");
+
+        let (is_err, bad_res) = call_on(
+            &mut server,
+            "vein_find_similar",
+            json!({
+                "snippet": "theorem goal_sub (m : Nat) : m - m = 0 := by sorry",
+                "language": "lean",
+                "unit_filter": "statement",
+                "fleet_index": index_path.to_str().unwrap(),
+            }),
+        );
+        assert!(!is_err, "{bad_res}");
+        assert_eq!(bad_res["fleet_index_matches"], 1, "{bad_res}");
+        let bad_hit = &bad_res["results"][0];
+        assert_eq!(
+            bad_hit["proof_guidance"]["sound"],
+            json!(false),
+            "{bad_hit:#}"
+        );
+        assert!(
+            bad_hit["proof_guidance"]["shared_delegate"].is_null(),
+            "{bad_hit:#}"
         );
     }
 }
