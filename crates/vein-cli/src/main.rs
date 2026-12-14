@@ -43,11 +43,12 @@ use vein_core::arch_seams::{ArchAuditConfig, VendorDriftStatus, run_arch_audit};
 use vein_core::cairn::{emit_cairn_proposals, emit_unit_graph_cairn_proposals};
 use vein_core::config::VeinFileConfig;
 use vein_core::extract::{
-    AutoParameterize, BlockExtractionPolicy, CreateSharedCratePolicy, CrossCrateExtraction,
-    DEFAULT_LEAN_MIN_TOKENS, DEFAULT_NICKEL_MIN_TOKENS, DepDelegationPolicy, ExtractConfig,
-    ExtractionActionKind, ExtractionPlan, FileEdit, LeanExtractConfig, ManualPlanReason,
-    MethodExtraction, NickelExtractConfig, PrivateInlinePolicy, SemanticInferencePolicy,
-    SourceKey, apply_file_edits, check_lean_proof_soundness_tokens,
+    AlgoConsolidateConfig, AutoParameterize, BlockExtractionPolicy, CreateSharedCratePolicy,
+    CrossCrateExtraction, DEFAULT_LEAN_MIN_TOKENS, DEFAULT_NICKEL_MIN_TOKENS,
+    DEFAULT_SHARED_CRATE_NAME, DepDelegationPolicy, ExtractConfig, ExtractionActionKind,
+    ExtractionPlan, FileEdit, LeanExtractConfig, ManualPlanReason, MethodExtraction,
+    NickelExtractConfig, PrivateInlinePolicy, SemanticInferencePolicy, SourceKey, apply_file_edits,
+    build_algo_consolidation_edits, check_lean_proof_soundness_tokens, plan_algo_consolidation,
     plan_cross_repo_nickel_extraction, plan_extractions_with_unit_graph, plan_lean_extractions,
     plan_nickel_extractions, render_unified_diff, sanitize_lean_ident,
     synthesize_lean_equiv_bundle, validate_lean_target, validate_nickel_target,
@@ -62,6 +63,10 @@ use vein_core::octet_api::{
 use vein_core::ratchet::{BaselineSnapshot, diff_against_baseline};
 use vein_core::schema_drift::{
     SchemaAlignment, SchemaDriftConfig, detect_cross_language_schema_drift,
+};
+use vein_core::semantic_drift::{
+    DriftCandidate, DriftRelation, DriftSite, SemanticDriftConfig, SemanticDriftFinding,
+    classify_drift_probes, find_semantic_drift_candidates, parse_bv_decide_counterexample,
 };
 use vein_core::unit_graph::{UnitGraph, plan_shared_lib_bundles};
 use vein_core::workspace::WorkspaceGraph;
@@ -1817,6 +1822,443 @@ fn run_audit_arch(cli: &CliArgs) -> Result<(), String> {
     Ok(())
 }
 
+fn resolve_lean_binary() -> Result<PathBuf, String> {
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join("lean");
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let elan_lean = PathBuf::from(home).join(".elan/bin/lean");
+        if elan_lean.is_file() {
+            return Ok(elan_lean);
+        }
+    }
+    Err("Lean 4 binary `lean` not found in PATH or $HOME/.elan/bin/lean".to_owned())
+}
+
+fn verify_emitted_lean_file(lean_bin: &Path, lean_path: &Path) -> Result<(), String> {
+    let on_disk = fs::read_to_string(lean_path)
+        .map_err(|e| format!("failed to read {}: {e}", lean_path.display()))?;
+    check_lean_proof_soundness_tokens(&on_disk)?;
+    let output = Command::new(lean_bin)
+        .arg(lean_path)
+        .output()
+        .map_err(|e| format!("failed to execute {}: {e}", lean_bin.display()))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        let detail = match (stderr.is_empty(), stdout.is_empty()) {
+            (false, true) => stderr,
+            (true, false) => stdout,
+            (false, false) => format!("{stderr}\n{stdout}"),
+            (true, true) => format!("exit status {}", output.status),
+        };
+        Err(detail)
+    }
+}
+
+fn run_lean_probe_source(lean_bin: &Path, lean_src: &str, tag: &str) -> (bool, String) {
+    if let Err(err) = check_lean_proof_soundness_tokens(lean_src) {
+        return (false, err);
+    }
+    static PROBE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = PROBE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = std::env::temp_dir().join(format!(
+        "vein-lean-probe-{tag}-{}-{seq}.lean",
+        std::process::id()
+    ));
+    if let Err(e) = fs::write(&tmp, lean_src) {
+        return (false, format!("failed to write temp Lean probe: {e}"));
+    }
+    let output = Command::new(lean_bin).arg(&tmp).output();
+    let _ = fs::remove_file(&tmp);
+    match output {
+        Ok(out) => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let combined = format!("{stdout}\n{stderr}");
+            (out.status.success(), combined)
+        }
+        Err(e) => (false, format!("failed to execute lean: {e}")),
+    }
+}
+
+fn probe_semantic_drift_candidates(
+    lean_bin: &Path,
+    candidates: &[DriftCandidate],
+) -> Vec<SemanticDriftFinding> {
+    let mut findings: Vec<SemanticDriftFinding> = candidates
+        .par_iter()
+        .enumerate()
+        .filter_map(|(idx, cand)| {
+            let (equiv_ok, _) =
+                run_lean_probe_source(lean_bin, &cand.equiv_probe_lean, &format!("eq-{idx}"));
+            if equiv_ok {
+                return None;
+            }
+            let left_imp_right = cand
+                .left_implies_right_lean
+                .as_deref()
+                .is_some_and(|src| run_lean_probe_source(lean_bin, src, &format!("lr-{idx}")).0);
+            let right_imp_left = cand
+                .right_implies_left_lean
+                .as_deref()
+                .is_some_and(|src| run_lean_probe_source(lean_bin, src, &format!("rl-{idx}")).0);
+            let relation = classify_drift_probes(false, left_imp_right, right_imp_left);
+
+            let counterexample = cand.pointwise_cex_lean.as_deref().and_then(|src| {
+                let (ok, out) = run_lean_probe_source(lean_bin, src, &format!("cex-{idx}"));
+                if ok {
+                    None
+                } else {
+                    parse_bv_decide_counterexample(&out)
+                }
+            });
+
+            Some(SemanticDriftFinding {
+                canonical_algo_hash: cand.canonical_algo_hash.clone(),
+                drift_algo_hash: cand.drift_algo_hash.clone(),
+                relation,
+                signature_key: cand.signature_key.clone(),
+                shared_names: cand.shared_names.clone(),
+                token_similarity: cand.token_similarity,
+                canonical_ir: cand.canonical_ir.clone(),
+                drift_ir: cand.drift_ir.clone(),
+                canonical_sites: cand.canonical_sites.clone(),
+                drift_sites: cand.drift_sites.clone(),
+                counterexample,
+            })
+        })
+        .collect();
+
+    findings.sort_by(|a, b| {
+        let rank = |r: DriftRelation| match r {
+            DriftRelation::StrictlyWeaker => 0u8,
+            DriftRelation::Incomparable => 1u8,
+            DriftRelation::StrictlyStronger => 2u8,
+            DriftRelation::ProvenEquivalent => 3u8,
+        };
+        (
+            rank(a.relation),
+            a.shared_names.is_empty(),
+            std::cmp::Reverse(a.canonical_sites.len()),
+            std::cmp::Reverse(a.drift_sites.len()),
+            a.canonical_sites.first(),
+            a.drift_sites.first(),
+        )
+            .cmp(&(
+                rank(b.relation),
+                b.shared_names.is_empty(),
+                std::cmp::Reverse(b.canonical_sites.len()),
+                std::cmp::Reverse(b.drift_sites.len()),
+                b.canonical_sites.first(),
+                b.drift_sites.first(),
+            ))
+    });
+    findings
+}
+
+fn run_find_semantic_drift(cli: &CliArgs) -> Result<(), String> {
+    reject_sarif(cli, "--find-semantic-drift")?;
+    let rust_only = BTreeSet::from([SourceLanguage::Rust]);
+    let walked = walk_cli_repos(cli, &rust_only)?;
+    let sources: Vec<(String, String, String)> = walked
+        .files
+        .into_iter()
+        .map(|(_, repo, path, src)| (repo, path, src))
+        .collect();
+    let cfg = SemanticDriftConfig {
+        min_nodes: cli.min_tokens.unwrap_or(3),
+        min_similarity: cli.explicit_min_jaccard.unwrap_or(0.55),
+    };
+    let candidates = find_semantic_drift_candidates(&sources, &cfg);
+    let findings = if candidates.is_empty() {
+        Vec::new()
+    } else {
+        let lean_bin = resolve_lean_binary()?;
+        probe_semantic_drift_candidates(&lean_bin, &candidates)
+    };
+
+    let strictly_weaker = findings
+        .iter()
+        .filter(|f| f.relation == DriftRelation::StrictlyWeaker)
+        .count();
+    let strictly_stronger = findings
+        .iter()
+        .filter(|f| f.relation == DriftRelation::StrictlyStronger)
+        .count();
+    let incomparable = findings
+        .iter()
+        .filter(|f| f.relation == DriftRelation::Incomparable)
+        .count();
+
+    let mut out = std::io::stdout().lock();
+    match cli.format {
+        OutputFormat::Sarif => {
+            return Err("--sarif cannot be combined with --find-semantic-drift".to_owned());
+        }
+        OutputFormat::Json => {
+            let payload = serde_json::json!({
+                "mode": "semantic-drift",
+                "finding_count": findings.len(),
+                "strictly_weaker_count": strictly_weaker,
+                "strictly_stronger_count": strictly_stronger,
+                "incomparable_count": incomparable,
+                "findings": findings,
+            });
+            serde_json::to_writer_pretty(&mut out, &payload)
+                .map_err(|e| format!("failed to write JSON output: {e}"))?;
+            writeln!(out).map_err(|e| format!("failed to write output: {e}"))?;
+        }
+        OutputFormat::Human => {
+            writeln!(
+                out,
+                "semantic-drift: {} finding(s) ({} strictly-weaker, {} strictly-stronger, {} incomparable)",
+                findings.len(),
+                strictly_weaker,
+                strictly_stronger,
+                incomparable
+            )
+            .map_err(|e| format!("failed to write output: {e}"))?;
+            for f in &findings {
+                let rel = match f.relation {
+                    DriftRelation::StrictlyWeaker => "strictly-weaker",
+                    DriftRelation::StrictlyStronger => "strictly-stronger",
+                    DriftRelation::Incomparable => "incomparable",
+                    DriftRelation::ProvenEquivalent => "proven-equivalent",
+                };
+                let cex = f
+                    .counterexample
+                    .as_deref()
+                    .map(|c| format!(" | counterexample: {c}"))
+                    .unwrap_or_default();
+                let shared = if f.shared_names.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [shared: {}]", f.shared_names.join(", "))
+                };
+                writeln!(
+                    out,
+                    "  [{rel}] {} fn(s) vs {} canonical fn(s) ({}){shared}{cex}",
+                    f.drift_sites.len(),
+                    f.canonical_sites.len(),
+                    f.signature_key
+                )
+                .map_err(|e| format!("failed to write output: {e}"))?;
+                for site in &f.drift_sites {
+                    writeln!(
+                        out,
+                        "    drift: {}/{}:{} {}",
+                        site.repo, site.path, site.line, site.symbol
+                    )
+                    .map_err(|e| format!("failed to write output: {e}"))?;
+                }
+            }
+        }
+    }
+    out.flush()
+        .map_err(|e| format!("failed to flush output: {e}"))
+}
+
+fn run_consolidate_algo_equiv(cli: &CliArgs) -> Result<(), String> {
+    reject_sarif(cli, "--consolidate-algo-equiv")?;
+    let rust_only = BTreeSet::from([SourceLanguage::Rust]);
+    let walked = walk_cli_repos(cli, &rust_only)?;
+
+    let mut sources_map: BTreeMap<SourceKey, String> = BTreeMap::new();
+    let mut flat_sources: Vec<(String, String, String)> = Vec::new();
+    for (_, repo, path, src) in walked.files {
+        flat_sources.push((repo.clone(), path.clone(), src.clone()));
+        sources_map.insert((repo, path), src);
+    }
+
+    let mut manifests_map: BTreeMap<SourceKey, String> = BTreeMap::new();
+    let mut repo_roots: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let manifest_walk_opts = WalkOptions {
+        include_tests: false,
+        excludes: cli.excludes.clone(),
+    };
+    for (repo_name, repo_dir) in resolve_repo_names(&cli.repos)? {
+        let canonical_dir = canonical_or_self(repo_dir);
+        for (rel_path, source) in walk_cargo_manifests(&canonical_dir, &manifest_walk_opts)? {
+            manifests_map.insert((repo_name.clone(), rel_path), source);
+        }
+        repo_roots.insert(repo_name, canonical_dir);
+    }
+
+    let config = AlgoConsolidateConfig {
+        min_nodes: cli.min_tokens.unwrap_or(3),
+        min_cluster_size: 2,
+        shared_crate_name: cli
+            .shared_crate_name
+            .clone()
+            .unwrap_or_else(|| DEFAULT_SHARED_CRATE_NAME.to_owned()),
+        symbol_filter: None,
+    };
+    let plan = plan_algo_consolidation(&sources_map, &manifests_map, &config)?;
+    let lean_bin = resolve_lean_binary()?;
+
+    // Kernel-verify EVERY candidate member's Lean 4 equivalence proof (`canonical ≡ member`)
+    // before generating any edit: optimistic single bundle first, parallel per-member fallback.
+    let mut verified_ids: BTreeSet<String> = BTreeSet::new();
+    let total_members: usize = plan.classes.iter().map(|c| c.members.len()).sum();
+    if total_members > 0 {
+        let bundle_matches = plan.as_bundle_matches();
+        let all_sound = bundle_matches.iter().all(|m| {
+            m.lean_proof
+                .as_deref()
+                .is_none_or(|s| check_lean_proof_soundness_tokens(s).is_ok())
+        });
+        let bundle_ok = if total_members > 1 && all_sound {
+            let bundle_src = synthesize_lean_equiv_bundle(&bundle_matches);
+            run_lean_probe_source(&lean_bin, &bundle_src, "consolidate-bundle").0
+        } else {
+            false
+        };
+        if bundle_ok {
+            for cls in &plan.classes {
+                for m in &cls.members {
+                    verified_ids.insert(m.id.clone());
+                }
+            }
+        } else {
+            let jobs: Vec<(String, String)> = plan
+                .classes
+                .iter()
+                .flat_map(|c| c.members.iter().map(|m| (m.id.clone(), m.lean_proof.clone())))
+                .collect();
+            let results: Vec<(String, bool)> = jobs
+                .into_par_iter()
+                .enumerate()
+                .map(|(i, (id, proof))| {
+                    let ok = run_lean_probe_source(&lean_bin, &proof, &format!("cons-{i}")).0;
+                    (id, ok)
+                })
+                .collect();
+            for (id, ok) in results {
+                if ok {
+                    verified_ids.insert(id);
+                }
+            }
+        }
+    }
+
+    // Opt-in `--adopt-drift`: adopt Lean-certified `strictly-weaker` drift sites that share
+    // an exact symbol name with a consolidated canonical class.
+    let mut adopted_drift: BTreeMap<String, Vec<DriftSite>> = BTreeMap::new();
+    let mut drift_findings: Vec<SemanticDriftFinding> = Vec::new();
+    if cli.adopt_drift {
+        let drift_cfg = SemanticDriftConfig {
+            min_nodes: config.min_nodes,
+            min_similarity: cli.explicit_min_jaccard.unwrap_or(0.55),
+        };
+        let cands = find_semantic_drift_candidates(&flat_sources, &drift_cfg);
+        drift_findings = probe_semantic_drift_candidates(&lean_bin, &cands);
+        for f in &drift_findings {
+            if f.relation == DriftRelation::StrictlyWeaker && !f.shared_names.is_empty() {
+                adopted_drift
+                    .entry(f.canonical_algo_hash.clone())
+                    .or_default()
+                    .extend(f.drift_sites.iter().cloned());
+            }
+        }
+    }
+
+    let built = build_algo_consolidation_edits(
+        &plan,
+        &verified_ids,
+        &adopted_drift,
+        &sources_map,
+        &manifests_map,
+    )?;
+
+    let apply = cli.extract_mode == ExtractMode::Apply;
+    let mut apply_outcomes: Vec<serde_json::Value> = Vec::new();
+    let mut apply_errors: Vec<String> = Vec::new();
+    if apply && !built.edits.is_empty() {
+        let mut edits_by_repo: BTreeMap<String, Vec<FileEdit>> = BTreeMap::new();
+        for edit in &built.edits {
+            edits_by_repo
+                .entry(edit.repo.clone())
+                .or_default()
+                .push(edit.clone());
+        }
+        for (repo_name, repo_edits) in edits_by_repo {
+            let Some(repo_dir) = repo_roots.get(&repo_name) else {
+                apply_errors.push(format!("missing repository root for `{repo_name}`"));
+                continue;
+            };
+            let res = apply_edits_to_repo(repo_dir, &repo_name, &repo_edits, &cli.verify_mode);
+            if !res.is_ok() {
+                apply_errors.push(
+                    res.error_message()
+                        .unwrap_or("consolidation apply failed")
+                        .to_owned(),
+                );
+            }
+            apply_outcomes.push(res.to_json());
+        }
+    }
+
+    let mut out = std::io::stdout().lock();
+    match cli.format {
+        OutputFormat::Sarif => {
+            return Err("--sarif cannot be combined with --consolidate-algo-equiv".to_owned());
+        }
+        OutputFormat::Json => {
+            let payload = serde_json::json!({
+                "mode": "consolidate-algo-equiv",
+                "applied": apply,
+                "shared_crate_name": built.shared_crate_name,
+                "lean_verified_members": verified_ids.len(),
+                "consolidated_classes": built.consolidated_classes,
+                "rewritten_functions": built.rewritten_functions,
+                "adopted_drift_functions": built.adopted_drift_functions,
+                "pruned_dead_items": built.pruned_dead_items,
+                "touched_crates": built.touched_crates,
+                "drift_findings": drift_findings,
+                "unified_diff": built.unified_diff,
+                "outcomes": apply_outcomes,
+            });
+            serde_json::to_writer_pretty(&mut out, &payload)
+                .map_err(|e| format!("failed to write JSON output: {e}"))?;
+            writeln!(out).map_err(|e| format!("failed to write output: {e}"))?;
+        }
+        OutputFormat::Human => {
+            let verb = if apply { "applied" } else { "dry-run" };
+            writeln!(
+                out,
+                "consolidate-algo-equiv ({verb}): shared crate `{}`, {} class(es), {} function(s) rewritten ({} Lean-verified, {} adopted drift), {} dead item(s) pruned across {} crate(s)",
+                built.shared_crate_name,
+                built.consolidated_classes,
+                built.rewritten_functions,
+                verified_ids.len(),
+                built.adopted_drift_functions,
+                built.pruned_dead_items,
+                built.touched_crates.len()
+            )
+            .map_err(|e| format!("failed to write output: {e}"))?;
+            if !apply && !built.unified_diff.is_empty() {
+                write!(out, "{}", built.unified_diff)
+                    .map_err(|e| format!("failed to write diff: {e}"))?;
+            }
+        }
+    }
+    out.flush()
+        .map_err(|e| format!("failed to flush output: {e}"))?;
+
+    if !apply_errors.is_empty() {
+        return Err(apply_errors.join("; "));
+    }
+    Ok(())
+}
+
 fn run_find_algo_equiv(cli: &CliArgs) -> Result<(), String> {
     fn build_emitted_record(
         match_index: usize,
@@ -1841,47 +2283,6 @@ fn run_find_algo_equiv(cli: &CliArgs) -> Result<(), String> {
         insert_opt("verified", verified.map(serde_json::Value::Bool));
         insert_opt("error", error.map(serde_json::Value::String));
         serde_json::Value::Object(obj)
-    }
-
-    fn resolve_lean_binary() -> Result<PathBuf, String> {
-        if let Some(path_var) = std::env::var_os("PATH") {
-            for dir in std::env::split_paths(&path_var) {
-                let candidate = dir.join("lean");
-                if candidate.is_file() {
-                    return Ok(candidate);
-                }
-            }
-        }
-        if let Some(home) = std::env::var_os("HOME") {
-            let elan_lean = PathBuf::from(home).join(".elan/bin/lean");
-            if elan_lean.is_file() {
-                return Ok(elan_lean);
-            }
-        }
-        Err("Lean 4 binary `lean` not found in PATH or $HOME/.elan/bin/lean".to_owned())
-    }
-
-    fn verify_emitted_lean_file(lean_bin: &Path, lean_path: &Path) -> Result<(), String> {
-        let on_disk = fs::read_to_string(lean_path)
-            .map_err(|e| format!("failed to read {}: {e}", lean_path.display()))?;
-        check_lean_proof_soundness_tokens(&on_disk)?;
-        let output = Command::new(lean_bin)
-            .arg(lean_path)
-            .output()
-            .map_err(|e| format!("failed to execute {}: {e}", lean_bin.display()))?;
-        if output.status.success() {
-            Ok(())
-        } else {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-            let detail = match (stderr.is_empty(), stdout.is_empty()) {
-                (false, true) => stderr,
-                (true, false) => stdout,
-                (false, false) => format!("{stderr}\n{stdout}"),
-                (true, true) => format!("exit status {}", output.status),
-            };
-            Err(detail)
-        }
     }
 
     reject_sarif(cli, "--find-algo-equiv")?;
@@ -2185,6 +2586,12 @@ fn run(cli: &CliArgs) -> Result<(), String> {
     }
     if cli.find_algo_equiv {
         return run_find_algo_equiv(cli);
+    }
+    if cli.find_semantic_drift {
+        return run_find_semantic_drift(cli);
+    }
+    if cli.consolidate_algo_equiv {
+        return run_consolidate_algo_equiv(cli);
     }
     if cli.format == OutputFormat::Sarif && cli.extract_mode != ExtractMode::Off {
         return Err("--sarif cannot be combined with --extract/--apply".to_owned());

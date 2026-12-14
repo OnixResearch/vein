@@ -2981,7 +2981,7 @@ fn glob_match_segment(pat: &[u8], text: &[u8]) -> bool {
 
 /// Produce a root `Cargo.toml` edit adding `member_dir` to `[workspace].members`, or `Ok(None)`
 /// if existing `[workspace].members` globs/entries already cover it.
-fn workspace_member_edit(
+pub(super) fn workspace_member_edit(
     repo: &str,
     root_src: &str,
     workspace_table: &toml::Table,

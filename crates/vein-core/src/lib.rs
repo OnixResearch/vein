@@ -29,6 +29,7 @@ pub mod sarif;
 pub mod schema_drift;
 pub(crate) mod scope;
 pub mod semantic;
+pub mod semantic_drift;
 pub mod types;
 pub mod unit_graph;
 pub mod workspace;

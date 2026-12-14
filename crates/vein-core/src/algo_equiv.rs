@@ -2041,16 +2041,105 @@ pub struct AlgoEquivalenceMatch {
     pub lean_proof: Option<String>,
 }
 
-struct IndexedAlgoFn {
-    repo: String,
-    path: String,
-    symbol: String,
-    line: usize,
-    canonical_ir: String,
-    algo_hash: String,
-    exact_hash: Option<String>,
-    item_fn: syn::ItemFn,
-    lean_ctx: LeanSynthesisContext,
+pub(crate) struct IndexedAlgoFn {
+    pub(crate) repo: String,
+    pub(crate) path: String,
+    pub(crate) symbol: String,
+    pub(crate) line: usize,
+    pub(crate) canonical_ir: String,
+    pub(crate) algo_hash: String,
+    pub(crate) exact_hash: Option<String>,
+    pub(crate) item_fn: syn::ItemFn,
+    pub(crate) lean_ctx: LeanSynthesisContext,
+}
+
+/// Index all pure non-test Rust functions across `sources` that lower to [`AlgoExpr`] with
+/// at least `min_nodes` nodes, returning them grouped deterministically by `(param_count, algo_hash)`.
+pub(crate) fn index_algo_functions(
+    sources: &[(String, String, String)],
+    min_nodes: usize,
+) -> BTreeMap<(usize, String), Vec<IndexedAlgoFn>> {
+    let mut groups: BTreeMap<(usize, String), Vec<IndexedAlgoFn>> = BTreeMap::new();
+
+    for (repo, path, source) in sources {
+        let Ok(file) = syn::parse_file(source) else {
+            continue;
+        };
+
+        let extracted = extract_syn_file(&file, source.lines().count(), 1, 1);
+        let mut exact_hashes: BTreeMap<(String, usize), String> = BTreeMap::new();
+        for unit in extracted.units {
+            let short_name = unit
+                .symbol_name
+                .rsplit("::")
+                .next()
+                .unwrap_or(&unit.symbol_name)
+                .to_owned();
+            exact_hashes.insert((short_name, unit.start_line), unit.strict_blake3);
+        }
+
+        let mut fns = Vec::new();
+        let empty_consts = PrimitiveConstMap::new();
+        collect_non_test_fns_with_consts(&file.items, &empty_consts, &mut fns);
+
+        let mut helpers: BTreeMap<String, (usize, AlgoExpr)> = BTreeMap::new();
+        let mut helper_asts: BTreeMap<String, &syn::ItemFn> = BTreeMap::new();
+        let empty_helpers = BTreeMap::new();
+        for (f, consts) in &fns {
+            if let Some(ir) = lower_item_fn_with_context(f, &empty_helpers, consts)
+                && ir.node_count() <= 32
+            {
+                let name = f.sig.ident.to_string();
+                helpers.insert(name.clone(), (f.sig.inputs.len(), ir));
+                helper_asts.insert(name, *f);
+            }
+        }
+
+        for (f, consts) in fns {
+            let Some(ir) = lower_item_fn_with_context(f, &helpers, &consts) else {
+                continue;
+            };
+            if ir.node_count() < min_nodes {
+                continue;
+            }
+            let Some((canonical_ir, algo_hash)) = canonicalize_algo_expr(&ir) else {
+                continue;
+            };
+            let symbol = f.sig.ident.to_string();
+            let line = f.sig.ident.span().start().line;
+            let exact_hash = exact_hashes.get(&(symbol.clone(), line)).cloned();
+            let param_count = f.sig.inputs.len();
+            let picked_helpers = collect_referenced_helpers(f, &helper_asts);
+            let lean_ctx = LeanSynthesisContext::new(consts, picked_helpers);
+
+            groups
+                .entry((param_count, algo_hash.clone()))
+                .or_default()
+                .push(IndexedAlgoFn {
+                    repo: repo.clone(),
+                    path: path.clone(),
+                    symbol,
+                    line,
+                    canonical_ir,
+                    algo_hash,
+                    exact_hash,
+                    item_fn: f.clone(),
+                    lean_ctx,
+                });
+        }
+    }
+
+    for members in groups.values_mut() {
+        members.sort_by(|a, b| {
+            (a.repo.as_str(), a.path.as_str(), a.line, a.symbol.as_str()).cmp(&(
+                b.repo.as_str(),
+                b.path.as_str(),
+                b.line,
+                b.symbol.as_str(),
+            ))
+        });
+    }
+    groups
 }
 
 fn collect_non_test_fns_with_consts<'a>(
@@ -2146,93 +2235,13 @@ pub fn find_algorithmic_equivalences(
     sources: &[(String, String, String)],
     min_nodes: usize,
 ) -> Vec<AlgoEquivalenceMatch> {
-    let mut groups: BTreeMap<(usize, String), Vec<IndexedAlgoFn>> = BTreeMap::new();
-
-    for (repo, path, source) in sources {
-        let Ok(file) = syn::parse_file(source) else {
-            continue;
-        };
-
-        // Syntactic exact hashes from `normalize::extract_syn_file` to distinguish
-        // AST-identical clones from AST-different algorithmic equivalences.
-        let extracted = extract_syn_file(&file, source.lines().count(), 1, 1);
-        let mut exact_hashes: BTreeMap<(String, usize), String> = BTreeMap::new();
-        for unit in extracted.units {
-            let short_name = unit
-                .symbol_name
-                .rsplit("::")
-                .next()
-                .unwrap_or(&unit.symbol_name)
-                .to_owned();
-            exact_hashes.insert((short_name, unit.start_line), unit.strict_blake3);
-        }
-
-        let mut fns = Vec::new();
-        let empty_consts = PrimitiveConstMap::new();
-        collect_non_test_fns_with_consts(&file.items, &empty_consts, &mut fns);
-
-        // First pass: collect small pure helper functions in this file for bounded inlining.
-        let mut helpers: BTreeMap<String, (usize, AlgoExpr)> = BTreeMap::new();
-        let mut helper_asts: BTreeMap<String, &syn::ItemFn> = BTreeMap::new();
-        let empty_helpers = BTreeMap::new();
-        for (f, consts) in &fns {
-            if let Some(ir) = lower_item_fn_with_context(f, &empty_helpers, consts)
-                && ir.node_count() <= 32
-            {
-                let name = f.sig.ident.to_string();
-                helpers.insert(name.clone(), (f.sig.inputs.len(), ir));
-                helper_asts.insert(name, *f);
-            }
-        }
-
-        // Second pass: lower every function with same-file helper inlining and saturate.
-        for (f, consts) in fns {
-            let Some(ir) = lower_item_fn_with_context(f, &helpers, &consts) else {
-                continue;
-            };
-            if ir.node_count() < min_nodes {
-                continue;
-            }
-            let Some((canonical_ir, algo_hash)) = canonicalize_algo_expr(&ir) else {
-                continue;
-            };
-            let symbol = f.sig.ident.to_string();
-            let line = f.sig.ident.span().start().line;
-            let exact_hash = exact_hashes.get(&(symbol.clone(), line)).cloned();
-            let param_count = f.sig.inputs.len();
-            let picked_helpers = collect_referenced_helpers(f, &helper_asts);
-            let lean_ctx = LeanSynthesisContext::new(consts, picked_helpers);
-
-            groups
-                .entry((param_count, algo_hash.clone()))
-                .or_default()
-                .push(IndexedAlgoFn {
-                    repo: repo.clone(),
-                    path: path.clone(),
-                    symbol,
-                    line,
-                    canonical_ir,
-                    algo_hash,
-                    exact_hash,
-                    item_fn: f.clone(),
-                    lean_ctx,
-                });
-        }
-    }
+    let groups = index_algo_functions(sources, min_nodes);
 
     let mut matches = Vec::new();
-    for mut members in groups.into_values() {
+    for members in groups.into_values() {
         if members.len() < 2 {
             continue;
         }
-        members.sort_by(|a, b| {
-            (a.repo.as_str(), a.path.as_str(), a.line, a.symbol.as_str()).cmp(&(
-                b.repo.as_str(),
-                b.path.as_str(),
-                b.line,
-                b.symbol.as_str(),
-            ))
-        });
 
         for i in 0..members.len() {
             for j in (i + 1)..members.len() {

@@ -518,6 +518,24 @@ struct RawArgs {
     /// during `--find-algo-equiv` (combinable with `--verify-lake`).
     #[arg(long, value_name = "DIR", requires = "find_algo_equiv")]
     emit_lean_proofs: Option<PathBuf>,
+    /// Find non-equivalent near-clone pure functions across crates and probe them with Lean 4
+    /// (`bv_decide`) to classify `strictly-weaker`/`strictly-stronger` semantic drift with
+    /// concrete counterexamples.
+    #[arg(long)]
+    find_semantic_drift: bool,
+    /// Proof-carrying algorithmic consolidation: verify cross-crate pure equivalence classes
+    /// in Lean 4, scaffold a `#![no_std]` zero-dependency shared crate, delegate every verified
+    /// duplicate, and prune dead `const`/`use` items (dry-run by default; `--apply` writes).
+    #[arg(long)]
+    consolidate_algo_equiv: bool,
+    /// Name of the `#![no_std]` shared crate synthesized by `--consolidate-algo-equiv`
+    /// (default `vein-shared-core`).
+    #[arg(long, value_name = "NAME", requires = "consolidate_algo_equiv")]
+    shared_crate_name: Option<String>,
+    /// Opt-in with `--consolidate-algo-equiv`: also fix and consolidate Lean-proven
+    /// `strictly-weaker` drift sites that share a function name with the canonical class.
+    #[arg(long, requires = "consolidate_algo_equiv")]
+    adopt_drift: bool,
     /// Repository directories to scan (or single target repo for `--apply-edits`, defaulting to `.`).
     #[arg(
         value_name = "REPO_DIR",
@@ -603,6 +621,14 @@ pub struct CliArgs {
     pub find_algo_equiv: bool,
     /// Output directory for synthesized Lean 4 equivalence proofs (`--emit-lean-proofs`).
     pub emit_lean_proofs: Option<PathBuf>,
+    /// Run Lean 4 semantic-drift counterexample finder (`--find-semantic-drift`).
+    pub find_semantic_drift: bool,
+    /// Run proof-carrying algorithmic consolidation (`--consolidate-algo-equiv`).
+    pub consolidate_algo_equiv: bool,
+    /// Shared crate name for `--consolidate-algo-equiv` (`--shared-crate-name`).
+    pub shared_crate_name: Option<String>,
+    /// Adopt Lean-proven `strictly-weaker` same-named drift sites (`--adopt-drift`).
+    pub adopt_drift: bool,
 }
 
 impl CliArgs {
@@ -805,6 +831,10 @@ impl From<RawArgs> for CliArgs {
             audit_arch: raw.audit_arch,
             find_algo_equiv: raw.find_algo_equiv,
             emit_lean_proofs: raw.emit_lean_proofs,
+            find_semantic_drift: raw.find_semantic_drift,
+            consolidate_algo_equiv: raw.consolidate_algo_equiv,
+            shared_crate_name: raw.shared_crate_name,
+            adopt_drift: raw.adopt_drift,
         }
     }
 }

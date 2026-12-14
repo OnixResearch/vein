@@ -479,6 +479,22 @@ impl LeanTy {
         matches!(self, Self::Option(_) | Self::Result { .. })
     }
 
+    /// Deterministic signature key distinguishing `&str` from `&[u8]` and all scalar/ADT types.
+    fn sig_key(&self) -> String {
+        match self {
+            Self::Unit => "()".to_owned(),
+            Self::Scalar(s) => format!("{s:?}"),
+            Self::Str => "&str".to_owned(),
+            Self::ByteSlice => "&[u8]".to_owned(),
+            Self::Option(inner) => format!("Option<{}>", inner.sig_key()),
+            Self::Result { ok, err } => format!("Result<{}, {}>", ok.sig_key(), err.sig_key()),
+            Self::Tuple(elems) => format!(
+                "({})",
+                elems.iter().map(Self::sig_key).collect::<Vec<_>>().join(", ")
+            ),
+        }
+    }
+
     /// Render the Lean 4 type expression. Compound types are parenthesized so the output
     /// is always safe both at top level and as a type constructor argument.
     fn lean_type(&self) -> String {
@@ -4913,6 +4929,237 @@ fn render_lean_equiv_body(
     // Fail-closed self-audit: never emit a proof containing `sorry`/`admit`/`axiom`.
     check_lean_proof_soundness_tokens(&body).ok()?;
     Some(body)
+}
+
+/// Probes synthesized for comparing two same-signature pure functions during semantic-drift
+/// analysis: equivalence, directional implication (`left → right`, `right → left` for
+/// `Bool`-returning validators), and a `bv_decide` pointwise counterexample probe.
+#[derive(Debug, Clone)]
+pub(crate) struct LeanDriftProbes {
+    pub(crate) equiv_lean: String,
+    pub(crate) left_implies_right_lean: Option<String>,
+    pub(crate) right_implies_left_lean: Option<String>,
+    pub(crate) pointwise_cex_lean: Option<String>,
+}
+
+/// Extract a deterministic pure signature key (`&str -> Bool`, etc.) if `func` lies in the
+/// Lean-synthesizable fragment.
+pub(crate) fn extract_lean_sig_key(func: &syn::ItemFn) -> Option<String> {
+    let (params, ret) = extract_pure_sig(func)?;
+    let p_str = params
+        .iter()
+        .map(|(_, ty)| ty.sig_key())
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!("({p_str}) -> {}", ret.sig_key()))
+}
+
+struct ImplicationProbeInput<'a> {
+    left_def: &'a str,
+    right_def: &'a str,
+    strip_prefix_def: &'a str,
+    proof_param_clause: &'a str,
+    antecedent_call: &'a str,
+    consequent_call: &'a str,
+    antecedent_preds: &'a BTreeSet<(ScalarTy, String)>,
+    consequent_preds: &'a BTreeSet<(ScalarTy, String)>,
+}
+
+fn render_implication_probe(input: &ImplicationProbeInput<'_>) -> Option<String> {
+    let mut out = String::new();
+    let _ = writeln!(out, "{LEAN_EQUIV_HEADER}");
+    let _ = writeln!(out, "import Std.Tactic.BVDecide\n");
+    let _ = writeln!(out, "set_option linter.unusedVariables false\n");
+    if !input.strip_prefix_def.is_empty() {
+        out.push_str(input.strip_prefix_def);
+    }
+    out.push_str(input.left_def);
+    out.push_str(input.right_def);
+    let _ = writeln!(
+        out,
+        "theorem __vein_list_all_imp (xs : List UInt8) (p q : UInt8 → Bool)\n    (hpq : ∀ b, p b = true → q b = true) (h : xs.all p = true) : xs.all q = true := by\n  rw [List.all_eq_true] at h ⊢; intro b hb; exact hpq b (h b hb)\n"
+    );
+    let _ = writeln!(out, "theorem vein_drift_imp{} :", input.proof_param_clause);
+    let _ = writeln!(
+        out,
+        "    {} = true → {} = true := by",
+        input.antecedent_call, input.consequent_call
+    );
+    let _ = writeln!(out, "  unfold __vein_left __vein_right");
+    let _ = writeln!(out, "  intro __vein_h");
+    let _ = writeln!(out, "  try simp only [Bool.and_eq_true] at __vein_h ⊢");
+    let _ = writeln!(out, "  first");
+    let _ = writeln!(out, "  | bv_decide (config := {{ acNf := true }})");
+    let _ = writeln!(out, "  | bv_decide");
+    let _ = writeln!(out, "  | grind");
+    let _ = writeln!(out, "  | decide");
+    let mut bridges = 0usize;
+    for (lt, lp) in input.antecedent_preds {
+        for (rt, rp) in input.consequent_preds {
+            if *lt == ScalarTy::U8 && *rt == ScalarTy::U8 && bridges < 8 {
+                bridges += 1;
+                let _ = writeln!(
+                    out,
+                    "  | (have __vein_hi : ∀ (xs : List UInt8), xs.all {lp} = true → xs.all {rp} = true := fun xs h => __vein_list_all_imp xs _ _ (fun __vx __vh => by bv_decide) h; grind)"
+                );
+            }
+        }
+    }
+    check_lean_proof_soundness_tokens(&out).ok()?;
+    Some(out)
+}
+
+/// Synthesize equivalence, directional implication, and pointwise `bv_decide` counterexample
+/// probes for two same-signature pure Rust functions.
+pub(crate) fn synthesize_lean_drift_probes(
+    left: &syn::ItemFn,
+    right: &syn::ItemFn,
+    left_ctx: &LeanSynthesisContext,
+    right_ctx: &LeanSynthesisContext,
+) -> Option<LeanDriftProbes> {
+    let equiv_lean = synthesize_lean_equiv_theorem_with_context(left, right, left_ctx, right_ctx)?;
+    let (left_params, left_ret) = extract_pure_sig(left)?;
+    let (right_params, right_ret) = extract_pure_sig(right)?;
+    if left_ret != right_ret || left_params.len() != right_params.len() {
+        return None;
+    }
+
+    let mut left_tr = LeanTranslator::new(left_ret.clone(), left_ctx);
+    let mut left_lean_params = Vec::with_capacity(left_params.len());
+    for (name, ty) in &left_params {
+        let lname = left_tr.bind(name.clone(), ty.clone());
+        left_lean_params.push(format!("({lname} : {})", ty.lean_type()));
+    }
+    let left_body = left_tr.translate_block(&left.block, &left_ret)?;
+
+    let mut right_tr = LeanTranslator::new(right_ret.clone(), right_ctx);
+    let mut right_lean_params = Vec::with_capacity(right_params.len());
+    for (name, ty) in &right_params {
+        let lname = right_tr.bind(name.clone(), ty.clone());
+        right_lean_params.push(format!("({lname} : {})", ty.lean_type()));
+    }
+    let right_body = right_tr.translate_block(&right.block, &right_ret)?;
+
+    let ret_lean = left_ret.lean_type();
+    let left_sig_args = if left_lean_params.is_empty() {
+        String::new()
+    } else {
+        format!(" {}", left_lean_params.join(" "))
+    };
+    let right_sig_args = if right_lean_params.is_empty() {
+        String::new()
+    } else {
+        format!(" {}", right_lean_params.join(" "))
+    };
+    let left_def = format!("def __vein_left{left_sig_args} : {ret_lean} :=\n  {left_body}\n\n");
+    let right_def = format!("def __vein_right{right_sig_args} : {ret_lean} :=\n  {right_body}\n\n");
+    let strip_prefix_def = if left_tr.needs_strip_prefix || right_tr.needs_strip_prefix {
+        concat!(
+            "def __vein_stripPrefix {α : Type} [BEq α] : List α → List α → Option (List α)\n",
+            "  | rest, [] => Option.some rest\n",
+            "  | x :: rest, p :: ps => if x == p then __vein_stripPrefix rest ps else Option.none\n",
+            "  | [], _ :: _ => Option.none\n\n",
+        )
+    } else {
+        ""
+    };
+
+    let proof_params: Vec<String> = left_params
+        .iter()
+        .enumerate()
+        .map(|(idx, (_, ty))| format!("(arg_{idx} : {})", ty.lean_type()))
+        .collect();
+    let proof_args: Vec<String> = (0..left_params.len())
+        .map(|idx| format!("arg_{idx}"))
+        .collect();
+    let proof_param_clause = if proof_params.is_empty() {
+        String::new()
+    } else {
+        format!(" {}", proof_params.join(" "))
+    };
+    let left_call = if proof_args.is_empty() {
+        "__vein_left".to_owned()
+    } else {
+        format!("__vein_left {}", proof_args.join(" "))
+    };
+    let right_call = if proof_args.is_empty() {
+        "__vein_right".to_owned()
+    } else {
+        format!("__vein_right {}", proof_args.join(" "))
+    };
+
+    let (left_implies_right_lean, right_implies_left_lean) =
+        if left_ret == LeanTy::Scalar(ScalarTy::Bool) {
+            (
+                render_implication_probe(&ImplicationProbeInput {
+                    left_def: &left_def,
+                    right_def: &right_def,
+                    strip_prefix_def,
+                    proof_param_clause: &proof_param_clause,
+                    antecedent_call: &left_call,
+                    consequent_call: &right_call,
+                    antecedent_preds: &left_tr.iter_predicates,
+                    consequent_preds: &right_tr.iter_predicates,
+                }),
+                render_implication_probe(&ImplicationProbeInput {
+                    left_def: &left_def,
+                    right_def: &right_def,
+                    strip_prefix_def,
+                    proof_param_clause: &proof_param_clause,
+                    antecedent_call: &right_call,
+                    consequent_call: &left_call,
+                    antecedent_preds: &right_tr.iter_predicates,
+                    consequent_preds: &left_tr.iter_predicates,
+                }),
+            )
+        } else {
+            (None, None)
+        };
+
+    // Build a focused `bv_decide` counterexample probe:
+    // - For pure scalar functions, directly run `bv_decide` on `__vein_left = __vein_right`.
+    // - For byte-slice / `&str` functions with single closed `UInt8` predicates, compare the
+    //   byte predicates pointwise so `bv_decide` reports the exact diverging byte (e.g. `b = 65` = `'A'`).
+    let pointwise_cex_lean = if left_params.iter().all(|(_, ty)| ty.as_scalar().is_some())
+        && left_ret.as_scalar().is_some()
+    {
+        let mut cex = String::new();
+        let _ = writeln!(cex, "{LEAN_EQUIV_HEADER}");
+        let _ = writeln!(cex, "import Std.Tactic.BVDecide\n");
+        let _ = writeln!(cex, "set_option linter.unusedVariables false\n");
+        cex.push_str(&left_def);
+        cex.push_str(&right_def);
+        let _ = writeln!(cex, "theorem vein_cex{proof_param_clause} :");
+        let _ = writeln!(cex, "    {left_call} = {right_call} := by");
+        let _ = writeln!(cex, "  unfold __vein_left __vein_right");
+        let _ = writeln!(cex, "  bv_decide");
+        Some(cex)
+    } else if left_tr.iter_predicates.len() == 1
+        && right_tr.iter_predicates.len() == 1
+        && let (Some((ScalarTy::U8, lp)), Some((ScalarTy::U8, rp))) = (
+            left_tr.iter_predicates.iter().next(),
+            right_tr.iter_predicates.iter().next(),
+        )
+        && lp != rp
+    {
+        let mut cex = String::new();
+        let _ = writeln!(cex, "{LEAN_EQUIV_HEADER}");
+        let _ = writeln!(cex, "import Std.Tactic.BVDecide\n");
+        let _ = writeln!(cex, "set_option linter.unusedVariables false\n");
+        let _ = writeln!(cex, "theorem vein_byte_cex (b : UInt8) :");
+        let _ = writeln!(cex, "    ({lp} b) = ({rp} b) := by");
+        let _ = writeln!(cex, "  bv_decide");
+        Some(cex)
+    } else {
+        None
+    };
+
+    Some(LeanDriftProbes {
+        equiv_lean,
+        left_implies_right_lean,
+        right_implies_left_lean,
+        pointwise_cex_lean,
+    })
 }
 
 /// Synthesize a standalone, self-contained Lean 4 equivalence theorem proving

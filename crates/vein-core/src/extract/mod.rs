@@ -70,8 +70,9 @@ mod edits;
 mod equivalence;
 mod lean;
 mod lean_anti_unify;
-mod lean_proof;
+pub(crate) mod lean_proof;
 mod methods;
+pub mod algo_consolidate;
 mod nickel;
 mod planner;
 mod resolve;
@@ -85,6 +86,11 @@ pub use acyclicity::{
     adj_can_reach, adj_delegation_is_acyclic, adj_import_dag_addition_is_acyclic,
     adj_would_create_cycle, can_reach, delegation_is_acyclic, import_dag_addition_is_acyclic,
     would_create_cycle,
+};
+pub use algo_consolidate::{
+    AlgoConsolidateConfig, AlgoConsolidationEdits, AlgoConsolidationPlan, ConsolidationClass,
+    ConsolidationMember, DEFAULT_SHARED_CRATE_NAME, SkippedConsolidationMember,
+    build_algo_consolidation_edits, plan_algo_consolidation,
 };
 pub use anti_unify::{ClosureUnification, LiftedOp, anti_unify_with_closures};
 pub use block_extract::{
