@@ -57,6 +57,7 @@
 //! - [`diff`]: unified diff previews.
 //! - [`nickel`]: pure Nickel lexer, `let`-chain analysis, and shared-module extraction.
 
+mod acyclicity;
 mod anti_unify;
 mod block_extract;
 mod cluster_plan;
@@ -80,6 +81,9 @@ use std::collections::BTreeSet;
 
 use crate::index::{CodeUnitRef, ExactMatchKind};
 
+pub use acyclicity::{
+    can_reach, delegation_is_acyclic, import_dag_addition_is_acyclic, would_create_cycle,
+};
 pub use anti_unify::{ClosureUnification, LiftedOp, anti_unify_with_closures};
 pub use block_extract::{
     BlockDataflow, BlockExtraction, CaptureMode, CapturedVar, analyze_block_dataflow,

@@ -199,6 +199,30 @@ let emit_mneme = 8 in
             printf '%s/%s\n' "${VEIN_CLAIM_OWNER:-OnixResearch}" "$_repo_name"
           fi
         }
+        hash_stream() {
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum | awk '{print $1}'
+          elif command -v b3sum >/dev/null 2>&1; then
+            b3sum --no-names
+          else
+            shasum -a 256 | awk '{print $1}'
+          fi
+        }
+        hash_repo_tree() {
+          (
+            cd "$1"
+            LC_ALL=C find . \
+              \( -name .git -o -name .lake -o -name target -o -name node_modules -o -name .direnv -o -name result \) -prune -o \
+              -type f \( -name '*.rs' -o -name '*.ncl' -o -name '*.nix' -o -name '*.py' -o -name '*.ts' -o -name '*.tsx' -o -name '*.lean' -o -name 'Cargo.toml' \) -print \
+            | LC_ALL=C sort \
+            | while IFS= read -r _f; do
+                printf '%s\n' "$_f"
+                hash_stream < "$_f"
+              done
+          ) | hash_stream
+        }
+        HISTORY_FILE="$VEIN_OUT/fixpoint-history.txt"
+        touch "$HISTORY_FILE"
         SESSION_ID="vein-nightly-$$"
         CLAIM_HELD=0
         release_claim() {
@@ -244,7 +268,23 @@ let emit_mneme = 8 in
             exit 1
           fi
           CLAIM_HELD=1
+          PRE_HASH="$(hash_repo_tree "$REPO_DIR")"
+          PRE_ENTRY="$REPO_SLUG $PRE_HASH"
+          LAST_ENTRY="$(awk -v r="$REPO_SLUG" '$1 == r { last = $0 } END { if (last != "") print last }' "$HISTORY_FILE")"
+          if [ "$PRE_ENTRY" != "$LAST_ENTRY" ]; then
+            printf '%s\n' "$PRE_ENTRY" >> "$HISTORY_FILE"
+          fi
           "$VEIN_BIN" --json --extract --apply --verify-auto --deps direct --delegate-deps "$REPO_DIR" > "$VEIN_OUT/tier1-apply-$REPO_NAME.json"
+          POST_HASH="$(hash_repo_tree "$REPO_DIR")"
+          POST_ENTRY="$REPO_SLUG $POST_HASH"
+          if [ "$POST_HASH" != "$PRE_HASH" ]; then
+            if grep -Fxq "$POST_ENTRY" "$HISTORY_FILE"; then
+              printf 'tier1-auto-apply: fixpoint circuit breaker tripped for %s (oscillating tree hash %s already recorded in %s)\n' "$REPO_SLUG" "$POST_HASH" "$HISTORY_FILE" >&2
+              release_claim
+              exit 1
+            fi
+            printf '%s\n' "$POST_ENTRY" >> "$HISTORY_FILE"
+          fi
           APPLIED_COUNT=$((APPLIED_COUNT + 1))
           release_claim
         done

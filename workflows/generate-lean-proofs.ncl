@@ -101,13 +101,68 @@ let verified_fleet_index_publish = 5 in
           printf 'lean_elab=skipped\n'
         fi
       "%,
-      # 4. Hoist shared Lean lemmas, anti-unified theorems, and Tier-1 tactic macros with kernel bisection rollback.
+      # 4. Hoist shared Lean lemmas, anti-unified theorems, and Tier-1 tactic macros with kernel bisection rollback,
+      #    guarded by a .lean tree content-hash fixpoint/oscillation circuit breaker and Pass-2 idempotency check.
       shell_config lean_proof_extract_verify 1800 m%"
         set -eu
         mkdir -p "$PROOF_OUT"
         export PATH="$HOME/.elan/bin:$PATH"
+        hash_stream() {
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum | awk '{print $1}'
+          elif command -v b3sum >/dev/null 2>&1; then
+            b3sum --no-names
+          else
+            shasum -a 256 | awk '{print $1}'
+          fi
+        }
+        hash_lean_tree() {
+          (
+            cd "$1"
+            LC_ALL=C find . \
+              \( -name .git -o -name .lake -o -name target \) -prune -o \
+              -type f -name '*.lean' -print \
+            | LC_ALL=C sort \
+            | while IFS= read -r _f; do
+                printf '%s\n' "$_f"
+                hash_stream < "$_f"
+              done
+          ) | hash_stream
+        }
+        HISTORY_FILE="$PROOF_OUT/fixpoint-history.txt"
+        touch "$HISTORY_FILE"
+        PRE_HASH="$(hash_lean_tree "$TARGET_REPO")"
+        LAST_HASH="$(tail -n 1 "$HISTORY_FILE" 2>/dev/null || true)"
+        if [ "$PRE_HASH" != "$LAST_HASH" ]; then
+          printf '%s\n' "$PRE_HASH" >> "$HISTORY_FILE"
+        fi
         "$VEIN_BIN" --json --lang lean --blocks --parameterize --extract-lean "$SHARED_LEAN_MODULE" --apply --verify-lake "$TARGET_REPO" > "$PROOF_OUT/lean-extract.json"
-        printf 'lean_extract=%s\n' "$PROOF_OUT/lean-extract.json"
+        POST_HASH="$(hash_lean_tree "$TARGET_REPO")"
+        if [ "$POST_HASH" = "$PRE_HASH" ]; then
+          printf 'lean_extract=%s fixpoint=unchanged:%s\n' "$PROOF_OUT/lean-extract.json" "$POST_HASH"
+          exit 0
+        fi
+        if grep -Fxq "$POST_HASH" "$HISTORY_FILE"; then
+          printf 'lean-proof-extract-verify: fixpoint circuit breaker tripped (oscillating .lean tree hash %s already recorded in %s)\n' "$POST_HASH" "$HISTORY_FILE" >&2
+          exit 1
+        fi
+        printf '%s\n' "$POST_HASH" >> "$HISTORY_FILE"
+        PASS2_JSON="$PROOF_OUT/lean-extract-pass2.json"
+        "$VEIN_BIN" --json --lang lean --blocks --parameterize --extract-lean "$SHARED_LEAN_MODULE" "$TARGET_REPO" > "$PASS2_JSON"
+        if command -v jq >/dev/null 2>&1; then
+          PASS2_ACTIONS="$(jq -r '.plan.actions | length' "$PASS2_JSON")"
+        elif command -v python3 >/dev/null 2>&1; then
+          PASS2_ACTIONS="$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["plan"]["actions"]))' "$PASS2_JSON")"
+        elif grep -Eq '"actions"[[:space:]]*:[[:space:]]*\[\]' "$PASS2_JSON"; then
+          PASS2_ACTIONS=0
+        else
+          PASS2_ACTIONS=1
+        fi
+        if [ "$PASS2_ACTIONS" != "0" ]; then
+          printf 'lean-proof-extract-verify: Pass-2 dry-run idempotency circuit breaker tripped (expected 0 actions, got %s in %s)\n' "$PASS2_ACTIONS" "$PASS2_JSON" >&2
+          exit 1
+        fi
+        printf 'lean_extract=%s fixpoint=converged:%s\n' "$PROOF_OUT/lean-extract.json" "$POST_HASH"
       "%,
       # 5. Publish newly verified Rust + Lean proofs (and elaborated Lean.Expr JSON when available) for `vein mcp`.
       shell_config verified_fleet_index_publish 600 m%"
