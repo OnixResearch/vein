@@ -16,8 +16,12 @@ use syn::visit::Visit;
 
 use super::resolve::PatternEnv;
 use crate::macro_ast::{FormatMacroArg, ParsedMacroBody, parse_known_macro};
-use crate::normalize::{PrimitiveConstMap, PrimitiveConstScope, canonicalize_fn_block};
+use crate::normalize::{
+    PrimitiveConstMap, PrimitiveConstScope, canonicalize_fn_block, is_signed_int_type,
+    strip_parens_expr,
+};
 use crate::scope::ConstScope;
+use crate::semantic::pat_idents;
 
 /// Outcome of comparing two candidate functions for safe mechanical delegation.
 pub(super) enum EquivalenceCheck {
@@ -504,10 +508,6 @@ fn static_int_type_name(name: &str) -> Option<&'static str> {
         "isize" => Some("isize"),
         _ => None,
     }
-}
-
-fn is_signed_int_type_name(name: &str) -> bool {
-    matches!(name, "i8" | "i16" | "i32" | "i64" | "i128" | "isize")
 }
 
 fn resolved_int_literal(
@@ -1190,29 +1190,6 @@ fn parse_int_binding(ty: &syn::Type) -> Option<KnownIntBinding> {
     }
 }
 
-fn collect_pat_ident_names(pat: &syn::Pat, out: &mut Vec<String>) {
-    match pat {
-        syn::Pat::Ident(pi) => {
-            out.push(pi.ident.to_string());
-            if let Some((_, sub)) = &pi.subpat {
-                collect_pat_ident_names(sub, out);
-            }
-        }
-        syn::Pat::Or(p) => p.cases.iter().for_each(|c| collect_pat_ident_names(c, out)),
-        syn::Pat::Paren(p) => collect_pat_ident_names(&p.pat, out),
-        syn::Pat::Reference(p) => collect_pat_ident_names(&p.pat, out),
-        syn::Pat::Slice(p) => p.elems.iter().for_each(|e| collect_pat_ident_names(e, out)),
-        syn::Pat::Struct(p) => p
-            .fields
-            .iter()
-            .for_each(|f| collect_pat_ident_names(&f.pat, out)),
-        syn::Pat::Tuple(p) => p.elems.iter().for_each(|e| collect_pat_ident_names(e, out)),
-        syn::Pat::TupleStruct(p) => p.elems.iter().for_each(|e| collect_pat_ident_names(e, out)),
-        syn::Pat::Type(p) => collect_pat_ident_names(&p.pat, out),
-        _ => {}
-    }
-}
-
 /// Collect unsuffixed integer literal spans whose integer type is strictly fixed by
 /// immediate syntactic context (comparison against `.len()`, comparison against a typed
 /// integer binding/literal/cast, explicitly typed `let x: T = lit`, or direct primitive
@@ -1257,7 +1234,7 @@ fn collect_type_fixed_int_spans(
 
         fn shadow_pat(&mut self, pat: &syn::Pat) {
             let mut names = Vec::new();
-            collect_pat_ident_names(pat, &mut names);
+            pat_idents(pat, &mut names);
             for name in names {
                 self.bind_name(name, None);
             }
@@ -1298,16 +1275,9 @@ fn collect_type_fixed_int_spans(
                 syn::Expr::Unary(u)
                     if u.attrs.is_empty()
                         && matches!(u.op, syn::UnOp::Neg(_))
-                        && is_signed_int_type_name(ty) =>
+                        && is_signed_int_type(ty) =>
                 {
-                    let mut inner = u.expr.as_ref();
-                    loop {
-                        match inner {
-                            syn::Expr::Paren(p) if p.attrs.is_empty() => inner = &p.expr,
-                            syn::Expr::Group(g) if g.attrs.is_empty() => inner = &g.expr,
-                            _ => break,
-                        }
-                    }
+                    let inner = strip_parens_expr(&u.expr);
                     if let syn::Expr::Lit(el) = inner
                         && el.attrs.is_empty()
                         && let syn::Lit::Int(li) = &el.lit

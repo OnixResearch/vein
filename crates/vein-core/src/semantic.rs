@@ -680,7 +680,7 @@ fn is_same_type_op(op: &syn::BinOp) -> bool {
 }
 
 /// Pattern bindings introduced by `pat` (over-approximated: constant paths count too).
-fn pat_idents(pat: &syn::Pat, out: &mut Vec<String>) {
+pub(crate) fn pat_idents(pat: &syn::Pat, out: &mut Vec<String>) {
     match pat {
         syn::Pat::Ident(p) => {
             out.push(p.ident.to_string());

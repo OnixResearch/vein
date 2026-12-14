@@ -977,7 +977,7 @@ fn extract_exact_by_tactics(decl: &TopLevelLeanDecl) -> Result<ExactTacticSlice<
     })
 }
 
-fn is_common_tactic_kw(word: &str) -> bool {
+pub(super) fn is_common_tactic_kw(word: &str) -> bool {
     matches!(
         word,
         "simp"
@@ -2092,7 +2092,12 @@ fn is_simple_lean_param_ident(word: &str) -> bool {
         && chars.all(|c| c.is_alphanumeric() || matches!(c, '_' | '\''))
 }
 
-fn find_matching_delim(bytes: &[u8], start: usize, open: u8, close: u8) -> Option<usize> {
+pub(super) fn find_matching_delim(
+    bytes: &[u8],
+    start: usize,
+    open: u8,
+    close: u8,
+) -> Option<usize> {
     let mut depth = 0usize;
     for (i, &b) in bytes.iter().enumerate().skip(start) {
         if b == open {

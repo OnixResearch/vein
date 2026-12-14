@@ -14,9 +14,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-use syn::visit::Visit;
-
-use crate::algo_equiv::AlgoEquivalenceMatch;
+use super::diff_proof::has_disallowed_cfg_or_unsafe;
+use crate::algo_equiv::{AlgoEquivalenceMatch, extract_single_return_from_block};
+use crate::normalize::strip_parens_expr;
 
 /// Lean 4 header comment for standalone synthesized equivalence proof files.
 pub const LEAN_EQUIV_HEADER: &str =
@@ -213,22 +213,16 @@ impl ScalarTy {
         }
     }
 
-    fn lean_unsigned_method(width: u8) -> Option<&'static str> {
-        match width {
-            8 => Some("toUInt8"),
-            16 => Some("toUInt16"),
-            32 => Some("toUInt32"),
-            64 => Some("toUInt64"),
-            _ => None,
-        }
-    }
-
-    fn lean_signed_method(width: u8) -> Option<&'static str> {
-        match width {
-            8 => Some("toInt8"),
-            16 => Some("toInt16"),
-            32 => Some("toInt32"),
-            64 => Some("toInt64"),
+    fn lean_cast_method(width: u8, signed: bool) -> Option<&'static str> {
+        match (signed, width) {
+            (false, 8) => Some("toUInt8"),
+            (false, 16) => Some("toUInt16"),
+            (false, 32) => Some("toUInt32"),
+            (false, 64) => Some("toUInt64"),
+            (true, 8) => Some("toInt8"),
+            (true, 16) => Some("toInt16"),
+            (true, 32) => Some("toInt32"),
+            (true, 64) => Some("toInt64"),
             _ => None,
         }
     }
@@ -255,33 +249,14 @@ impl ScalarTy {
         }
         let src_w = src.width_bits()?;
         let dst_w = dst.width_bits()?;
-        match (src.is_signed(), dst.is_signed()) {
-            (false, false) => {
-                let m = Self::lean_unsigned_method(dst_w)?;
-                Some(format!("({expr}).{m}"))
-            }
-            (true, true) => {
-                let m = Self::lean_signed_method(dst_w)?;
-                Some(format!("({expr}).{m}"))
-            }
-            (false, true) => {
-                let to_s = Self::lean_signed_method(dst_w)?;
-                if src_w == dst_w {
-                    Some(format!("({expr}).{to_s}"))
-                } else {
-                    let to_u = Self::lean_unsigned_method(dst_w)?;
-                    Some(format!("(({expr}).{to_u}).{to_s}"))
-                }
-            }
-            (true, false) => {
-                let to_u = Self::lean_unsigned_method(dst_w)?;
-                if src_w == dst_w {
-                    Some(format!("({expr}).{to_u}"))
-                } else {
-                    let to_s = Self::lean_signed_method(dst_w)?;
-                    Some(format!("(({expr}).{to_s}).{to_u}"))
-                }
-            }
+        let src_signed = src.is_signed();
+        let dst_signed = dst.is_signed();
+        let to_dst = Self::lean_cast_method(dst_w, dst_signed)?;
+        if src_signed == dst_signed || src_w == dst_w {
+            Some(format!("({expr}).{to_dst}"))
+        } else {
+            let resize = Self::lean_cast_method(dst_w, src_signed)?;
+            Some(format!("(({expr}).{resize}).{to_dst}"))
         }
     }
 
@@ -329,148 +304,278 @@ fn is_reserved_or_forbidden_lean_ident(ident: &str) -> bool {
     FORBIDDEN_SOUNDNESS_TOKENS.contains(&ident) || LEAN_RESERVED_IDENTS.contains(&ident)
 }
 
-/// Pure, zero-I/O soundness token check for Lean 4 source code.
-///
-/// Rejects any occurrence of `sorry`, `admit`, `axiom`, or `sorryAx` outside Lean `--`
-/// line comments, nested `/- ... -/` block comments, and `"..."` string literals.
-pub fn check_lean_proof_soundness_tokens(src: &str) -> Result<(), String> {
-    let bytes = src.as_bytes();
-    let len = bytes.len();
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UnsoundLeanToken {
+    token: &'static str,
+    line: usize,
+    line_text: String,
+}
+
+fn is_lean_ident_start(c: char) -> bool {
+    c.is_alphabetic() || c == '_'
+}
+
+fn is_lean_ident_continue(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '\'' | '?' | '!')
+}
+
+/// Scan Lean 4 source text for unsound proof tokens (`sorry`, `admit`, `axiom`, `sorryAx`)
+/// outside line comments (`-- ...`), arbitrarily nested block/doc comments (`/- ... -/`),
+/// string literals (`"..."` and `r#*"..."#*`), char literals (`'...'`), and
+/// guillemet-escaped identifiers (`«...»`).
+fn scan_lean_unsound_tokens(src: &str) -> Vec<UnsoundLeanToken> {
+    let chars: Vec<char> = src.chars().collect();
+    let lines: Vec<&str> = src.lines().collect();
+    let mut out = Vec::new();
     let mut i = 0usize;
     let mut line = 1usize;
     let mut block_comment_depth = 0usize;
+    let mut prev_was_ident_char = false;
 
-    while i < len {
-        let b = bytes[i];
-        if b == b'\n' {
-            line += 1;
-            i += 1;
-            continue;
-        }
-
+    while i < chars.len() {
+        let c = chars[i];
         if block_comment_depth > 0 {
-            if i + 1 < len && b == b'/' && bytes[i + 1] == b'-' {
+            if c == '/' && chars.get(i + 1) == Some(&'-') {
                 block_comment_depth += 1;
                 i += 2;
-            } else if i + 1 < len && b == b'-' && bytes[i + 1] == b'/' {
+                continue;
+            }
+            if c == '-' && chars.get(i + 1) == Some(&'/') {
                 block_comment_depth -= 1;
                 i += 2;
-            } else {
-                i += 1;
+                prev_was_ident_char = false;
+                continue;
             }
+            if c == '\n' {
+                line += 1;
+            }
+            i += 1;
             continue;
         }
 
-        // Line comment: `-- ...`
-        if i + 1 < len && b == b'-' && bytes[i + 1] == b'-' {
+        // Line comment: `-- ...` until newline.
+        if c == '-' && chars.get(i + 1) == Some(&'-') {
             i += 2;
-            while i < len && bytes[i] != b'\n' {
+            while i < chars.len() && chars[i] != '\n' {
                 i += 1;
             }
+            prev_was_ident_char = false;
             continue;
         }
 
-        // Block comment open: `/-`
-        if i + 1 < len && b == b'/' && bytes[i + 1] == b'-' {
+        // Block / doc comment: `/- ... -/` (nestable in Lean 4).
+        if c == '/' && chars.get(i + 1) == Some(&'-') {
             block_comment_depth = 1;
             i += 2;
+            prev_was_ident_char = false;
             continue;
         }
 
-        // String literal: `"..."`
-        if b == b'"' {
-            i += 1;
-            while i < len {
-                if bytes[i] == b'\\' && i + 1 < len {
-                    if bytes[i + 1] == b'\n' {
+        // Raw string literal: `r"..."`, `r#"..."#`, etc.
+        if c == 'r' && !prev_was_ident_char {
+            let mut hashes = 0usize;
+            while chars.get(i + 1 + hashes) == Some(&'#') {
+                hashes += 1;
+            }
+            if chars.get(i + 1 + hashes) == Some(&'"') {
+                i += 2 + hashes;
+                while i < chars.len() {
+                    if chars[i] == '"' {
+                        let mut matched_hashes = 0usize;
+                        while matched_hashes < hashes
+                            && chars.get(i + 1 + matched_hashes) == Some(&'#')
+                        {
+                            matched_hashes += 1;
+                        }
+                        if matched_hashes == hashes {
+                            i += 1 + hashes;
+                            break;
+                        }
+                    }
+                    if chars[i] == '\n' {
                         line += 1;
                     }
-                    i += 2;
-                    continue;
+                    i += 1;
                 }
-                if bytes[i] == b'\n' {
+                prev_was_ident_char = false;
+                continue;
+            }
+        }
+
+        // Standard string literal: `"..."` with backslash escapes.
+        if c == '"' {
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == '\\' {
+                    if chars.get(i + 1) == Some(&'\n') {
+                        line += 1;
+                    }
+                    i = (i + 2).min(chars.len());
+                } else if chars[i] == '"' {
+                    i += 1;
+                    break;
+                } else {
+                    if chars[i] == '\n' {
+                        line += 1;
+                    }
+                    i += 1;
+                }
+            }
+            prev_was_ident_char = false;
+            continue;
+        }
+
+        // Guillemet-escaped identifier: `«...»`.
+        if c == '«' {
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == '»' {
+                    i += 1;
+                    break;
+                }
+                if chars[i] == '\n' {
                     line += 1;
-                }
-                if bytes[i] == b'"' {
                     i += 1;
                     break;
                 }
                 i += 1;
             }
+            prev_was_ident_char = true;
             continue;
         }
 
-        // Char literal: `'x'` or `'\n'` (careful not to confuse with identifier primes `x'`).
-        if b == b'\'' {
-            if i + 2 < len && bytes[i + 1] == b'\\' && i + 3 < len && bytes[i + 3] == b'\'' {
-                i += 4;
-                continue;
-            }
-            if i + 2 < len && bytes[i + 2] == b'\'' {
+        // Character literal: `'a'` or `'\''` (only when not trailing an identifier like `x'`).
+        if c == '\'' && !prev_was_ident_char {
+            if chars.get(i + 1) == Some(&'\\') {
+                let mut k = i + 2;
+                let limit = (i + 10).min(chars.len());
+                if k < limit {
+                    k += 1;
+                }
+                while k < limit && chars[k] != '\'' && chars[k] != '\n' {
+                    k += 1;
+                }
+                if k < limit && chars[k] == '\'' {
+                    i = k + 1;
+                    prev_was_ident_char = false;
+                    continue;
+                }
+            } else if chars
+                .get(i + 1)
+                .is_some_and(|ch| *ch != '\'' && *ch != '\n')
+                && chars.get(i + 2) == Some(&'\'')
+            {
                 i += 3;
+                prev_was_ident_char = false;
                 continue;
             }
-            i += 1;
-            continue;
         }
 
-        // Identifier token.
-        if b.is_ascii_alphabetic() || b == b'_' {
+        // Identifier / keyword token.
+        if is_lean_ident_start(c) {
+            let preceded_by_dot = i > 0 && chars[i - 1] == '.';
             let start = i;
             i += 1;
-            while i < len
-                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'\'')
-            {
+            while i < chars.len() && is_lean_ident_continue(chars[i]) {
                 i += 1;
             }
-            let tok = &src[start..i];
-            if FORBIDDEN_SOUNDNESS_TOKENS.contains(&tok) {
-                return Err(format!(
-                    "unsound Lean proof token `{tok}` found at line {line}"
-                ));
+            let ident: String = chars[start..i].iter().collect();
+            let forbidden = match ident.as_str() {
+                "sorryAx" => Some("sorryAx"),
+                "sorry" if !preceded_by_dot => Some("sorry"),
+                "admit" if !preceded_by_dot => Some("admit"),
+                "axiom" if !preceded_by_dot => Some("axiom"),
+                _ => None,
+            };
+            if let Some(token) = forbidden {
+                let line_text = lines
+                    .get(line.saturating_sub(1))
+                    .copied()
+                    .unwrap_or("")
+                    .to_owned();
+                out.push(UnsoundLeanToken {
+                    token,
+                    line,
+                    line_text,
+                });
             }
+            prev_was_ident_char = true;
             continue;
         }
 
+        if c == '\n' {
+            line += 1;
+            prev_was_ident_char = false;
+        } else {
+            prev_was_ident_char = is_lean_ident_continue(c);
+        }
         i += 1;
     }
 
-    Ok(())
+    out
+}
+
+/// Pure, zero-I/O Lean 4 soundness guard: verifies that `after` introduces zero new
+/// `sorry`, `admit`, `axiom`, or `sorryAx` tokens outside comments, strings, raw strings,
+/// char literals, and guillemet identifiers compared to `before` (`None` for newly created
+/// files). Rejects unsound edits even when the Lean compiler would otherwise exit 0 with
+/// warnings (`sorry`/`axiom`), triggering automatic bisection rollback.
+pub fn check_lean_proof_soundness(before: Option<&str>, after: &str) -> Result<(), String> {
+    let after_tokens = scan_lean_unsound_tokens(after);
+    if after_tokens.is_empty() {
+        return Ok(());
+    }
+
+    let mut newly_introduced = Vec::new();
+    match before {
+        None => {
+            newly_introduced.extend(after_tokens);
+        }
+        Some(before_src) => {
+            let before_tokens = scan_lean_unsound_tokens(before_src);
+            let mut budget: BTreeMap<(&'static str, String), usize> = BTreeMap::new();
+            for occ in before_tokens {
+                *budget
+                    .entry((occ.token, occ.line_text.trim().to_owned()))
+                    .or_insert(0) += 1;
+            }
+            for occ in after_tokens {
+                let key = (occ.token, occ.line_text.trim().to_owned());
+                if let Some(remaining) = budget.get_mut(&key)
+                    && *remaining > 0
+                {
+                    *remaining -= 1;
+                    continue;
+                }
+                newly_introduced.push(occ);
+            }
+        }
+    }
+
+    if newly_introduced.is_empty() {
+        return Ok(());
+    }
+
+    let details: Vec<String> = newly_introduced
+        .iter()
+        .map(|occ| format!("`{}` at line {}", occ.token, occ.line))
+        .collect();
+    Err(format!(
+        "Lean soundness guard rejected newly introduced unsound token(s): {}",
+        details.join(", ")
+    ))
+}
+
+/// Pure, zero-I/O soundness token check for newly synthesized Lean 4 source code.
+///
+/// Equivalent to [`check_lean_proof_soundness`]`(None, src)`.
+pub fn check_lean_proof_soundness_tokens(src: &str) -> Result<(), String> {
+    check_lean_proof_soundness(None, src)
 }
 
 // ---------------------------------------------------------------------------
 // AST safety guards and signature extraction
 // ---------------------------------------------------------------------------
-
-fn has_disallowed_attrs_or_unsafe(item_fn: &syn::ItemFn) -> bool {
-    struct GuardVisitor {
-        disallowed: bool,
-    }
-
-    impl<'ast> Visit<'ast> for GuardVisitor {
-        fn visit_attribute(&mut self, attr: &'ast syn::Attribute) {
-            if attr.path().is_ident("cfg") || attr.path().is_ident("cfg_attr") {
-                self.disallowed = true;
-            }
-        }
-
-        fn visit_expr_unsafe(&mut self, _: &'ast syn::ExprUnsafe) {
-            self.disallowed = true;
-        }
-
-        fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
-            if node.sig.unsafety.is_some() {
-                self.disallowed = true;
-                return;
-            }
-            syn::visit::visit_item_fn(self, node);
-        }
-    }
-
-    let mut visitor = GuardVisitor { disallowed: false };
-    visitor.visit_item_fn(item_fn);
-    visitor.disallowed
-}
 
 fn simple_immutable_ident_pat(pat: &syn::Pat) -> Option<String> {
     match pat {
@@ -496,7 +601,7 @@ fn local_binding_pat(pat: &syn::Pat) -> Option<(String, Option<ScalarTy>)> {
 }
 
 fn extract_scalar_sig(func: &syn::ItemFn) -> Option<(Vec<(String, ScalarTy)>, ScalarTy)> {
-    if has_disallowed_attrs_or_unsafe(func) {
+    if has_disallowed_cfg_or_unsafe(func, false) {
         return None;
     }
     let sig = &func.sig;
@@ -839,7 +944,7 @@ impl LeanTranslator {
         // 2. Early-return guard statement: `if cond { return val; } rest`
         if let syn::Stmt::Expr(syn::Expr::If(expr_if), _) = first
             && expr_if.else_branch.is_none()
-            && let Some(ret_expr) = extract_single_return(&expr_if.then_branch)
+            && let Some(ret_expr) = extract_single_return_from_block(&expr_if.then_branch)
         {
             let (cond_code, cond_ty) = self.translate_expr(&expr_if.cond, Some(ScalarTy::Bool))?;
             if cond_ty != ScalarTy::Bool {
@@ -1010,7 +1115,7 @@ impl LeanTranslator {
                 if let syn::Expr::Lit(syn::ExprLit {
                     lit: syn::Lit::Int(li),
                     ..
-                }) = strip_parens_only(&unary.expr)
+                }) = strip_parens_expr(&unary.expr)
                 {
                     let suffix = li.suffix();
                     let ty = if suffix.is_empty() {
@@ -1446,7 +1551,7 @@ fn classify_match_pat(pat: &syn::Pat, scrut_ty: ScalarTy, scrut_var: &str) -> Op
 }
 
 fn eval_const_int_pat_expr(expr: &syn::Expr, ty: ScalarTy) -> Option<String> {
-    match strip_parens_only(expr) {
+    match strip_parens_expr(expr) {
         syn::Expr::Lit(el) => match (&el.lit, ty) {
             (syn::Lit::Byte(lb), ScalarTy::U8) => ScalarTy::U8.emit_int_lit(i128::from(lb.value())),
             (syn::Lit::Int(li), ty) if ty.is_int() => {
@@ -1463,7 +1568,7 @@ fn eval_const_int_pat_expr(expr: &syn::Expr, ty: ScalarTy) -> Option<String> {
             let syn::Expr::Lit(syn::ExprLit {
                 lit: syn::Lit::Int(li),
                 ..
-            }) = strip_parens_only(&u.expr)
+            }) = strip_parens_expr(&u.expr)
             else {
                 return None;
             };
@@ -1507,31 +1612,11 @@ fn emit_comparison(op: syn::BinOp, ty: ScalarTy, lhs: &str, rhs: &str) -> Option
     })
 }
 
-fn strip_parens_only(mut expr: &syn::Expr) -> &syn::Expr {
-    loop {
-        match expr {
-            syn::Expr::Paren(p) if p.attrs.is_empty() => expr = &p.expr,
-            syn::Expr::Group(g) if g.attrs.is_empty() => expr = &g.expr,
-            _ => return expr,
-        }
-    }
-}
-
 fn is_ident_expr(expr: &syn::Expr, name: &str) -> bool {
     matches!(
-        strip_parens_only(expr),
+        strip_parens_expr(expr),
         syn::Expr::Path(ep) if ep.qself.is_none() && ep.path.is_ident(name)
     )
-}
-
-fn extract_single_return(block: &syn::Block) -> Option<&syn::Expr> {
-    if block.stmts.len() != 1 {
-        return None;
-    }
-    match &block.stmts[0] {
-        syn::Stmt::Expr(syn::Expr::Return(ret), _) => ret.expr.as_deref(),
-        _ => None,
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1865,16 +1950,85 @@ mod tests {
 
     #[test]
     fn soundness_token_checker_detects_real_tokens_and_ignores_comments_and_strings() {
-        assert!(
-            check_lean_proof_soundness_tokens(
-                "-- sorry admit axiom\n/- nested /- sorry -/ axiom -/\ndef s : String := \"sorry axiom admit\"\ntheorem ok : True := trivial\n"
-            )
-            .is_ok()
+        let clean = concat!(
+            "theorem add_zero (n : Nat) : n + 0 = n := by\n",
+            "  -- sorry admit axiom sorryAx in line comment\n",
+            "  /- sorry in block comment /- nested admit sorryAx -/ axiom -/\n",
+            "  /-- doc comment with sorry and axiom -/\n",
+            "  let msg := \"sorry admit \\\"axiom\\\" sorryAx\"\n",
+            "  let raw0 := r\"sorry admit axiom\"\n",
+            "  let raw1 := r#\"sorry admit \"axiom\" sorryAx\"#\n",
+            "  let raw2 := r##\"sorry \"# admit\"##\n",
+            "  let sorry_count := 0\n",
+            "  let admitted := true\n",
+            "  let my_axiom := 1\n",
+            "  let sorry' := 2\n",
+            "  let «sorry» := 3\n",
+            "  let «axiom» := 4\n",
+            "  omega\n",
         );
-        assert!(check_lean_proof_soundness_tokens("theorem bad : False := by sorry\n").is_err());
-        assert!(check_lean_proof_soundness_tokens("theorem bad : False := by admit\n").is_err());
-        assert!(check_lean_proof_soundness_tokens("axiom magic : False\n").is_err());
-        assert!(check_lean_proof_soundness_tokens("def x := sorryAx False false\n").is_err());
+        assert!(check_lean_proof_soundness_tokens(clean).is_ok());
+        assert!(check_lean_proof_soundness(None, clean).is_ok());
+        assert!(check_lean_proof_soundness(Some("def x := 1\n"), clean).is_ok());
+
+        let err_sorry =
+            check_lean_proof_soundness_tokens("theorem bad : False := by\n  sorry\n").unwrap_err();
+        assert!(err_sorry.contains("soundness guard"), "{err_sorry}");
+        assert!(err_sorry.contains("`sorry` at line 2"), "{err_sorry}");
+
+        let err_admit = check_lean_proof_soundness_tokens("theorem bad : False := by\n  · admit\n")
+            .unwrap_err();
+        assert!(err_admit.contains("`admit` at line 2"), "{err_admit}");
+
+        let err_axiom = check_lean_proof_soundness_tokens("axiom magic : False\n").unwrap_err();
+        assert!(err_axiom.contains("`axiom` at line 1"), "{err_axiom}");
+
+        let err_sorry_ax =
+            check_lean_proof_soundness_tokens("def x := sorryAx False false\n").unwrap_err();
+        assert!(
+            err_sorry_ax.contains("`sorryAx` at line 1"),
+            "{err_sorry_ax}"
+        );
+
+        let err_root_sorry_ax =
+            check_lean_proof_soundness_tokens("def x := _root_.sorryAx False false\n").unwrap_err();
+        assert!(
+            err_root_sorry_ax.contains("`sorryAx` at line 1"),
+            "{err_root_sorry_ax}"
+        );
+
+        // Real tokens after char literals (`'"'`, `'\''`) or block comments are caught.
+        let after_char_quote = "def q : Char := '\"'\ntheorem bad : False := by sorry\n";
+        let err_char = check_lean_proof_soundness(None, after_char_quote).unwrap_err();
+        assert!(err_char.contains("`sorry` at line 2"), "{err_char}");
+
+        let after_escaped_char = "def q : Char := '\\''\ntheorem bad : False := by admit\n";
+        let err_esc = check_lean_proof_soundness(None, after_escaped_char).unwrap_err();
+        assert!(err_esc.contains("`admit` at line 2"), "{err_esc}");
+
+        let after_block_comment = "theorem bad : False := by /- ok -/ admit\n";
+        assert!(check_lean_proof_soundness(None, after_block_comment).is_err());
+
+        // Pre-existing unchanged `axiom` shifted by `import Shared` is allowed,
+        // while introducing a new `sorry`, moving `sorry` to a different line,
+        // or uncommenting a `-- sorry` is rejected.
+        let before = "axiom external_oracle : Prop\ntheorem t : True := by trivial\n";
+        let shifted_ok =
+            "import Shared\naxiom external_oracle : Prop\ntheorem t : True := by trivial\n";
+        assert!(check_lean_proof_soundness(Some(before), shifted_ok).is_ok());
+
+        let newly_unsound =
+            "import Shared\naxiom external_oracle : Prop\ntheorem t : True := by sorry\n";
+        let err_new = check_lean_proof_soundness(Some(before), newly_unsound).unwrap_err();
+        assert!(err_new.contains("`sorry` at line 3"), "{err_new}");
+
+        let before_moved = "theorem a : True := by sorry\ntheorem b : True := by trivial\n";
+        let after_moved = "theorem a : True := by trivial\ntheorem b : True := by sorry\n";
+        assert!(check_lean_proof_soundness(Some(before_moved), after_moved).is_err());
+
+        let before_commented = "theorem a : True := by\n  -- sorry\n  trivial\n";
+        let after_uncommented = "theorem a : True := by\n  sorry\n";
+        assert!(check_lean_proof_soundness(Some(before_commented), after_uncommented).is_err());
     }
 
     #[test]

@@ -751,11 +751,11 @@ fn parse_primitive_const_type(ty: &syn::Type) -> Option<&'static str> {
     }
 }
 
-fn is_signed_int_type(ty: &str) -> bool {
+pub(crate) fn is_signed_int_type(ty: &str) -> bool {
     matches!(ty, "i8" | "i16" | "i32" | "i64" | "i128" | "isize")
 }
 
-fn is_int_type(ty: &str) -> bool {
+pub(crate) fn is_int_type(ty: &str) -> bool {
     matches!(
         ty,
         "u8" | "u16"
@@ -772,7 +772,7 @@ fn is_int_type(ty: &str) -> bool {
     )
 }
 
-fn strip_parens_expr(mut expr: &syn::Expr) -> &syn::Expr {
+pub(crate) fn strip_parens_expr(mut expr: &syn::Expr) -> &syn::Expr {
     loop {
         match expr {
             syn::Expr::Paren(p) if p.attrs.is_empty() => expr = &p.expr,

@@ -10,6 +10,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::lean::{find_matching_delim, is_common_tactic_kw};
+
 /// Default maximum number of distinct literal holes lifted by Lean anti-unification.
 pub const DEFAULT_LEAN_MAX_PARAMS: usize = 4;
 
@@ -263,7 +265,7 @@ pub(crate) fn strip_leading_attrs_and_modifiers(raw: &str) -> &str {
     let mut rest = raw.trim_start();
     loop {
         if rest.starts_with("@[") {
-            let Some(close) = find_matching_bracket_bytes(rest.as_bytes(), 1, b'[', b']') else {
+            let Some(close) = find_matching_delim(rest.as_bytes(), 1, b'[', b']') else {
                 break;
             };
             rest = rest[close + 1..].trim_start();
@@ -1046,7 +1048,7 @@ fn compute_bound_var_positions(toks: &[SpanTok<'_>], assign_idx: usize) -> BTree
                     let mut k = j + 1;
                     while k < toks.len()
                         && is_bindable_ident(&toks[k])
-                        && !is_tactic_starter(toks[k].text)
+                        && !is_common_tactic_kw(toks[k].text)
                     {
                         bound_names.insert(toks[k].text);
                         positions.insert(k);
@@ -1638,21 +1640,6 @@ fn find_matching_tok_group(toks: &[SpanTok<'_>], start: usize, limit: usize) -> 
     limit
 }
 
-fn find_matching_bracket_bytes(bytes: &[u8], start: usize, open: u8, close: u8) -> Option<usize> {
-    let mut depth = 0usize;
-    for (i, &b) in bytes.iter().enumerate().skip(start) {
-        if b == open {
-            depth += 1;
-        } else if b == close {
-            depth = depth.saturating_sub(1);
-            if depth == 0 {
-                return Some(i);
-            }
-        }
-    }
-    None
-}
-
 fn is_bindable_ident(tok: &SpanTok<'_>) -> bool {
     tok.kind == SpanTokKind::Ident
         && tok.text != "_"
@@ -1662,41 +1649,6 @@ fn is_bindable_ident(tok: &SpanTok<'_>) -> bool {
             .chars()
             .next()
             .is_some_and(|c| c.is_ascii_uppercase())
-}
-
-fn is_tactic_starter(word: &str) -> bool {
-    matches!(
-        word,
-        "simp"
-            | "simp_all"
-            | "dsimp"
-            | "rw"
-            | "rwa"
-            | "omega"
-            | "decide"
-            | "rfl"
-            | "exact"
-            | "apply"
-            | "refine"
-            | "constructor"
-            | "cases"
-            | "induction"
-            | "intro"
-            | "intros"
-            | "rintro"
-            | "have"
-            | "let"
-            | "show"
-            | "suffices"
-            | "assumption"
-            | "contradiction"
-            | "trivial"
-            | "aesop"
-            | "ring"
-            | "linarith"
-            | "grind"
-            | "bv_decide"
-    )
 }
 
 fn raw_string_hashes_at(bytes: &[u8], start: usize) -> Option<usize> {

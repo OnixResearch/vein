@@ -185,9 +185,14 @@ fn is_valid_test_mod_name(name: &str) -> bool {
         )
 }
 
-/// Conservative check: fail closed if `orig_fn` contains `#[cfg(...)]` / `#[cfg_attr(...)]`
+/// Conservative check: fail closed if `item_fn` contains `#[cfg(...)]` / `#[cfg_attr(...)]`
 /// attributes (anywhere in the item, signature, or body) or inner `unsafe` blocks/items.
-fn has_disallowed_cfg_or_unsafe(orig_fn: &syn::ItemFn) -> bool {
+/// When `reject_super_and_raw_unsafe` is `true`, also rejects raw token mentions of `unsafe`
+/// in the body or `super` in the signature/body.
+pub(super) fn has_disallowed_cfg_or_unsafe(
+    item_fn: &syn::ItemFn,
+    reject_super_and_raw_unsafe: bool,
+) -> bool {
     struct GuardVisitor {
         disallowed: bool,
     }
@@ -233,11 +238,12 @@ fn has_disallowed_cfg_or_unsafe(orig_fn: &syn::ItemFn) -> bool {
     }
 
     let mut visitor = GuardVisitor { disallowed: false };
-    visitor.visit_item_fn(orig_fn);
+    visitor.visit_item_fn(item_fn);
     visitor.disallowed
-        || block_mentions_ident(orig_fn.block.to_token_stream(), "unsafe")
-        || block_mentions_ident(orig_fn.sig.to_token_stream(), "super")
-        || block_mentions_ident(orig_fn.block.to_token_stream(), "super")
+        || (reject_super_and_raw_unsafe
+            && (block_mentions_ident(item_fn.block.to_token_stream(), "unsafe")
+                || block_mentions_ident(item_fn.sig.to_token_stream(), "super")
+                || block_mentions_ident(item_fn.block.to_token_stream(), "super")))
 }
 
 fn render_corpus_binding(idx: usize, ty: DiffParamType, compact_domains: bool) -> (String, String) {
@@ -389,7 +395,7 @@ pub fn synthesize_differential_test(
     {
         return None;
     }
-    if has_disallowed_cfg_or_unsafe(orig_fn) {
+    if has_disallowed_cfg_or_unsafe(orig_fn, true) {
         return None;
     }
 

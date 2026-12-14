@@ -33,6 +33,7 @@ use super::edits::{
 use super::equivalence::{EquivalenceCheck, attr_name, check_strict_alpha_equivalence};
 use super::planner::build_delegation_call;
 use super::resolve::{FileImportEnv, file_idents};
+use crate::normalize::is_int_type;
 
 /// Attributes carried from the canonical function onto the synthesized helper: `cfg` keeps
 /// the helper compiled exactly when its callers are; lint and inlining hints are harmless.
@@ -1225,23 +1226,6 @@ enum ExprTy {
     /// Unsuffixed float literal (type taken from context).
     FloatLit,
     Unknown,
-}
-
-fn is_int_type(ty: &str) -> bool {
-    matches!(
-        ty,
-        "u8" | "u16"
-            | "u32"
-            | "u64"
-            | "u128"
-            | "usize"
-            | "i8"
-            | "i16"
-            | "i32"
-            | "i64"
-            | "i128"
-            | "isize"
-    )
 }
 
 fn is_float_type(ty: &str) -> bool {

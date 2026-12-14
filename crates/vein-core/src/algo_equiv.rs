@@ -664,7 +664,7 @@ fn lower_let_else(
     None
 }
 
-fn extract_single_return_from_block(block: &syn::Block) -> Option<&syn::Expr> {
+pub(crate) fn extract_single_return_from_block(block: &syn::Block) -> Option<&syn::Expr> {
     if block.stmts.len() != 1 {
         return None;
     }
