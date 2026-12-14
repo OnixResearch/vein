@@ -114,6 +114,25 @@ pub struct RustNickelDriftFinding {
     pub high_confidence: bool,
 }
 
+/// Deterministic, fail-closed tightening edit plan for a weaker Nickel regex contract whose
+/// paired Rust validators reject uppercase hex (`'A'..='F'`).
+///
+/// The CLI must verify [`Self::tightened_source`] against every site in
+/// [`Self::paired_rust_sites`] via Lean 4 (`ProvenEquivalent`) before applying [`Self::edit`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct NickelTighteningPlan {
+    pub repo: String,
+    pub path: String,
+    pub symbol: String,
+    pub line: usize,
+    pub old_regex: String,
+    pub new_regex: String,
+    pub tightened_source: String,
+    pub edit: crate::extract::FileEdit,
+    pub paired_rust_sites: Vec<DriftSite>,
+    pub summary: String,
+}
+
 /// Compute a deterministic BLAKE3 fingerprint for caching the Lean 4 probe verdict of a
 /// [`RustNickelDriftCandidate`].
 pub fn rust_nickel_probe_fingerprint(candidate: &RustNickelDriftCandidate) -> String {
@@ -1180,6 +1199,26 @@ impl NickelPredExpr {
         }
     }
 
+    fn contains_regex(&self) -> bool {
+        match self {
+            Self::RegexMatch(_) => true,
+            Self::Not(inner) => inner.contains_regex(),
+            Self::And(a, b) | Self::Or(a, b) => a.contains_regex() || b.contains_regex(),
+            Self::If {
+                cond,
+                then_br,
+                else_br,
+            } => cond.contains_regex() || then_br.contains_regex() || else_br.contains_regex(),
+            Self::BoolLit(_)
+            | Self::StrLenCmp { .. }
+            | Self::StrEq { .. }
+            | Self::StrInSet(_)
+            | Self::IntCmp { .. }
+            | Self::IsStringGuard
+            | Self::IsNumberGuard => false,
+        }
+    }
+
     fn collect_domains(&self, has_str: &mut bool, has_int: &mut bool) {
         match self {
             Self::BoolLit(_) => {}
@@ -1739,6 +1778,9 @@ fn is_binding_expr_terminator(tok: Option<&Tok>) -> bool {
 struct ExtractedNickelPredicate {
     predicate: NickelContractPredicate,
     expr: NickelPredExpr,
+    rhs_byte_start: usize,
+    rhs_byte_end: usize,
+    rhs_str_tokens: Vec<(usize, usize, String)>,
 }
 
 fn parse_from_predicate_rhs(toks: &[Tok], start: usize) -> Option<(NickelPredExpr, usize)> {
@@ -1932,6 +1974,13 @@ fn extract_nickel_predicates_internal(
                     .checked_sub(1)
                     .and_then(|idx| toks.get(idx))
                     .map_or(span_start, |t| t.end);
+                let rhs_byte_start = toks.get(rhs_start).map_or(span_start, |t| t.start);
+                let rhs_str_tokens = toks
+                    .get(rhs_start..rhs_end)
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(|t| t.as_str().map(|s| (t.start, t.end, s.to_owned())))
+                    .collect();
                 let source_snippet = source
                     .get(span_start..span_end)
                     .unwrap_or_default()
@@ -1951,6 +2000,9 @@ fn extract_nickel_predicates_internal(
                         source_snippet,
                     },
                     expr,
+                    rhs_byte_start,
+                    rhs_byte_end: span_end,
+                    rhs_str_tokens,
                 });
                 i = rhs_end;
                 continue;
@@ -2491,13 +2543,12 @@ fn render_cross_pointwise_cex_probe(ctx: &CrossProbeContext<'_>) -> Option<Strin
 // Public Cross-Language Candidate Builder
 // ---------------------------------------------------------------------------
 
-/// Discover domain-aligned `(Rust validator, Nickel contract predicate)` pairs across
-/// `rust_sources` and `nickel_sources` (`(repo, path, source)` tuples) and synthesize
+/// Discover domain-aligned `(Rust validator, Nickel contract predicate)` pairs from pre-indexed
+/// Rust equivalence `groups` and `nickel_sources` (`(repo, path, source)` tuples), synthesizing
 /// self-contained Lean 4 equivalence, implication, and pointwise counterexample probes.
-pub fn find_rust_nickel_candidates(
-    rust_sources: &[(String, String, String)],
+pub fn find_rust_nickel_candidates_from_groups(
+    groups: BTreeMap<(usize, String), Vec<IndexedAlgoFn>>,
     nickel_sources: &[(String, String, String)],
-    min_nodes: usize,
 ) -> Vec<RustNickelDriftCandidate> {
     // 1. Extract all supported Nickel contract predicates deterministically.
     let mut nickel_preds: Vec<ExtractedNickelPredicate> = Vec::new();
@@ -2522,10 +2573,9 @@ pub fn find_rust_nickel_candidates(
         return Vec::new();
     }
 
-    // 2. Index pure Rust validators via `algo_equiv::index_algo_functions`.
-    let rust_groups = index_algo_functions(rust_sources, min_nodes);
+    // 2. Collect supported-signature Rust validators from `groups`.
     let mut rust_fns: Vec<(IndexedAlgoFn, String)> = Vec::new();
-    for members in rust_groups.into_values() {
+    for members in groups.into_values() {
         for member in members {
             let Some(sig_key) = extract_lean_sig_key(&member.item_fn) else {
                 continue;
@@ -2660,6 +2710,200 @@ pub fn find_rust_nickel_candidates(
 
     candidates.sort_by(|a, b| (&a.nickel_site, &a.rust_site).cmp(&(&b.nickel_site, &b.rust_site)));
     candidates
+}
+
+/// Discover domain-aligned `(Rust validator, Nickel contract predicate)` pairs across
+/// `rust_sources` and `nickel_sources` (`(repo, path, source)` tuples) and synthesize
+/// self-contained Lean 4 equivalence, implication, and pointwise counterexample probes.
+pub fn find_rust_nickel_candidates(
+    rust_sources: &[(String, String, String)],
+    nickel_sources: &[(String, String, String)],
+    min_nodes: usize,
+) -> Vec<RustNickelDriftCandidate> {
+    if nickel_sources.is_empty() {
+        return Vec::new();
+    }
+    let rust_groups = index_algo_functions(rust_sources, min_nodes);
+    find_rust_nickel_candidates_from_groups(rust_groups, nickel_sources)
+}
+
+// ---------------------------------------------------------------------------
+// Proof-Carrying Nickel Contract Tightening Planner
+// ---------------------------------------------------------------------------
+
+const HEX_MIXED_CLASS: &str = "[0-9a-fA-F]";
+const HEX_LOWER_CLASS: &str = "[0-9a-f]";
+
+fn has_uppercase_hex_witness(finding: &RustNickelDriftFinding) -> bool {
+    if let Some(cex) = finding.counterexample.as_deref() {
+        if ('A'..='F').any(|ch| cex.contains(&format!("('{ch}')"))) {
+            return true;
+        }
+        if let Some((lhs, rhs)) = cex.split_once('=')
+            && lhs.trim() == "b"
+            && let Some(tok) = rhs.split_whitespace().next()
+            && let Ok(byte) = tok.parse::<u8>()
+            && matches!(byte, b'A'..=b'F')
+        {
+            return true;
+        }
+        return false;
+    }
+    finding
+        .full_input_witness
+        .as_deref()
+        .is_some_and(|w| w.bytes().any(|b| matches!(b, b'A'..=b'F')))
+}
+
+/// Synthesize deterministic, fail-closed tightening edits (`[0-9a-fA-F]` -> `[0-9a-f]`) for
+/// Nickel regex contracts that Lean 4 proved `StrictlyWeaker` than paired Rust lowercase-hex
+/// validators.
+///
+/// Strictly fail-closed:
+/// 1. Requires at least one `high_confidence` `StrictlyWeaker` finding with an uppercase hex
+///    (`'A'..='F'`) counterexample or witness.
+/// 2. Skips any Nickel contract that has ANY `ProvenEquivalent` finding (never tightens a
+///    contract that intentionally matches an uppercase-allowing Rust validator).
+/// 3. Requires the Nickel binding's RHS expression to contain a supported anchored regex with
+///    **exactly one** unambiguous `[0-9a-fA-F]` character class occurrence.
+pub fn plan_rust_nickel_tightening(
+    findings: &[RustNickelDriftFinding],
+    nickel_sources: &[(String, String, String)],
+) -> Vec<NickelTighteningPlan> {
+    let mut source_map: BTreeMap<(&str, &str), &str> = BTreeMap::new();
+    for (repo, path, source) in nickel_sources {
+        source_map.insert((repo.as_str(), path.as_str()), source.as_str());
+    }
+
+    let mut by_nickel_contract: BTreeMap<
+        (String, String, String, usize),
+        Vec<&RustNickelDriftFinding>,
+    > = BTreeMap::new();
+    for finding in findings {
+        let key = (
+            finding.nickel_site.repo.clone(),
+            finding.nickel_site.path.clone(),
+            finding.nickel_site.symbol.clone(),
+            finding.nickel_site.line,
+        );
+        by_nickel_contract.entry(key).or_default().push(finding);
+    }
+
+    // Cache extracted predicates per `(repo, path)` so multi-contract files are lexed once.
+    let mut extracted_by_file: BTreeMap<(String, String), Vec<ExtractedNickelPredicate>> =
+        BTreeMap::new();
+    let mut plans = Vec::new();
+
+    for ((repo, path, symbol, line), group_findings) in by_nickel_contract {
+        // Rule (b): never tighten if any Rust validator already proves equivalent to the contract.
+        if group_findings
+            .iter()
+            .any(|f| f.relation == DriftRelation::ProvenEquivalent)
+        {
+            continue;
+        }
+
+        // Rule (a): require >= 1 high-confidence StrictlyWeaker finding with uppercase hex witness.
+        let mut paired_set: BTreeSet<DriftSite> = BTreeSet::new();
+        for f in &group_findings {
+            if f.high_confidence
+                && f.relation == DriftRelation::StrictlyWeaker
+                && has_uppercase_hex_witness(f)
+            {
+                paired_set.insert(f.rust_site.clone());
+            }
+        }
+        if paired_set.is_empty() {
+            continue;
+        }
+        let paired_rust_sites: Vec<DriftSite> = paired_set.into_iter().collect();
+
+        let Some(&source) = source_map.get(&(repo.as_str(), path.as_str())) else {
+            continue;
+        };
+
+        let preds = extracted_by_file
+            .entry((repo.clone(), path.clone()))
+            .or_insert_with(|| extract_nickel_predicates_internal(&repo, &path, source));
+
+        let matched_preds: Vec<&ExtractedNickelPredicate> = preds
+            .iter()
+            .filter(|p| p.predicate.symbol == symbol && p.predicate.line == line)
+            .collect();
+        if matched_preds.len() != 1 {
+            continue;
+        }
+        let matched = matched_preds[0];
+        if !matched.expr.contains_regex() {
+            continue;
+        }
+
+        // Rule (c): RHS expression must contain exactly one unambiguous `[0-9a-fA-F]` class
+        // inside a supported anchored regex string literal.
+        let Some(rhs_slice) = source.get(matched.rhs_byte_start..matched.rhs_byte_end) else {
+            continue;
+        };
+        let raw_matches: Vec<(usize, &str)> = rhs_slice.match_indices(HEX_MIXED_CLASS).collect();
+        if raw_matches.len() != 1 {
+            continue;
+        }
+        let start_byte = matched.rhs_byte_start + raw_matches[0].0;
+        let end_byte = start_byte + HEX_MIXED_CLASS.len();
+
+        let enclosing_strs: Vec<&(usize, usize, String)> = matched
+            .rhs_str_tokens
+            .iter()
+            .filter(|(tok_start, tok_end, _)| *tok_start < start_byte && end_byte < *tok_end)
+            .collect();
+        if enclosing_strs.len() != 1 {
+            continue;
+        }
+        let old_regex = enclosing_strs[0].2.clone();
+        if old_regex.matches(HEX_MIXED_CLASS).count() != 1 {
+            continue;
+        }
+        if parse_anchored_ascii_regex(&old_regex).is_none() {
+            continue;
+        }
+        let new_regex = old_regex.replacen(HEX_MIXED_CLASS, HEX_LOWER_CLASS, 1);
+        if parse_anchored_ascii_regex(&new_regex).is_none() {
+            continue;
+        }
+
+        let edit = crate::extract::FileEdit {
+            repo: repo.clone(),
+            path: path.clone(),
+            kind: crate::extract::FileEditKind::ReplaceSpan,
+            start_byte,
+            end_byte,
+            replacement: HEX_LOWER_CLASS.to_owned(),
+            description: format!(
+                "tighten Nickel contract `{symbol}` regex `{old_regex}` -> `{new_regex}`"
+            ),
+        };
+        let Ok(tightened_source) = crate::extract::apply_file_edits(Some(source), &[&edit]) else {
+            continue;
+        };
+        let summary = format!(
+            "tighten {repo}/{path}:{line} `{symbol}` regex `{old_regex}` -> `{new_regex}` ({} paired Rust validator(s))",
+            paired_rust_sites.len()
+        );
+
+        plans.push(NickelTighteningPlan {
+            repo,
+            path,
+            symbol,
+            line,
+            old_regex,
+            new_regex,
+            tightened_source,
+            edit,
+            paired_rust_sites,
+            summary,
+        });
+    }
+
+    plans
 }
 
 // ---------------------------------------------------------------------------
@@ -3004,6 +3248,192 @@ pub fn is_valid_port(port: u64) -> bool {
         assert!(
             rev_decide < bridge_bv,
             "expected `(revert __vein_x; decide)` before `bv_decide`: {bridge_line}"
+        );
+    }
+
+    fn mk_finding(
+        rust_sym: &str,
+        nickel_sym: &str,
+        nickel_line: usize,
+        relation: DriftRelation,
+        high_confidence: bool,
+        counterexample: Option<&str>,
+        full_input_witness: Option<&str>,
+    ) -> RustNickelDriftFinding {
+        RustNickelDriftFinding {
+            rust_site: DriftSite {
+                repo: "mantle".to_owned(),
+                path: format!("crates/{rust_sym}/src/lib.rs"),
+                symbol: rust_sym.to_owned(),
+                line: 10,
+            },
+            nickel_site: DriftSite {
+                repo: "mantle".to_owned(),
+                path: "schemas/digest.ncl".to_owned(),
+                symbol: nickel_sym.to_owned(),
+                line: nickel_line,
+            },
+            relation,
+            signature_key: "(&str) -> Bool".to_owned(),
+            shared_stems: vec!["blake3".to_owned(), "hex".to_owned()],
+            rust_ir:
+                "(and (eq (len $P0) int(64)) (iter_all (bytes $P0) $B0 (is_ascii_lower_hex $B0)))"
+                    .to_owned(),
+            nickel_ir: "(regex [0-9A-Fa-f]{64})".to_owned(),
+            counterexample: counterexample.map(str::to_owned),
+            full_input_witness: full_input_witness.map(str::to_owned),
+            high_confidence,
+        }
+    }
+
+    #[test]
+    fn plan_rust_nickel_tightening_synthesizes_byte_exact_edits_for_weaker_hex_contracts() {
+        let ncl_src = concat!(
+            "let Blake3Hex = std.contract.from_predicate (fun s =>\n",
+            "  std.is_string s && std.string.is_match \"^[0-9a-fA-F]{64}$\" s\n",
+            ") in\n",
+            "{\n",
+            "  CanonicalDigest = std.contract.from_predicate (fun s => std.string.is_match m%\"^b3:[0-9a-fA-F]{64}$\"% s),\n",
+            "}\n",
+        );
+        let nickel_sources = vec![(
+            "mantle".to_owned(),
+            "schemas/digest.ncl".to_owned(),
+            ncl_src.to_owned(),
+        )];
+        let findings = vec![
+            mk_finding(
+                "is_blake3_hex_b",
+                "Blake3Hex",
+                1,
+                DriftRelation::StrictlyWeaker,
+                true,
+                Some("b = 67 ('C')"),
+                Some(&"C".repeat(64)),
+            ),
+            mk_finding(
+                "is_blake3_hex_a",
+                "Blake3Hex",
+                1,
+                DriftRelation::StrictlyWeaker,
+                true,
+                Some("b = 65 ('A')"),
+                Some(&"A".repeat(64)),
+            ),
+            mk_finding(
+                "is_canonical_digest",
+                "CanonicalDigest",
+                5,
+                DriftRelation::StrictlyWeaker,
+                true,
+                None,
+                Some(&format!("b3:{}", "F".repeat(64))),
+            ),
+        ];
+
+        let plans = plan_rust_nickel_tightening(&findings, &nickel_sources);
+        assert_eq!(plans.len(), 2, "expected 2 tightening plans: {plans:#?}");
+
+        let b3 = plans
+            .iter()
+            .find(|p| p.symbol == "Blake3Hex")
+            .expect("Blake3Hex plan");
+        assert_eq!(b3.old_regex, "^[0-9a-fA-F]{64}$");
+        assert_eq!(b3.new_regex, "^[0-9a-f]{64}$");
+        assert_eq!(b3.paired_rust_sites.len(), 2);
+        assert_eq!(b3.paired_rust_sites[0].symbol, "is_blake3_hex_a");
+        assert_eq!(b3.paired_rust_sites[1].symbol, "is_blake3_hex_b");
+        assert!(b3.tightened_source.contains("\"^[0-9a-f]{64}$\""));
+        assert!(b3.tightened_source.contains("m%\"^b3:[0-9a-fA-F]{64}$\"%"));
+
+        let dig = plans
+            .iter()
+            .find(|p| p.symbol == "CanonicalDigest")
+            .expect("CanonicalDigest plan");
+        assert_eq!(dig.old_regex, "^b3:[0-9a-fA-F]{64}$");
+        assert_eq!(dig.new_regex, "^b3:[0-9a-f]{64}$");
+        assert!(dig.tightened_source.contains("m%\"^b3:[0-9a-f]{64}$\"%"));
+
+        // Both edits compose cleanly on the same file via apply_file_edits.
+        let edit_refs: Vec<&crate::extract::FileEdit> = plans.iter().map(|p| &p.edit).collect();
+        let combined =
+            crate::extract::apply_file_edits(Some(ncl_src), &edit_refs).expect("combined edits");
+        assert!(combined.contains("\"^[0-9a-f]{64}$\""));
+        assert!(combined.contains("m%\"^b3:[0-9a-f]{64}$\"%"));
+        assert!(!combined.contains("[0-9a-fA-F]"));
+    }
+
+    #[test]
+    fn plan_rust_nickel_tightening_fails_closed_on_equiv_non_hex_or_ambiguous_contracts() {
+        let ncl_src = concat!(
+            "{\n",
+            "  IntentionallyMixed = std.contract.from_predicate (fun s => std.string.is_match \"^[0-9a-fA-F]{64}$\" s),\n",
+            "  NonHexWitness = std.contract.from_predicate (fun s => std.string.is_match \"^[0-9a-fA-F]{64}$\" s),\n",
+            "  LowConfidence = std.contract.from_predicate (fun s => std.string.is_match \"^[0-9a-fA-F]{64}$\" s),\n",
+            "  AmbiguousTwice = std.contract.from_predicate (fun s => std.string.is_match \"^[0-9a-fA-F]{8}$\" s || std.string.is_match \"^[0-9a-fA-F]{64}$\" s),\n",
+            "}\n",
+        );
+        let nickel_sources = vec![(
+            "mantle".to_owned(),
+            "schemas/digest.ncl".to_owned(),
+            ncl_src.to_owned(),
+        )];
+        let findings = vec![
+            // IntentionallyMixed has BOTH StrictlyWeaker and ProvenEquivalent -> must NOT tighten!
+            mk_finding(
+                "is_lower_hex",
+                "IntentionallyMixed",
+                2,
+                DriftRelation::StrictlyWeaker,
+                true,
+                Some("b = 65 ('A')"),
+                Some(&"A".repeat(64)),
+            ),
+            mk_finding(
+                "is_any_hex",
+                "IntentionallyMixed",
+                2,
+                DriftRelation::ProvenEquivalent,
+                true,
+                None,
+                None,
+            ),
+            // NonHexWitness has '?' counterexample -> must NOT tighten!
+            mk_finding(
+                "is_lower_hex",
+                "NonHexWitness",
+                3,
+                DriftRelation::StrictlyWeaker,
+                true,
+                Some("b = 63 ('?')"),
+                Some("API:????"),
+            ),
+            // LowConfidence -> must NOT tighten!
+            mk_finding(
+                "is_lower_hex",
+                "LowConfidence",
+                4,
+                DriftRelation::StrictlyWeaker,
+                false,
+                Some("b = 67 ('C')"),
+                Some(&"C".repeat(64)),
+            ),
+            // AmbiguousTwice has two `[0-9a-fA-F]` occurrences in its RHS -> must NOT tighten!
+            mk_finding(
+                "is_lower_hex",
+                "AmbiguousTwice",
+                5,
+                DriftRelation::StrictlyWeaker,
+                true,
+                Some("b = 67 ('C')"),
+                Some(&"C".repeat(64)),
+            ),
+        ];
+
+        let plans = plan_rust_nickel_tightening(&findings, &nickel_sources);
+        assert!(
+            plans.is_empty(),
+            "all unsafe/ambiguous cases must fail closed, got: {plans:#?}"
         );
     }
 }

@@ -374,7 +374,7 @@ pub enum FileEditKind {
 }
 
 /// A deterministic, byte-addressed file edit.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FileEdit {
     pub repo: String,
     pub path: String,

@@ -533,3 +533,142 @@ let Blake3HexContract = std.contract.from_predicate (fun value =>
     assert_eq!(results[0]["ruleId"], "VEIN-RN001");
     assert_eq!(results[0]["level"], "error");
 }
+
+#[test]
+fn cli_fix_rust_nickel_drift_verifies_tightening_in_lean_applies_and_clears_weaker_gate() {
+    let _lean_bin = find_real_lean_binary()
+        .expect("expected Lean 4 binary in $HOME/.elan/bin/lean or PATH for Wave 25 fix test");
+    let scratch = ScratchDir::new("cli-w25-fix-nickel");
+    let repo = scratch.0.join("demo");
+    fs::create_dir_all(&repo).unwrap();
+    scratch.put(
+        "demo/src/digest.rs",
+        r#"
+pub fn is_blake3_hex(v: &str) -> bool {
+    v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+pub fn is_canonical_digest(s: &str) -> bool {
+    let Some(rest) = s.strip_prefix("b3:") else {
+        return false;
+    };
+    rest.len() == 64 && rest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+pub fn is_mixed_token_id(v: &str) -> bool {
+    v.len() == 32 && v.bytes().all(|b| b.is_ascii_hexdigit())
+}
+"#,
+    );
+    let ncl_original = concat!(
+        "let Blake3Hex = std.contract.from_predicate (fun s =>\n",
+        "  std.is_string s && std.string.is_match \"^[0-9a-fA-F]{64}$\" s\n",
+        ") in\n",
+        "{\n",
+        "  Blake3Hex,\n",
+        "  CanonicalDigest = std.contract.from_predicate (fun s => std.string.is_match \"^b3:[0-9a-fA-F]{64}$\" s),\n",
+        "  MixedTokenId = std.contract.from_predicate (fun s => std.string.is_match \"^[0-9a-fA-F]{32}$\" s),\n",
+        "}\n",
+    );
+    let ncl_path = scratch.put("demo/contracts.ncl", ncl_original);
+    let cache_dir = scratch.0.join("cache");
+    let bin = env!("CARGO_BIN_EXE_vein");
+
+    // 1. Dry-run `--fix-rust-nickel-drift`: Lean-verifies the 2 weaker contracts, emits unified
+    //    diff, leaves MixedTokenId (ProvenEquivalent) untouched, and does NOT mutate disk.
+    let dry = Command::new(bin)
+        .env("XDG_CACHE_HOME", &cache_dir)
+        .args([
+            "--check-rust-nickel-drift",
+            "--fix-rust-nickel-drift",
+            "--json",
+        ])
+        .arg(&repo)
+        .output()
+        .unwrap();
+    assert!(
+        dry.status.success(),
+        "dry-run fix failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&dry.stdout),
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    let dry_json: serde_json::Value =
+        serde_json::from_slice(&dry.stdout).expect("valid dry-run JSON");
+    assert_eq!(dry_json["fix_mode"], "dry-run");
+    assert_eq!(dry_json["applied"], false);
+    assert_eq!(
+        dry_json["planned_fixes"].as_array().map(Vec::len),
+        Some(2),
+        "expected 2 Lean-verified tightening plans: {dry_json}"
+    );
+    let diff = dry_json["unified_diff"].as_str().expect("unified_diff");
+    assert!(
+        diff.contains("-[0-9a-fA-F]") || diff.contains("^[0-9a-f]{64}$"),
+        "expected tightened regex in unified diff:\n{diff}"
+    );
+    assert_eq!(
+        fs::read_to_string(&ncl_path).unwrap(),
+        ncl_original,
+        "dry-run must not modify contracts.ncl on disk"
+    );
+
+    // 2. Apply `--fix-rust-nickel-drift --apply`: writes Lean-verified tightening edits atomically.
+    let applied = Command::new(bin)
+        .env("XDG_CACHE_HOME", &cache_dir)
+        .args([
+            "--check-rust-nickel-drift",
+            "--fix-rust-nickel-drift",
+            "--apply",
+            "--json",
+        ])
+        .arg(&repo)
+        .output()
+        .unwrap();
+    assert!(
+        applied.status.success(),
+        "apply fix failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&applied.stdout),
+        String::from_utf8_lossy(&applied.stderr)
+    );
+    let applied_json: serde_json::Value =
+        serde_json::from_slice(&applied.stdout).expect("valid apply JSON");
+    assert_eq!(applied_json["fix_mode"], "apply");
+    assert_eq!(applied_json["applied"], true);
+    let updated_ncl = fs::read_to_string(&ncl_path).unwrap();
+    assert!(
+        updated_ncl.contains("\"^[0-9a-f]{64}$\""),
+        "Blake3Hex must be tightened:\n{updated_ncl}"
+    );
+    assert!(
+        updated_ncl.contains("\"^b3:[0-9a-f]{64}$\""),
+        "CanonicalDigest must be tightened:\n{updated_ncl}"
+    );
+    assert!(
+        updated_ncl.contains("\"^[0-9a-fA-F]{32}$\""),
+        "ProvenEquivalent MixedTokenId must remain untouched:\n{updated_ncl}"
+    );
+
+    // 3. Subsequent `--check-rust-nickel-drift --fail-on-weaker-rust-nickel-drift` passes with 0 drift!
+    let recheck = Command::new(bin)
+        .env("XDG_CACHE_HOME", &cache_dir)
+        .args([
+            "--check-rust-nickel-drift",
+            "--fail-on-weaker-rust-nickel-drift",
+            "--json",
+        ])
+        .arg(&repo)
+        .output()
+        .unwrap();
+    assert!(
+        recheck.status.success(),
+        "recheck after tightening must exit 0:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&recheck.stdout),
+        String::from_utf8_lossy(&recheck.stderr)
+    );
+    let recheck_json: serde_json::Value =
+        serde_json::from_slice(&recheck.stdout).expect("valid recheck JSON");
+    assert_eq!(recheck_json["finding_count"], 3);
+    assert_eq!(recheck_json["proven_equivalent_count"], 3);
+    assert_eq!(recheck_json["drifted_count"], 0);
+    assert_eq!(recheck_json["high_confidence_weaker_count"], 0);
+}

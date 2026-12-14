@@ -40,7 +40,10 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use rayon::prelude::*;
-use vein_core::algo_equiv::find_algorithmic_equivalences;
+use vein_core::algo_equiv::{
+    IndexedAlgoEntry, IndexedAlgoFn, find_algorithmic_equivalences_from_groups,
+    group_indexed_algo_functions, index_algo_functions_in_file,
+};
 use vein_core::arch_seams::{ArchAuditConfig, VendorDriftStatus, run_arch_audit};
 use vein_core::cairn::{emit_cairn_proposals, emit_unit_graph_cairn_proposals};
 use vein_core::config::VeinFileConfig;
@@ -63,9 +66,9 @@ use vein_core::fleet_index::{FleetLeafIndex, LeafCrateInput, parse_lib_target};
 use vein_core::index::{AnalysisConfig, AnalysisReport, BlockDetectionPolicy};
 use vein_core::lang::lean_elab::LEAN_ELAB_DUMPER_SCRIPT;
 use vein_core::nickel_rust_equiv::{
-    RustNickelDriftCandidate, RustNickelDriftFinding,
-    build_rust_nickel_finding_with_counterexample, find_rust_nickel_candidates,
-    rust_nickel_probe_fingerprint,
+    NickelTighteningPlan, RustNickelDriftCandidate, RustNickelDriftFinding,
+    build_rust_nickel_finding_with_counterexample, find_rust_nickel_candidates_from_groups,
+    plan_rust_nickel_tightening, rust_nickel_probe_fingerprint,
 };
 use vein_core::octet_api::{
     OctetSeamCheckConfig, OctetSeamDiagnostic, check_sources_against_fleet_index,
@@ -80,7 +83,7 @@ use vein_core::schema_drift::{
 use vein_core::semantic_drift::{
     DriftCandidate, DriftConfidenceInput, DriftRelation, DriftSite, SemanticDriftConfig,
     SemanticDriftFinding, classify_drift_probes, drift_probe_fingerprint,
-    find_semantic_drift_candidates, is_high_confidence_drift_with_affinity,
+    find_semantic_drift_candidates_from_groups, is_high_confidence_drift_with_affinity,
     parse_bv_decide_counterexample, synthesize_full_input_witness,
 };
 use vein_core::unit_graph::{UnitGraph, plan_shared_lib_bundles};
@@ -2244,6 +2247,124 @@ fn probe_rust_nickel_candidates(
     })
 }
 
+fn parallel_index_algo_groups(
+    rust_sources: &[(String, String, String)],
+    min_nodes: usize,
+) -> BTreeMap<(usize, String), Vec<IndexedAlgoFn>> {
+    let entries: Vec<IndexedAlgoEntry> = rust_sources
+        .par_iter()
+        .flat_map_iter(|(repo, path, src)| index_algo_functions_in_file(repo, path, src, min_nodes))
+        .collect();
+    group_indexed_algo_functions(entries)
+}
+
+fn verify_nickel_tightening_plans(
+    lean_bin: &Path,
+    plans: Vec<NickelTighteningPlan>,
+    rust_sources: &[(String, String, String)],
+    min_nodes: usize,
+) -> Vec<NickelTighteningPlan> {
+    if plans.is_empty() {
+        return Vec::new();
+    }
+    let rust_by_key: BTreeMap<(&str, &str), &(String, String, String)> = rust_sources
+        .iter()
+        .map(|entry| ((entry.0.as_str(), entry.1.as_str()), entry))
+        .collect();
+
+    let mut verified = Vec::new();
+    for (plan_idx, plan) in plans.into_iter().enumerate() {
+        let mut paired_file_keys: BTreeSet<(&str, &str)> = BTreeSet::new();
+        for site in &plan.paired_rust_sites {
+            paired_file_keys.insert((site.repo.as_str(), site.path.as_str()));
+        }
+        let mut paired_rust_sources = Vec::with_capacity(paired_file_keys.len());
+        let mut missing_source = false;
+        for key in paired_file_keys {
+            if let Some(&src) = rust_by_key.get(&key) {
+                paired_rust_sources.push(src.clone());
+            } else {
+                missing_source = true;
+                break;
+            }
+        }
+        if missing_source || paired_rust_sources.is_empty() {
+            continue;
+        }
+
+        let tightened_nickel = vec![(
+            plan.repo.clone(),
+            plan.path.clone(),
+            plan.tightened_source.clone(),
+        )];
+        let rust_groups = parallel_index_algo_groups(&paired_rust_sources, min_nodes);
+        let tightened_candidates =
+            find_rust_nickel_candidates_from_groups(rust_groups, &tightened_nickel);
+
+        let mut unique_probes: BTreeSet<String> = BTreeSet::new();
+        let mut all_paired_found = true;
+        for rust_site in &plan.paired_rust_sites {
+            let matched = tightened_candidates.iter().find(|c| {
+                &c.rust_site == rust_site
+                    && c.nickel_site.repo == plan.repo
+                    && c.nickel_site.path == plan.path
+                    && c.nickel_site.symbol == plan.symbol
+                    && c.nickel_site.line == plan.line
+            });
+            if let Some(cand) = matched {
+                unique_probes.insert(cand.equiv_probe_lean.clone());
+            } else {
+                all_paired_found = false;
+                break;
+            }
+        }
+        if !all_paired_found || unique_probes.is_empty() {
+            continue;
+        }
+
+        let probes: Vec<String> = unique_probes.into_iter().collect();
+        let all_proven = probes.par_iter().enumerate().all(|(probe_idx, probe_src)| {
+            run_lean_probe_source(
+                lean_bin,
+                probe_src,
+                &format!("rn-fix-{plan_idx}-{probe_idx}"),
+            )
+            .0
+        });
+        if all_proven {
+            verified.push(plan);
+        }
+    }
+    verified
+}
+
+fn build_nickel_tightening_diff(
+    plans: &[NickelTighteningPlan],
+    nickel_sources: &[(String, String, String)],
+) -> Result<String, String> {
+    let source_map: BTreeMap<(&str, &str), &str> = nickel_sources
+        .iter()
+        .map(|(repo, path, src)| ((repo.as_str(), path.as_str()), src.as_str()))
+        .collect();
+    let mut edits_by_file: BTreeMap<(&str, &str), Vec<&FileEdit>> = BTreeMap::new();
+    for plan in plans {
+        edits_by_file
+            .entry((plan.repo.as_str(), plan.path.as_str()))
+            .or_default()
+            .push(&plan.edit);
+    }
+    let mut combined = String::new();
+    for ((repo, path), file_edits) in edits_by_file {
+        let orig = source_map
+            .get(&(repo, path))
+            .copied()
+            .ok_or_else(|| format!("missing Nickel source for `{repo}/{path}`"))?;
+        let updated = apply_file_edits(Some(orig), &file_edits)?;
+        combined.push_str(&render_unified_diff(path, orig, &updated));
+    }
+    Ok(combined)
+}
+
 fn run_check_rust_nickel_drift(cli: &CliArgs) -> Result<(), String> {
     let langs = BTreeSet::from([SourceLanguage::Rust, SourceLanguage::Nickel]);
     let walked = walk_cli_repos(cli, &langs)?;
@@ -2258,7 +2379,12 @@ fn run_check_rust_nickel_drift(cli: &CliArgs) -> Result<(), String> {
         }
     }
     let min_nodes = cli.min_tokens.unwrap_or(3);
-    let mut candidates = find_rust_nickel_candidates(&rust_sources, &nickel_sources, min_nodes);
+    let mut candidates = if nickel_sources.is_empty() {
+        Vec::new()
+    } else {
+        let rust_groups = parallel_index_algo_groups(&rust_sources, min_nodes);
+        find_rust_nickel_candidates_from_groups(rust_groups, &nickel_sources)
+    };
     if diff_ranges.is_some() {
         candidates.retain(|c| {
             site_matches_diff_filter(
@@ -2275,6 +2401,7 @@ fn run_check_rust_nickel_drift(cli: &CliArgs) -> Result<(), String> {
         });
     }
 
+    let mut lean_bin_opt: Option<PathBuf> = None;
     let outcome = if candidates.is_empty() {
         RustNickelProbeOutcome {
             findings: Vec::new(),
@@ -2283,9 +2410,66 @@ fn run_check_rust_nickel_drift(cli: &CliArgs) -> Result<(), String> {
         }
     } else {
         let lean_bin = resolve_lean_binary()?;
-        probe_rust_nickel_candidates(&lean_bin, &candidates, &cli.cache)?
+        let res = probe_rust_nickel_candidates(&lean_bin, &candidates, &cli.cache)?;
+        lean_bin_opt = Some(lean_bin);
+        res
     };
     let findings = outcome.findings;
+
+    let apply = cli.fix_rust_nickel_drift && cli.extract_mode == ExtractMode::Apply;
+    let mut verified_plans: Vec<NickelTighteningPlan> = Vec::new();
+    let mut unified_diff = String::new();
+    let mut apply_outcomes: Vec<serde_json::Value> = Vec::new();
+    let mut apply_errors: Vec<String> = Vec::new();
+    let mut applied_contracts: BTreeSet<(String, String, String, usize)> = BTreeSet::new();
+
+    if cli.fix_rust_nickel_drift {
+        let planned = plan_rust_nickel_tightening(&findings, &nickel_sources);
+        if !planned.is_empty() {
+            let lean_bin = match lean_bin_opt {
+                Some(bin) => bin,
+                None => resolve_lean_binary()?,
+            };
+            verified_plans =
+                verify_nickel_tightening_plans(&lean_bin, planned, &rust_sources, min_nodes);
+            if !verified_plans.is_empty() {
+                unified_diff = build_nickel_tightening_diff(&verified_plans, &nickel_sources)?;
+            }
+        }
+        if apply && !verified_plans.is_empty() {
+            let mut edits_by_repo: BTreeMap<String, Vec<FileEdit>> = BTreeMap::new();
+            for plan in &verified_plans {
+                edits_by_repo
+                    .entry(plan.repo.clone())
+                    .or_default()
+                    .push(plan.edit.clone());
+            }
+            for (repo_name, repo_edits) in edits_by_repo {
+                let Some(repo_dir) = walked.repo_roots.get(&repo_name) else {
+                    apply_errors.push(format!("missing repository root for `{repo_name}`"));
+                    continue;
+                };
+                let res = apply_edits_to_repo(repo_dir, &repo_name, &repo_edits, &cli.verify_mode);
+                if res.is_ok() {
+                    for plan in verified_plans.iter().filter(|p| p.repo == repo_name) {
+                        applied_contracts.insert((
+                            plan.repo.clone(),
+                            plan.path.clone(),
+                            plan.symbol.clone(),
+                            plan.line,
+                        ));
+                    }
+                } else {
+                    apply_errors.push(
+                        res.error_message()
+                            .unwrap_or("Nickel tightening apply failed")
+                            .to_owned(),
+                    );
+                }
+                apply_outcomes.push(res.to_json());
+            }
+        }
+    }
 
     let proven_equiv = findings
         .iter()
@@ -2306,7 +2490,7 @@ fn run_check_rust_nickel_drift(cli: &CliArgs) -> Result<(), String> {
             writeln!(out).map_err(|e| format!("failed to write output: {e}"))?;
         }
         OutputFormat::Json => {
-            let payload = serde_json::json!({
+            let mut payload = serde_json::json!({
                 "mode": "rust-nickel-drift",
                 "finding_count": findings.len(),
                 "proven_equivalent_count": proven_equiv,
@@ -2316,6 +2500,31 @@ fn run_check_rust_nickel_drift(cli: &CliArgs) -> Result<(), String> {
                 "cache_misses": outcome.cache_misses,
                 "findings": findings,
             });
+            if cli.fix_rust_nickel_drift
+                && let Some(obj) = payload.as_object_mut()
+            {
+                obj.insert(
+                    "fix_mode".to_owned(),
+                    serde_json::json!(if apply { "apply" } else { "dry-run" }),
+                );
+                obj.insert(
+                    "planned_fixes".to_owned(),
+                    serde_json::json!(&verified_plans),
+                );
+                obj.insert("unified_diff".to_owned(), serde_json::json!(&unified_diff));
+                obj.insert(
+                    "applied".to_owned(),
+                    serde_json::json!(
+                        apply && apply_errors.is_empty() && !verified_plans.is_empty()
+                    ),
+                );
+                if apply {
+                    obj.insert(
+                        "apply_outcomes".to_owned(),
+                        serde_json::json!(&apply_outcomes),
+                    );
+                }
+            }
             serde_json::to_writer_pretty(&mut out, &payload)
                 .map_err(|e| format!("failed to write JSON output: {e}"))?;
             writeln!(out).map_err(|e| format!("failed to write output: {e}"))?;
@@ -2366,18 +2575,63 @@ fn run_check_rust_nickel_drift(cli: &CliArgs) -> Result<(), String> {
                 )
                 .map_err(|e| format!("failed to write output: {e}"))?;
             }
+            if cli.fix_rust_nickel_drift {
+                let mode_label = if apply { "apply" } else { "dry-run" };
+                writeln!(
+                    out,
+                    "rust-nickel-fix ({mode_label}): {} Lean-verified tightening edit(s)",
+                    verified_plans.len()
+                )
+                .map_err(|e| format!("failed to write output: {e}"))?;
+                for plan in &verified_plans {
+                    writeln!(out, "  {}", plan.summary)
+                        .map_err(|e| format!("failed to write output: {e}"))?;
+                }
+                if !apply && !unified_diff.is_empty() {
+                    write!(out, "{unified_diff}")
+                        .map_err(|e| format!("failed to write diff: {e}"))?;
+                }
+            }
         }
     }
     out.flush()
         .map_err(|e| format!("failed to flush output: {e}"))?;
-    if cli.fail_on_rust_nickel_drift && drifted > 0 {
+    if !apply_errors.is_empty() {
+        return Err(apply_errors.join("; "));
+    }
+    let remaining_drifted = findings
+        .iter()
+        .filter(|f| {
+            f.relation != DriftRelation::ProvenEquivalent
+                && !applied_contracts.contains(&(
+                    f.nickel_site.repo.clone(),
+                    f.nickel_site.path.clone(),
+                    f.nickel_site.symbol.clone(),
+                    f.nickel_site.line,
+                ))
+        })
+        .count();
+    let remaining_high_confidence_weaker = findings
+        .iter()
+        .filter(|f| {
+            f.high_confidence
+                && f.relation == DriftRelation::StrictlyWeaker
+                && !applied_contracts.contains(&(
+                    f.nickel_site.repo.clone(),
+                    f.nickel_site.path.clone(),
+                    f.nickel_site.symbol.clone(),
+                    f.nickel_site.line,
+                ))
+        })
+        .count();
+    if cli.fail_on_rust_nickel_drift && remaining_drifted > 0 {
         return Err(format!(
-            "--fail-on-rust-nickel-drift: found {drifted} drifted Rust <-> Nickel contract pair(s)"
+            "--fail-on-rust-nickel-drift: found {remaining_drifted} drifted Rust <-> Nickel contract pair(s)"
         ));
     }
-    if cli.fail_on_weaker_rust_nickel_drift && high_confidence_weaker > 0 {
+    if cli.fail_on_weaker_rust_nickel_drift && remaining_high_confidence_weaker > 0 {
         return Err(format!(
-            "--fail-on-weaker-rust-nickel-drift: found {high_confidence_weaker} high-confidence weaker Nickel contract pair(s)"
+            "--fail-on-weaker-rust-nickel-drift: found {remaining_high_confidence_weaker} high-confidence weaker Nickel contract pair(s)"
         ));
     }
     Ok(())
@@ -2397,7 +2651,8 @@ fn run_find_semantic_drift(cli: &CliArgs) -> Result<(), String> {
         min_nodes: cli.min_tokens.unwrap_or(3),
         min_similarity: cli.explicit_min_jaccard.unwrap_or(0.55),
     };
-    let mut candidates = find_semantic_drift_candidates(&sources, &cfg);
+    let groups = parallel_index_algo_groups(&sources, cfg.min_nodes);
+    let mut candidates = find_semantic_drift_candidates_from_groups(&groups, &cfg);
     if diff_ranges.is_some() {
         candidates.retain(|c| {
             c.drift_sites
@@ -2704,7 +2959,8 @@ fn run_consolidate_algo_equiv(cli: &CliArgs) -> Result<(), String> {
             min_nodes: config.min_nodes,
             min_similarity: cli.explicit_min_jaccard.unwrap_or(0.55),
         };
-        let cands = find_semantic_drift_candidates(&flat_sources, &drift_cfg);
+        let drift_groups = parallel_index_algo_groups(&flat_sources, drift_cfg.min_nodes);
+        let cands = find_semantic_drift_candidates_from_groups(&drift_groups, &drift_cfg);
         drift_findings =
             probe_semantic_drift_candidates(&lean_bin, &cands, &cli.cache, false)?.findings;
         for f in &drift_findings {
@@ -3023,7 +3279,8 @@ fn run_find_algo_equiv(cli: &CliArgs) -> Result<(), String> {
         sources.push((repo, path, src));
     }
     let min_nodes = cli.min_tokens.unwrap_or(5);
-    let mut matches = find_algorithmic_equivalences(&sources, min_nodes);
+    let groups = parallel_index_algo_groups(&sources, min_nodes);
+    let mut matches = find_algorithmic_equivalences_from_groups(groups);
     if diff_ranges.is_some() {
         matches.retain(|m| {
             site_matches_diff_filter(
@@ -3374,6 +3631,12 @@ fn run(cli: &CliArgs) -> Result<(), String> {
     if let Some(out_path) = &cli.emit_lean_dumper {
         return run_emit_lean_dumper(out_path);
     }
+    if let Some(jobs) = cli.jobs {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(jobs)
+            .build_global()
+            .map_err(|e| format!("failed to configure {jobs} worker threads: {e}"))?;
+    }
     if let Some(edits_path) = &cli.apply_edits {
         return run_apply_edits(cli, edits_path);
     }
@@ -3412,12 +3675,6 @@ fn run(cli: &CliArgs) -> Result<(), String> {
     }
     if let Some(target) = &cli.extract_lean {
         validate_lean_target(target).map_err(|e| format!("--extract-lean: {e}"))?;
-    }
-    if let Some(jobs) = cli.jobs {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(jobs)
-            .build_global()
-            .map_err(|e| format!("failed to configure {jobs} worker threads: {e}"))?;
     }
 
     let file_cfg = load_file_config(cli)?;

@@ -666,12 +666,6 @@ fn fn_ast_node_count(func: &syn::ItemFn) -> usize {
     counter.count
 }
 
-fn fn_line_count(func: &syn::ItemFn) -> usize {
-    let start = func.sig.fn_token.span.start().line;
-    let end = func.block.brace_token.span.close().end().line;
-    end.saturating_sub(start).saturating_add(1)
-}
-
 fn pick_prototype<'a>(members: &[&'a IndexedAlgoFn]) -> Option<&'a IndexedAlgoFn> {
     members
         .iter()
@@ -681,7 +675,7 @@ fn pick_prototype<'a>(members: &[&'a IndexedAlgoFn]) -> Option<&'a IndexedAlgoFn
             let is_no_std_clean = fn_is_no_std_clean(&m.item_fn);
             let no_for_loop_mutation = fn_no_for_loop_mutation(&m.item_fn);
             let ast_node_count = fn_ast_node_count(&m.item_fn);
-            let line_count = fn_line_count(&m.item_fn);
+            let line_count = m.line_count;
             (
                 !is_no_std_clean,
                 !no_for_loop_mutation,

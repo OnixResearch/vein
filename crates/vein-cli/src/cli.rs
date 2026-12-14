@@ -545,6 +545,10 @@ struct RawArgs {
     /// `nickel-strictly-weaker` drift finding (CI regression gate).
     #[arg(long, requires = "check_rust_nickel_drift")]
     fail_on_weaker_rust_nickel_drift: bool,
+    /// Synthesize and Lean-4-verify tightening edits for weaker Nickel regex contracts
+    /// (dry-run unified diff by default; combine with `--apply` to write verified edits).
+    #[arg(long, requires = "check_rust_nickel_drift")]
+    fix_rust_nickel_drift: bool,
     /// Write synthesized `#[kani::proof]` differential equivalence harnesses and a
     /// `compiler-lab` manifest to DIR during `--find-algo-equiv`.
     #[arg(long, value_name = "DIR", requires = "find_algo_equiv")]
@@ -719,6 +723,8 @@ pub struct CliArgs {
     pub fail_on_rust_nickel_drift: bool,
     /// Exit non-zero on high-confidence `nickel-strictly-weaker` drift (`--fail-on-weaker-rust-nickel-drift`).
     pub fail_on_weaker_rust_nickel_drift: bool,
+    /// Synthesize and Lean-4-verify Nickel regex tightening edits (`--fix-rust-nickel-drift`).
+    pub fix_rust_nickel_drift: bool,
     /// Output directory for `#[kani::proof]` differential harnesses (`--emit-kani-harnesses`).
     pub emit_kani_harnesses: Option<PathBuf>,
     /// Charon LLBC / rustc MIR JSON files to ingest (`--mir-json`).
@@ -962,6 +968,7 @@ impl From<RawArgs> for CliArgs {
             check_rust_nickel_drift: raw.check_rust_nickel_drift,
             fail_on_rust_nickel_drift: raw.fail_on_rust_nickel_drift,
             fail_on_weaker_rust_nickel_drift: raw.fail_on_weaker_rust_nickel_drift,
+            fix_rust_nickel_drift: raw.fix_rust_nickel_drift,
             emit_kani_harnesses: raw.emit_kani_harnesses,
             mir_json: raw.mir_json,
             consolidate_algo_equiv: raw.consolidate_algo_equiv,
@@ -1763,6 +1770,27 @@ mod tests {
         );
         assert!(
             parse_args_from(["--verify-compiler-lab", "/tmp/repo"].map(str::to_owned)).is_err()
+        );
+
+        let fix_dry = parse(&[
+            "--check-rust-nickel-drift",
+            "--fix-rust-nickel-drift",
+            "/tmp/repo",
+        ]);
+        assert!(fix_dry.fix_rust_nickel_drift);
+        assert_eq!(fix_dry.extract_mode, ExtractMode::Off);
+
+        let fix_apply = parse(&[
+            "--check-rust-nickel-drift",
+            "--fix-rust-nickel-drift",
+            "--apply",
+            "/tmp/repo",
+        ]);
+        assert!(fix_apply.fix_rust_nickel_drift);
+        assert_eq!(fix_apply.extract_mode, ExtractMode::Apply);
+
+        assert!(
+            parse_args_from(["--fix-rust-nickel-drift", "/tmp/repo"].map(str::to_owned)).is_err()
         );
     }
 }

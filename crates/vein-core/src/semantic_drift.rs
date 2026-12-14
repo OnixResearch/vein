@@ -385,27 +385,26 @@ fn jaccard_tokens(a: &BTreeSet<String>, b: &BTreeSet<String>) -> f64 {
     }
 }
 
-struct DriftClass {
+struct DriftClass<'a> {
     algo_hash: String,
     canonical_ir: String,
     ir_tokens: BTreeSet<String>,
     names: BTreeSet<String>,
     sites: Vec<DriftSite>,
-    rep: IndexedAlgoFn,
+    rep: &'a IndexedAlgoFn,
 }
 
-/// Discover same-signature, non-equivalent pure function equivalence classes across `sources`
-/// and synthesize Lean 4 equivalence, implication, and counterexample probes for each pair.
-pub fn find_semantic_drift_candidates(
-    sources: &[(String, String, String)],
+/// Discover same-signature, non-equivalent pure function equivalence classes from pre-indexed
+/// `groups` and synthesize Lean 4 equivalence, implication, and counterexample probes for each
+/// pair.
+pub fn find_semantic_drift_candidates_from_groups(
+    groups: &BTreeMap<(usize, String), Vec<IndexedAlgoFn>>,
     config: &SemanticDriftConfig,
 ) -> Vec<DriftCandidate> {
-    let groups = index_algo_functions(sources, config.min_nodes);
-
     // Bucket Lean-translatable equivalence classes by their exact pure Rust signature key.
-    let mut by_sig: BTreeMap<String, Vec<DriftClass>> = BTreeMap::new();
-    for members in groups.into_values() {
-        let mut by_sig_local: BTreeMap<String, Vec<IndexedAlgoFn>> = BTreeMap::new();
+    let mut by_sig: BTreeMap<String, Vec<DriftClass<'_>>> = BTreeMap::new();
+    for members in groups.values() {
+        let mut by_sig_local: BTreeMap<String, Vec<&IndexedAlgoFn>> = BTreeMap::new();
         for member in members {
             if let Some(sig_key) = extract_lean_sig_key(&member.item_fn) {
                 by_sig_local.entry(sig_key).or_default().push(member);
@@ -426,9 +425,9 @@ pub fn find_semantic_drift_candidates(
             for m in iter {
                 names.insert(m.symbol.clone());
                 sites.push(DriftSite {
-                    repo: m.repo,
-                    path: m.path,
-                    symbol: m.symbol,
+                    repo: m.repo.clone(),
+                    path: m.path.clone(),
+                    symbol: m.symbol.clone(),
                     line: m.line,
                 });
             }
@@ -521,6 +520,16 @@ pub fn find_semantic_drift_candidates(
             ))
     });
     candidates
+}
+
+/// Discover same-signature, non-equivalent pure function equivalence classes across `sources`
+/// and synthesize Lean 4 equivalence, implication, and counterexample probes for each pair.
+pub fn find_semantic_drift_candidates(
+    sources: &[(String, String, String)],
+    config: &SemanticDriftConfig,
+) -> Vec<DriftCandidate> {
+    let groups = index_algo_functions(sources, config.min_nodes);
+    find_semantic_drift_candidates_from_groups(&groups, config)
 }
 
 /// Extract concrete variable assignments from Lean 4 `bv_decide` counterexample output,
