@@ -19,7 +19,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use super::diff_proof::has_disallowed_cfg_or_unsafe;
-use crate::algo_equiv::{AlgoEquivalenceMatch, extract_single_return_from_block};
+use crate::algo_equiv::{
+    AlgoEquivalenceMatch, AsciiFnDomain, canonical_ascii_predicate_name,
+    extract_single_return_from_block, parse_ascii_fn_path,
+};
 use crate::macro_ast::{ParsedMacroBody, parse_known_macro};
 use crate::normalize::{
     ConstLiteral, PrimitiveConstMap, collect_primitive_consts, strip_parens_expr,
@@ -2112,6 +2115,42 @@ fn simple_immutable_ident_pat(pat: &syn::Pat) -> Option<String> {
     }
 }
 
+fn parse_iter_param_ty(ty: &syn::Type, adts: &FlatAdtMap) -> Option<LeanTy> {
+    if let Some(parsed) = LeanTy::from_syn_with_adts(ty, adts) {
+        return Some(parsed);
+    }
+    match ty {
+        syn::Type::Paren(p) => parse_iter_param_ty(&p.elem, adts),
+        syn::Type::Group(g) => parse_iter_param_ty(&g.elem, adts),
+        syn::Type::Reference(tr) if tr.mutability.is_none() => parse_iter_param_ty(&tr.elem, adts),
+        _ => None,
+    }
+}
+
+fn strip_iter_param_pat_and_ty<'a>(
+    pat: &'a syn::Pat,
+    adts: &FlatAdtMap,
+) -> Option<(&'a syn::Pat, Option<LeanTy>)> {
+    match pat {
+        syn::Pat::Paren(pp) => strip_iter_param_pat_and_ty(&pp.pat, adts),
+        syn::Pat::Type(pt) => {
+            let ty = parse_iter_param_ty(&pt.ty, adts)?;
+            Some((&pt.pat, Some(ty)))
+        }
+        other => Some((other, None)),
+    }
+}
+
+fn strip_pat_parens_and_immut_refs(mut pat: &syn::Pat) -> &syn::Pat {
+    loop {
+        match pat {
+            syn::Pat::Paren(pp) => pat = &pp.pat,
+            syn::Pat::Reference(pr) if pr.mutability.is_none() => pat = &pr.pat,
+            _ => return pat,
+        }
+    }
+}
+
 fn strip_pat_type_and_parens<'a>(
     pat: &'a syn::Pat,
     adts: &FlatAdtMap,
@@ -2246,6 +2285,7 @@ fn translate_const_literal(lit: &ConstLiteral) -> Option<(String, LeanTy)> {
 #[derive(Clone)]
 enum IterSource<'e> {
     Bytes { src: &'e syn::Expr, src_ty: LeanTy },
+    Chars { src: &'e syn::Expr },
     SplitByte { src: &'e syn::Expr, sep: u8 },
 }
 
@@ -2844,6 +2884,9 @@ impl<'ctx> LeanTranslator<'ctx> {
                             err: Box::new(LeanTy::Unit),
                         });
                     }
+                    if parse_ascii_fn_path(&ec.func).is_some() {
+                        return Some(LeanTy::Scalar(ScalarTy::Bool));
+                    }
                     if segs.len() == 1
                         && let Some(FlatAdtDef::Struct(sdef)) = self.ctx.adts.get(&segs[0])
                         && sdef.is_tuple
@@ -3014,15 +3057,10 @@ impl<'ctx> LeanTranslator<'ctx> {
                 ("checked_add" | "checked_sub", 1) if st.is_int() => {
                     Some(LeanTy::Option(Box::new(LeanTy::Scalar(st))))
                 }
-                (
-                    "is_ascii_digit"
-                    | "is_ascii_hexdigit"
-                    | "is_ascii_uppercase"
-                    | "is_ascii_lowercase"
-                    | "is_ascii_alphabetic"
-                    | "is_ascii_alphanumeric",
-                    0,
-                ) if matches!(st, ScalarTy::U8 | ScalarTy::Char) => {
+                (m, 0)
+                    if canonical_ascii_predicate_name(m).is_some()
+                        && matches!(st, ScalarTy::U8 | ScalarTy::Char) =>
+                {
                     Some(LeanTy::Scalar(ScalarTy::Bool))
                 }
                 _ => None,
@@ -3196,7 +3234,7 @@ impl<'ctx> LeanTranslator<'ctx> {
             "copied" | "cloned" => {
                 match self.extract_iter_source_with_extra(&mc.receiver, extra)? {
                     src @ IterSource::Bytes { .. } => Some(src),
-                    IterSource::SplitByte { .. } => None,
+                    IterSource::Chars { .. } | IterSource::SplitByte { .. } => None,
                 }
             }
             "bytes" => {
@@ -3206,6 +3244,14 @@ impl<'ctx> LeanTranslator<'ctx> {
                         src: &mc.receiver,
                         src_ty: ty,
                     })
+                } else {
+                    None
+                }
+            }
+            "chars" => {
+                let ty = self.infer_expr_ty_with_extra(&mc.receiver, extra)?;
+                if ty == LeanTy::Str {
+                    Some(IterSource::Chars { src: &mc.receiver })
                 } else {
                     None
                 }
@@ -3618,14 +3664,50 @@ impl<'ctx> LeanTranslator<'ctx> {
         }
         let ret_lit = expected_ret_lit?;
 
-        let iter_src = self.extract_iter_source_with_extra(&for_loop.expr, &BTreeMap::new())?;
-        let (list_code, item_ty) = match iter_src {
+        let iter_src = self
+            .extract_iter_source_with_extra(&for_loop.expr, &BTreeMap::new())
+            .or_else(|| {
+                if self.infer_expr_ty(&for_loop.expr) == Some(LeanTy::ByteSlice) {
+                    Some(IterSource::Bytes {
+                        src: &for_loop.expr,
+                        src_ty: LeanTy::ByteSlice,
+                    })
+                } else {
+                    None
+                }
+            })?;
+        let item_name = simple_immutable_ident_pat(strip_pat_parens_and_immut_refs(&for_loop.pat))?;
+        let bool_ty = LeanTy::Scalar(ScalarTy::Bool);
+
+        let (list_code, item_ty, lean_item, cond_parts, is_closed) = match iter_src {
+            IterSource::Chars { src } => {
+                let (src_code, actual_src_ty) = self.translate_expr(src, Some(&LeanTy::Str))?;
+                if actual_src_ty != LeanTy::Str {
+                    return None;
+                }
+                let lean_item = self.fresh_temp("b");
+                let mut cond_parts = Vec::with_capacity(guard_conds.len());
+                for gc in guard_conds {
+                    cond_parts
+                        .push(self.translate_ascii_char_pred_as_u8(gc, &item_name, &lean_item)?);
+                }
+                (
+                    src_code,
+                    LeanTy::Scalar(ScalarTy::U8),
+                    lean_item,
+                    cond_parts,
+                    true,
+                )
+            }
             IterSource::Bytes { src, src_ty } => {
                 let (src_code, actual_src_ty) = self.translate_expr(src, Some(&src_ty))?;
                 if actual_src_ty != src_ty {
                     return None;
                 }
-                (src_code, LeanTy::Scalar(ScalarTy::U8))
+                let item_ty = LeanTy::Scalar(ScalarTy::U8);
+                let (lean_item, cond_parts, is_closed) =
+                    self.translate_for_loop_guards(&item_name, &item_ty, &guard_conds)?;
+                (src_code, item_ty, lean_item, cond_parts, is_closed)
             }
             IterSource::SplitByte { src, sep } => {
                 let (src_code, actual_src_ty) = self.translate_expr(src, Some(&LeanTy::Str))?;
@@ -3633,58 +3715,15 @@ impl<'ctx> LeanTranslator<'ctx> {
                     return None;
                 }
                 self.needs_split_byte = true;
-                (
-                    format!("(__vein_splitByte {src_code} ({sep} : UInt8))"),
-                    LeanTy::Str,
-                )
+                let list_code = format!("(__vein_splitByte {src_code} ({sep} : UInt8))");
+                let item_ty = LeanTy::Str;
+                let (lean_item, cond_parts, is_closed) =
+                    self.translate_for_loop_guards(&item_name, &item_ty, &guard_conds)?;
+                (list_code, item_ty, lean_item, cond_parts, is_closed)
             }
         };
 
-        let item_name = match strip_pat_parens(&for_loop.pat) {
-            syn::Pat::Reference(pr) if pr.mutability.is_none() => {
-                simple_immutable_ident_pat(&pr.pat)?
-            }
-            other => simple_immutable_ident_pat(other)?,
-        };
-        let bool_ty = LeanTy::Scalar(ScalarTy::Bool);
-
-        let prev_in_closure = self.in_closure;
-        let prev_try_allowed = self.try_allowed;
-        let prev_thresh = self.outer_lookup_threshold;
-        let prev_hit = self.outer_lookup_hit.get();
-        let saved_nonempty = self.nonempty_vars.clone();
-        self.in_closure = true;
-        self.try_allowed = false;
-        self.push_scope();
-        let lean_item = self.bind(item_name, item_ty.clone());
-        self.outer_lookup_threshold = Some(self.scopes.len() - 1);
-        self.outer_lookup_hit.set(false);
-        let mut cond_parts = Vec::with_capacity(guard_conds.len());
-        let mut ok = true;
-        for gc in guard_conds {
-            match self.translate_expr(gc, Some(&bool_ty)) {
-                Some((code, ty)) if ty == bool_ty => {
-                    cond_parts.push(code);
-                    // Subsequent guards only run if `gc` was false!
-                    let mut extra_ne = BTreeSet::new();
-                    collect_nonempty_vars_from_cond(gc, false, &mut extra_ne);
-                    self.nonempty_vars.extend(extra_ne);
-                }
-                _ => {
-                    ok = false;
-                    break;
-                }
-            }
-        }
-        let is_closed = !self.outer_lookup_hit.get();
-        self.pop_scope();
-        self.nonempty_vars = saved_nonempty;
-        self.in_closure = prev_in_closure;
-        self.try_allowed = prev_try_allowed;
-        self.outer_lookup_threshold = prev_thresh;
-        self.outer_lookup_hit.set(prev_hit || !is_closed);
-
-        if !ok || cond_parts.is_empty() {
+        if cond_parts.is_empty() {
             return None;
         }
         let cond_code = if cond_parts.len() == 1 {
@@ -3723,6 +3762,229 @@ impl<'ctx> LeanTranslator<'ctx> {
             } else {
                 Some(format!("({any_code} || {rest_code})"))
             }
+        }
+    }
+
+    fn translate_for_loop_guards(
+        &mut self,
+        item_name: &str,
+        item_ty: &LeanTy,
+        guard_conds: &[&syn::Expr],
+    ) -> Option<(String, Vec<String>, bool)> {
+        let bool_ty = LeanTy::Scalar(ScalarTy::Bool);
+        let prev_in_closure = self.in_closure;
+        let prev_try_allowed = self.try_allowed;
+        let prev_thresh = self.outer_lookup_threshold;
+        let prev_hit = self.outer_lookup_hit.get();
+        let saved_nonempty = self.nonempty_vars.clone();
+        self.in_closure = true;
+        self.try_allowed = false;
+        self.push_scope();
+        let lean_item = self.bind(item_name.to_owned(), item_ty.clone());
+        self.outer_lookup_threshold = Some(self.scopes.len() - 1);
+        self.outer_lookup_hit.set(false);
+        let mut cond_parts = Vec::with_capacity(guard_conds.len());
+        let mut ok = true;
+        for gc in guard_conds {
+            match self.translate_expr(gc, Some(&bool_ty)) {
+                Some((code, ty)) if ty == bool_ty => {
+                    cond_parts.push(code);
+                    let mut extra_ne = BTreeSet::new();
+                    collect_nonempty_vars_from_cond(gc, false, &mut extra_ne);
+                    self.nonempty_vars.extend(extra_ne);
+                }
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        let is_closed = !self.outer_lookup_hit.get();
+        self.pop_scope();
+        self.nonempty_vars = saved_nonempty;
+        self.in_closure = prev_in_closure;
+        self.try_allowed = prev_try_allowed;
+        self.outer_lookup_threshold = prev_thresh;
+        self.outer_lookup_hit.set(prev_hit || !is_closed);
+        if ok {
+            Some((lean_item, cond_parts, is_closed))
+        } else {
+            None
+        }
+    }
+
+    /// Translate a strictly ASCII-only `char` predicate over `char_var` into a Lean 4 `UInt8 -> Bool`
+    /// expression over `lean_var`.
+    ///
+    /// Soundness: on valid UTF-8 `&str`, every non-ASCII Unicode scalar encodes exclusively to
+    /// bytes `>= 0x80`. Every accepted atomic predicate (`is_ascii_*`, ASCII char literal/range
+    /// comparisons, ASCII `matches!`) evaluates identically on any non-ASCII `char` and on each
+    /// of its UTF-8 bytes (`>= 0x80`), so arbitrary boolean combinations (`&&`, `||`, `!`, `if`)
+    /// preserve exact equivalence between `s.chars().all/any(p)` and `s.bytes().all/any(p_byte)`.
+    /// Strictly fail-closed on non-ASCII char literals, Unicode char methods (`is_alphabetic`,
+    /// `is_whitespace`, `is_numeric`), casts (`c as u32`), and arbitrary calls/variables.
+    fn translate_ascii_char_pred_as_u8(
+        &self,
+        expr: &syn::Expr,
+        char_var: &str,
+        lean_var: &str,
+    ) -> Option<String> {
+        match strip_parens_expr(expr) {
+            syn::Expr::Block(eb) if eb.label.is_none() && eb.block.stmts.len() == 1 => {
+                if let syn::Stmt::Expr(inner, None) = &eb.block.stmts[0] {
+                    self.translate_ascii_char_pred_as_u8(inner, char_var, lean_var)
+                } else {
+                    None
+                }
+            }
+            syn::Expr::Lit(syn::ExprLit {
+                lit: syn::Lit::Bool(lb),
+                attrs,
+            }) if attrs.is_empty() => Some(if lb.value { "true" } else { "false" }.to_owned()),
+            syn::Expr::Unary(u) if u.attrs.is_empty() && matches!(u.op, syn::UnOp::Not(_)) => {
+                let inner = self.translate_ascii_char_pred_as_u8(&u.expr, char_var, lean_var)?;
+                Some(format!("(!{inner})"))
+            }
+            syn::Expr::Binary(b) if b.attrs.is_empty() => match b.op {
+                syn::BinOp::And(_) => {
+                    let lhs = self.translate_ascii_char_pred_as_u8(&b.left, char_var, lean_var)?;
+                    let rhs = self.translate_ascii_char_pred_as_u8(&b.right, char_var, lean_var)?;
+                    Some(format!("({lhs} && {rhs})"))
+                }
+                syn::BinOp::Or(_) => {
+                    let lhs = self.translate_ascii_char_pred_as_u8(&b.left, char_var, lean_var)?;
+                    let rhs = self.translate_ascii_char_pred_as_u8(&b.right, char_var, lean_var)?;
+                    Some(format!("({lhs} || {rhs})"))
+                }
+                syn::BinOp::Eq(_)
+                | syn::BinOp::Ne(_)
+                | syn::BinOp::Lt(_)
+                | syn::BinOp::Le(_)
+                | syn::BinOp::Gt(_)
+                | syn::BinOp::Ge(_) => {
+                    if is_ascii_char_var_expr(&b.left, char_var)
+                        && let Some(byte) =
+                            ascii_char_lit_byte(&b.right, char_var, &self.ctx.consts)
+                    {
+                        let rhs_lit = ScalarTy::U8.emit_int_lit(i128::from(byte))?;
+                        return emit_scalar_comparison(b.op, ScalarTy::U8, lean_var, &rhs_lit);
+                    }
+                    if is_ascii_char_var_expr(&b.right, char_var)
+                        && let Some(byte) = ascii_char_lit_byte(&b.left, char_var, &self.ctx.consts)
+                    {
+                        let lhs_lit = ScalarTy::U8.emit_int_lit(i128::from(byte))?;
+                        return emit_scalar_comparison(b.op, ScalarTy::U8, &lhs_lit, lean_var);
+                    }
+                    None
+                }
+                _ => None,
+            },
+            syn::Expr::MethodCall(mc) if mc.attrs.is_empty() && mc.turbofish.is_none() => {
+                let method = mc.method.to_string();
+                if mc.args.is_empty()
+                    && is_ascii_char_var_expr(&mc.receiver, char_var)
+                    && let Some(canon) = canonical_ascii_predicate_name(&method)
+                {
+                    return emit_ascii_predicate(canon, ScalarTy::U8, lean_var);
+                }
+                if method == "contains"
+                    && mc.args.len() == 1
+                    && is_ascii_char_var_expr(&mc.args[0], char_var)
+                    && let syn::Expr::Range(er) = strip_parens_expr(&mc.receiver)
+                {
+                    let mut checks = Vec::new();
+                    if let Some(start) = er.start.as_deref() {
+                        let lo = ascii_char_lit_byte(start, char_var, &self.ctx.consts)?;
+                        let lo_lit = ScalarTy::U8.emit_int_lit(i128::from(lo))?;
+                        checks.push(emit_scalar_comparison(
+                            syn::BinOp::Ge(Default::default()),
+                            ScalarTy::U8,
+                            lean_var,
+                            &lo_lit,
+                        )?);
+                    }
+                    if let Some(end) = er.end.as_deref() {
+                        let hi = ascii_char_lit_byte(end, char_var, &self.ctx.consts)?;
+                        let hi_lit = ScalarTy::U8.emit_int_lit(i128::from(hi))?;
+                        let hi_op = match er.limits {
+                            syn::RangeLimits::Closed(_) => syn::BinOp::Le(Default::default()),
+                            syn::RangeLimits::HalfOpen(_) => syn::BinOp::Lt(Default::default()),
+                        };
+                        checks.push(emit_scalar_comparison(
+                            hi_op,
+                            ScalarTy::U8,
+                            lean_var,
+                            &hi_lit,
+                        )?);
+                    }
+                    return if checks.is_empty() {
+                        Some("true".to_owned())
+                    } else {
+                        Some(format!("({})", checks.join(" && ")))
+                    };
+                }
+                None
+            }
+            syn::Expr::Call(ec) if ec.attrs.is_empty() && ec.args.len() == 1 => {
+                let (AsciiFnDomain::Char, canon) = parse_ascii_fn_path(&ec.func)? else {
+                    return None;
+                };
+                if !is_ascii_char_var_expr(&ec.args[0], char_var) {
+                    return None;
+                }
+                emit_ascii_predicate(canon, ScalarTy::U8, lean_var)
+            }
+            syn::Expr::Macro(em) if em.attrs.is_empty() => {
+                let Ok(ParsedMacroBody::Matches {
+                    expr: scrutinee,
+                    pat,
+                    guard: None,
+                }) = parse_known_macro(&em.mac)?
+                else {
+                    return None;
+                };
+                if !is_ascii_char_var_expr(&scrutinee, char_var) {
+                    return None;
+                }
+                emit_ascii_char_pat_as_u8(&pat, char_var, lean_var, &self.ctx.consts)
+            }
+            syn::Expr::If(ei) if ei.attrs.is_empty() => {
+                let (_, else_expr) = ei.else_branch.as_ref()?;
+                if ei.then_branch.stmts.len() != 1 {
+                    return None;
+                }
+                let syn::Stmt::Expr(then_expr, None) = &ei.then_branch.stmts[0] else {
+                    return None;
+                };
+                let cond = self.translate_ascii_char_pred_as_u8(&ei.cond, char_var, lean_var)?;
+                let then_code =
+                    self.translate_ascii_char_pred_as_u8(then_expr, char_var, lean_var)?;
+                let else_code =
+                    self.translate_ascii_char_pred_as_u8(else_expr, char_var, lean_var)?;
+                Some(format!("(if {cond} then {then_code} else {else_code})"))
+            }
+            syn::Expr::Match(em)
+                if em.attrs.is_empty()
+                    && em.arms.len() >= 2
+                    && em.arms.iter().all(|a| a.guard.is_none())
+                    && is_ascii_char_var_expr(&em.expr, char_var) =>
+            {
+                let last = em.arms.last()?;
+                if !matches!(strip_pat_parens(&last.pat), syn::Pat::Wild(_)) {
+                    return None;
+                }
+                let mut acc =
+                    self.translate_ascii_char_pred_as_u8(&last.body, char_var, lean_var)?;
+                for arm in em.arms[..em.arms.len() - 1].iter().rev() {
+                    let cond =
+                        emit_ascii_char_pat_as_u8(&arm.pat, char_var, lean_var, &self.ctx.consts)?;
+                    let then_code =
+                        self.translate_ascii_char_pred_as_u8(&arm.body, char_var, lean_var)?;
+                    acc = format!("(if {cond} then {then_code} else {acc})");
+                }
+                Some(acc)
+            }
+            _ => None,
         }
     }
 
@@ -4304,6 +4566,34 @@ impl<'ctx> LeanTranslator<'ctx> {
                 }
                 let code = self.emit_int_try_from(&arg_code, src_st, dst_st, &res_ty)?;
                 return Some((code, res_ty));
+            }
+
+            if let Some((domain, ascii_method)) = parse_ascii_fn_path(&ec.func) {
+                let bool_ty = LeanTy::Scalar(ScalarTy::Bool);
+                if let Some(exp) = expected
+                    && exp != &bool_ty
+                {
+                    return None;
+                }
+                let st = match domain {
+                    AsciiFnDomain::U8 => ScalarTy::U8,
+                    AsciiFnDomain::Char => ScalarTy::Char,
+                };
+                let arg_expected = LeanTy::Scalar(st);
+                let inner_arg = match strip_parens_expr(&ec.args[0]) {
+                    syn::Expr::Reference(r) if r.mutability.is_none() => &r.expr,
+                    other => other,
+                };
+                let (arg_code, arg_ty) = self.translate_expr(inner_arg, Some(&arg_expected))?;
+                if arg_ty != arg_expected {
+                    return None;
+                }
+                let v = self.fresh_temp("ch");
+                let expr = emit_ascii_predicate(ascii_method, st, &v)?;
+                return Some((
+                    format!("(let {v} : {} := {arg_code}; {expr})", st.lean_name()),
+                    bool_ty,
+                ));
             }
 
             // Single-field tuple struct constructor: `Digest(s)`, `ByteCount(n)`
@@ -5828,13 +6118,20 @@ impl<'ctx> LeanTranslator<'ctx> {
         {
             return None;
         }
-        let (list_code, item_ty) = match iter_src {
+        let (list_code, item_ty, is_chars) = match iter_src {
             IterSource::Bytes { src, src_ty } => {
                 let (src_code, actual_src_ty) = self.translate_expr(src, Some(&src_ty))?;
                 if actual_src_ty != src_ty {
                     return None;
                 }
-                (src_code, LeanTy::Scalar(ScalarTy::U8))
+                (src_code, LeanTy::Scalar(ScalarTy::U8), false)
+            }
+            IterSource::Chars { src } => {
+                let (src_code, actual_src_ty) = self.translate_expr(src, Some(&LeanTy::Str))?;
+                if actual_src_ty != LeanTy::Str {
+                    return None;
+                }
+                (src_code, LeanTy::Scalar(ScalarTy::U8), true)
             }
             IterSource::SplitByte { src, sep } => {
                 let (src_code, actual_src_ty) = self.translate_expr(src, Some(&LeanTy::Str))?;
@@ -5845,9 +6142,36 @@ impl<'ctx> LeanTranslator<'ctx> {
                 (
                     format!("(__vein_splitByte {src_code} ({sep} : UInt8))"),
                     LeanTy::Str,
+                    false,
                 )
             }
         };
+
+        // Bare function-path predicate: `u8::is_ascii_*` (on Bytes) / `char::is_ascii_*` (on Chars)
+        if let Some((domain, ascii_method)) = parse_ascii_fn_path(closure_expr) {
+            let domain_ok = matches!(
+                (is_chars, &item_ty, domain),
+                (true, _, AsciiFnDomain::Char)
+                    | (false, LeanTy::Scalar(ScalarTy::U8), AsciiFnDomain::U8)
+            );
+            if !domain_ok {
+                return None;
+            }
+            let lean_param = self.fresh_temp("b");
+            let body_code = emit_ascii_predicate(ascii_method, ScalarTy::U8, &lean_param)?;
+            let pred_lam = format!("(fun {lean_param} : UInt8 => {body_code})");
+            self.iter_predicates
+                .insert((item_ty.clone(), pred_lam.clone()));
+            if method == "any" {
+                self.iter_predicates.insert((
+                    item_ty,
+                    format!("(fun {lean_param} : UInt8 => !{body_code})"),
+                ));
+                self.uses_list_any = true;
+            }
+            return Some((format!("(({list_code}).{method} {pred_lam})"), bool_ty));
+        }
+
         let syn::Expr::Closure(cl) = strip_parens_expr(closure_expr) else {
             return None;
         };
@@ -5863,7 +6187,34 @@ impl<'ctx> LeanTranslator<'ctx> {
         {
             return None;
         }
-        let (param_pat, explicit_ty) = strip_pat_type_and_parens(&cl.inputs[0], &self.ctx.adts)?;
+        let (param_pat, explicit_ty) = strip_iter_param_pat_and_ty(&cl.inputs[0], &self.ctx.adts)?;
+
+        if is_chars {
+            if let Some(ty) = explicit_ty
+                && ty != LeanTy::Scalar(ScalarTy::Char)
+            {
+                return None;
+            }
+            let char_var = match strip_pat_parens_and_immut_refs(param_pat) {
+                syn::Pat::Wild(_) => String::new(),
+                other => simple_immutable_ident_pat(other)?,
+            };
+            let lean_param = self.fresh_temp("b");
+            let body_code =
+                self.translate_ascii_char_pred_as_u8(&cl.body, &char_var, &lean_param)?;
+            let pred_lam = format!("(fun {lean_param} : UInt8 => {body_code})");
+            self.iter_predicates
+                .insert((item_ty.clone(), pred_lam.clone()));
+            if method == "any" {
+                self.iter_predicates.insert((
+                    item_ty,
+                    format!("(fun {lean_param} : UInt8 => !{body_code})"),
+                ));
+                self.uses_list_any = true;
+            }
+            return Some((format!("(({list_code}).{method} {pred_lam})"), bool_ty));
+        }
+
         if let Some(ty) = explicit_ty
             && ty != item_ty
         {
@@ -5878,12 +6229,8 @@ impl<'ctx> LeanTranslator<'ctx> {
         self.in_closure = true;
         self.try_allowed = false;
         self.push_scope();
-        let lean_param = match strip_pat_parens(param_pat) {
+        let lean_param = match strip_pat_parens_and_immut_refs(param_pat) {
             syn::Pat::Wild(_) => self.fresh_temp("b"),
-            syn::Pat::Reference(pr) if pr.mutability.is_none() => {
-                let name = simple_immutable_ident_pat(&pr.pat)?;
-                self.bind(name, item_ty.clone())
-            }
             other => {
                 let name = simple_immutable_ident_pat(other)?;
                 self.bind(name, item_ty.clone())
@@ -6195,17 +6542,12 @@ impl<'ctx> LeanTranslator<'ctx> {
                     ))
                 }
             }
-            (
-                "is_ascii_digit"
-                | "is_ascii_hexdigit"
-                | "is_ascii_uppercase"
-                | "is_ascii_lowercase"
-                | "is_ascii_alphabetic"
-                | "is_ascii_alphanumeric",
-                0,
-            ) if matches!(st, ScalarTy::U8 | ScalarTy::Char) => {
+            (m, 0)
+                if canonical_ascii_predicate_name(m).is_some()
+                    && matches!(st, ScalarTy::U8 | ScalarTy::Char) =>
+            {
                 let v = self.fresh_temp("ch");
-                let expr = emit_ascii_predicate(method, st, &v)?;
+                let expr = emit_ascii_predicate(m, st, &v)?;
                 Some((
                     format!("(let {v} : {ty_name} := {recv_code}; {expr})"),
                     LeanTy::Scalar(ScalarTy::Bool),
@@ -6928,6 +7270,108 @@ fn emit_str_pat_cond(pat: &syn::Pat, scrut_var: &str) -> Option<String> {
     }
 }
 
+fn is_ascii_char_var_expr(mut expr: &syn::Expr, char_var: &str) -> bool {
+    if char_var.is_empty() {
+        return false;
+    }
+    loop {
+        match strip_parens_expr(expr) {
+            syn::Expr::Reference(r) if r.attrs.is_empty() && r.mutability.is_none() => {
+                expr = &r.expr;
+            }
+            syn::Expr::Unary(u) if u.attrs.is_empty() && matches!(u.op, syn::UnOp::Deref(_)) => {
+                expr = &u.expr;
+            }
+            syn::Expr::Path(ep) if ep.attrs.is_empty() && ep.qself.is_none() => {
+                return ep.path.is_ident(char_var);
+            }
+            _ => return false,
+        }
+    }
+}
+
+fn ascii_char_lit_byte(expr: &syn::Expr, char_var: &str, consts: &PrimitiveConstMap) -> Option<u8> {
+    match strip_parens_expr(expr) {
+        syn::Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Char(lc),
+            attrs,
+        }) if attrs.is_empty() => {
+            let ch = lc.value();
+            if ch.is_ascii() { Some(ch as u8) } else { None }
+        }
+        syn::Expr::Path(ep) if ep.attrs.is_empty() && ep.qself.is_none() => {
+            let id = ep.path.get_ident()?;
+            let name = id.to_string();
+            if name == char_var {
+                return None;
+            }
+            let lit = consts.get(&name)?.as_ref()?;
+            if lit.ty != "char" {
+                return None;
+            }
+            let parsed: syn::LitChar = syn::parse_str(&lit.rust_expr).ok()?;
+            let ch = parsed.value();
+            if ch.is_ascii() { Some(ch as u8) } else { None }
+        }
+        _ => None,
+    }
+}
+
+fn emit_ascii_char_pat_as_u8(
+    pat: &syn::Pat,
+    char_var: &str,
+    lean_var: &str,
+    consts: &PrimitiveConstMap,
+) -> Option<String> {
+    match strip_pat_parens(pat) {
+        syn::Pat::Wild(_) => Some("true".to_owned()),
+        syn::Pat::Lit(pl) => {
+            let syn::Lit::Char(lc) = &pl.lit else {
+                return None;
+            };
+            let ch = lc.value();
+            if !ch.is_ascii() {
+                return None;
+            }
+            let lit_code = ScalarTy::U8.emit_int_lit(i128::from(ch as u8))?;
+            Some(format!("({lean_var} == {lit_code})"))
+        }
+        syn::Pat::Range(pr) => {
+            let mut checks = Vec::new();
+            if let Some(start) = pr.start.as_deref() {
+                let lo = ascii_char_lit_byte(start, char_var, consts)?;
+                let lo_lit = ScalarTy::U8.emit_int_lit(i128::from(lo))?;
+                checks.push(format!("({lean_var} >= {lo_lit})"));
+            }
+            if let Some(end) = pr.end.as_deref() {
+                let hi = ascii_char_lit_byte(end, char_var, consts)?;
+                let hi_lit = ScalarTy::U8.emit_int_lit(i128::from(hi))?;
+                let hi_op = match pr.limits {
+                    syn::RangeLimits::Closed(_) => "<=",
+                    syn::RangeLimits::HalfOpen(_) => "<",
+                };
+                checks.push(format!("({lean_var} {hi_op} {hi_lit})"));
+            }
+            if checks.is_empty() {
+                Some("true".to_owned())
+            } else {
+                Some(format!("({})", checks.join(" && ")))
+            }
+        }
+        syn::Pat::Or(po) => {
+            if po.cases.is_empty() {
+                return None;
+            }
+            let mut conds = Vec::with_capacity(po.cases.len());
+            for case in &po.cases {
+                conds.push(emit_ascii_char_pat_as_u8(case, char_var, lean_var, consts)?);
+            }
+            Some(format!("({})", conds.join(" || ")))
+        }
+        _ => None,
+    }
+}
+
 fn emit_ascii_predicate(method: &str, st: ScalarTy, var: &str) -> Option<String> {
     let (val, ty_name) = match st {
         ScalarTy::U8 => (var.to_owned(), "UInt8"),
@@ -6937,6 +7381,7 @@ fn emit_ascii_predicate(method: &str, st: ScalarTy, var: &str) -> Option<String>
     let in_range = |lo: u8, hi: u8| -> String {
         format!("(({val} >= ({lo} : {ty_name})) && ({val} <= ({hi} : {ty_name})))")
     };
+    let eq_byte = |b: u8| -> String { format!("({val} == ({b} : {ty_name}))") };
     Some(match method {
         "is_ascii_digit" => in_range(b'0', b'9'),
         "is_ascii_uppercase" => in_range(b'A', b'Z'),
@@ -6953,6 +7398,23 @@ fn emit_ascii_predicate(method: &str, st: ScalarTy, var: &str) -> Option<String>
             in_range(b'0', b'9'),
             in_range(b'A', b'F'),
             in_range(b'a', b'f')
+        ),
+        "is_ascii_control" => format!("({} || {})", in_range(0x00, 0x1F), eq_byte(0x7F)),
+        "is_ascii_whitespace" => format!(
+            "({} || {} || {} || {} || {})",
+            eq_byte(b'\t'),
+            eq_byte(b'\n'),
+            eq_byte(0x0C),
+            eq_byte(b'\r'),
+            eq_byte(b' ')
+        ),
+        "is_ascii_graphic" => in_range(b'!', b'~'),
+        "is_ascii_punctuation" => format!(
+            "({} || {} || {} || {})",
+            in_range(b'!', b'/'),
+            in_range(b':', b'@'),
+            in_range(b'[', b'`'),
+            in_range(b'{', b'~')
         ),
         _ => return None,
     })

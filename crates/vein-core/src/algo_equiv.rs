@@ -26,7 +26,7 @@ use crate::extract::{
 use crate::macro_ast::{ParsedMacroBody, parse_known_macro};
 use crate::normalize::{
     PrimitiveConstMap, PrimitiveConstScope, canonicalize_fn_block, collect_primitive_consts,
-    extract_syn_file,
+    extract_syn_file, strip_parens_expr,
 };
 use crate::scope::ConstScope;
 
@@ -204,6 +204,10 @@ pub enum AlgoExpr {
     IsAsciiLowercase(Box<AlgoExpr>),
     IsAsciiAlphabetic(Box<AlgoExpr>),
     IsAsciiAlphanumeric(Box<AlgoExpr>),
+    IsAsciiControl(Box<AlgoExpr>),
+    IsAsciiWhitespace(Box<AlgoExpr>),
+    IsAsciiGraphic(Box<AlgoExpr>),
+    IsAsciiPunctuation(Box<AlgoExpr>),
     ByteSetContains {
         needle: Box<AlgoExpr>,
         bytes: Vec<u8>,
@@ -267,6 +271,10 @@ impl AlgoExpr {
             | Self::IsAsciiLowercase(a)
             | Self::IsAsciiAlphabetic(a)
             | Self::IsAsciiAlphanumeric(a)
+            | Self::IsAsciiControl(a)
+            | Self::IsAsciiWhitespace(a)
+            | Self::IsAsciiGraphic(a)
+            | Self::IsAsciiPunctuation(a)
             | Self::ByteSetContains { needle: a, .. }
             | Self::IntTryFrom { value: a, .. }
             | Self::ResultOk(a)
@@ -413,6 +421,22 @@ impl AlgoExpr {
                 a.substitute_params_inner(param_args, depth_shift, budget)?,
             )),
             Self::IsAsciiAlphanumeric(a) => Self::IsAsciiAlphanumeric(Box::new(
+                a.substitute_params_inner(param_args, depth_shift, budget)?,
+            )),
+            Self::IsAsciiControl(a) => Self::IsAsciiControl(Box::new(a.substitute_params_inner(
+                param_args,
+                depth_shift,
+                budget,
+            )?)),
+            Self::IsAsciiWhitespace(a) => Self::IsAsciiWhitespace(Box::new(
+                a.substitute_params_inner(param_args, depth_shift, budget)?,
+            )),
+            Self::IsAsciiGraphic(a) => Self::IsAsciiGraphic(Box::new(a.substitute_params_inner(
+                param_args,
+                depth_shift,
+                budget,
+            )?)),
+            Self::IsAsciiPunctuation(a) => Self::IsAsciiPunctuation(Box::new(
                 a.substitute_params_inner(param_args, depth_shift, budget)?,
             )),
             Self::ByteSetContains { needle, bytes } => Self::ByteSetContains {
@@ -981,11 +1005,12 @@ fn try_lower_early_return_for_loop(
 
     if !ret_lit {
         // `for x in iter { if cond { return false; } } tail`
-        let all_expr = AlgoExpr::IterAll {
-            iter: Box::new(iter_expr),
-            binder: binder_id,
-            pred: Box::new(AlgoExpr::Unary(AlgoUnaryOp::Not, Box::new(cond_expr))),
-        };
+        let all_expr = build_iter_pred_expr(
+            true,
+            iter_expr,
+            binder_id,
+            AlgoExpr::Unary(AlgoUnaryOp::Not, Box::new(cond_expr)),
+        );
         if tail_expr == AlgoExpr::Lit(AlgoLit::Bool(true)) {
             Some(all_expr)
         } else {
@@ -997,11 +1022,7 @@ fn try_lower_early_return_for_loop(
         }
     } else {
         // `for x in iter { if cond { return true; } } tail`
-        let any_expr = AlgoExpr::IterAny {
-            iter: Box::new(iter_expr),
-            binder: binder_id,
-            pred: Box::new(cond_expr),
-        };
+        let any_expr = build_iter_pred_expr(false, iter_expr, binder_id, cond_expr);
         if tail_expr == AlgoExpr::Lit(AlgoLit::Bool(false)) {
             Some(any_expr)
         } else {
@@ -1494,6 +1515,203 @@ fn try_lower_pat_match_chain(em: &syn::ExprMatch, env: &mut LowerEnv<'_>) -> Opt
     Some(acc)
 }
 
+/// Primitive receiver domain for bare ASCII predicate function paths (`u8::is_ascii_*`, `char::is_ascii_*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AsciiFnDomain {
+    U8,
+    Char,
+}
+
+/// Canonicalize a supported ASCII predicate method name into its static identifier.
+pub(crate) fn canonical_ascii_predicate_name(name: &str) -> Option<&'static str> {
+    match name {
+        "is_ascii_hexdigit" => Some("is_ascii_hexdigit"),
+        "is_ascii_digit" => Some("is_ascii_digit"),
+        "is_ascii_lowercase" => Some("is_ascii_lowercase"),
+        "is_ascii_uppercase" => Some("is_ascii_uppercase"),
+        "is_ascii_alphanumeric" => Some("is_ascii_alphanumeric"),
+        "is_ascii_alphabetic" => Some("is_ascii_alphabetic"),
+        "is_ascii_control" => Some("is_ascii_control"),
+        "is_ascii_whitespace" => Some("is_ascii_whitespace"),
+        "is_ascii_graphic" => Some("is_ascii_graphic"),
+        "is_ascii_punctuation" => Some("is_ascii_punctuation"),
+        _ => None,
+    }
+}
+
+/// Recognize bare ASCII predicate function paths (`u8::is_ascii_*` or `char::is_ascii_*`).
+pub(crate) fn parse_ascii_fn_path(expr: &syn::Expr) -> Option<(AsciiFnDomain, &'static str)> {
+    let syn::Expr::Path(ep) = strip_parens_expr(expr) else {
+        return None;
+    };
+    if !ep.attrs.is_empty() || ep.qself.is_some() || ep.path.segments.len() != 2 {
+        return None;
+    }
+    if !ep
+        .path
+        .segments
+        .iter()
+        .all(|seg| matches!(seg.arguments, syn::PathArguments::None))
+    {
+        return None;
+    }
+    let domain = match ep.path.segments[0].ident.to_string().as_str() {
+        "u8" => AsciiFnDomain::U8,
+        "char" => AsciiFnDomain::Char,
+        _ => return None,
+    };
+    let method = canonical_ascii_predicate_name(&ep.path.segments[1].ident.to_string())?;
+    Some((domain, method))
+}
+
+fn build_ascii_pred_algo_expr(method: &str, subj: AlgoExpr) -> Option<AlgoExpr> {
+    match method {
+        "is_ascii_hexdigit" => Some(AlgoExpr::IsAsciiHexDigit(Box::new(subj))),
+        "is_ascii_digit" => Some(AlgoExpr::IsAsciiDigit(Box::new(subj))),
+        "is_ascii_uppercase" => Some(AlgoExpr::IsAsciiUppercase(Box::new(subj))),
+        "is_ascii_lowercase" => Some(AlgoExpr::IsAsciiLowercase(Box::new(subj))),
+        "is_ascii_alphabetic" => Some(AlgoExpr::IsAsciiAlphabetic(Box::new(subj))),
+        "is_ascii_alphanumeric" => Some(AlgoExpr::IsAsciiAlphanumeric(Box::new(subj))),
+        "is_ascii_control" => Some(AlgoExpr::IsAsciiControl(Box::new(subj))),
+        "is_ascii_whitespace" => Some(AlgoExpr::IsAsciiWhitespace(Box::new(subj))),
+        "is_ascii_graphic" => Some(AlgoExpr::IsAsciiGraphic(Box::new(subj))),
+        "is_ascii_punctuation" => Some(AlgoExpr::IsAsciiPunctuation(Box::new(subj))),
+        _ => None,
+    }
+}
+
+/// Convert a strictly ASCII-sound predicate over `Bound(binder)` from `char` domain to `u8`
+/// byte domain. Every non-ASCII UTF-8 scalar encodes exclusively to bytes `>= 0x80`, and
+/// every atomic ASCII predicate/literal/range evaluates identically on a non-ASCII `char`
+/// and on each of its UTF-8 bytes; therefore any boolean combination (`&&`, `||`, `!`, `if`)
+/// of strictly ASCII predicates is 100% semantically equivalent on `s.chars().all/any` and
+/// `s.bytes().all/any`. Strictly fail-closed on non-ASCII char literals or arbitrary ops.
+fn try_convert_ascii_char_pred_to_bytes(pred: &AlgoExpr, binder: usize) -> Option<AlgoExpr> {
+    match pred {
+        AlgoExpr::Lit(AlgoLit::Bool(b)) => Some(AlgoExpr::Lit(AlgoLit::Bool(*b))),
+        AlgoExpr::Unary(AlgoUnaryOp::Not, inner) => Some(AlgoExpr::Unary(
+            AlgoUnaryOp::Not,
+            Box::new(try_convert_ascii_char_pred_to_bytes(inner, binder)?),
+        )),
+        AlgoExpr::Binary(op @ (AlgoBinOp::And | AlgoBinOp::Or), a, b) => Some(AlgoExpr::Binary(
+            *op,
+            Box::new(try_convert_ascii_char_pred_to_bytes(a, binder)?),
+            Box::new(try_convert_ascii_char_pred_to_bytes(b, binder)?),
+        )),
+        AlgoExpr::If {
+            cond,
+            then_e,
+            else_e,
+        } => Some(AlgoExpr::If {
+            cond: Box::new(try_convert_ascii_char_pred_to_bytes(cond, binder)?),
+            then_e: Box::new(try_convert_ascii_char_pred_to_bytes(then_e, binder)?),
+            else_e: Box::new(try_convert_ascii_char_pred_to_bytes(else_e, binder)?),
+        }),
+        AlgoExpr::IsAsciiLowerHex(s)
+        | AlgoExpr::IsAsciiHexDigit(s)
+        | AlgoExpr::IsAsciiDigit(s)
+        | AlgoExpr::IsAsciiUppercase(s)
+        | AlgoExpr::IsAsciiLowercase(s)
+        | AlgoExpr::IsAsciiAlphabetic(s)
+        | AlgoExpr::IsAsciiAlphanumeric(s)
+        | AlgoExpr::IsAsciiControl(s)
+        | AlgoExpr::IsAsciiWhitespace(s)
+        | AlgoExpr::IsAsciiGraphic(s)
+        | AlgoExpr::IsAsciiPunctuation(s)
+            if s.as_ref() == &AlgoExpr::Bound(binder) =>
+        {
+            Some(pred.clone())
+        }
+        AlgoExpr::Binary(
+            op @ (AlgoBinOp::Eq
+            | AlgoBinOp::Ne
+            | AlgoBinOp::Lt
+            | AlgoBinOp::Le
+            | AlgoBinOp::Gt
+            | AlgoBinOp::Ge),
+            a,
+            b,
+        ) => {
+            if a.as_ref() == &AlgoExpr::Bound(binder)
+                && let AlgoExpr::Lit(AlgoLit::Char(ch)) = b.as_ref()
+                && ch.is_ascii()
+            {
+                return Some(AlgoExpr::Binary(
+                    *op,
+                    Box::new(AlgoExpr::Bound(binder)),
+                    Box::new(AlgoExpr::Lit(AlgoLit::Byte(*ch as u8))),
+                ));
+            }
+            if b.as_ref() == &AlgoExpr::Bound(binder)
+                && let AlgoExpr::Lit(AlgoLit::Char(ch)) = a.as_ref()
+                && ch.is_ascii()
+            {
+                return Some(AlgoExpr::Binary(
+                    *op,
+                    Box::new(AlgoExpr::Lit(AlgoLit::Byte(*ch as u8))),
+                    Box::new(AlgoExpr::Bound(binder)),
+                ));
+            }
+            None
+        }
+        AlgoExpr::ByteSetContains { needle, bytes }
+            if needle.as_ref() == &AlgoExpr::Bound(binder) && bytes.iter().all(u8::is_ascii) =>
+        {
+            Some(pred.clone())
+        }
+        _ => None,
+    }
+}
+
+fn build_iter_pred_expr(is_all: bool, iter: AlgoExpr, binder: usize, pred: AlgoExpr) -> AlgoExpr {
+    let (final_iter, final_pred) = match iter {
+        AlgoExpr::Chars(inner) => {
+            if let Some(byte_pred) = try_convert_ascii_char_pred_to_bytes(&pred, binder) {
+                (AlgoExpr::Bytes(inner), byte_pred)
+            } else {
+                (AlgoExpr::Chars(inner), pred)
+            }
+        }
+        other => (other, pred),
+    };
+    if is_all {
+        AlgoExpr::IterAll {
+            iter: Box::new(final_iter),
+            binder,
+            pred: Box::new(final_pred),
+        }
+    } else {
+        AlgoExpr::IterAny {
+            iter: Box::new(final_iter),
+            binder,
+            pred: Box::new(final_pred),
+        }
+    }
+}
+
+fn lower_iter_pred_arg(
+    iter: &AlgoExpr,
+    arg: &syn::Expr,
+    env: &mut LowerEnv<'_>,
+) -> Option<(usize, AlgoExpr)> {
+    if let Some((domain, ascii_method)) = parse_ascii_fn_path(arg) {
+        let domain_ok = match (iter, domain) {
+            (AlgoExpr::Chars(_), AsciiFnDomain::Char) => true,
+            (AlgoExpr::Bytes(_), AsciiFnDomain::U8) => true,
+            (AlgoExpr::Chars(_) | AlgoExpr::Bytes(_) | AlgoExpr::SplitByte { .. }, _) => false,
+            _ => true,
+        };
+        if !domain_ok {
+            return None;
+        }
+        let binder = env.binder_depth;
+        env.charge(2)?;
+        let pred = build_ascii_pred_algo_expr(ascii_method, AlgoExpr::Bound(binder))?;
+        return Some((binder, pred));
+    }
+    lower_unary_closure(arg, env)
+}
+
 fn lower_unary_closure(expr: &syn::Expr, env: &mut LowerEnv<'_>) -> Option<(usize, AlgoExpr)> {
     let syn::Expr::Closure(cl) = strip_parens_and_refs(expr) else {
         return None;
@@ -1646,30 +1864,22 @@ fn lower_method_call(mc: &syn::ExprMethodCall, env: &mut LowerEnv<'_>) -> Option
             Box::new(lower_expr(&mc.receiver, env)?),
             Box::new(lower_expr(&mc.args[0], env)?),
         )),
-        ("is_ascii_hexdigit", 0) => Some(AlgoExpr::IsAsciiHexDigit(Box::new(lower_expr(
-            &mc.receiver,
-            env,
-        )?))),
-        ("is_ascii_digit", 0) => Some(AlgoExpr::IsAsciiDigit(Box::new(lower_expr(
-            &mc.receiver,
-            env,
-        )?))),
-        ("is_ascii_uppercase", 0) => Some(AlgoExpr::IsAsciiUppercase(Box::new(lower_expr(
-            &mc.receiver,
-            env,
-        )?))),
-        ("is_ascii_lowercase", 0) => Some(AlgoExpr::IsAsciiLowercase(Box::new(lower_expr(
-            &mc.receiver,
-            env,
-        )?))),
-        ("is_ascii_alphabetic", 0) => Some(AlgoExpr::IsAsciiAlphabetic(Box::new(lower_expr(
-            &mc.receiver,
-            env,
-        )?))),
-        ("is_ascii_alphanumeric", 0) => Some(AlgoExpr::IsAsciiAlphanumeric(Box::new(lower_expr(
-            &mc.receiver,
-            env,
-        )?))),
+        (
+            "is_ascii_hexdigit"
+            | "is_ascii_digit"
+            | "is_ascii_uppercase"
+            | "is_ascii_lowercase"
+            | "is_ascii_alphabetic"
+            | "is_ascii_alphanumeric"
+            | "is_ascii_control"
+            | "is_ascii_whitespace"
+            | "is_ascii_graphic"
+            | "is_ascii_punctuation",
+            0,
+        ) => {
+            let subj = lower_expr(&mc.receiver, env)?;
+            build_ascii_pred_algo_expr(&method, subj)
+        }
         ("strip_prefix", 1) => Some(AlgoExpr::StripPrefix(
             Box::new(lower_expr(&mc.receiver, env)?),
             Box::new(lower_expr(&mc.args[0], env)?),
@@ -1718,21 +1928,13 @@ fn lower_method_call(mc: &syn::ExprMethodCall, env: &mut LowerEnv<'_>) -> Option
         }
         ("all", 1) => {
             let iter = lower_iter_expr(&mc.receiver, env)?;
-            let (binder, pred) = lower_unary_closure(&mc.args[0], env)?;
-            Some(AlgoExpr::IterAll {
-                iter: Box::new(iter),
-                binder,
-                pred: Box::new(pred),
-            })
+            let (binder, pred) = lower_iter_pred_arg(&iter, &mc.args[0], env)?;
+            Some(build_iter_pred_expr(true, iter, binder, pred))
         }
         ("any", 1) => {
             let iter = lower_iter_expr(&mc.receiver, env)?;
-            let (binder, pred) = lower_unary_closure(&mc.args[0], env)?;
-            Some(AlgoExpr::IterAny {
-                iter: Box::new(iter),
-                binder,
-                pred: Box::new(pred),
-            })
+            let (binder, pred) = lower_iter_pred_arg(&iter, &mc.args[0], env)?;
+            Some(build_iter_pred_expr(false, iter, binder, pred))
         }
         ("fold", 2) => {
             let iter = lower_iter_expr(&mc.receiver, env)?;
@@ -1828,6 +2030,14 @@ fn lower_call_expr(ec: &syn::ExprCall, env: &mut LowerEnv<'_>) -> Option<AlgoExp
     {
         let arg = lower_expr(&ec.args[0], env)?;
         return Some(AlgoExpr::IsAsciiLowerHex(Box::new(arg)));
+    }
+
+    // UFCS ASCII predicates: `u8::is_ascii_*(&b)` / `char::is_ascii_*(&c)`
+    if ec.args.len() == 1
+        && let Some((_, ascii_method)) = parse_ascii_fn_path(&ec.func)
+    {
+        let arg = lower_expr(&ec.args[0], env)?;
+        return build_ascii_pred_algo_expr(ascii_method, arg);
     }
 
     // Checked integer conversion: `u8::try_from(x)`..`usize::try_from(x)`, `i8::try_from(x)`..`isize::try_from(x)`
@@ -2038,6 +2248,10 @@ enum ENode {
     IsAsciiLowercase(EClassId),
     IsAsciiAlphabetic(EClassId),
     IsAsciiAlphanumeric(EClassId),
+    IsAsciiControl(EClassId),
+    IsAsciiWhitespace(EClassId),
+    IsAsciiGraphic(EClassId),
+    IsAsciiPunctuation(EClassId),
     ByteSetContains(EClassId, Vec<u8>),
     Contains(EClassId, EClassId),
     IntTryFrom(String, EClassId),
@@ -2179,6 +2393,10 @@ impl AlgoEGraph {
             ENode::IsAsciiLowercase(a) => ENode::IsAsciiLowercase(self.find(a)),
             ENode::IsAsciiAlphabetic(a) => ENode::IsAsciiAlphabetic(self.find(a)),
             ENode::IsAsciiAlphanumeric(a) => ENode::IsAsciiAlphanumeric(self.find(a)),
+            ENode::IsAsciiControl(a) => ENode::IsAsciiControl(self.find(a)),
+            ENode::IsAsciiWhitespace(a) => ENode::IsAsciiWhitespace(self.find(a)),
+            ENode::IsAsciiGraphic(a) => ENode::IsAsciiGraphic(self.find(a)),
+            ENode::IsAsciiPunctuation(a) => ENode::IsAsciiPunctuation(self.find(a)),
             ENode::ByteSetContains(a, bytes) => ENode::ByteSetContains(self.find(a), bytes),
             ENode::Contains(a, b) => ENode::Contains(self.find(a), self.find(b)),
             ENode::IntTryFrom(t, a) => ENode::IntTryFrom(t, self.find(a)),
@@ -2325,6 +2543,10 @@ impl AlgoEGraph {
             AlgoExpr::IsAsciiLowercase(a) => ENode::IsAsciiLowercase(self.add_expr(a)?),
             AlgoExpr::IsAsciiAlphabetic(a) => ENode::IsAsciiAlphabetic(self.add_expr(a)?),
             AlgoExpr::IsAsciiAlphanumeric(a) => ENode::IsAsciiAlphanumeric(self.add_expr(a)?),
+            AlgoExpr::IsAsciiControl(a) => ENode::IsAsciiControl(self.add_expr(a)?),
+            AlgoExpr::IsAsciiWhitespace(a) => ENode::IsAsciiWhitespace(self.add_expr(a)?),
+            AlgoExpr::IsAsciiGraphic(a) => ENode::IsAsciiGraphic(self.add_expr(a)?),
+            AlgoExpr::IsAsciiPunctuation(a) => ENode::IsAsciiPunctuation(self.add_expr(a)?),
             AlgoExpr::ByteSetContains { needle, bytes } => {
                 ENode::ByteSetContains(self.add_expr(needle)?, bytes.clone())
             }
@@ -3307,6 +3529,22 @@ fn format_enode_with_best(
         ENode::IsAsciiAlphanumeric(a) => {
             let (ca, sa) = get(*a)?;
             Some((1 + ca, format!("(is_ascii_alphanumeric {sa})")))
+        }
+        ENode::IsAsciiControl(a) => {
+            let (ca, sa) = get(*a)?;
+            Some((1 + ca, format!("(is_ascii_control {sa})")))
+        }
+        ENode::IsAsciiWhitespace(a) => {
+            let (ca, sa) = get(*a)?;
+            Some((1 + ca, format!("(is_ascii_whitespace {sa})")))
+        }
+        ENode::IsAsciiGraphic(a) => {
+            let (ca, sa) = get(*a)?;
+            Some((1 + ca, format!("(is_ascii_graphic {sa})")))
+        }
+        ENode::IsAsciiPunctuation(a) => {
+            let (ca, sa) = get(*a)?;
+            Some((1 + ca, format!("(is_ascii_punctuation {sa})")))
         }
         ENode::ByteSetContains(a, bytes) => {
             let (ca, sa) = get(*a)?;
@@ -4338,5 +4576,239 @@ mod tests {
             find_algorithmic_equivalences_from_groups(group_indexed_algo_functions(rev_entries));
         assert_eq!(seq.len(), 1);
         assert_eq!(seq, from_groups);
+    }
+
+    #[test]
+    fn wave27_const_folding_as_bytes_iter_fn_paths_and_ascii_chars_lowering() {
+        // 1. Constant-folded BLAKE3_HEX_LENGTH + `.chars().all(...)` produces the EXACT SAME
+        //    `algo_hash` as `.as_bytes().iter().all(|b| matches!(...))`, `|&b|`, `|b: &u8|`,
+        //    and `.as_bytes().iter().copied().all(...)` — AND synthesizes Lean 4 proofs!
+        let sources = vec![
+            (
+                "repo-a".to_owned(),
+                "src/a.rs".to_owned(),
+                r#"
+                const BLAKE3_HEX_LENGTH: usize = blake3::OUT_LEN * 2;
+                pub fn is_hex_chars(s: &str) -> bool {
+                    s.len() == BLAKE3_HEX_LENGTH
+                        && s.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+                }
+                "#
+                .to_owned(),
+            ),
+            (
+                "repo-b".to_owned(),
+                "src/b.rs".to_owned(),
+                r#"
+                pub fn is_hex_as_bytes_matches(s: &str) -> bool {
+                    s.len() == 64 && s.as_bytes().iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                }
+                "#
+                .to_owned(),
+            ),
+            (
+                "repo-c".to_owned(),
+                "src/c.rs".to_owned(),
+                r#"
+                pub fn is_hex_ref_pat(s: &str) -> bool {
+                    s.len() == 64 && s.as_bytes().iter().all(|&b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+                }
+                "#
+                .to_owned(),
+            ),
+            (
+                "repo-d".to_owned(),
+                "src/d.rs".to_owned(),
+                r#"
+                pub fn is_hex_typed_ref(s: &str) -> bool {
+                    s.len() == 64 && s.as_bytes().iter().all(|b: &u8| (*b).is_ascii_hexdigit() && !(*b).is_ascii_uppercase())
+                }
+                "#
+                .to_owned(),
+            ),
+            (
+                "repo-e".to_owned(),
+                "src/e.rs".to_owned(),
+                r#"
+                pub fn is_hex_copied(s: &str) -> bool {
+                    s.len() == 64 && s.as_bytes().iter().copied().all(|b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                }
+                "#
+                .to_owned(),
+            ),
+        ];
+
+        let groups = index_algo_functions(&sources, 3);
+        let group_summary: Vec<(String, String)> = groups
+            .values()
+            .flatten()
+            .map(|f| (f.symbol.clone(), f.canonical_ir.clone()))
+            .collect();
+        assert_eq!(
+            groups.len(),
+            1,
+            "all 5 lowercase-hex variants must unify under one algo_hash; got {group_summary:#?}"
+        );
+        let group = groups.values().next().expect("single group");
+        assert_eq!(group.len(), 5);
+        assert!(
+            group[0].canonical_ir.contains("(bytes $P0)"),
+            "expected Bytes lowering, got: {}",
+            group[0].canonical_ir
+        );
+        let matches = find_algorithmic_equivalences(&sources, 3);
+        assert!(!matches.is_empty());
+        for m in &matches {
+            assert!(
+                m.lean_proof.is_some(),
+                "expected Lean 4 proof for {} == {}",
+                m.left_symbol,
+                m.right_symbol
+            );
+        }
+
+        // 2. Bare function-path predicates (`u8::is_ascii_hexdigit`, `char::is_ascii_hexdigit`)
+        //    match `s.bytes().all(|b| b.is_ascii_hexdigit())`.
+        let fn_path_sources = vec![
+            (
+                "r1".to_owned(),
+                "a.rs".to_owned(),
+                "pub fn f1(s: &str) -> bool { s.len() == 64 && s.as_bytes().iter().all(u8::is_ascii_hexdigit) }"
+                    .to_owned(),
+            ),
+            (
+                "r2".to_owned(),
+                "b.rs".to_owned(),
+                "pub fn f2(s: &str) -> bool { s.len() == 64 && s.chars().all(char::is_ascii_hexdigit) }"
+                    .to_owned(),
+            ),
+            (
+                "r3".to_owned(),
+                "c.rs".to_owned(),
+                "pub fn f3(s: &str) -> bool { s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()) }"
+                    .to_owned(),
+            ),
+        ];
+        let fn_path_groups = index_algo_functions(&fn_path_sources, 3);
+        let fn_path_summary: Vec<(String, String)> = fn_path_groups
+            .values()
+            .flatten()
+            .map(|f| (f.symbol.clone(), f.canonical_ir.clone()))
+            .collect();
+        assert_eq!(
+            fn_path_groups.len(),
+            1,
+            "u8::is_ascii_hexdigit, char::is_ascii_hexdigit, and closure must share algo_hash; got {fn_path_summary:#?}"
+        );
+        let fn_path_matches = find_algorithmic_equivalences(&fn_path_sources, 3);
+        assert!(!fn_path_matches.is_empty());
+        for m in &fn_path_matches {
+            assert!(
+                m.lean_proof.is_some(),
+                "expected Lean 4 proof for {} == {}",
+                m.left_symbol,
+                m.right_symbol
+            );
+        }
+
+        // 3. Negated ASCII predicates & new ASCII classes (`is_ascii_control`, `is_ascii_whitespace`,
+        //    `is_ascii_graphic`, `is_ascii_punctuation`) lower soundly from `.chars()` to `Bytes`.
+        let ctrl_chars = parse_fn(
+            "fn f(s: &str) -> bool { s.chars().all(|c| !c.is_ascii_control() && c != '/') }",
+        );
+        let ctrl_bytes = parse_fn(
+            "fn g(s: &str) -> bool { s.bytes().all(|b| !b.is_ascii_control() && b != b'/') }",
+        );
+        assert!(are_algorithmically_equivalent(&ctrl_chars, &ctrl_bytes));
+        assert!(
+            synthesize_lean_equiv_theorem_with_context(
+                &ctrl_chars,
+                &ctrl_bytes,
+                &LeanSynthesisContext::default(),
+                &LeanSynthesisContext::default(),
+            )
+            .is_some()
+        );
+
+        for method in [
+            "is_ascii_control",
+            "is_ascii_whitespace",
+            "is_ascii_graphic",
+            "is_ascii_punctuation",
+        ] {
+            let a = parse_fn(&format!(
+                "fn f(s: &str) -> bool {{ s.chars().any(char::{method}) }}"
+            ));
+            let b = parse_fn(&format!(
+                "fn g(s: &str) -> bool {{ s.as_bytes().iter().any(u8::{method}) }}"
+            ));
+            assert!(
+                are_algorithmically_equivalent(&a, &b),
+                "expected chars().any(char::{method}) == as_bytes().iter().any(u8::{method})"
+            );
+            assert!(
+                synthesize_lean_equiv_theorem_with_context(
+                    &a,
+                    &b,
+                    &LeanSynthesisContext::default(),
+                    &LeanSynthesisContext::default(),
+                )
+                .is_some(),
+                "expected Lean 4 proof for {method}"
+            );
+        }
+
+        // 4. Unicode predicates and non-ASCII char literals STILL fail closed (NOT lowered to Bytes).
+        let unicode_alpha =
+            parse_fn("fn f(s: &str) -> bool { s.chars().all(|c| c.is_alphabetic()) }");
+        assert!(lower_item_fn(&unicode_alpha).is_none());
+        assert!(
+            synthesize_lean_equiv_theorem_with_context(
+                &unicode_alpha,
+                &unicode_alpha,
+                &LeanSynthesisContext::default(),
+                &LeanSynthesisContext::default(),
+            )
+            .is_none()
+        );
+
+        let unicode_ws = parse_fn("fn f(s: &str) -> bool { s.chars().all(|c| c.is_whitespace()) }");
+        assert!(lower_item_fn(&unicode_ws).is_none());
+
+        let unicode_num = parse_fn("fn f(s: &str) -> bool { s.chars().all(|c| c.is_numeric()) }");
+        assert!(lower_item_fn(&unicode_num).is_none());
+
+        let non_ascii_lit = parse_fn("fn f(s: &str) -> bool { s.chars().all(|c| c != 'é') }");
+        let lowered_non_ascii = lower_item_fn(&non_ascii_lit).expect("lowers as Chars");
+        let mut eg = AlgoEGraph::new();
+        let root = eg.add_expr(&lowered_non_ascii).expect("add");
+        eg.saturate();
+        let (ir, _) = eg.extract_canonical(root).expect("extract");
+        assert!(
+            ir.contains("(chars $P0)") && !ir.contains("(bytes $P0)"),
+            "non-ASCII char literal must NOT lower to bytes: {ir}"
+        );
+        assert!(
+            synthesize_lean_equiv_theorem_with_context(
+                &non_ascii_lit,
+                &non_ascii_lit,
+                &LeanSynthesisContext::default(),
+                &LeanSynthesisContext::default(),
+            )
+            .is_none(),
+            "non-ASCII char literal must fail closed in Lean 4 proof synthesis"
+        );
+
+        let char_cast = parse_fn("fn f(s: &str) -> bool { s.chars().all(|c| (c as u32) < 200) }");
+        assert!(
+            synthesize_lean_equiv_theorem_with_context(
+                &char_cast,
+                &char_cast,
+                &LeanSynthesisContext::default(),
+                &LeanSynthesisContext::default(),
+            )
+            .is_none(),
+            "char cast `c as u32` must fail closed in Lean 4 proof synthesis"
+        );
     }
 }

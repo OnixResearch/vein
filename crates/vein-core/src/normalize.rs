@@ -881,6 +881,172 @@ fn collect_use_bound_names(tree: &syn::UseTree, out: &mut Vec<String>) {
     }
 }
 
+const MAX_CONST_EVAL_DEPTH: usize = 32;
+const MAX_CONST_FIXPOINT_PASSES: usize = 3;
+
+fn int_type_bounds(ty: &str) -> Option<(i128, i128)> {
+    match ty {
+        "u8" => Some((0, i128::from(u8::MAX))),
+        "u16" => Some((0, i128::from(u16::MAX))),
+        "u32" => Some((0, i128::from(u32::MAX))),
+        "u64" | "usize" => Some((0, i128::from(u64::MAX))),
+        "u128" => Some((0, i128::MAX)),
+        "i8" => Some((i128::from(i8::MIN), i128::from(i8::MAX))),
+        "i16" => Some((i128::from(i16::MIN), i128::from(i16::MAX))),
+        "i32" => Some((i128::from(i32::MIN), i128::from(i32::MAX))),
+        "i64" | "isize" => Some((i128::from(i64::MIN), i128::from(i64::MAX))),
+        "i128" => Some((i128::MIN, i128::MAX)),
+        _ => None,
+    }
+}
+
+/// Pure, checked-arithmetic evaluator for compile-time integer constant expressions.
+///
+/// Supports integer literals, unary `-`, parenthesized expressions, checked integer casts
+/// (`as usize`, `as u64`, `as u32`, etc.), checked binary arithmetic (`+`, `-`, `*`, `/`, `%`,
+/// `<<`, `>>` with bounded shift `< 64`), previously collected local `const` identifiers, and
+/// well-known digest-length constant paths (`blake3::OUT_LEN`, `sha2::Sha256::OUTPUT_SIZE`).
+/// Strictly fail-closed on overflow, division by zero, out-of-range shifts/casts, or unknown paths.
+pub(crate) fn eval_const_int_expr(expr: &syn::Expr, env: &PrimitiveConstMap) -> Option<i128> {
+    eval_const_int_expr_inner(expr, env, 0)
+}
+
+fn eval_const_int_expr_inner(
+    expr: &syn::Expr,
+    env: &PrimitiveConstMap,
+    depth: usize,
+) -> Option<i128> {
+    if depth >= MAX_CONST_EVAL_DEPTH {
+        return None;
+    }
+    match strip_parens_expr(expr) {
+        syn::Expr::Lit(el) if el.attrs.is_empty() => {
+            let syn::Lit::Int(li) = &el.lit else {
+                return None;
+            };
+            let suffix = li.suffix();
+            if !suffix.is_empty() && !is_int_type(suffix) {
+                return None;
+            }
+            let val = li.base10_parse::<i128>().ok()?;
+            if !suffix.is_empty() {
+                let (lo, hi) = int_type_bounds(suffix)?;
+                if val < lo || val > hi {
+                    return None;
+                }
+            }
+            Some(val)
+        }
+        syn::Expr::Unary(u) if u.attrs.is_empty() && matches!(u.op, syn::UnOp::Neg(_)) => {
+            eval_const_int_expr_inner(&u.expr, env, depth + 1)?.checked_neg()
+        }
+        syn::Expr::Cast(ec) if ec.attrs.is_empty() => {
+            let cast_ty = parse_primitive_const_type(&ec.ty)?;
+            if !is_int_type(cast_ty) {
+                return None;
+            }
+            let (lo, hi) = int_type_bounds(cast_ty)?;
+            let val = eval_const_int_expr_inner(&ec.expr, env, depth + 1)?;
+            if val < lo || val > hi {
+                return None;
+            }
+            Some(val)
+        }
+        syn::Expr::Binary(eb) if eb.attrs.is_empty() => {
+            let lhs = eval_const_int_expr_inner(&eb.left, env, depth + 1)?;
+            let rhs = eval_const_int_expr_inner(&eb.right, env, depth + 1)?;
+            match eb.op {
+                syn::BinOp::Add(_) => lhs.checked_add(rhs),
+                syn::BinOp::Sub(_) => lhs.checked_sub(rhs),
+                syn::BinOp::Mul(_) => lhs.checked_mul(rhs),
+                syn::BinOp::Div(_) => {
+                    if rhs == 0 {
+                        None
+                    } else {
+                        lhs.checked_div(rhs)
+                    }
+                }
+                syn::BinOp::Rem(_) => {
+                    if rhs == 0 {
+                        None
+                    } else {
+                        lhs.checked_rem(rhs)
+                    }
+                }
+                syn::BinOp::Shl(_) => {
+                    if !(0..64).contains(&rhs) {
+                        return None;
+                    }
+                    let shift = u32::try_from(rhs).ok()?;
+                    let factor = 1i128.checked_shl(shift)?;
+                    lhs.checked_mul(factor)
+                }
+                syn::BinOp::Shr(_) => {
+                    if !(0..64).contains(&rhs) {
+                        return None;
+                    }
+                    let shift = u32::try_from(rhs).ok()?;
+                    lhs.checked_shr(shift)
+                }
+                _ => None,
+            }
+        }
+        syn::Expr::Path(ep) if ep.attrs.is_empty() && ep.qself.is_none() => {
+            if !ep
+                .path
+                .segments
+                .iter()
+                .all(|seg| matches!(seg.arguments, syn::PathArguments::None))
+            {
+                return None;
+            }
+            let segs: Vec<String> = ep
+                .path
+                .segments
+                .iter()
+                .map(|seg| seg.ident.to_string())
+                .collect();
+            if ep.path.leading_colon.is_none() && segs.len() == 1 {
+                let lit = env.get(&segs[0])?.as_ref()?;
+                if !lit.is_int {
+                    return None;
+                }
+                return lit.rust_expr.parse::<i128>().ok();
+            }
+            let seg_refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+            match seg_refs.as_slice() {
+                ["blake3", "OUT_LEN"] | ["sha2", "Sha256", "OUTPUT_SIZE"] => Some(32),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn parse_const_literal_with_env(
+    ty: &syn::Type,
+    expr: &syn::Expr,
+    env: &PrimitiveConstMap,
+) -> Option<ConstLiteral> {
+    if let Some(lit) = parse_const_literal(ty, expr) {
+        return Some(lit);
+    }
+    let prim_ty = parse_primitive_const_type(ty)?;
+    if !is_int_type(prim_ty) {
+        return None;
+    }
+    let val = eval_const_int_expr(expr, env)?;
+    let (lo, hi) = int_type_bounds(prim_ty)?;
+    if val < lo || val > hi {
+        return None;
+    }
+    Some(ConstLiteral {
+        rust_expr: val.to_string(),
+        ty: prim_ty,
+        is_int: true,
+    })
+}
+
 /// Collect unambiguous, non-`cfg`-gated primitive `const` definitions from `items`.
 /// Duplicate names, `cfg`-gated items, and non-const items occupying the same name are
 /// recorded as `None` so they block any outer scope's constant of the same name.
@@ -888,6 +1054,9 @@ pub(crate) fn collect_primitive_consts<'a>(
     items: impl IntoIterator<Item = &'a syn::Item>,
 ) -> PrimitiveConstMap {
     let mut map: PrimitiveConstMap = BTreeMap::new();
+    let mut blocked: BTreeSet<String> = BTreeSet::new();
+    let mut const_items: Vec<(String, &'a syn::ItemConst)> = Vec::new();
+
     for item in items {
         match item {
             syn::Item::Const(c) => {
@@ -896,30 +1065,58 @@ pub(crate) fn collect_primitive_consts<'a>(
                     continue;
                 }
                 if map.contains_key(&name) || c.attrs.iter().any(is_cfg_or_cfg_attr) {
+                    blocked.insert(name.clone());
                     map.insert(name, None);
                 } else {
-                    map.insert(name, parse_const_literal(&c.ty, &c.expr));
+                    map.insert(name.clone(), None);
+                    const_items.push((name, c));
                 }
             }
             syn::Item::Static(s) => {
-                map.insert(s.ident.to_string(), None);
+                let name = s.ident.to_string();
+                blocked.insert(name.clone());
+                map.insert(name, None);
             }
             syn::Item::Fn(f) => {
-                map.insert(f.sig.ident.to_string(), None);
+                let name = f.sig.ident.to_string();
+                blocked.insert(name.clone());
+                map.insert(name, None);
             }
             syn::Item::Struct(s) if !matches!(s.fields, syn::Fields::Named(_)) => {
-                map.insert(s.ident.to_string(), None);
+                let name = s.ident.to_string();
+                blocked.insert(name.clone());
+                map.insert(name, None);
             }
             syn::Item::Use(u) => {
                 let mut names = Vec::new();
                 collect_use_bound_names(&u.tree, &mut names);
                 for n in names {
+                    blocked.insert(n.clone());
                     map.insert(n, None);
                 }
             }
             _ => {}
         }
     }
+
+    const_items.retain(|(name, _)| !blocked.contains(name));
+
+    for _ in 0..MAX_CONST_FIXPOINT_PASSES {
+        let mut progressed = false;
+        for (name, c) in &const_items {
+            if map.get(name).and_then(Option::as_ref).is_some() {
+                continue;
+            }
+            if let Some(lit) = parse_const_literal_with_env(&c.ty, &c.expr, &map) {
+                map.insert(name.clone(), Some(lit));
+                progressed = true;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+
     map
 }
 
@@ -2593,5 +2790,70 @@ mod tests {
             "const LEN: usize = 64;\nconst LEN: usize = 32;\nfn f(s: &str) -> bool { s.len() == LEN }",
         );
         assert_ne!(dup_const.strict_blake3, plain_lit.strict_blake3);
+    }
+
+    #[test]
+    fn wave27_const_arithmetic_folding_and_fail_closed_guards() {
+        let src = r#"
+            const BLAKE3_HEX_LENGTH: usize = blake3::OUT_LEN * 2;
+            const SHA256_HEX_LENGTH: usize = sha2::Sha256::OUTPUT_SIZE * 2;
+            const MAX_BYTES: usize = 4 * 1024;
+            const OUT_OF_ORDER_A: usize = OUT_OF_ORDER_B * 2;
+            const OUT_OF_ORDER_B: usize = OUT_OF_ORDER_C + 1;
+            const OUT_OF_ORDER_C: usize = 31;
+            const SHIFTED: usize = (1usize << 10) + (256 >> 2);
+            const CAST_EXPR: usize = (32u32 as usize) * 2;
+            const NEG_EXPR: i64 = -(4 * 1024);
+            const DIV_REM: u32 = (100 / 3) + (100 % 7);
+
+            // Fail-closed cases:
+            const DIV_ZERO: usize = 10 / 0;
+            const REM_ZERO: usize = 10 % 0;
+            const BAD_SHIFT: usize = 1 << 64;
+            const OVERFLOW_U8: u8 = 200 + 200;
+            const NEG_TO_UNSIGNED: usize = (-1i32) as usize;
+            const UNKNOWN_PATH: usize = unknown_crate::OUT_LEN * 2;
+            const CYCLE_A: usize = CYCLE_B;
+            const CYCLE_B: usize = CYCLE_A;
+        "#;
+        let file = syn::parse_file(src).expect("parses");
+        let consts = collect_primitive_consts(&file.items);
+
+        let get_val = |name: &str| {
+            consts
+                .get(name)
+                .and_then(|v| v.as_ref())
+                .map(|c| c.rust_expr.as_str())
+        };
+        assert_eq!(get_val("BLAKE3_HEX_LENGTH"), Some("64"));
+        assert_eq!(get_val("SHA256_HEX_LENGTH"), Some("64"));
+        assert_eq!(get_val("MAX_BYTES"), Some("4096"));
+        assert_eq!(get_val("OUT_OF_ORDER_A"), Some("64"));
+        assert_eq!(get_val("OUT_OF_ORDER_B"), Some("32"));
+        assert_eq!(get_val("OUT_OF_ORDER_C"), Some("31"));
+        assert_eq!(get_val("SHIFTED"), Some("1088"));
+        assert_eq!(get_val("CAST_EXPR"), Some("64"));
+        assert_eq!(get_val("NEG_EXPR"), Some("-4096"));
+        assert_eq!(get_val("DIV_REM"), Some("35"));
+
+        for bad in [
+            "DIV_ZERO",
+            "REM_ZERO",
+            "BAD_SHIFT",
+            "OVERFLOW_U8",
+            "NEG_TO_UNSIGNED",
+            "UNKNOWN_PATH",
+            "CYCLE_A",
+            "CYCLE_B",
+        ] {
+            assert_eq!(get_val(bad), None, "expected `{bad}` to fail closed");
+        }
+
+        // Canonicalization uses the folded constant value so it matches the bare literal.
+        let with_folded = only_unit(
+            "const BLAKE3_HEX_LENGTH: usize = blake3::OUT_LEN * 2;\nfn f(s: &str) -> bool { s.len() == BLAKE3_HEX_LENGTH }",
+        );
+        let with_lit = only_unit("fn g(s: &str) -> bool { s.len() == 64 }");
+        assert_eq!(with_folded.strict_blake3, with_lit.strict_blake3);
     }
 }

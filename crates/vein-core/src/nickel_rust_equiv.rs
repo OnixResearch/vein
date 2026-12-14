@@ -4061,4 +4061,62 @@ pub fn valid_digest(v: &str) -> bool {
         assert_eq!(plans[0].symbol, "Blake3HexContract");
         assert_eq!(plans[0].new_regex, "^[0-9a-f]{64}$");
     }
+
+    #[test]
+    fn wave27_const_folded_chars_and_fn_path_validators_pair_with_nickel_contracts() {
+        let rust_sources = vec![(
+            "cairn".to_owned(),
+            "crates/cairn-core/src/digest.rs".to_owned(),
+            r#"
+const BLAKE3_HEX_LENGTH: usize = blake3::OUT_LEN * 2;
+
+pub fn is_blake3_hex_lower(s: &str) -> bool {
+    s.len() == BLAKE3_HEX_LENGTH && s.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+}
+
+pub fn is_blake3_hex_mixed(s: &str) -> bool {
+    s.len() == BLAKE3_HEX_LENGTH && s.as_bytes().iter().all(u8::is_ascii_hexdigit)
+}
+
+pub fn is_blake3_hex_char_path(s: &str) -> bool {
+    s.len() == BLAKE3_HEX_LENGTH && s.chars().all(char::is_ascii_hexdigit)
+}
+"#
+            .to_owned(),
+        )];
+
+        let nickel_sources = vec![(
+            "cairn".to_owned(),
+            "schemas/digest.ncl".to_owned(),
+            r#"{ Blake3Hex = std.contract.from_predicate (fun s => std.string.is_match "^[0-9a-f]{64}$" s) }"#
+                .to_owned(),
+        )];
+
+        let cands = find_rust_nickel_candidates(&rust_sources, &nickel_sources, 3);
+        let rust_syms: BTreeSet<&str> = cands.iter().map(|c| c.rust_site.symbol.as_str()).collect();
+        assert!(
+            rust_syms.contains("is_blake3_hex_lower"),
+            "expected is_blake3_hex_lower candidate: {rust_syms:?}"
+        );
+        assert!(
+            rust_syms.contains("is_blake3_hex_mixed"),
+            "expected is_blake3_hex_mixed candidate: {rust_syms:?}"
+        );
+        assert!(
+            rust_syms.contains("is_blake3_hex_char_path"),
+            "expected is_blake3_hex_char_path candidate: {rust_syms:?}"
+        );
+        for cand in &cands {
+            assert!(
+                cand.rust_ir.contains("int(64)") && cand.rust_ir.contains("(bytes $P0)"),
+                "expected folded 64 + Bytes lowering in {}: {}",
+                cand.rust_site.symbol,
+                cand.rust_ir
+            );
+            assert!(check_lean_proof_soundness_tokens(&cand.equiv_probe_lean).is_ok());
+            assert!(check_lean_proof_soundness_tokens(&cand.rust_implies_nickel_lean).is_ok());
+            assert!(check_lean_proof_soundness_tokens(&cand.nickel_implies_rust_lean).is_ok());
+            assert!(cand.pointwise_cex_lean.is_some());
+        }
+    }
 }

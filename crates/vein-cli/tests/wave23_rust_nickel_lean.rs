@@ -933,3 +933,97 @@ pub fn is_stable_id(s: &str) -> bool {
         "{recheck_json:#}"
     );
 }
+
+#[test]
+fn real_lean_wave27_const_folded_chars_and_fn_path_equiv_and_strictly_stronger_drift() {
+    let lean_bin = find_real_lean_binary()
+        .expect("expected Lean 4 binary in $HOME/.elan/bin/lean or PATH for Wave 27 Lean test");
+    let scratch = ScratchDir::new("w27-const-chars-fnpath");
+
+    let rust_sources = vec![(
+        "cairn".to_owned(),
+        "crates/cairn-core/src/digest.rs".to_owned(),
+        r#"
+const BLAKE3_HEX_LENGTH: usize = blake3::OUT_LEN * 2;
+
+pub fn is_blake3_hex_lower(s: &str) -> bool {
+    s.len() == BLAKE3_HEX_LENGTH
+        && s.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+}
+
+pub fn is_blake3_hex_mixed(s: &str) -> bool {
+    s.len() == BLAKE3_HEX_LENGTH && s.as_bytes().iter().all(u8::is_ascii_hexdigit)
+}
+"#
+        .to_owned(),
+    )];
+
+    let nickel_sources = vec![(
+        "cairn".to_owned(),
+        "schemas/digest.ncl".to_owned(),
+        r#"
+{
+  Blake3Hex = std.contract.from_predicate (fun s => std.string.is_match "^[0-9a-f]{64}$" s),
+}
+"#
+        .to_owned(),
+    )];
+
+    let candidates = find_rust_nickel_candidates(&rust_sources, &nickel_sources, 3);
+    assert_eq!(
+        candidates.len(),
+        2,
+        "expected both const-folded Rust validators paired with Blake3Hex, got: {candidates:#?}"
+    );
+
+    // 1. `const BLAKE3_HEX_LENGTH = blake3::OUT_LEN * 2` + `.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())`
+    //    is ProvenEquivalent in Lean 4.36.0 to Nickel `^[0-9a-f]{64}$`!
+    let lower = candidates
+        .iter()
+        .find(|c| c.rust_site.symbol == "is_blake3_hex_lower")
+        .expect("is_blake3_hex_lower candidate");
+    let (equiv_ok, r2n_ok, n2r_ok, lower_finding) =
+        verify_candidate_in_lean(&lean_bin, &scratch, "w27_lower_equiv", lower);
+    assert!(
+        equiv_ok,
+        "const-folded chars lower-hex must prove equivalent in Lean 4:\n{}",
+        lower.equiv_probe_lean
+    );
+    assert!(r2n_ok && n2r_ok);
+    assert_eq!(lower_finding.relation, DriftRelation::ProvenEquivalent);
+    assert!(lower_finding.counterexample.is_none());
+
+    // 2. `.as_bytes().iter().all(u8::is_ascii_hexdigit)` is weaker than lowercase Nickel
+    //    `^[0-9a-f]{64}$` -> Lean 4 proves StrictlyStronger (Nickel implies Rust, Rust does NOT
+    //    imply Nickel) with uppercase hex counterexample (`'A'..'F'`, e.g. `'A'`/`'C'`).
+    let mixed = candidates
+        .iter()
+        .find(|c| c.rust_site.symbol == "is_blake3_hex_mixed")
+        .expect("is_blake3_hex_mixed candidate");
+    let (equiv_ok, r2n_ok, n2r_ok, mixed_finding) =
+        verify_candidate_in_lean(&lean_bin, &scratch, "w27_mixed_drift", mixed);
+    assert!(
+        !equiv_ok,
+        "mixed-hex Rust vs lowercase Nickel MUST fail equivalence"
+    );
+    assert!(
+        !r2n_ok,
+        "rust_implies_nickel_lean MUST fail (Rust accepts uppercase hex)"
+    );
+    assert!(
+        n2r_ok,
+        "nickel_implies_rust_lean MUST pass (lowercase Nickel implies mixed Rust):\n{}",
+        mixed.nickel_implies_rust_lean
+    );
+    assert_eq!(mixed_finding.relation, DriftRelation::StrictlyStronger);
+    let cex = mixed_finding
+        .counterexample
+        .as_deref()
+        .expect("expected bv_decide counterexample for StrictlyStronger drift");
+    assert!(
+        ['A', 'B', 'C', 'D', 'E', 'F']
+            .iter()
+            .any(|ch| cex.contains(&format!("'{ch}'"))),
+        "expected uppercase hex counterexample byte ('A'..'F') in `{cex}`"
+    );
+}
