@@ -53,6 +53,7 @@ pub use crate::index::{
 };
 pub use crate::lang::SourceLanguage;
 pub use crate::normalize::{TypeDecl, TypeDeclKind, UnitKind, Visibility};
+pub use crate::sarif::render_rust_nickel_drift_sarif;
 pub use crate::types::TypeShape;
 
 /// Stateful, pure in-memory analyzer for cross-repo Rust structural similarity.

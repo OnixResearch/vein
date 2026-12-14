@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use crate::algo_equiv::AlgoEquivalenceMatch;
 use crate::cluster::{StructuralTypeCluster, TypeMemberRef};
 use crate::index::{AnalysisReport, CloneMatch, CodeUnitRef, ExactMatchKind};
+use crate::nickel_rust_equiv::RustNickelDriftFinding;
 use crate::normalize::{TypeDeclKind, UnitKind};
 use crate::semantic_drift::{DriftRelation, DriftSite, SemanticDriftFinding};
 
@@ -114,6 +115,37 @@ const ALGO_EQUIV_RULES: [Rule; 1] = [Rule {
     full: "Two pure Rust functions normalize to the same canonical IR under bounded \
            e-graph equality saturation; consolidate behind a single shared implementation.",
 }];
+
+const RUST_NICKEL_DRIFT_RULES: [Rule; 3] = [
+    Rule {
+        id: "VEIN-RN001",
+        name: "nickel-strictly-weaker",
+        level: "error",
+        short: "Nickel contract strictly weaker than Rust validator",
+        full: "Nickel contract accepts strictly more inputs than the paired Rust validator; \
+               tighten the Nickel contract to match the Rust invariant.",
+    },
+    Rule {
+        id: "VEIN-RN002",
+        name: "nickel-strictly-stronger",
+        level: "warning",
+        short: "Nickel contract strictly stronger than Rust validator",
+        full: "Nickel contract enforces a stricter predicate than the paired Rust validator; \
+               verify whether the Rust validator should be tightened or the contract aligned.",
+    },
+    Rule {
+        id: "VEIN-RN003",
+        name: "rust-nickel-incomparable",
+        level: "warning",
+        short: "Rust validator and Nickel contract are incomparable",
+        full: "Nickel contract and paired Rust validator diverge in both directions; \
+               reconcile the specifications so both enforce the same invariant.",
+    },
+];
+
+const RN_RULE_WEAKER: usize = 0;
+const RN_RULE_STRONGER: usize = 1;
+const RN_RULE_INCOMPARABLE: usize = 2;
 
 fn match_rule(m: &CloneMatch) -> usize {
     if m.kind == UnitKind::Block {
@@ -550,6 +582,150 @@ pub fn render_algo_equiv_sarif(matches: &[AlgoEquivalenceMatch]) -> Value {
         })
         .collect();
     build_sarif_envelope(&ALGO_EQUIV_RULES, results)
+}
+
+fn rust_nickel_rule_index(relation: DriftRelation) -> Option<usize> {
+    match relation {
+        DriftRelation::StrictlyWeaker => Some(RN_RULE_WEAKER),
+        DriftRelation::StrictlyStronger => Some(RN_RULE_STRONGER),
+        DriftRelation::Incomparable => Some(RN_RULE_INCOMPARABLE),
+        DriftRelation::ProvenEquivalent => None,
+    }
+}
+
+fn rust_nickel_severity_level(finding: &RustNickelDriftFinding) -> &'static str {
+    match (finding.high_confidence, finding.relation) {
+        (true, DriftRelation::StrictlyWeaker) => "error",
+        (false, DriftRelation::StrictlyWeaker)
+        | (_, DriftRelation::StrictlyStronger)
+        | (true, DriftRelation::Incomparable) => "warning",
+        (false, DriftRelation::Incomparable) | (_, DriftRelation::ProvenEquivalent) => "note",
+    }
+}
+
+/// Render verified Rust <-> Nickel drift findings as a SARIF 2.1.0 JSON value anchored at
+/// each Nickel contract site with the paired Rust validator in `relatedLocations`.
+///
+/// Findings with [`DriftRelation::ProvenEquivalent`] are omitted from `results`.
+pub fn render_rust_nickel_drift_sarif(findings: &[RustNickelDriftFinding]) -> Value {
+    let mut drifted: Vec<&RustNickelDriftFinding> = findings
+        .iter()
+        .filter(|f| f.relation != DriftRelation::ProvenEquivalent)
+        .collect();
+    drifted.sort_by(|a, b| {
+        (
+            &a.nickel_site,
+            &a.rust_site,
+            drift_relation_label(a.relation),
+            a.signature_key.as_str(),
+            a.nickel_ir.as_str(),
+            a.rust_ir.as_str(),
+        )
+            .cmp(&(
+                &b.nickel_site,
+                &b.rust_site,
+                drift_relation_label(b.relation),
+                b.signature_key.as_str(),
+                b.nickel_ir.as_str(),
+                b.rust_ir.as_str(),
+            ))
+    });
+
+    let mut results = Vec::with_capacity(drifted.len());
+    for finding in drifted {
+        let Some(rule_index) = rust_nickel_rule_index(finding.relation) else {
+            continue;
+        };
+        let rule = &RUST_NICKEL_DRIFT_RULES[rule_index];
+        let relation_label = drift_relation_label(finding.relation);
+        let level = rust_nickel_severity_level(finding);
+        let nickel_line = finding.nickel_site.line.max(1);
+        let rust_line = finding.rust_site.line.max(1);
+
+        let mut message = format!(
+            "Rust <-> Nickel drift ({relation_label}) in Nickel contract `{}` ({}/{}:{}) \
+             vs Rust validator `{}` ({}/{}:{})",
+            finding.nickel_site.symbol,
+            finding.nickel_site.repo,
+            finding.nickel_site.path,
+            nickel_line,
+            finding.rust_site.symbol,
+            finding.rust_site.repo,
+            finding.rust_site.path,
+            rust_line,
+        );
+        if let Some(cex) = &finding.counterexample {
+            message.push_str(&format!("; counterexample: {cex}"));
+        }
+        if let Some(witness) = &finding.full_input_witness {
+            message.push_str(&format!("; witness input: {witness:?}"));
+        }
+        message.push('.');
+
+        let related = vec![json!({
+            "id": 1,
+            "physicalLocation": physical_location(
+                &finding.rust_site.repo,
+                &finding.rust_site.path,
+                rust_line,
+                rust_line,
+            ),
+            "message": {
+                "text": format!(
+                    "Paired Rust validator {}/{}:{} {}",
+                    finding.rust_site.repo,
+                    finding.rust_site.path,
+                    rust_line,
+                    finding.rust_site.symbol,
+                )
+            },
+        })];
+
+        let nickel_line_str = nickel_line.to_string();
+        let rust_line_str = rust_line.to_string();
+        let fp = fingerprint(&[
+            rule.id,
+            &finding.nickel_site.repo,
+            &finding.nickel_site.path,
+            &finding.nickel_site.symbol,
+            &nickel_line_str,
+            &finding.rust_site.repo,
+            &finding.rust_site.path,
+            &finding.rust_site.symbol,
+            &rust_line_str,
+            &finding.nickel_ir,
+            &finding.rust_ir,
+        ]);
+        let properties = json!({
+            "high_confidence": finding.high_confidence,
+            "relation": relation_label,
+            "signature_key": finding.signature_key,
+            "counterexample": finding.counterexample,
+            "full_input_witness": finding.full_input_witness,
+            "shared_stems": finding.shared_stems,
+            "rust_ir": finding.rust_ir,
+            "nickel_ir": finding.nickel_ir,
+        });
+        results.push(json!({
+            "ruleId": rule.id,
+            "ruleIndex": rule_index,
+            "level": level,
+            "message": { "text": message },
+            "locations": [{
+                "physicalLocation": physical_location(
+                    &finding.nickel_site.repo,
+                    &finding.nickel_site.path,
+                    nickel_line,
+                    nickel_line,
+                )
+            }],
+            "relatedLocations": related,
+            "partialFingerprints": { "primaryLocationLineHash": fp },
+            "properties": properties,
+        }));
+    }
+
+    build_sarif_envelope(&RUST_NICKEL_DRIFT_RULES, results)
 }
 
 #[cfg(test)]
@@ -1115,6 +1291,189 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&sarif).unwrap(),
             serde_json::to_string(&render_algo_equiv_sarif(&matches)).unwrap()
+        );
+    }
+
+    #[test]
+    fn rust_nickel_drift_sarif_emits_schema_rules_levels_witnesses_and_skips_equiv() {
+        let witness_64 = "A".repeat(64);
+        let findings = vec![
+            RustNickelDriftFinding {
+                rust_site: drift_site("mantle", "crates/core/src/hash.rs", "is_blake3_hex", 14),
+                nickel_site: drift_site("mantle", "schemas/hash.ncl", "Blake3Hex", 22),
+                relation: DriftRelation::StrictlyWeaker,
+                signature_key: "(&str) -> Bool".to_owned(),
+                shared_stems: vec!["blake3".to_owned(), "hex".to_owned()],
+                rust_ir: "(and (eq (len $P0) int(64)) (iter_all (bytes $P0) $B0 (is_ascii_lower_hex $B0)))".to_owned(),
+                nickel_ir: "(and (eq (len $P0) int(64)) (iter_all (bytes $P0) $B0 (class [0-9A-Fa-f])))".to_owned(),
+                counterexample: Some("b = 65 ('A')".to_owned()),
+                full_input_witness: Some(witness_64.clone()),
+                high_confidence: true,
+            },
+            RustNickelDriftFinding {
+                rust_site: drift_site("mantle", "crates/core/src/id.rs", "is_node_id", 8),
+                nickel_site: drift_site("mantle", "schemas/alpha.ncl", "NodeHint", 0),
+                relation: DriftRelation::StrictlyWeaker,
+                signature_key: "(&str) -> Bool".to_owned(),
+                shared_stems: vec!["node".to_owned()],
+                rust_ir: "rust_weak".to_owned(),
+                nickel_ir: "nickel_weak".to_owned(),
+                counterexample: None,
+                full_input_witness: None,
+                high_confidence: false,
+            },
+            RustNickelDriftFinding {
+                rust_site: drift_site("kiln", "crates/core/src/port.rs", "is_valid_port", 12),
+                nickel_site: drift_site("kiln", "schemas/port.ncl", "ValidPort", 5),
+                relation: DriftRelation::StrictlyStronger,
+                signature_key: "(U64) -> Bool".to_owned(),
+                shared_stems: vec!["port".to_owned()],
+                rust_ir: "(le $P0 int(65535))".to_owned(),
+                nickel_ir: "(and (ge $P0 int(1)) (le $P0 int(65535)))".to_owned(),
+                counterexample: Some("arg_0 = 0".to_owned()),
+                full_input_witness: None,
+                high_confidence: true,
+            },
+            RustNickelDriftFinding {
+                rust_site: drift_site("lattice", "crates/core/src/tag.rs", "is_stage_tag", 31),
+                nickel_site: drift_site("lattice", "schemas/stage.ncl", "StageTag", 9),
+                relation: DriftRelation::Incomparable,
+                signature_key: "(&str) -> Bool".to_owned(),
+                shared_stems: vec!["stage".to_owned(), "tag".to_owned()],
+                rust_ir: "rust_incomp_hi".to_owned(),
+                nickel_ir: "nickel_incomp_hi".to_owned(),
+                counterexample: None,
+                full_input_witness: None,
+                high_confidence: true,
+            },
+            RustNickelDriftFinding {
+                rust_site: drift_site("lattice", "crates/core/src/tag.rs", "is_stage_kind", 40),
+                nickel_site: drift_site("lattice", "schemas/stage.ncl", "StageLabel", 18),
+                relation: DriftRelation::Incomparable,
+                signature_key: "(&str) -> Bool".to_owned(),
+                shared_stems: vec!["stage".to_owned()],
+                rust_ir: "rust_incomp_lo".to_owned(),
+                nickel_ir: "nickel_incomp_lo".to_owned(),
+                counterexample: None,
+                full_input_witness: None,
+                high_confidence: false,
+            },
+            RustNickelDriftFinding {
+                rust_site: drift_site("mantle", "crates/core/src/hash.rs", "is_canonical_digest", 50),
+                nickel_site: drift_site("mantle", "schemas/hash.ncl", "CanonicalDigest", 30),
+                relation: DriftRelation::ProvenEquivalent,
+                signature_key: "(&str) -> Bool".to_owned(),
+                shared_stems: vec!["canonical".to_owned(), "digest".to_owned()],
+                rust_ir: "same".to_owned(),
+                nickel_ir: "same".to_owned(),
+                counterexample: None,
+                full_input_witness: None,
+                high_confidence: true,
+            },
+        ];
+
+        let sarif = render_rust_nickel_drift_sarif(&findings);
+        assert_eq!(sarif["$schema"], SARIF_SCHEMA);
+        assert_eq!(sarif["version"], "2.1.0");
+        let driver = &sarif["runs"][0]["tool"]["driver"];
+        assert_eq!(driver["name"], "vein");
+        let rules: Vec<(&str, &str)> = driver["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| (r["id"].as_str().unwrap(), r["name"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            rules,
+            vec![
+                ("VEIN-RN001", "nickel-strictly-weaker"),
+                ("VEIN-RN002", "nickel-strictly-stronger"),
+                ("VEIN-RN003", "rust-nickel-incomparable"),
+            ]
+        );
+
+        let results = sarif["runs"][0]["results"].as_array().unwrap();
+        // ProvenEquivalent must be skipped -> 5 drifted results sorted by (nickel_site, rust_site).
+        assert_eq!(results.len(), 5);
+
+        // Result 0: kiln/schemas/port.ncl (ValidPort, StrictlyStronger -> VEIN-RN002, warning)
+        assert_eq!(results[0]["ruleId"], "VEIN-RN002");
+        assert_eq!(results[0]["ruleIndex"], 1);
+        assert_eq!(results[0]["level"], "warning");
+        assert_eq!(
+            results[0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
+            "kiln/schemas/port.ncl"
+        );
+        assert_eq!(
+            results[0]["relatedLocations"][0]["physicalLocation"]["artifactLocation"]["uri"],
+            "kiln/crates/core/src/port.rs"
+        );
+
+        // Result 1: lattice/schemas/stage.ncl StageLabel (Incomparable low_confidence -> VEIN-RN003, note)
+        assert_eq!(results[1]["ruleId"], "VEIN-RN003");
+        assert_eq!(results[1]["ruleIndex"], 2);
+        assert_eq!(results[1]["level"], "note");
+
+        // Result 2: lattice/schemas/stage.ncl StageTag (Incomparable high_confidence -> VEIN-RN003, warning)
+        assert_eq!(results[2]["ruleId"], "VEIN-RN003");
+        assert_eq!(results[2]["ruleIndex"], 2);
+        assert_eq!(results[2]["level"], "warning");
+
+        // Result 3: mantle/schemas/alpha.ncl:0 clamped to 1 (StrictlyWeaker low_confidence -> VEIN-RN001, warning)
+        assert_eq!(results[3]["ruleId"], "VEIN-RN001");
+        assert_eq!(results[3]["level"], "warning");
+        assert_eq!(regions(&results[3]["locations"][0]), (1, 1));
+
+        // Result 4: mantle/schemas/hash.ncl:22 (Blake3Hex, StrictlyWeaker high_confidence -> VEIN-RN001, error)
+        let r_hex = &results[4];
+        assert_eq!(r_hex["ruleId"], "VEIN-RN001");
+        assert_eq!(r_hex["ruleIndex"], 0);
+        assert_eq!(r_hex["level"], "error");
+        assert_eq!(
+            r_hex["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
+            "mantle/schemas/hash.ncl"
+        );
+        assert_eq!(regions(&r_hex["locations"][0]), (22, 22));
+        assert_eq!(
+            r_hex["relatedLocations"][0]["physicalLocation"]["artifactLocation"]["uri"],
+            "mantle/crates/core/src/hash.rs"
+        );
+        assert_eq!(regions(&r_hex["relatedLocations"][0]), (14, 14));
+        let msg = r_hex["message"]["text"].as_str().unwrap();
+        assert!(msg.contains("Blake3Hex"), "{msg}");
+        assert!(msg.contains("is_blake3_hex"), "{msg}");
+        assert!(msg.contains("b = 65 ('A')"), "{msg}");
+        assert!(msg.contains(&witness_64), "{msg}");
+        assert_eq!(r_hex["properties"]["high_confidence"], true);
+        assert_eq!(r_hex["properties"]["counterexample"], "b = 65 ('A')");
+        assert_eq!(r_hex["properties"]["full_input_witness"], witness_64);
+        assert_eq!(
+            r_hex["properties"]["shared_stems"],
+            json!(["blake3", "hex"])
+        );
+        assert!(
+            r_hex["properties"]["rust_ir"]
+                .as_str()
+                .unwrap()
+                .contains("iter_all")
+        );
+        assert!(
+            r_hex["properties"]["nickel_ir"]
+                .as_str()
+                .unwrap()
+                .contains("[0-9A-Fa-f]")
+        );
+        let fp = r_hex["partialFingerprints"]["primaryLocationLineHash"]
+            .as_str()
+            .unwrap();
+        assert_eq!(fp.len(), 18);
+
+        // Determinism regardless of input finding order.
+        let mut reversed = findings.clone();
+        reversed.reverse();
+        assert_eq!(
+            serde_json::to_string(&sarif).unwrap(),
+            serde_json::to_string(&render_rust_nickel_drift_sarif(&reversed)).unwrap()
         );
     }
 }

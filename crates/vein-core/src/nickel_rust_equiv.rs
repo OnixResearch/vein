@@ -110,6 +110,8 @@ pub struct RustNickelDriftFinding {
     pub counterexample: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub full_input_witness: Option<String>,
+    #[serde(default)]
+    pub high_confidence: bool,
 }
 
 /// Classify a [`RustNickelDriftCandidate`] from the pass/fail outcomes of its Lean 4
@@ -136,6 +138,16 @@ pub fn build_rust_nickel_finding(
             counterexample.as_deref(),
         )
     };
+    let has_witness = counterexample.is_some() || full_input_witness.is_some();
+    let exact_core_match =
+        symbols_have_exact_core_match(&candidate.rust_site.symbol, &candidate.nickel_site.symbol);
+    let high_confidence = relation == DriftRelation::ProvenEquivalent
+        || (matches!(
+            relation,
+            DriftRelation::StrictlyWeaker | DriftRelation::StrictlyStronger
+        ) && has_witness)
+        || exact_core_match
+        || candidate.shared_stems.len() >= 2;
     RustNickelDriftFinding {
         rust_site: candidate.rust_site.clone(),
         nickel_site: candidate.nickel_site.clone(),
@@ -146,6 +158,7 @@ pub fn build_rust_nickel_finding(
         nickel_ir: candidate.nickel_ir.clone(),
         counterexample,
         full_input_witness,
+        high_confidence,
     }
 }
 
@@ -1213,6 +1226,17 @@ impl NickelPredExpr {
         }
     }
 
+    /// Returns `true` when this (guard-simplified) predicate is strictly a positive string
+    /// literal equality (`s == "..."`), string-set membership (`std.array.elem s [...]`),
+    /// or a disjunction (`||`) thereof.
+    fn is_literal_enum_predicate(&self) -> bool {
+        match self {
+            Self::StrEq { negated: false, .. } | Self::StrInSet(_) => true,
+            Self::Or(a, b) => a.is_literal_enum_predicate() && b.is_literal_enum_predicate(),
+            _ => false,
+        }
+    }
+
     fn render_lean(
         &self,
         var: &str,
@@ -1991,6 +2015,18 @@ fn strip_validator_prefix(snake: &str) -> &str {
     snake
 }
 
+fn symbols_have_exact_core_match(rust_symbol: &str, nickel_symbol: &str) -> bool {
+    let rust_snake = normalize_symbol_snake(rust_symbol);
+    let nickel_snake = normalize_symbol_snake(nickel_symbol);
+    let rust_core = strip_validator_prefix(&rust_snake);
+    let nickel_core = strip_validator_prefix(&nickel_snake);
+    !rust_core.is_empty() && rust_core == nickel_core
+}
+
+fn rust_ir_is_char_class_validator(rust_ir: &str) -> bool {
+    rust_ir.contains("iter_all") || rust_ir.contains("iter_any")
+}
+
 fn domain_stems_from_snake(snake: &str) -> BTreeSet<String> {
     snake
         .split('_')
@@ -2253,7 +2289,7 @@ fn render_cross_equiv_probe(ctx: &CrossProbeContext<'_>) -> Option<String> {
                     bridges += 1;
                     let _ = writeln!(
                         out,
-                        "  all_goals try rw [show {rp} = {np} by funext __vein_x; first | bv_decide (config := {{ acNf := true }}) | bv_decide | grind | decide]"
+                        "  all_goals try rw [show {rp} = {np} by funext __vein_x; first | (revert __vein_x; decide) | decide | grind | bv_decide (config := {{ acNf := true }}) | bv_decide]"
                     );
                 }
             }
@@ -2265,8 +2301,6 @@ fn render_cross_equiv_probe(ctx: &CrossProbeContext<'_>) -> Option<String> {
         let _ = writeln!(out, "    first");
         let _ = writeln!(out, "    | with_reducible rfl");
         let _ = writeln!(out, "    | rfl");
-        let _ = writeln!(out, "    | bv_decide (config := {{ acNf := true }})");
-        let _ = writeln!(out, "    | bv_decide");
         let _ = writeln!(out, "    | ac_rfl");
         let _ = writeln!(out, "    | grind");
         let _ = writeln!(out, "    | decide");
@@ -2274,23 +2308,25 @@ fn render_cross_equiv_probe(ctx: &CrossProbeContext<'_>) -> Option<String> {
         let _ = writeln!(out, "    | simp");
         let _ = writeln!(
             out,
-            "    | (have __vein_nz : ∀ (n : UInt64), (n > (0 : UInt64)) = (!(n == (0 : UInt64))) := by bv_decide; have __vein_ge1 : ∀ (n : UInt64), (n >= (1 : UInt64)) = (!(n == (0 : UInt64))) := by bv_decide; grind)"
+            "    | (have __vein_nz : ∀ (n : UInt64), (n > (0 : UInt64)) = (!(n == (0 : UInt64))) := by (intro n; first | grind | omega | bv_decide); have __vein_ge1 : ∀ (n : UInt64), (n >= (1 : UInt64)) = (!(n == (0 : UInt64))) := by (intro n; first | grind | omega | bv_decide); grind)"
         );
+        let _ = writeln!(out, "    | bv_decide (config := {{ acNf := true }})");
+        let _ = writeln!(out, "    | bv_decide");
         let _ = writeln!(
             out,
-            "    | (try dsimp only; repeat split; all_goals first | rfl | bv_decide (config := {{ acNf := true }}) | bv_decide | grind | decide | omega | simp)"
+            "    | (try dsimp only; repeat split; all_goals first | with_reducible rfl | rfl | ac_rfl | grind | decide | omega | simp | bv_decide (config := {{ acNf := true }}) | bv_decide)"
         );
     } else {
         let _ = writeln!(out, "  first");
         let _ = writeln!(out, "  | with_reducible rfl");
-        let _ = writeln!(out, "  | bv_decide (config := {{ acNf := true }})");
-        let _ = writeln!(out, "  | bv_decide");
         let _ = writeln!(out, "  | rfl");
         let _ = writeln!(out, "  | ac_rfl");
         let _ = writeln!(out, "  | grind");
         let _ = writeln!(out, "  | decide");
         let _ = writeln!(out, "  | omega");
         let _ = writeln!(out, "  | simp");
+        let _ = writeln!(out, "  | bv_decide (config := {{ acNf := true }})");
+        let _ = writeln!(out, "  | bv_decide");
     }
 
     check_lean_proof_soundness_tokens(&out).ok()?;
@@ -2342,14 +2378,15 @@ fn render_cross_implication_probe(
     let _ = writeln!(out, "  intro __vein_h");
     let _ = writeln!(out, "  try simp only [Bool.and_eq_true] at __vein_h ⊢");
     let _ = writeln!(out, "  first");
-    let _ = writeln!(out, "  | bv_decide (config := {{ acNf := true }})");
-    let _ = writeln!(out, "  | bv_decide");
+    let _ = writeln!(out, "  | ac_rfl");
     let _ = writeln!(out, "  | grind");
     let _ = writeln!(out, "  | decide");
+    let _ = writeln!(out, "  | omega");
+    let _ = writeln!(out, "  | simp");
     if ctx.param_kind == MatchedParamKind::Str {
         let _ = writeln!(
             out,
-            "  | (have __vein_nz : ∀ (n : UInt64), (n > (0 : UInt64)) = (!(n == (0 : UInt64))) := by bv_decide; have __vein_ge1 : ∀ (n : UInt64), (n >= (1 : UInt64)) = (!(n == (0 : UInt64))) := by bv_decide; grind)"
+            "  | (have __vein_nz : ∀ (n : UInt64), (n > (0 : UInt64)) = (!(n == (0 : UInt64))) := by (intro n; first | grind | omega | bv_decide); have __vein_ge1 : ∀ (n : UInt64), (n >= (1 : UInt64)) = (!(n == (0 : UInt64))) := by (intro n; first | grind | omega | bv_decide); grind)"
         );
         let mut bridges = 0usize;
         for ap in ant_preds {
@@ -2358,16 +2395,18 @@ fn render_cross_implication_probe(
                     bridges += 1;
                     let _ = writeln!(
                         out,
-                        "  | (have __vein_hi : ∀ (xs : List UInt8), xs.all {ap} = true → xs.all {cp} = true := fun xs h => __vein_list_all_imp xs _ _ (fun __vx __vh => by bv_decide) h; grind)"
+                        "  | (have __vein_hi : ∀ (xs : List UInt8), xs.all {ap} = true → xs.all {cp} = true := fun xs h => __vein_list_all_imp xs _ _ (fun __vein_x __vein_xh => by first | (revert __vein_x __vein_xh; decide) | decide | grind | bv_decide) h; grind)"
                     );
                     let _ = writeln!(
                         out,
-                        "  | (have __vein_hi : ∀ (xs : List UInt8), xs.all {ap} = true → xs.all {cp} = true := fun xs h => __vein_list_all_imp xs _ _ (fun __vx __vh => by bv_decide) h; have __vein_nz : ∀ (n : UInt64), (n > (0 : UInt64)) = (!(n == (0 : UInt64))) := by bv_decide; have __vein_ge1 : ∀ (n : UInt64), (n >= (1 : UInt64)) = (!(n == (0 : UInt64))) := by bv_decide; grind)"
+                        "  | (have __vein_hi : ∀ (xs : List UInt8), xs.all {ap} = true → xs.all {cp} = true := fun xs h => __vein_list_all_imp xs _ _ (fun __vein_x __vein_xh => by first | (revert __vein_x __vein_xh; decide) | decide | grind | bv_decide) h; have __vein_nz : ∀ (n : UInt64), (n > (0 : UInt64)) = (!(n == (0 : UInt64))) := by (intro n; first | grind | omega | bv_decide); have __vein_ge1 : ∀ (n : UInt64), (n >= (1 : UInt64)) = (!(n == (0 : UInt64))) := by (intro n; first | grind | omega | bv_decide); grind)"
                     );
                 }
             }
         }
     }
+    let _ = writeln!(out, "  | bv_decide (config := {{ acNf := true }})");
+    let _ = writeln!(out, "  | bv_decide");
 
     check_lean_proof_soundness_tokens(&out).ok()?;
     Some(out)
@@ -2500,6 +2539,12 @@ pub fn find_rust_nickel_candidates(
             let Some(shared_stems) = compute_shared_domain_stems(&rust_site, &nickel_site) else {
                 continue;
             };
+            if np.expr.is_literal_enum_predicate()
+                && rust_ir_is_char_class_validator(&rust_fn.canonical_ir)
+                && !symbols_have_exact_core_match(&rust_site.symbol, &nickel_site.symbol)
+            {
+                continue;
+            }
             if !seen_pairs.insert((rust_site.clone(), nickel_site.clone())) {
                 continue;
             }
@@ -2739,5 +2784,190 @@ pub fn content_bound_requirement_mode_is_supported_borrowed(mode: &str) -> bool 
         assert_eq!(finding.relation, DriftRelation::StrictlyWeaker);
         assert_eq!(finding.counterexample.as_deref(), Some("b = 67 ('C')"));
         assert_eq!(finding.full_input_witness, Some("C".repeat(64)));
+        assert!(finding.high_confidence);
+    }
+
+    #[test]
+    fn suppresses_literal_enum_vs_char_class_false_positives_but_keeps_real_pairs() {
+        let rust_sources = vec![(
+            "mantle".to_owned(),
+            "crates/core/src/hash.rs".to_owned(),
+            r#"
+pub fn is_blake3_hex(v: &str) -> bool {
+    v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+pub fn is_blake3_algorithm(s: &str) -> bool {
+    s == "BLAKE3"
+}
+"#
+            .to_owned(),
+        )];
+        let nickel_sources = vec![(
+            "mantle".to_owned(),
+            "schemas/hash.ncl".to_owned(),
+            r#"
+{
+  Blake3Algorithm = std.contract.from_predicate (fun value => std.is_string value && value == "BLAKE3"),
+  Blake3HexContract = std.contract.from_predicate (fun s => std.string.is_match "^[0-9a-fA-F]{64}$" s),
+}
+"#
+            .to_owned(),
+        )];
+
+        let cands = find_rust_nickel_candidates(&rust_sources, &nickel_sources, 3);
+        let pairs: Vec<(&str, &str)> = cands
+            .iter()
+            .map(|c| (c.nickel_site.symbol.as_str(), c.rust_site.symbol.as_str()))
+            .collect();
+
+        // Blake3Algorithm MUST NOT pair with byte-loop validator is_blake3_hex.
+        assert!(
+            !pairs.contains(&("Blake3Algorithm", "is_blake3_hex")),
+            "false-positive literal-enum vs char-class pair was not suppressed: {pairs:?}"
+        );
+        // Blake3Algorithm STILL pairs with literal-enum Rust validator is_blake3_algorithm.
+        assert!(
+            pairs.contains(&("Blake3Algorithm", "is_blake3_algorithm")),
+            "expected Blake3Algorithm <-> is_blake3_algorithm pair, got: {pairs:?}"
+        );
+        // Blake3HexContract STILL pairs with is_blake3_hex.
+        let hex_cand = cands
+            .iter()
+            .find(|c| {
+                c.nickel_site.symbol == "Blake3HexContract" && c.rust_site.symbol == "is_blake3_hex"
+            })
+            .expect("expected Blake3HexContract <-> is_blake3_hex pair");
+
+        let hex_finding = build_rust_nickel_finding(
+            hex_cand,
+            false,
+            true,
+            false,
+            Some(
+                "error: The prover found a counterexample, consider the following assignment:\nb = 65\n",
+            ),
+        );
+        assert_eq!(hex_finding.relation, DriftRelation::StrictlyWeaker);
+        assert_eq!(hex_finding.counterexample.as_deref(), Some("b = 65 ('A')"));
+        assert!(hex_finding.high_confidence);
+
+        // Weak single-stem incomparable finding without exact core match has high_confidence = false.
+        let mut weak_cand = hex_cand.clone();
+        weak_cand.shared_stems = vec!["blake3".to_owned()];
+        weak_cand.nickel_site.symbol = "Blake3CustomTag".to_owned();
+        let weak_incomp = build_rust_nickel_finding(&weak_cand, false, false, false, None);
+        assert_eq!(weak_incomp.relation, DriftRelation::Incomparable);
+        assert!(!weak_incomp.high_confidence);
+
+        // Witness-less single-stem drift without exact core match also has high_confidence = false.
+        weak_cand.rust_ir = "(eq (len $P0) int(64))".to_owned();
+        weak_cand.nickel_ir = "(gt (len $P0) int(0))".to_owned();
+        let weak_no_witness = build_rust_nickel_finding(&weak_cand, false, true, false, None);
+        assert_eq!(weak_no_witness.relation, DriftRelation::StrictlyWeaker);
+        assert!(weak_no_witness.counterexample.is_none());
+        assert!(weak_no_witness.full_input_witness.is_none());
+        assert!(!weak_no_witness.high_confidence);
+
+        // JSON backwards compatibility: missing `high_confidence` defaults to `false`.
+        let mut json_val = serde_json::to_value(&hex_finding).expect("serialize finding");
+        json_val
+            .as_object_mut()
+            .expect("object")
+            .remove("high_confidence");
+        let roundtrip: RustNickelDriftFinding =
+            serde_json::from_value(json_val).expect("deserialize legacy finding");
+        assert!(!roundtrip.high_confidence);
+    }
+
+    #[test]
+    fn pure_kernel_tactics_precede_bv_decide_in_equiv_and_implication_probes() {
+        let rust_sources = vec![(
+            "mantle".to_owned(),
+            "crates/core/src/lib.rs".to_owned(),
+            r#"
+pub fn is_blake3_hex(v: &str) -> bool {
+    v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+pub fn is_valid_port(port: u64) -> bool {
+    port >= 1 && port <= 65535
+}
+"#
+            .to_owned(),
+        )];
+        let nickel_sources = vec![(
+            "mantle".to_owned(),
+            "schemas/contracts.ncl".to_owned(),
+            r#"
+{
+  Blake3Hex = std.contract.from_predicate (fun s => std.string.is_match "^[0-9a-f]{64}$" s),
+  ValidPort = std.contract.from_predicate (fun x => x >= 1 && x <= 65535),
+}
+"#
+            .to_owned(),
+        )];
+
+        let cands = find_rust_nickel_candidates(&rust_sources, &nickel_sources, 2);
+        assert_eq!(cands.len(), 2, "got: {cands:#?}");
+
+        for cand in &cands {
+            // In equiv_probe_lean, pure-kernel tactics appear before bv_decide in theorem body.
+            let equiv_body = cand
+                .equiv_probe_lean
+                .split_once("theorem vein_rust_nickel_equiv")
+                .map(|(_, b)| b)
+                .expect("equiv theorem");
+            let grind_pos = equiv_body.find("grind").expect("grind in equiv probe");
+            let decide_pos = equiv_body.find("decide").expect("decide in equiv probe");
+            let bv_pos = equiv_body
+                .find("bv_decide")
+                .expect("bv_decide fallback in equiv probe");
+            assert!(
+                decide_pos < bv_pos,
+                "expected decide before bv_decide in equiv_probe_lean:\n{equiv_body}"
+            );
+            assert!(
+                grind_pos < bv_pos,
+                "expected grind before bv_decide in equiv_probe_lean:\n{equiv_body}"
+            );
+
+            // In rust_implies_nickel_lean, pure-kernel tactics also precede bv_decide.
+            let imp_body = cand
+                .rust_implies_nickel_lean
+                .split_once("theorem vein_rust_implies_nickel")
+                .map(|(_, b)| b)
+                .expect("implication theorem");
+            let imp_grind = imp_body.find("grind").expect("grind in implication probe");
+            let imp_decide = imp_body
+                .find("decide")
+                .expect("decide in implication probe");
+            let imp_bv = imp_body
+                .find("bv_decide")
+                .expect("bv_decide fallback in implication probe");
+            assert!(
+                imp_grind < imp_bv && imp_decide < imp_bv,
+                "expected grind and decide before bv_decide in rust_implies_nickel_lean:\n{imp_body}"
+            );
+        }
+
+        // String probe uses `(revert __vein_x; decide)` before `bv_decide` on predicate bridges.
+        let b3 = cands
+            .iter()
+            .find(|c| c.nickel_site.symbol == "Blake3Hex")
+            .expect("Blake3Hex candidate");
+        let bridge_line = b3
+            .equiv_probe_lean
+            .lines()
+            .find(|l| l.contains("funext __vein_x"))
+            .expect("funext bridge line");
+        let rev_decide = bridge_line
+            .find("(revert __vein_x; decide)")
+            .expect("revert decide in bridge");
+        let bridge_bv = bridge_line
+            .find("bv_decide")
+            .expect("bv_decide fallback in bridge");
+        assert!(
+            rev_decide < bridge_bv,
+            "expected `(revert __vein_x; decide)` before `bv_decide`: {bridge_line}"
+        );
     }
 }
