@@ -829,6 +829,8 @@ enum PruneCandidateKind {
 struct PruneCandidate {
     ident: String,
     kind: PruneCandidateKind,
+    /// Whether this candidate is already enclosed by a `#[cfg(test)]` module.
+    in_cfg_test: bool,
     /// Deletion byte span `[del_start, del_end)` in the original source.
     del_start: usize,
     del_end: usize,
@@ -948,13 +950,198 @@ fn single_leaf_use_binding(u: &syn::ItemUse) -> Option<SingleLeafUse> {
     }
 }
 
-fn has_only_doc_attrs(attrs: &[syn::Attribute]) -> bool {
+pub(super) fn has_only_doc_attrs(attrs: &[syn::Attribute]) -> bool {
     attrs
         .iter()
         .all(|a| matches!(a.style, syn::AttrStyle::Outer) && a.path().is_ident("doc"))
 }
 
-fn item_deletion_spans(
+fn cfg_meta_requires_test(meta: &syn::Meta) -> bool {
+    match meta {
+        syn::Meta::Path(path) => path.is_ident("test"),
+        syn::Meta::List(list) if list.path.is_ident("all") => list
+            .parse_args_with(
+                syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+            )
+            .is_ok_and(|nested| nested.iter().any(cfg_meta_requires_test)),
+        _ => false,
+    }
+}
+
+/// Whether `attrs` contains an outer `#[cfg(test)]` (or `#[cfg(all(test, ...))]`) guard.
+pub(super) fn has_cfg_test_attr(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        if !matches!(attr.style, syn::AttrStyle::Outer) || !attr.path().is_ident("cfg") {
+            return false;
+        }
+        let syn::Meta::List(list) = &attr.meta else {
+            return false;
+        };
+        list.parse_args::<syn::Meta>()
+            .is_ok_and(|inner| cfg_meta_requires_test(&inner))
+    })
+}
+
+fn has_test_fn_attr(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        if !matches!(attr.style, syn::AttrStyle::Outer) {
+            return false;
+        }
+        let path = attr.path();
+        if path.is_ident("test") {
+            return true;
+        }
+        let segs: Vec<String> = path.segments.iter().map(|s| s.ident.to_string()).collect();
+        matches!(
+            segs.as_slice(),
+            [a, b] if matches!(a.as_str(), "tokio" | "async_std") && b == "test"
+        ) || matches!(
+            segs.as_slice(),
+            [a, b, _, d] if matches!(a.as_str(), "core" | "std") && b == "prelude" && d == "test"
+        )
+    })
+}
+
+fn update_stream_byte_bounds(
+    src: &str,
+    stream: TokenStream,
+    min_start: &mut usize,
+    max_end: &mut usize,
+) -> bool {
+    for tree in stream {
+        match tree {
+            TokenTree::Group(g) => {
+                let Some(open) = line_col_to_byte_offset(src, g.span_open().start()) else {
+                    return false;
+                };
+                let Some(close) = line_col_to_byte_offset(src, g.span_close().end()) else {
+                    return false;
+                };
+                *min_start = (*min_start).min(open);
+                *max_end = (*max_end).max(close);
+                if !update_stream_byte_bounds(src, g.stream(), min_start, max_end) {
+                    return false;
+                }
+            }
+            TokenTree::Ident(t) => {
+                let Some(s) = line_col_to_byte_offset(src, t.span().start()) else {
+                    return false;
+                };
+                let Some(e) = line_col_to_byte_offset(src, t.span().end()) else {
+                    return false;
+                };
+                *min_start = (*min_start).min(s);
+                *max_end = (*max_end).max(e);
+            }
+            TokenTree::Punct(t) => {
+                let Some(s) = line_col_to_byte_offset(src, t.span().start()) else {
+                    return false;
+                };
+                let Some(e) = line_col_to_byte_offset(src, t.span().end()) else {
+                    return false;
+                };
+                *min_start = (*min_start).min(s);
+                *max_end = (*max_end).max(e);
+            }
+            TokenTree::Literal(t) => {
+                let Some(s) = line_col_to_byte_offset(src, t.span().start()) else {
+                    return false;
+                };
+                let Some(e) = line_col_to_byte_offset(src, t.span().end()) else {
+                    return false;
+                };
+                *min_start = (*min_start).min(s);
+                *max_end = (*max_end).max(e);
+            }
+        }
+    }
+    true
+}
+
+pub(super) fn token_stream_byte_span(src: &str, stream: TokenStream) -> Option<(usize, usize)> {
+    let mut min_start = usize::MAX;
+    let mut max_end = 0usize;
+    if !update_stream_byte_bounds(src, stream, &mut min_start, &mut max_end) {
+        return None;
+    }
+    if min_start < max_end && max_end <= src.len() {
+        Some((min_start, max_end))
+    } else {
+        None
+    }
+}
+
+fn item_attrs(item: &syn::Item) -> Option<&[syn::Attribute]> {
+    match item {
+        syn::Item::Const(i) => Some(&i.attrs),
+        syn::Item::Enum(i) => Some(&i.attrs),
+        syn::Item::ExternCrate(i) => Some(&i.attrs),
+        syn::Item::Fn(i) => Some(&i.attrs),
+        syn::Item::ForeignMod(i) => Some(&i.attrs),
+        syn::Item::Impl(i) => Some(&i.attrs),
+        syn::Item::Macro(i) => Some(&i.attrs),
+        syn::Item::Mod(i) => Some(&i.attrs),
+        syn::Item::Static(i) => Some(&i.attrs),
+        syn::Item::Struct(i) => Some(&i.attrs),
+        syn::Item::Trait(i) => Some(&i.attrs),
+        syn::Item::TraitAlias(i) => Some(&i.attrs),
+        syn::Item::Type(i) => Some(&i.attrs),
+        syn::Item::Union(i) => Some(&i.attrs),
+        syn::Item::Use(i) => Some(&i.attrs),
+        _ => None,
+    }
+}
+
+fn impl_item_attrs(item: &syn::ImplItem) -> Option<&[syn::Attribute]> {
+    match item {
+        syn::ImplItem::Const(i) => Some(&i.attrs),
+        syn::ImplItem::Fn(i) => Some(&i.attrs),
+        syn::ImplItem::Type(i) => Some(&i.attrs),
+        syn::ImplItem::Macro(i) => Some(&i.attrs),
+        _ => None,
+    }
+}
+
+fn collect_test_only_spans_in_items(src: &str, items: &[syn::Item], out: &mut Vec<(usize, usize)>) {
+    for item in items {
+        let is_test_only = item_attrs(item).is_some_and(has_cfg_test_attr)
+            || matches!(item, syn::Item::Fn(f) if has_test_fn_attr(&f.attrs));
+        if is_test_only {
+            if let Some(span) = token_stream_byte_span(src, item.to_token_stream()) {
+                out.push(span);
+            }
+            continue;
+        }
+        match item {
+            syn::Item::Mod(m) => {
+                if let Some((_, inner)) = &m.content {
+                    collect_test_only_spans_in_items(src, inner, out);
+                }
+            }
+            syn::Item::Impl(imp) => {
+                for impl_item in &imp.items {
+                    let item_is_test = impl_item_attrs(impl_item).is_some_and(has_cfg_test_attr)
+                        || matches!(impl_item, syn::ImplItem::Fn(f) if has_test_fn_attr(&f.attrs));
+                    if item_is_test
+                        && let Some(span) = token_stream_byte_span(src, impl_item.to_token_stream())
+                    {
+                        out.push(span);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Collect byte spans of all `#[cfg(test)]` items and `#[test]` functions in `file`.
+fn collect_test_only_spans(src: &str, file: &syn::File) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    collect_test_only_spans_in_items(src, &file.items, &mut out);
+    out
+}
+
+pub(super) fn item_deletion_spans(
     src: &str,
     attrs: &[syn::Attribute],
     head_span: Span,
@@ -1011,7 +1198,7 @@ fn item_deletion_spans(
     Some((del_start, del_end, item_start, item_end))
 }
 
-fn collect_stream_idents(stream: TokenStream, out: &mut BTreeSet<String>) {
+pub(super) fn collect_stream_idents(stream: TokenStream, out: &mut BTreeSet<String>) {
     for tree in stream {
         match tree {
             TokenTree::Ident(id) => {
@@ -1043,7 +1230,7 @@ fn stream_mentions_include_macro(stream: TokenStream) -> bool {
 /// Whether `items` (or any descendant inline module / item inside `items`) contains an
 /// out-of-line `mod child;` declaration or an `include!` macro that could observe private
 /// `const`/`use` items of this module via `super::` or textual inclusion.
-fn items_have_out_of_line_mod_or_include(items: &[syn::Item]) -> bool {
+pub(super) fn items_have_out_of_line_mod_or_include(items: &[syn::Item]) -> bool {
     struct ExternalCodeFinder {
         found: bool,
     }
@@ -1100,9 +1287,10 @@ fn collect_prune_candidates_in_items(
     src: &str,
     items: &[syn::Item],
     replaced_body_spans: &[(usize, usize)],
+    in_cfg_test: bool,
     out: &mut Vec<PruneCandidate>,
 ) {
-    let mut inline_mods: Vec<(usize, usize, &[syn::Item])> = Vec::new();
+    let mut inline_mods: Vec<(usize, usize, bool, &[syn::Item])> = Vec::new();
     for item in items {
         if let syn::Item::Mod(m) = item
             && let Some((brace, inner)) = &m.content
@@ -1113,7 +1301,8 @@ fn collect_prune_candidates_in_items(
             let Some(me) = line_col_to_byte_offset(src, brace.span.close().end()) else {
                 return;
             };
-            inline_mods.push((ms, me, inner.as_slice()));
+            let child_cfg_test = in_cfg_test || has_cfg_test_attr(&m.attrs);
+            inline_mods.push((ms, me, child_cfg_test, inner.as_slice()));
         }
     }
 
@@ -1121,7 +1310,11 @@ fn collect_prune_candidates_in_items(
     let direct_spans: Vec<(usize, usize)> = replaced_body_spans
         .iter()
         .copied()
-        .filter(|&(bs, be)| !inline_mods.iter().any(|&(ms, me, _)| ms <= bs && be <= me))
+        .filter(|&(bs, be)| {
+            !inline_mods
+                .iter()
+                .any(|&(ms, me, _, _)| ms <= bs && be <= me)
+        })
         .collect();
 
     if !direct_spans.is_empty()
@@ -1148,6 +1341,7 @@ fn collect_prune_candidates_in_items(
                         out.push(PruneCandidate {
                             ident,
                             kind: PruneCandidateKind::Const,
+                            in_cfg_test,
                             del_start,
                             del_end,
                             item_start,
@@ -1173,6 +1367,7 @@ fn collect_prune_candidates_in_items(
                         out.push(PruneCandidate {
                             ident: leaf.bound_ident,
                             kind,
+                            in_cfg_test,
                             del_start,
                             del_end,
                             item_start,
@@ -1185,14 +1380,14 @@ fn collect_prune_candidates_in_items(
         }
     }
 
-    for (ms, me, inner) in inline_mods {
+    for (ms, me, child_cfg_test, inner) in inline_mods {
         let child_spans: Vec<(usize, usize)> = replaced_body_spans
             .iter()
             .copied()
             .filter(|&(bs, be)| ms <= bs && be <= me)
             .collect();
         if !child_spans.is_empty() {
-            collect_prune_candidates_in_items(src, inner, &child_spans, out);
+            collect_prune_candidates_in_items(src, inner, &child_spans, child_cfg_test, out);
         }
     }
 }
@@ -1207,6 +1402,13 @@ fn span_overlaps_any(span: (usize, usize), edits: &[&FileEdit]) -> bool {
     edits.iter().any(|e| {
         e.kind == FileEditKind::ReplaceSpan
             && ((span.0 < e.end_byte && e.start_byte < span.1) || span.0 == e.start_byte)
+    })
+}
+
+fn insert_overlaps_any(pos: usize, edits: &[&FileEdit]) -> bool {
+    edits.iter().any(|e| {
+        e.kind == FileEditKind::ReplaceSpan
+            && ((e.start_byte < pos && pos < e.end_byte) || e.start_byte == pos)
     })
 }
 
@@ -1259,19 +1461,23 @@ fn contains_whole_word(text: &str, word: &str) -> bool {
     false
 }
 
+fn offset_in_any_span(byte_off: usize, spans: &[(usize, usize)]) -> bool {
+    spans.iter().any(|&(s, e)| byte_off >= s && byte_off < e)
+}
+
 /// Scan `stream` recursively (including macro inputs and attribute groups) for any
-/// occurrence of `target` as an `Ident` or inline format capture outside `excluded_span`.
+/// occurrence of `target` as an `Ident` or inline format capture outside `excluded_spans`.
 /// Returns `true` if referenced (or if any token span cannot be mapped — fail-closed).
 fn token_stream_references_ident(
     src: &str,
     stream: TokenStream,
     target: &str,
-    excluded_span: (usize, usize),
+    excluded_spans: &[(usize, usize)],
 ) -> bool {
     for tree in stream {
         match tree {
             TokenTree::Group(g) => {
-                if token_stream_references_ident(src, g.stream(), target, excluded_span) {
+                if token_stream_references_ident(src, g.stream(), target, excluded_spans) {
                     return true;
                 }
             }
@@ -1280,7 +1486,7 @@ fn token_stream_references_ident(
                     let Some(byte_off) = line_col_to_byte_offset(src, id.span().start()) else {
                         return true;
                     };
-                    if byte_off < excluded_span.0 || byte_off >= excluded_span.1 {
+                    if !offset_in_any_span(byte_off, excluded_spans) {
                         return true;
                     }
                 }
@@ -1296,7 +1502,7 @@ fn token_stream_references_ident(
                     let Some(byte_off) = line_col_to_byte_offset(src, lit.span().start()) else {
                         return true;
                     };
-                    if byte_off < excluded_span.0 || byte_off >= excluded_span.1 {
+                    if !offset_in_any_span(byte_off, excluded_spans) {
                         return true;
                     }
                 }
@@ -1307,18 +1513,18 @@ fn token_stream_references_ident(
     false
 }
 
-/// Scan all `#[doc = "..."]` / `#![doc = "..."]` attributes in `file` outside `excluded_span`
+/// Scan all `#[doc = "..."]` / `#![doc = "..."]` attributes in `file` outside `excluded_spans`
 /// for whole-word references to `target` (preventing broken rustdoc intra-doc links).
-fn file_docs_reference_ident(
+pub(super) fn file_docs_reference_ident(
     src: &str,
     file: &syn::File,
     target: &str,
-    excluded_span: (usize, usize),
+    excluded_spans: &[(usize, usize)],
 ) -> bool {
     struct DocScanner<'a> {
         src: &'a str,
         target: &'a str,
-        excluded_span: (usize, usize),
+        excluded_spans: &'a [(usize, usize)],
         found: bool,
     }
 
@@ -1335,7 +1541,7 @@ fn file_docs_reference_ident(
                 self.found = true;
                 return;
             };
-            if byte_off >= self.excluded_span.0 && byte_off < self.excluded_span.1 {
+            if offset_in_any_span(byte_off, self.excluded_spans) {
                 return;
             }
             if let syn::Meta::NameValue(nv) = &attr.meta
@@ -1351,7 +1557,7 @@ fn file_docs_reference_ident(
     let mut scanner = DocScanner {
         src,
         target,
-        excluded_span,
+        excluded_spans,
         found: false,
     };
     scanner.visit_file(file);
@@ -1486,14 +1692,21 @@ pub fn prune_unused_after_delegation(
     // exact module(s) directly containing `replaced_body_spans` (refusing modules with
     // out-of-line `mod` items or `include!` macros).
     let mut candidates = Vec::new();
-    collect_prune_candidates_in_items(src, &orig_file.items, replaced_body_spans, &mut candidates);
+    collect_prune_candidates_in_items(
+        src,
+        &orig_file.items,
+        replaced_body_spans,
+        false,
+        &mut candidates,
+    );
     // Discard any candidate overlapping an already-planned edit.
     candidates.retain(|c| !span_overlaps_any((c.del_start, c.del_end), &same_file_planned));
     if candidates.is_empty() {
         return Vec::new();
     }
 
-    // Iteratively prune provably dead items (bounded fixed point handles dead const chains).
+    // Iteratively prune provably dead items or gate test-only private `const` items with
+    // `#[cfg(test)]` (bounded fixed point handles dead / test-only const chains).
     let mut accepted_edits: Vec<FileEdit> = Vec::new();
     let mut remaining = candidates;
     loop {
@@ -1509,6 +1722,7 @@ pub fn prune_unused_after_delegation(
             break;
         };
         let std_safe_methods_only = all_file_fns_use_only_std_safe_methods(&post_file);
+        let test_only_spans = collect_test_only_spans(&post_src, &post_file);
 
         let mut pruned_this_round: Vec<FileEdit> = Vec::new();
         let mut next_remaining = Vec::new();
@@ -1530,33 +1744,85 @@ pub fn prune_unused_after_delegation(
                 next_remaining.push(cand);
                 continue;
             };
-            if token_stream_references_ident(
+            let referenced_anywhere = token_stream_references_ident(
                 &post_src,
                 post_stream.clone(),
                 &cand.ident,
-                shifted_item_span,
-            ) || file_docs_reference_ident(&post_src, &post_file, &cand.ident, shifted_item_span)
+                &[shifted_item_span],
+            ) || file_docs_reference_ident(
+                &post_src,
+                &post_file,
+                &cand.ident,
+                &[shifted_item_span],
+            );
+
+            let edit = if !referenced_anywhere {
+                let kind_label = match cand.kind {
+                    PruneCandidateKind::Const => "const",
+                    PruneCandidateKind::Use { .. } => "use",
+                };
+                FileEdit {
+                    repo: repo.to_owned(),
+                    path: path.to_owned(),
+                    kind: FileEditKind::ReplaceSpan,
+                    start_byte: cand.del_start,
+                    end_byte: cand.del_end,
+                    replacement: String::new(),
+                    description: format!(
+                        "Prune unused private `{kind_label}` `{}` after delegation",
+                        cand.ident
+                    ),
+                }
+            } else if cand.kind == PruneCandidateKind::Const
+                && !cand.in_cfg_test
+                && !test_only_spans.is_empty()
             {
+                let mut excluded = Vec::with_capacity(1 + test_only_spans.len());
+                excluded.push(shifted_item_span);
+                excluded.extend_from_slice(&test_only_spans);
+                let referenced_outside_tests =
+                    token_stream_references_ident(
+                        &post_src,
+                        post_stream.clone(),
+                        &cand.ident,
+                        &excluded,
+                    ) || file_docs_reference_ident(&post_src, &post_file, &cand.ident, &excluded);
+                if referenced_outside_tests {
+                    next_remaining.push(cand);
+                    continue;
+                }
+                let indent = line_indent_at_offset(src, cand.item_start);
+                let (insert_at, replacement) = if cand.del_start < cand.item_start
+                    || src
+                        .get(..cand.item_start)
+                        .is_none_or(|p| p.is_empty() || p.ends_with('\n'))
+                {
+                    (cand.del_start, format!("{indent}#[cfg(test)]\n"))
+                } else {
+                    (cand.item_start, "#[cfg(test)] ".to_owned())
+                };
+                if insert_overlaps_any(insert_at, &active_refs) {
+                    next_remaining.push(cand);
+                    continue;
+                }
+                FileEdit {
+                    repo: repo.to_owned(),
+                    path: path.to_owned(),
+                    kind: FileEditKind::ReplaceSpan,
+                    start_byte: insert_at,
+                    end_byte: insert_at,
+                    replacement,
+                    description: format!(
+                        "Gate test-only private `const` `{}` with `#[cfg(test)]` after delegation",
+                        cand.ident
+                    ),
+                }
+            } else {
                 next_remaining.push(cand);
                 continue;
-            }
-            let kind_label = match cand.kind {
-                PruneCandidateKind::Const => "const",
-                PruneCandidateKind::Use { .. } => "use",
             };
-            let edit = FileEdit {
-                repo: repo.to_owned(),
-                path: path.to_owned(),
-                kind: FileEditKind::ReplaceSpan,
-                start_byte: cand.del_start,
-                end_byte: cand.del_end,
-                replacement: String::new(),
-                description: format!(
-                    "Prune unused private `{kind_label}` `{}` after delegation",
-                    cand.ident
-                ),
-            };
-            // Fail closed: validate that applying this deletion still parses cleanly.
+
+            // Fail closed: validate that applying this edit still parses cleanly.
             active_refs.push(&edit);
             if apply_file_edits(Some(src), &active_refs)
                 .ok()
@@ -2125,5 +2391,171 @@ mod tests {
             "pub fn g(s: &str) -> usize { s.len() }\n",
         );
         assert_eq!(prune_first_fn(clean_alias, "{ s.is_empty() }").len(), 1);
+    }
+
+    #[test]
+    fn prune_gates_test_only_private_consts_with_cfg_test() {
+        let src = concat!(
+            "const COMPLETELY_DEAD: usize = 16;\n",
+            "const TEST_MOD_ONLY: usize = 64;\n",
+            "/// Doc on test-fn-only const.\n",
+            "const TEST_FN_ONLY: usize = 32;\n",
+            "#[cfg(test)]\n",
+            "const ALREADY_GATED: usize = 8;\n",
+            "const LIVE_IN_LIB: usize = 4;\n",
+            "const ANY_CFG_USED: usize = 2;\n",
+            "\n",
+            "pub fn check(s: &str) -> bool {\n",
+            "    let _ = (COMPLETELY_DEAD, TEST_MOD_ONLY, TEST_FN_ONLY, ALREADY_GATED, LIVE_IN_LIB, ANY_CFG_USED);\n",
+            "    s.len() == TEST_MOD_ONLY\n",
+            "}\n",
+            "\n",
+            "pub fn live_user() -> usize {\n",
+            "    LIVE_IN_LIB\n",
+            "}\n",
+            "\n",
+            "#[cfg(any(test, feature = \"extra\"))]\n",
+            "pub fn extra_user() -> usize {\n",
+            "    ANY_CFG_USED\n",
+            "}\n",
+            "\n",
+            "#[test]\n",
+            "fn standalone_test() {\n",
+            "    assert_eq!(TEST_FN_ONLY, 32);\n",
+            "}\n",
+            "\n",
+            "#[cfg(test)]\n",
+            "mod tests {\n",
+            "    use super::*;\n",
+            "\n",
+            "    #[test]\n",
+            "    fn uses_const() {\n",
+            "        assert_eq!(TEST_MOD_ONLY, 64);\n",
+            "        assert_eq!(ALREADY_GATED, 8);\n",
+            "    }\n",
+            "}\n",
+        );
+        let file = syn::parse_file(src).unwrap();
+        let check_fn = file
+            .items
+            .iter()
+            .find_map(|i| match i {
+                syn::Item::Fn(f) if f.sig.ident == "check" => Some(f),
+                _ => None,
+            })
+            .unwrap();
+        let body_span = block_byte_span(src, &check_fn.block).unwrap();
+        let body_edit = FileEdit {
+            repo: "app".to_owned(),
+            path: "src/lib.rs".to_owned(),
+            kind: FileEditKind::ReplaceSpan,
+            start_byte: body_span.0,
+            end_byte: body_span.1,
+            replacement: "{\n    ::dep::check(s)\n}".to_owned(),
+            description: "delegate".to_owned(),
+        };
+        let pruned = prune_unused_after_delegation(
+            "app",
+            "src/lib.rs",
+            src,
+            std::slice::from_ref(&body_edit),
+            &[body_span],
+        );
+        // 1 deletion (COMPLETELY_DEAD) + 2 zero-width `#[cfg(test)]` inserts (TEST_MOD_ONLY, TEST_FN_ONLY).
+        assert_eq!(pruned.len(), 3, "{pruned:#?}");
+        let mut all = vec![body_edit];
+        all.extend(pruned);
+        let refs: Vec<&FileEdit> = all.iter().collect();
+        let updated = apply_file_edits(Some(src), &refs).unwrap();
+        syn::parse_file(&updated).expect("updated file parses cleanly");
+
+        // (a) Completely unused private const is deleted.
+        assert!(!updated.contains("COMPLETELY_DEAD"), "{updated}");
+        // (b) Test-only private consts get `#[cfg(test)]` inserted once, and already-gated is not duplicated.
+        assert!(
+            updated.contains("#[cfg(test)]\nconst TEST_MOD_ONLY: usize = 64;\n"),
+            "{updated}"
+        );
+        assert!(
+            updated.contains(
+                "#[cfg(test)]\n/// Doc on test-fn-only const.\nconst TEST_FN_ONLY: usize = 32;\n"
+            ),
+            "{updated}"
+        );
+        assert_eq!(
+            updated
+                .matches("#[cfg(test)]\nconst ALREADY_GATED: usize = 8;")
+                .count(),
+            1,
+            "{updated}"
+        );
+        assert!(
+            !updated.contains("#[cfg(test)]\n#[cfg(test)]\nconst ALREADY_GATED"),
+            "{updated}"
+        );
+        // (c) Non-test-used consts (and `cfg(any(test, feature = ...))`-used consts) are untouched.
+        assert!(
+            !updated.contains("#[cfg(test)]\nconst LIVE_IN_LIB"),
+            "{updated}"
+        );
+        assert!(
+            updated.contains("const LIVE_IN_LIB: usize = 4;\n"),
+            "{updated}"
+        );
+        assert!(
+            !updated.contains("#[cfg(test)]\nconst ANY_CFG_USED"),
+            "{updated}"
+        );
+        assert!(
+            updated.contains("const ANY_CFG_USED: usize = 2;\n"),
+            "{updated}"
+        );
+
+        // Also check indented test-only const inside an inline `mod`.
+        let indented = concat!(
+            "mod inner {\n",
+            "    const INNER_TEST_ONLY: usize = 64;\n",
+            "    pub fn f(s: &str) -> bool { s.len() == INNER_TEST_ONLY }\n",
+            "    #[cfg(test)]\n",
+            "    mod tests {\n",
+            "        use super::*;\n",
+            "        #[test]\n",
+            "        fn t() { assert_eq!(INNER_TEST_ONLY, 64); }\n",
+            "    }\n",
+            "}\n",
+        );
+        let ifile = syn::parse_file(indented).unwrap();
+        let syn::Item::Mod(m) = &ifile.items[0] else {
+            panic!("expected mod");
+        };
+        let syn::Item::Fn(ifn) = &m.content.as_ref().unwrap().1[1] else {
+            panic!("expected fn");
+        };
+        let ispan = block_byte_span(indented, &ifn.block).unwrap();
+        let iedit = FileEdit {
+            repo: "app".to_owned(),
+            path: "src/lib.rs".to_owned(),
+            kind: FileEditKind::ReplaceSpan,
+            start_byte: ispan.0,
+            end_byte: ispan.1,
+            replacement: "{ ::dep::f(s) }".to_owned(),
+            description: "delegate".to_owned(),
+        };
+        let ipruned = prune_unused_after_delegation(
+            "app",
+            "src/lib.rs",
+            indented,
+            std::slice::from_ref(&iedit),
+            &[ispan],
+        );
+        let mut iall = vec![iedit];
+        iall.extend(ipruned);
+        let irefs: Vec<&FileEdit> = iall.iter().collect();
+        let iupdated = apply_file_edits(Some(indented), &irefs).unwrap();
+        syn::parse_file(&iupdated).expect("indented updated file parses cleanly");
+        assert!(
+            iupdated.contains("    #[cfg(test)]\n    const INNER_TEST_ONLY: usize = 64;\n"),
+            "{iupdated}"
+        );
     }
 }

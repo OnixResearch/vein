@@ -21,24 +21,79 @@ use std::fmt::Write as _;
 use super::diff_proof::has_disallowed_cfg_or_unsafe;
 use crate::algo_equiv::{AlgoEquivalenceMatch, extract_single_return_from_block};
 use crate::macro_ast::{ParsedMacroBody, parse_known_macro};
-use crate::normalize::{ConstLiteral, PrimitiveConstMap, strip_parens_expr};
+use crate::normalize::{
+    ConstLiteral, PrimitiveConstMap, collect_primitive_consts, strip_parens_expr,
+};
 
 /// Maximum inline depth for pure same-file helper functions during Lean synthesis.
 const MAX_LEAN_HELPER_INLINE_DEPTH: usize = 2;
 
 /// Pure, zero-I/O lexical context from a function's enclosing module: unambiguous primitive
-/// `const` definitions and small pure same-file helper functions.
+/// `const` definitions, small pure same-file helper functions, and flat `struct`/`enum` ADTs.
 #[derive(Clone, Default)]
 pub struct LeanSynthesisContext {
     pub(crate) consts: PrimitiveConstMap,
     pub(crate) helpers: BTreeMap<String, syn::ItemFn>,
+    pub(crate) adts: FlatAdtMap,
 }
 
 impl LeanSynthesisContext {
     /// Construct a synthesis context from unambiguous primitive constants and pure helper
     /// functions defined in the same module.
     pub(crate) fn new(consts: PrimitiveConstMap, helpers: BTreeMap<String, syn::ItemFn>) -> Self {
-        Self { consts, helpers }
+        Self {
+            consts,
+            helpers,
+            adts: BTreeMap::new(),
+        }
+    }
+
+    /// Attach collected same-file flat `struct` / `enum` definitions to this synthesis context.
+    pub(crate) fn with_adts(mut self, adts: FlatAdtMap) -> Self {
+        self.adts = adts;
+        self
+    }
+
+    /// Build a synthesis context from top-level items of a single Rust module/file,
+    /// collecting unambiguous primitive `const`s, non-test pure helper functions, and flat
+    /// `struct`/`enum` ADTs.
+    pub fn from_items(items: &[syn::Item]) -> Self {
+        let consts = collect_primitive_consts(items);
+        let adts = collect_flat_adts(items);
+        let mut helpers = BTreeMap::new();
+        for item in items {
+            if let syn::Item::Fn(f) = item
+                && !has_disallowed_cfg_or_unsafe(f, false)
+                && !f.attrs.iter().any(|a| a.path().is_ident("test"))
+            {
+                helpers.insert(f.sig.ident.to_string(), f.clone());
+            }
+        }
+        Self {
+            consts,
+            helpers,
+            adts,
+        }
+    }
+
+    /// Parse a single Rust source file and build its [`LeanSynthesisContext`] (primitive
+    /// `const`s, non-test helpers, and flat `struct`/`enum` definitions).
+    pub fn from_rust_source(src: &str) -> Option<Self> {
+        let file = syn::parse_file(src).ok()?;
+        Some(Self::from_items(&file.items))
+    }
+
+    /// Parse two Rust `fn` items from source strings and synthesize a Lean 4 equivalence
+    /// theorem using `self` as the left module context and `right_ctx` as the right context.
+    pub fn synthesize_equiv_from_str(
+        &self,
+        left_fn_src: &str,
+        right_fn_src: &str,
+        right_ctx: &Self,
+    ) -> Option<String> {
+        let left: syn::ItemFn = syn::parse_str(left_fn_src).ok()?;
+        let right: syn::ItemFn = syn::parse_str(right_fn_src).ok()?;
+        synthesize_lean_equiv_theorem_with_context(&left, &right, self, right_ctx)
     }
 }
 
@@ -189,7 +244,7 @@ const LEAN_RESERVED_IDENTS: &[&str] = &[
 
 /// Supported Rust primitive scalar types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-enum ScalarTy {
+pub(crate) enum ScalarTy {
     Bool,
     Char,
     U8,
@@ -359,9 +414,337 @@ impl ScalarTy {
     }
 }
 
+/// Pure same-file flat `struct` definition with named fields of pure [`LeanTy`].
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct FlatStructDef {
+    pub(crate) name: String,
+    pub(crate) fields: Vec<(String, LeanTy)>,
+}
+
+/// One variant of a pure same-file flat `enum` (unit or 1-field tuple variant).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct FlatEnumVariant {
+    pub(crate) name: String,
+    pub(crate) payload: Option<LeanTy>,
+}
+
+/// Pure same-file flat `enum` definition.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct FlatEnumDef {
+    pub(crate) name: String,
+    pub(crate) variants: Vec<FlatEnumVariant>,
+}
+
+/// Pure same-file flat algebraic data type (`struct` or `enum`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum FlatAdtDef {
+    Struct(FlatStructDef),
+    Enum(FlatEnumDef),
+}
+
+impl FlatAdtDef {
+    fn direct_adt_deps(&self) -> BTreeSet<String> {
+        let mut deps = BTreeSet::new();
+        match self {
+            Self::Struct(s) => {
+                for (_, ty) in &s.fields {
+                    ty.collect_adt_names(&mut deps);
+                }
+            }
+            Self::Enum(e) => {
+                for v in &e.variants {
+                    if let Some(ty) = &v.payload {
+                        ty.collect_adt_names(&mut deps);
+                    }
+                }
+            }
+        }
+        deps
+    }
+
+    fn contains_result(&self, adts: &FlatAdtMap) -> bool {
+        match self {
+            Self::Struct(s) => s
+                .fields
+                .iter()
+                .any(|(_, ty)| ty.contains_result_with_adts(adts)),
+            Self::Enum(e) => e.variants.iter().any(|v| {
+                v.payload
+                    .as_ref()
+                    .is_some_and(|ty| ty.contains_result_with_adts(adts))
+            }),
+        }
+    }
+
+    fn contains_seq(&self, adts: &FlatAdtMap) -> bool {
+        match self {
+            Self::Struct(s) => s
+                .fields
+                .iter()
+                .any(|(_, ty)| ty.contains_seq_with_adts(adts)),
+            Self::Enum(e) => e.variants.iter().any(|v| {
+                v.payload
+                    .as_ref()
+                    .is_some_and(|ty| ty.contains_seq_with_adts(adts))
+            }),
+        }
+    }
+}
+
+/// Deterministic map of same-file flat `struct`/`enum` definitions keyed by Rust type name.
+pub(crate) type FlatAdtMap = BTreeMap<String, FlatAdtDef>;
+
+fn has_cfg_attr(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|a| a.path().is_ident("cfg"))
+}
+
+fn generics_lifetime_only(generics: &syn::Generics) -> bool {
+    generics.where_clause.is_none()
+        && generics
+            .params
+            .iter()
+            .all(|p| matches!(p, syn::GenericParam::Lifetime(_)))
+}
+
+fn is_disallowed_adt_name(name: &str) -> bool {
+    ScalarTy::from_name(name).is_some()
+        || matches!(
+            name,
+            "Option" | "Result" | "str" | "String" | "Vec" | "Self"
+        )
+}
+
+/// Collect pure, non-recursive, lifetime-only flat `struct` (named fields) and `enum`
+/// (unit or 1-field tuple variants) definitions from a module's items.
+pub(crate) fn collect_flat_adts(items: &[syn::Item]) -> FlatAdtMap {
+    enum Candidate<'a> {
+        Struct(&'a syn::ItemStruct),
+        Enum(&'a syn::ItemEnum),
+    }
+
+    let mut seen_names: BTreeSet<String> = BTreeSet::new();
+    let mut duplicate_names: BTreeSet<String> = BTreeSet::new();
+    let mut candidates: Vec<(String, Candidate<'_>)> = Vec::new();
+
+    for item in items {
+        match item {
+            syn::Item::Struct(s) => {
+                let name = s.ident.to_string();
+                if !seen_names.insert(name.clone()) {
+                    duplicate_names.insert(name);
+                    continue;
+                }
+                if is_disallowed_adt_name(&name)
+                    || has_cfg_attr(&s.attrs)
+                    || !generics_lifetime_only(&s.generics)
+                {
+                    continue;
+                }
+                if let syn::Fields::Named(fields) = &s.fields
+                    && !fields.named.iter().any(|f| has_cfg_attr(&f.attrs))
+                {
+                    candidates.push((name, Candidate::Struct(s)));
+                }
+            }
+            syn::Item::Enum(e) => {
+                let name = e.ident.to_string();
+                if !seen_names.insert(name.clone()) {
+                    duplicate_names.insert(name);
+                    continue;
+                }
+                if is_disallowed_adt_name(&name)
+                    || has_cfg_attr(&e.attrs)
+                    || !generics_lifetime_only(&e.generics)
+                    || e.variants.is_empty()
+                {
+                    continue;
+                }
+                let ok_variants = e.variants.iter().all(|v| {
+                    !has_cfg_attr(&v.attrs)
+                        && v.discriminant.is_none()
+                        && match &v.fields {
+                            syn::Fields::Unit => true,
+                            syn::Fields::Unnamed(u) => {
+                                u.unnamed.len() == 1 && !has_cfg_attr(&u.unnamed[0].attrs)
+                            }
+                            syn::Fields::Named(_) => false,
+                        }
+                });
+                if ok_variants {
+                    candidates.push((name, Candidate::Enum(e)));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    candidates.retain(|(name, _)| !duplicate_names.contains(name));
+
+    let mut resolved: FlatAdtMap = BTreeMap::new();
+    let max_rounds = candidates.len().saturating_add(1);
+    for _ in 0..max_rounds {
+        let mut progressed = false;
+        for (name, cand) in &candidates {
+            if resolved.contains_key(name) {
+                continue;
+            }
+            let maybe_def = match cand {
+                Candidate::Struct(s) => {
+                    let syn::Fields::Named(named) = &s.fields else {
+                        continue;
+                    };
+                    let mut fields = Vec::with_capacity(named.named.len());
+                    let mut all_ok = true;
+                    for f in &named.named {
+                        let Some(f_ident) = &f.ident else {
+                            all_ok = false;
+                            break;
+                        };
+                        let Some(fty) = LeanTy::from_syn_with_adts(&f.ty, &resolved) else {
+                            all_ok = false;
+                            break;
+                        };
+                        fields.push((f_ident.to_string(), fty));
+                    }
+                    if all_ok {
+                        Some(FlatAdtDef::Struct(FlatStructDef {
+                            name: name.clone(),
+                            fields,
+                        }))
+                    } else {
+                        None
+                    }
+                }
+                Candidate::Enum(e) => {
+                    let mut variants = Vec::with_capacity(e.variants.len());
+                    let mut all_ok = true;
+                    for v in &e.variants {
+                        let payload = match &v.fields {
+                            syn::Fields::Unit => None,
+                            syn::Fields::Unnamed(u) if u.unnamed.len() == 1 => {
+                                match LeanTy::from_syn_with_adts(&u.unnamed[0].ty, &resolved) {
+                                    Some(ty) => Some(ty),
+                                    None => {
+                                        all_ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            _ => {
+                                all_ok = false;
+                                break;
+                            }
+                        };
+                        variants.push(FlatEnumVariant {
+                            name: v.ident.to_string(),
+                            payload,
+                        });
+                    }
+                    if all_ok {
+                        Some(FlatAdtDef::Enum(FlatEnumDef {
+                            name: name.clone(),
+                            variants,
+                        }))
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(def) = maybe_def {
+                resolved.insert(name.clone(), def);
+                progressed = true;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+
+    resolved
+}
+
+/// Topologically order `needed` ADT names (dependencies before dependents, deterministic
+/// alphabetical tie-break) and verify all needed definitions exist identically across any
+/// contexts that define them.
+fn topo_order_adts(needed: &BTreeSet<String>, adts: &FlatAdtMap) -> Option<Vec<String>> {
+    // Expand transitive dependencies.
+    let mut full: BTreeSet<String> = needed.clone();
+    let mut frontier: Vec<String> = needed.iter().cloned().collect();
+    while let Some(name) = frontier.pop() {
+        let def = adts.get(&name)?;
+        for dep in def.direct_adt_deps() {
+            if full.insert(dep.clone()) {
+                frontier.push(dep);
+            }
+        }
+    }
+
+    let mut ordered = Vec::with_capacity(full.len());
+    let mut emitted: BTreeSet<String> = BTreeSet::new();
+    while ordered.len() < full.len() {
+        let next = full.iter().find(|name| {
+            !emitted.contains(*name)
+                && adts
+                    .get(*name)
+                    .is_some_and(|d| d.direct_adt_deps().iter().all(|dep| emitted.contains(dep)))
+        })?;
+        let next = next.clone();
+        emitted.insert(next.clone());
+        ordered.push(next);
+    }
+    Some(ordered)
+}
+
+/// Render Lean 4 `structure` / `inductive` declarations for all `needed` flat ADTs in
+/// topological order.
+fn render_lean_adt_decls(needed: &BTreeSet<String>, adts: &FlatAdtMap) -> Option<String> {
+    if needed.is_empty() {
+        return Some(String::new());
+    }
+    let ordered = topo_order_adts(needed, adts)?;
+    let mut out = String::new();
+    for name in ordered {
+        let def = adts.get(&name)?;
+        let lean_type_name = sanitize_lean_ident(&name);
+        let can_derive = !def.contains_result(adts);
+        match def {
+            FlatAdtDef::Struct(s) => {
+                let _ = writeln!(out, "structure {lean_type_name} where");
+                for (fname, fty) in &s.fields {
+                    let lean_fname = sanitize_lean_ident(fname);
+                    let _ = writeln!(out, "  {lean_fname} : {}", fty.lean_type());
+                }
+                if can_derive {
+                    let _ = writeln!(out, "  deriving BEq, DecidableEq");
+                }
+                out.push('\n');
+            }
+            FlatAdtDef::Enum(e) => {
+                let _ = writeln!(out, "inductive {lean_type_name} where");
+                for v in &e.variants {
+                    let lean_vname = sanitize_lean_ident(&v.name);
+                    match &v.payload {
+                        None => {
+                            let _ = writeln!(out, "  | {lean_vname}");
+                        }
+                        Some(pty) => {
+                            let _ = writeln!(out, "  | {lean_vname} (v : {})", pty.lean_type());
+                        }
+                    }
+                }
+                if can_derive {
+                    let _ = writeln!(out, "  deriving BEq, DecidableEq");
+                }
+                out.push('\n');
+            }
+        }
+    }
+    Some(out)
+}
+
 /// Recursive pure Rust type supported by the Lean 4 equivalence proof synthesizer.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-enum LeanTy {
+pub(crate) enum LeanTy {
     Unit,
     Scalar(ScalarTy),
     /// Immutable UTF-8 string slice (`&str`), modeled as its byte list `List UInt8`.
@@ -375,13 +758,17 @@ enum LeanTy {
     },
     /// Tuple with 2 or more elements, lowered to right-associated Lean `Prod`.
     Tuple(Vec<LeanTy>),
+    /// Same-file flat `struct` or `enum` passed by value (e.g. `NarSummaryFacts<'_>`, `OutputBlocker`).
+    Named(String),
+    /// Immutable reference to a same-file flat `struct` or `enum` (e.g. `&NarSummaryFacts<'_>`).
+    RefNamed(String),
 }
 
 impl LeanTy {
-    fn from_syn(ty: &syn::Type) -> Option<Self> {
+    fn from_syn_with_adts(ty: &syn::Type, adts: &FlatAdtMap) -> Option<Self> {
         match ty {
-            syn::Type::Paren(p) => Self::from_syn(&p.elem),
-            syn::Type::Group(g) => Self::from_syn(&g.elem),
+            syn::Type::Paren(p) => Self::from_syn_with_adts(&p.elem, adts),
+            syn::Type::Group(g) => Self::from_syn_with_adts(&g.elem, adts),
             syn::Type::Reference(tr) => {
                 if tr.mutability.is_some() {
                     return None;
@@ -390,11 +777,14 @@ impl LeanTy {
                     syn::Type::Path(tp) if tp.qself.is_none() && tp.path.is_ident("str") => {
                         Some(Self::Str)
                     }
-                    syn::Type::Slice(ts) => match Self::from_syn(&ts.elem)? {
+                    syn::Type::Slice(ts) => match Self::from_syn_with_adts(&ts.elem, adts)? {
                         Self::Scalar(ScalarTy::U8) => Some(Self::ByteSlice),
                         _ => None,
                     },
-                    _ => None,
+                    other => match Self::from_syn_with_adts(other, adts)? {
+                        Self::Named(name) => Some(Self::RefNamed(name)),
+                        _ => None,
+                    },
                 }
             }
             syn::Type::Tuple(tt) => {
@@ -405,7 +795,7 @@ impl LeanTy {
                 } else {
                     let mut elems = Vec::with_capacity(tt.elems.len());
                     for elem in &tt.elems {
-                        elems.push(Self::from_syn(elem)?);
+                        elems.push(Self::from_syn_with_adts(elem, adts)?);
                     }
                     Some(Self::Tuple(elems))
                 }
@@ -415,7 +805,14 @@ impl LeanTy {
                     return None;
                 }
                 if let Some(ident) = tp.path.get_ident() {
-                    return ScalarTy::from_name(&ident.to_string()).map(Self::Scalar);
+                    let name = ident.to_string();
+                    if let Some(st) = ScalarTy::from_name(&name) {
+                        return Some(Self::Scalar(st));
+                    }
+                    if adts.contains_key(&name) {
+                        return Some(Self::Named(name));
+                    }
+                    return None;
                 }
                 let segs: Vec<String> = tp
                     .path
@@ -427,6 +824,17 @@ impl LeanTy {
                 let syn::PathArguments::AngleBracketed(ab) = &last.arguments else {
                     return None;
                 };
+                // Lifetime-only generic arguments on a single-segment flat ADT (e.g. `NarSummaryFacts<'_>`).
+                if segs.len() == 1
+                    && !ab.args.is_empty()
+                    && ab
+                        .args
+                        .iter()
+                        .all(|a| matches!(a, syn::GenericArgument::Lifetime(_)))
+                    && adts.contains_key(&segs[0])
+                {
+                    return Some(Self::Named(segs[0].clone()));
+                }
                 let type_args: Vec<&syn::Type> = ab
                     .args
                     .iter()
@@ -437,12 +845,15 @@ impl LeanTy {
                     .collect::<Option<Vec<_>>>()?;
 
                 if is_option_type_segments(&segs) && type_args.len() == 1 {
-                    return Some(Self::Option(Box::new(Self::from_syn(type_args[0])?)));
+                    return Some(Self::Option(Box::new(Self::from_syn_with_adts(
+                        type_args[0],
+                        adts,
+                    )?)));
                 }
                 if is_result_type_segments(&segs) && type_args.len() == 2 {
                     return Some(Self::Result {
-                        ok: Box::new(Self::from_syn(type_args[0])?),
-                        err: Box::new(Self::from_syn(type_args[1])?),
+                        ok: Box::new(Self::from_syn_with_adts(type_args[0], adts)?),
+                        err: Box::new(Self::from_syn_with_adts(type_args[1], adts)?),
                     });
                 }
                 None
@@ -458,20 +869,68 @@ impl LeanTy {
         }
     }
 
+    fn named_adt_name(&self) -> Option<&str> {
+        match self {
+            Self::Named(name) | Self::RefNamed(name) => Some(name.as_str()),
+            _ => None,
+        }
+    }
+
     fn is_adt(&self) -> bool {
         matches!(
             self,
-            Self::Unit | Self::Option(_) | Self::Result { .. } | Self::Tuple(_)
+            Self::Unit
+                | Self::Option(_)
+                | Self::Result { .. }
+                | Self::Tuple(_)
+                | Self::Named(_)
+                | Self::RefNamed(_)
         )
     }
 
-    fn contains_seq(&self) -> bool {
+    fn collect_adt_names(&self, out: &mut BTreeSet<String>) {
+        match self {
+            Self::Unit | Self::Scalar(_) | Self::Str | Self::ByteSlice => {}
+            Self::Option(inner) => inner.collect_adt_names(out),
+            Self::Result { ok, err } => {
+                ok.collect_adt_names(out);
+                err.collect_adt_names(out);
+            }
+            Self::Tuple(elems) => {
+                for e in elems {
+                    e.collect_adt_names(out);
+                }
+            }
+            Self::Named(name) | Self::RefNamed(name) => {
+                out.insert(name.clone());
+            }
+        }
+    }
+
+    fn contains_seq_with_adts(&self, adts: &FlatAdtMap) -> bool {
         match self {
             Self::Str | Self::ByteSlice => true,
             Self::Unit | Self::Scalar(_) => false,
-            Self::Option(inner) => inner.contains_seq(),
-            Self::Result { ok, err } => ok.contains_seq() || err.contains_seq(),
-            Self::Tuple(elems) => elems.iter().any(Self::contains_seq),
+            Self::Option(inner) => inner.contains_seq_with_adts(adts),
+            Self::Result { ok, err } => {
+                ok.contains_seq_with_adts(adts) || err.contains_seq_with_adts(adts)
+            }
+            Self::Tuple(elems) => elems.iter().any(|e| e.contains_seq_with_adts(adts)),
+            Self::Named(name) | Self::RefNamed(name) => {
+                adts.get(name).is_some_and(|d| d.contains_seq(adts))
+            }
+        }
+    }
+
+    fn contains_result_with_adts(&self, adts: &FlatAdtMap) -> bool {
+        match self {
+            Self::Result { .. } => true,
+            Self::Unit | Self::Scalar(_) | Self::Str | Self::ByteSlice => false,
+            Self::Option(inner) => inner.contains_result_with_adts(adts),
+            Self::Tuple(elems) => elems.iter().any(|e| e.contains_result_with_adts(adts)),
+            Self::Named(name) | Self::RefNamed(name) => {
+                adts.get(name).is_some_and(|d| d.contains_result(adts))
+            }
         }
     }
 
@@ -479,7 +938,8 @@ impl LeanTy {
         matches!(self, Self::Option(_) | Self::Result { .. })
     }
 
-    /// Deterministic signature key distinguishing `&str` from `&[u8]` and all scalar/ADT types.
+    /// Deterministic signature key distinguishing `&str` from `&[u8]`, `&T` from `T`, and all
+    /// scalar/ADT types.
     fn sig_key(&self) -> String {
         match self {
             Self::Unit => "()".to_owned(),
@@ -490,8 +950,14 @@ impl LeanTy {
             Self::Result { ok, err } => format!("Result<{}, {}>", ok.sig_key(), err.sig_key()),
             Self::Tuple(elems) => format!(
                 "({})",
-                elems.iter().map(Self::sig_key).collect::<Vec<_>>().join(", ")
+                elems
+                    .iter()
+                    .map(Self::sig_key)
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ),
+            Self::Named(name) => name.clone(),
+            Self::RefNamed(name) => format!("&{name}"),
         }
     }
 
@@ -506,6 +972,7 @@ impl LeanTy {
             // Lean 4 `Except` puts the error type FIRST: `Except E T`.
             Self::Result { ok, err } => format!("(Except {} {})", err.lean_type(), ok.lean_type()),
             Self::Tuple(elems) => render_right_assoc_prod_ty(elems),
+            Self::Named(name) | Self::RefNamed(name) => sanitize_lean_ident(name),
         }
     }
 }
@@ -634,7 +1101,7 @@ fn path_segments(path: &syn::Path) -> Vec<String> {
 }
 
 /// Extract turbofish `LeanTy` from `Option::<T>::...` or `Result::<T, E>::...` paths.
-fn extract_adt_turbofish_ty(path: &syn::Path) -> Option<LeanTy> {
+fn extract_adt_turbofish_ty(path: &syn::Path, adts: &FlatAdtMap) -> Option<LeanTy> {
     for seg in &path.segments {
         let name = seg.ident.to_string();
         let syn::PathArguments::AngleBracketed(ab) = &seg.arguments else {
@@ -649,12 +1116,15 @@ fn extract_adt_turbofish_ty(path: &syn::Path) -> Option<LeanTy> {
             })
             .collect::<Option<Vec<_>>>()?;
         if name == "Option" && type_args.len() == 1 {
-            return Some(LeanTy::Option(Box::new(LeanTy::from_syn(type_args[0])?)));
+            return Some(LeanTy::Option(Box::new(LeanTy::from_syn_with_adts(
+                type_args[0],
+                adts,
+            )?)));
         }
         if name == "Result" && type_args.len() == 2 {
             return Some(LeanTy::Result {
-                ok: Box::new(LeanTy::from_syn(type_args[0])?),
-                err: Box::new(LeanTy::from_syn(type_args[1])?),
+                ok: Box::new(LeanTy::from_syn_with_adts(type_args[0], adts)?),
+                err: Box::new(LeanTy::from_syn_with_adts(type_args[1], adts)?),
             });
         }
     }
@@ -980,11 +1450,14 @@ fn simple_immutable_ident_pat(pat: &syn::Pat) -> Option<String> {
     }
 }
 
-fn strip_pat_type_and_parens(pat: &syn::Pat) -> Option<(&syn::Pat, Option<LeanTy>)> {
+fn strip_pat_type_and_parens<'a>(
+    pat: &'a syn::Pat,
+    adts: &FlatAdtMap,
+) -> Option<(&'a syn::Pat, Option<LeanTy>)> {
     match pat {
-        syn::Pat::Paren(pp) => strip_pat_type_and_parens(&pp.pat),
+        syn::Pat::Paren(pp) => strip_pat_type_and_parens(&pp.pat, adts),
         syn::Pat::Type(pt) => {
-            let ty = LeanTy::from_syn(&pt.ty)?;
+            let ty = LeanTy::from_syn_with_adts(&pt.ty, adts)?;
             Some((&pt.pat, Some(ty)))
         }
         other => Some((other, None)),
@@ -992,6 +1465,14 @@ fn strip_pat_type_and_parens(pat: &syn::Pat) -> Option<(&syn::Pat, Option<LeanTy
 }
 
 fn extract_pure_sig(func: &syn::ItemFn) -> Option<(Vec<(String, LeanTy)>, LeanTy)> {
+    let empty = FlatAdtMap::new();
+    extract_pure_sig_with_adts(func, &empty)
+}
+
+fn extract_pure_sig_with_adts(
+    func: &syn::ItemFn,
+    adts: &FlatAdtMap,
+) -> Option<(Vec<(String, LeanTy)>, LeanTy)> {
     if has_disallowed_cfg_or_unsafe(func, false) {
         return None;
     }
@@ -1011,7 +1492,7 @@ fn extract_pure_sig(func: &syn::ItemFn) -> Option<(Vec<(String, LeanTy)>, LeanTy
     }
     let ret_ty = match &sig.output {
         syn::ReturnType::Default => LeanTy::Unit,
-        syn::ReturnType::Type(_, ty) => LeanTy::from_syn(ty)?,
+        syn::ReturnType::Type(_, ty) => LeanTy::from_syn_with_adts(ty, adts)?,
     };
     let mut params = Vec::with_capacity(sig.inputs.len());
     for (idx, input) in sig.inputs.iter().enumerate() {
@@ -1022,7 +1503,7 @@ fn extract_pure_sig(func: &syn::ItemFn) -> Option<(Vec<(String, LeanTy)>, LeanTy
             syn::Pat::Wild(_) => format!("_unused_{idx}"),
             other => simple_immutable_ident_pat(other)?,
         };
-        let ty = LeanTy::from_syn(&pt.ty)?;
+        let ty = LeanTy::from_syn_with_adts(&pt.ty, adts)?;
         params.push((pname, ty));
     }
     Some((params, ret_ty))
@@ -1080,7 +1561,10 @@ fn translate_const_literal(lit: &ConstLiteral) -> Option<(String, LeanTy)> {
         },
         ScalarTy::Char => {
             let parsed: syn::LitChar = syn::parse_str(&lit.rust_expr).ok()?;
-            Some((emit_char_lit(parsed.value()), LeanTy::Scalar(ScalarTy::Char)))
+            Some((
+                emit_char_lit(parsed.value()),
+                LeanTy::Scalar(ScalarTy::Char),
+            ))
         }
         ScalarTy::U8 if lit.rust_expr.starts_with("b'") => {
             let parsed: syn::LitByte = syn::parse_str(&lit.rust_expr).ok()?;
@@ -1097,6 +1581,143 @@ fn translate_const_literal(lit: &ConstLiteral) -> Option<(String, LeanTy)> {
     }
 }
 
+#[derive(Clone)]
+enum IterSource<'e> {
+    Bytes { src: &'e syn::Expr, src_ty: LeanTy },
+    SplitByte { src: &'e syn::Expr, sep: u8 },
+}
+
+fn expr_simple_ident(expr: &syn::Expr) -> Option<String> {
+    match strip_parens_expr(expr) {
+        syn::Expr::Path(ep) if ep.qself.is_none() => ep.path.get_ident().map(ToString::to_string),
+        syn::Expr::Reference(er) if er.mutability.is_none() => expr_simple_ident(&er.expr),
+        _ => None,
+    }
+}
+
+pub(crate) fn expr_seq_base_ident(expr: &syn::Expr) -> Option<String> {
+    if let Some(name) = expr_simple_ident(expr) {
+        return Some(name);
+    }
+    if let syn::Expr::MethodCall(mc) = strip_parens_expr(expr)
+        && mc.turbofish.is_none()
+        && mc.args.is_empty()
+        && mc.method == "as_bytes"
+    {
+        return expr_simple_ident(&mc.receiver);
+    }
+    None
+}
+
+pub(crate) fn expr_nonneg_int_lit(expr: &syn::Expr) -> Option<u64> {
+    if let syn::Expr::Lit(syn::ExprLit {
+        lit: syn::Lit::Int(li),
+        ..
+    }) = strip_parens_expr(expr)
+    {
+        return li.base10_parse::<u64>().ok();
+    }
+    None
+}
+
+fn expr_len_base_ident(expr: &syn::Expr) -> Option<String> {
+    if let syn::Expr::MethodCall(mc) = strip_parens_expr(expr)
+        && mc.turbofish.is_none()
+        && mc.args.is_empty()
+        && mc.method == "len"
+    {
+        return expr_seq_base_ident(&mc.receiver);
+    }
+    None
+}
+
+/// Collect variable names provably non-empty (`len >= 1`) when `cond` evaluates to `when_true`.
+pub(crate) fn collect_nonempty_vars_from_cond(
+    cond: &syn::Expr,
+    when_true: bool,
+    out: &mut BTreeSet<String>,
+) {
+    match strip_parens_expr(cond) {
+        syn::Expr::Unary(u) if matches!(u.op, syn::UnOp::Not(_)) => {
+            collect_nonempty_vars_from_cond(&u.expr, !when_true, out);
+        }
+        syn::Expr::Binary(b) => match b.op {
+            syn::BinOp::And(_) if when_true => {
+                collect_nonempty_vars_from_cond(&b.left, true, out);
+                collect_nonempty_vars_from_cond(&b.right, true, out);
+            }
+            syn::BinOp::Or(_) if !when_true => {
+                collect_nonempty_vars_from_cond(&b.left, false, out);
+                collect_nonempty_vars_from_cond(&b.right, false, out);
+            }
+            _ => {
+                let (var_opt, cmp_val_opt) = if let Some(v) = expr_len_base_ident(&b.left)
+                    && let Some(k) = expr_nonneg_int_lit(&b.right)
+                {
+                    (Some(v), Some((b.op, k, false)))
+                } else if let Some(v) = expr_len_base_ident(&b.right)
+                    && let Some(k) = expr_nonneg_int_lit(&b.left)
+                {
+                    (Some(v), Some((b.op, k, true)))
+                } else {
+                    (None, None)
+                };
+                if let (Some(var), Some((op, k, flipped))) = (var_opt, cmp_val_opt) {
+                    let nonempty = match (op, flipped, when_true) {
+                        // `v.len() == 0` is false => `v` non-empty
+                        (syn::BinOp::Eq(_), _, false) => k == 0,
+                        // `v.len() == k` (k >= 1) is true => `v` non-empty
+                        (syn::BinOp::Eq(_), _, true) => k >= 1,
+                        // `v.len() != 0` is true => `v` non-empty
+                        (syn::BinOp::Ne(_), _, true) => k == 0,
+                        // `v.len() >= k` (k >= 1) is true => `v` non-empty
+                        (syn::BinOp::Ge(_), false, true) | (syn::BinOp::Le(_), true, true) => {
+                            k >= 1
+                        }
+                        // `v.len() > k` (any k >= 0) is true => `v` non-empty
+                        (syn::BinOp::Gt(_), false, true) | (syn::BinOp::Lt(_), true, true) => true,
+                        // `v.len() < k` (k >= 1) is false => `v.len() >= k >= 1`
+                        (syn::BinOp::Lt(_), false, false) | (syn::BinOp::Gt(_), true, false) => {
+                            k >= 1
+                        }
+                        // `v.len() <= 0` is false => `v.len() >= 1`
+                        (syn::BinOp::Le(_), false, false) | (syn::BinOp::Ge(_), true, false) => {
+                            k == 0
+                        }
+                        _ => false,
+                    };
+                    if nonempty {
+                        out.insert(var);
+                    }
+                }
+            }
+        },
+        syn::Expr::MethodCall(mc) if mc.turbofish.is_none() && mc.args.is_empty() => {
+            let method = mc.method.to_string();
+            if method == "is_empty" && !when_true {
+                if let Some(var) = expr_seq_base_ident(&mc.receiver) {
+                    out.insert(var);
+                }
+            } else if matches!(method.as_str(), "is_some" | "is_none")
+                && let syn::Expr::MethodCall(inner) = strip_parens_expr(&mc.receiver)
+                && inner.turbofish.is_none()
+            {
+                let is_first = (inner.method == "first" && inner.args.is_empty())
+                    || (inner.method == "get"
+                        && inner.args.len() == 1
+                        && expr_nonneg_int_lit(&inner.args[0]) == Some(0));
+                if is_first
+                    && ((method == "is_some" && when_true) || (method == "is_none" && !when_true))
+                    && let Some(var) = expr_seq_base_ident(&inner.receiver)
+                {
+                    out.insert(var);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 struct LeanTranslator<'ctx> {
     scopes: Vec<BTreeMap<String, LocalBinding>>,
     used_lean_names: BTreeSet<String>,
@@ -1109,14 +1730,19 @@ struct LeanTranslator<'ctx> {
     ctx: &'ctx LeanSynthesisContext,
     inline_depth: usize,
     needs_strip_prefix: bool,
+    needs_split_byte: bool,
     uses_list_any: bool,
-    iter_predicates: BTreeSet<(ScalarTy, String)>,
+    iter_predicates: BTreeSet<(LeanTy, String)>,
+    nonempty_vars: BTreeSet<String>,
+    referenced_adts: BTreeSet<String>,
     outer_lookup_threshold: Option<usize>,
     outer_lookup_hit: Cell<bool>,
 }
 
 impl<'ctx> LeanTranslator<'ctx> {
     fn new(fn_ret_ty: LeanTy, ctx: &'ctx LeanSynthesisContext) -> Self {
+        let mut referenced_adts = BTreeSet::new();
+        fn_ret_ty.collect_adt_names(&mut referenced_adts);
         Self {
             scopes: vec![BTreeMap::new()],
             used_lean_names: BTreeSet::new(),
@@ -1129,11 +1755,36 @@ impl<'ctx> LeanTranslator<'ctx> {
             ctx,
             inline_depth: 0,
             needs_strip_prefix: false,
+            needs_split_byte: false,
             uses_list_any: false,
             iter_predicates: BTreeSet::new(),
+            nonempty_vars: BTreeSet::new(),
+            referenced_adts,
             outer_lookup_threshold: None,
             outer_lookup_hit: Cell::new(false),
         }
+    }
+
+    fn note_ty(&mut self, ty: &LeanTy) {
+        ty.collect_adt_names(&mut self.referenced_adts);
+    }
+
+    fn is_guarded_nonempty(&self, expr: &syn::Expr) -> bool {
+        expr_seq_base_ident(expr).is_some_and(|name| self.nonempty_vars.contains(&name))
+    }
+
+    fn with_extra_nonempty<T, F>(&mut self, extra: &BTreeSet<String>, f: F) -> T
+    where
+        F: FnOnce(&mut Self) -> T,
+    {
+        if extra.is_empty() {
+            return f(self);
+        }
+        let saved = self.nonempty_vars.clone();
+        self.nonempty_vars.extend(extra.iter().cloned());
+        let res = f(self);
+        self.nonempty_vars = saved;
+        res
     }
 
     fn push_scope(&mut self) {
@@ -1166,6 +1817,8 @@ impl<'ctx> LeanTranslator<'ctx> {
     }
 
     fn bind(&mut self, rust_name: String, ty: LeanTy) -> String {
+        self.note_ty(&ty);
+        self.nonempty_vars.remove(&rust_name);
         let lean_name = self.alloc_lean_name(&rust_name);
         if let Some(top) = self.scopes.last_mut() {
             top.insert(
@@ -1248,8 +1901,8 @@ impl<'ctx> LeanTranslator<'ctx> {
         res
     }
 
-    /// Bind an irrefutable pattern (`_`, `()`, `x`, `(p0, p1, ...)`) against `val_expr`
-    /// of type `ty`, appending `(lean_var, val_expr, ty)` let-bindings to `let_binds`.
+    /// Bind an irrefutable pattern (`_`, `()`, `x`, `&x`, `(p0, p1, ...)`, `Struct { .. }`)
+    /// against `val_expr` of type `ty`, appending `(lean_var, val_expr, ty)` let-bindings.
     fn bind_irrefutable_pat(
         &mut self,
         pat: &syn::Pat,
@@ -1259,8 +1912,21 @@ impl<'ctx> LeanTranslator<'ctx> {
     ) -> Option<()> {
         match pat {
             syn::Pat::Paren(pp) => self.bind_irrefutable_pat(&pp.pat, val_expr, ty, let_binds),
+            syn::Pat::Reference(pr)
+                if pr.mutability.is_none()
+                    && matches!(
+                        ty,
+                        LeanTy::Scalar(_)
+                            | LeanTy::Str
+                            | LeanTy::ByteSlice
+                            | LeanTy::Named(_)
+                            | LeanTy::RefNamed(_)
+                    ) =>
+            {
+                self.bind_irrefutable_pat(&pr.pat, val_expr, ty, let_binds)
+            }
             syn::Pat::Type(pt) => {
-                let annotated = LeanTy::from_syn(&pt.ty)?;
+                let annotated = LeanTy::from_syn_with_adts(&pt.ty, &self.ctx.adts)?;
                 if &annotated != ty {
                     return None;
                 }
@@ -1292,6 +1958,28 @@ impl<'ctx> LeanTranslator<'ctx> {
                 for (idx, (sub_pat, sub_ty)) in pt.elems.iter().zip(elem_tys.iter()).enumerate() {
                     let proj = emit_tuple_proj(val_expr, idx, arity)?;
                     self.bind_irrefutable_pat(sub_pat, &proj, sub_ty, let_binds)?;
+                }
+                Some(())
+            }
+            syn::Pat::Struct(ps) if ps.qself.is_none() => {
+                let sname = ty.named_adt_name()?;
+                if ps.path.get_ident().is_none_or(|id| id != sname) {
+                    return None;
+                }
+                let FlatAdtDef::Struct(sdef) = self.ctx.adts.get(sname)?.clone() else {
+                    return None;
+                };
+                if ps.rest.is_none() && ps.fields.len() != sdef.fields.len() {
+                    return None;
+                }
+                for fp in &ps.fields {
+                    let syn::Member::Named(fident) = &fp.member else {
+                        return None;
+                    };
+                    let fname = fident.to_string();
+                    let (_, fty) = sdef.fields.iter().find(|(n, _)| n == &fname)?;
+                    let proj = format!("({val_expr}).{}", sanitize_lean_ident(&fname));
+                    self.bind_irrefutable_pat(&fp.pat, &proj, fty, let_binds)?;
                 }
                 Some(())
             }
@@ -1340,15 +2028,59 @@ impl<'ctx> LeanTranslator<'ctx> {
                 }
                 Some(LeanTy::Tuple(tys))
             }
+            syn::Expr::Struct(es) if es.qself.is_none() && es.rest.is_none() => {
+                let ident = es.path.get_ident()?;
+                let name = ident.to_string();
+                if matches!(self.ctx.adts.get(&name), Some(FlatAdtDef::Struct(_))) {
+                    Some(LeanTy::Named(name))
+                } else {
+                    None
+                }
+            }
             syn::Expr::Field(ef) => {
-                let syn::Member::Unnamed(idx) = &ef.member else {
-                    return None;
-                };
                 let base_ty = self.infer_expr_ty_with_extra(&ef.base, extra)?;
-                let LeanTy::Tuple(elems) = base_ty else {
+                match &ef.member {
+                    syn::Member::Unnamed(idx) => {
+                        let LeanTy::Tuple(elems) = base_ty else {
+                            return None;
+                        };
+                        elems.get(idx.index as usize).cloned()
+                    }
+                    syn::Member::Named(ident) => {
+                        let sname = base_ty.named_adt_name()?;
+                        let FlatAdtDef::Struct(sdef) = self.ctx.adts.get(sname)? else {
+                            return None;
+                        };
+                        let fname = ident.to_string();
+                        sdef.fields
+                            .iter()
+                            .find(|(n, _)| n == &fname)
+                            .map(|(_, ty)| ty.clone())
+                    }
+                }
+            }
+            syn::Expr::Index(ei) => {
+                let base_ty = self.infer_expr_ty_with_extra(&ei.expr, extra)?;
+                if base_ty != LeanTy::ByteSlice {
                     return None;
-                };
-                elems.get(idx.index as usize).cloned()
+                }
+                match strip_parens_expr(&ei.index) {
+                    syn::Expr::Range(er)
+                        if matches!(er.limits, syn::RangeLimits::HalfOpen(_))
+                            && er.end.is_none()
+                            && er
+                                .start
+                                .as_deref()
+                                .and_then(expr_nonneg_int_lit)
+                                .is_some_and(|k| k <= 1) =>
+                    {
+                        Some(LeanTy::ByteSlice)
+                    }
+                    other if expr_nonneg_int_lit(other) == Some(0) => {
+                        Some(LeanTy::Scalar(ScalarTy::U8))
+                    }
+                    _ => None,
+                }
             }
             syn::Expr::Path(ep) if ep.qself.is_none() => {
                 if let Some(ident) = ep.path.get_ident() {
@@ -1369,8 +2101,17 @@ impl<'ctx> LeanTranslator<'ctx> {
                 {
                     return Some(LeanTy::Scalar(st));
                 }
+                if segs.len() == 2
+                    && let Some(FlatAdtDef::Enum(edef)) = self.ctx.adts.get(&segs[0])
+                    && edef
+                        .variants
+                        .iter()
+                        .any(|v| v.name == segs[1] && v.payload.is_none())
+                {
+                    return Some(LeanTy::Named(edef.name.clone()));
+                }
                 if is_none_path_segments(&segs) {
-                    return extract_adt_turbofish_ty(&ep.path);
+                    return extract_adt_turbofish_ty(&ep.path, &self.ctx.adts);
                 }
                 None
             }
@@ -1384,14 +2125,14 @@ impl<'ctx> LeanTranslator<'ctx> {
                 let segs = path_segments(&ep.path);
                 if ec.args.len() == 1 {
                     if is_some_path_segments(&segs) {
-                        if let Some(tf) = extract_adt_turbofish_ty(&ep.path) {
+                        if let Some(tf) = extract_adt_turbofish_ty(&ep.path, &self.ctx.adts) {
                             return Some(tf);
                         }
                         let inner = self.infer_expr_ty_with_extra(&ec.args[0], extra)?;
                         return Some(LeanTy::Option(Box::new(inner)));
                     }
                     if is_ok_path_segments(&segs) || is_err_path_segments(&segs) {
-                        return extract_adt_turbofish_ty(&ep.path);
+                        return extract_adt_turbofish_ty(&ep.path, &self.ctx.adts);
                     }
                     if let Some(dst_st) = parse_int_try_from_path(&segs) {
                         return Some(LeanTy::Result {
@@ -1399,12 +2140,21 @@ impl<'ctx> LeanTranslator<'ctx> {
                             err: Box::new(LeanTy::Unit),
                         });
                     }
+                    if segs.len() == 2
+                        && let Some(FlatAdtDef::Enum(edef)) = self.ctx.adts.get(&segs[0])
+                        && edef
+                            .variants
+                            .iter()
+                            .any(|v| v.name == segs[1] && v.payload.is_some())
+                    {
+                        return Some(LeanTy::Named(edef.name.clone()));
+                    }
                 }
                 if let Some(ident) = ep.path.get_ident()
                     && let Some(helper_fn) = self.ctx.helpers.get(&ident.to_string())
                     && helper_fn.sig.inputs.len() == ec.args.len()
                 {
-                    let (_, helper_ret) = extract_pure_sig(helper_fn)?;
+                    let (_, helper_ret) = extract_pure_sig_with_adts(helper_fn, &self.ctx.adts)?;
                     return Some(helper_ret);
                 }
                 None
@@ -1416,10 +2166,12 @@ impl<'ctx> LeanTranslator<'ctx> {
             },
             syn::Expr::Reference(er) if er.mutability.is_none() => {
                 let inner = self.infer_expr_ty_with_extra(&er.expr, extra)?;
-                if matches!(inner, LeanTy::Scalar(_) | LeanTy::Str | LeanTy::ByteSlice) {
-                    Some(inner)
-                } else {
-                    None
+                match inner {
+                    LeanTy::Scalar(_) | LeanTy::Str | LeanTy::ByteSlice | LeanTy::RefNamed(_) => {
+                        Some(inner)
+                    }
+                    LeanTy::Named(name) => Some(LeanTy::RefNamed(name)),
+                    _ => None,
                 }
             }
             syn::Expr::Unary(u) => match u.op {
@@ -1428,10 +2180,12 @@ impl<'ctx> LeanTranslator<'ctx> {
                 }
                 syn::UnOp::Deref(_) => {
                     let inner = self.infer_expr_ty_with_extra(&u.expr, extra)?;
-                    if matches!(inner, LeanTy::Scalar(_) | LeanTy::Str | LeanTy::ByteSlice) {
-                        Some(inner)
-                    } else {
-                        None
+                    match inner {
+                        LeanTy::Scalar(_) | LeanTy::Str | LeanTy::ByteSlice | LeanTy::Named(_) => {
+                            Some(inner)
+                        }
+                        LeanTy::RefNamed(name) => Some(LeanTy::Named(name)),
+                        _ => None,
                     }
                 }
                 _ => None,
@@ -1460,13 +2214,18 @@ impl<'ctx> LeanTranslator<'ctx> {
                     .or_else(|| self.infer_expr_ty_with_extra(&b.right, extra)),
                 _ => None,
             },
-            syn::Expr::Cast(c) => LeanTy::from_syn(&c.ty),
+            syn::Expr::Cast(c) => LeanTy::from_syn_with_adts(&c.ty, &self.ctx.adts),
             syn::Expr::If(ie) => {
                 let (_, else_expr) = ie.else_branch.as_ref()?;
                 if let syn::Expr::Let(el) = strip_parens_expr(&ie.cond) {
                     let mut then_extra = extra.clone();
                     if let Some(scrut_ty) = self.infer_expr_ty_with_extra(&el.expr, extra) {
-                        collect_inferred_pat_bindings(&el.pat, &scrut_ty, &mut then_extra);
+                        collect_inferred_pat_bindings(
+                            &el.pat,
+                            &scrut_ty,
+                            &self.ctx.adts,
+                            &mut then_extra,
+                        );
                     }
                     return self
                         .infer_block_ty_with_extra(&ie.then_branch, &then_extra)
@@ -1483,7 +2242,7 @@ impl<'ctx> LeanTranslator<'ctx> {
                 for arm in &em.arms {
                     let mut arm_extra = extra.clone();
                     if let Some(st) = &scrut_ty {
-                        collect_inferred_pat_bindings(&arm.pat, st, &mut arm_extra);
+                        collect_inferred_pat_bindings(&arm.pat, st, &self.ctx.adts, &mut arm_extra);
                     }
                     if let Some(ty) = self.infer_expr_ty_with_extra(&arm.body, &arm_extra) {
                         return Some(ty);
@@ -1521,11 +2280,11 @@ impl<'ctx> LeanTranslator<'ctx> {
         {
             return Some(LeanTy::Scalar(ScalarTy::Bool));
         }
-        // Byte-iterator combinators: `s.bytes().all(...)` / `slice.iter().copied().any(...)`
+        // Byte & split iterator combinators: `s.bytes().all(...)`, `s.split('/').all(...)`
         if matches!(method.as_str(), "all" | "any")
             && mc.args.len() == 1
             && self
-                .extract_byte_iter_source_with_extra(&mc.receiver, extra)
+                .extract_iter_source_with_extra(&mc.receiver, extra)
                 .is_some()
         {
             return Some(LeanTy::Scalar(ScalarTy::Bool));
@@ -1565,11 +2324,40 @@ impl<'ctx> LeanTranslator<'ctx> {
                 ("contains", 1) if recv_ty == LeanTy::ByteSlice => {
                     Some(LeanTy::Scalar(ScalarTy::Bool))
                 }
+                ("first", 0) if recv_ty == LeanTy::ByteSlice => {
+                    Some(LeanTy::Option(Box::new(LeanTy::Scalar(ScalarTy::U8))))
+                }
+                ("get", 1) if recv_ty == LeanTy::ByteSlice => {
+                    if let syn::Expr::Range(er) = strip_parens_expr(&mc.args[0]) {
+                        if matches!(er.limits, syn::RangeLimits::HalfOpen(_))
+                            && er.start.is_some()
+                            && er.end.is_none()
+                        {
+                            Some(LeanTy::Option(Box::new(LeanTy::ByteSlice)))
+                        } else {
+                            None
+                        }
+                    } else {
+                        Some(LeanTy::Option(Box::new(LeanTy::Scalar(ScalarTy::U8))))
+                    }
+                }
                 _ => None,
             },
             LeanTy::Option(inner) => match (method.as_str(), mc.args.len()) {
                 ("is_some" | "is_none", 0) | ("is_some_and" | "is_none_or", 1) => {
                     Some(LeanTy::Scalar(ScalarTy::Bool))
+                }
+                ("copied" | "cloned", 0)
+                    if matches!(
+                        inner.as_ref(),
+                        LeanTy::Scalar(_)
+                            | LeanTy::Str
+                            | LeanTy::ByteSlice
+                            | LeanTy::Named(_)
+                            | LeanTy::RefNamed(_)
+                    ) =>
+                {
+                    Some(LeanTy::Option(inner))
                 }
                 ("unwrap_or" | "unwrap_or_else", 1) => Some(*inner),
                 ("ok_or", 1) => {
@@ -1637,32 +2425,62 @@ impl<'ctx> LeanTranslator<'ctx> {
                 }
                 _ => None,
             },
-            LeanTy::Unit | LeanTy::Tuple(_) => None,
+            LeanTy::Unit | LeanTy::Tuple(_) | LeanTy::Named(_) | LeanTy::RefNamed(_) => None,
         }
     }
 
-    /// Recognize a pure byte-iterator expression (`s.bytes()`, `s.as_bytes().iter().copied()`,
-    /// `slice.iter()`, etc.) and return the underlying `&str` or `&[u8]` expression and its type.
-    fn extract_byte_iter_source_with_extra<'e>(
+    /// Recognize a pure byte-iterator (`s.bytes()`, `slice.iter().copied()`) or single-ASCII-char
+    /// `s.split('/')` iterator expression.
+    fn extract_iter_source_with_extra<'e>(
         &self,
         expr: &'e syn::Expr,
         extra: &BTreeMap<String, LeanTy>,
-    ) -> Option<(&'e syn::Expr, LeanTy)> {
+    ) -> Option<IterSource<'e>> {
         let stripped = strip_parens_expr(expr);
         let syn::Expr::MethodCall(mc) = stripped else {
             return None;
         };
-        if mc.turbofish.is_some() || !mc.args.is_empty() {
+        if mc.turbofish.is_some() {
+            return None;
+        }
+        if mc.method == "split" && mc.args.len() == 1 {
+            let ty = self.infer_expr_ty_with_extra(&mc.receiver, extra)?;
+            if ty != LeanTy::Str {
+                return None;
+            }
+            let syn::Expr::Lit(syn::ExprLit {
+                lit: syn::Lit::Char(lc),
+                ..
+            }) = strip_parens_expr(&mc.args[0])
+            else {
+                return None;
+            };
+            let ch = lc.value();
+            if !ch.is_ascii() {
+                return None;
+            }
+            return Some(IterSource::SplitByte {
+                src: &mc.receiver,
+                sep: ch as u8,
+            });
+        }
+        if !mc.args.is_empty() {
             return None;
         }
         match mc.method.to_string().as_str() {
             "copied" | "cloned" => {
-                self.extract_byte_iter_source_with_extra(&mc.receiver, extra)
+                match self.extract_iter_source_with_extra(&mc.receiver, extra)? {
+                    src @ IterSource::Bytes { .. } => Some(src),
+                    IterSource::SplitByte { .. } => None,
+                }
             }
             "bytes" => {
                 let ty = self.infer_expr_ty_with_extra(&mc.receiver, extra)?;
                 if ty == LeanTy::Str {
-                    Some((&mc.receiver, ty))
+                    Some(IterSource::Bytes {
+                        src: &mc.receiver,
+                        src_ty: ty,
+                    })
                 } else {
                     None
                 }
@@ -1670,7 +2488,10 @@ impl<'ctx> LeanTranslator<'ctx> {
             "iter" | "into_iter" => {
                 let ty = self.infer_expr_ty_with_extra(&mc.receiver, extra)?;
                 if ty == LeanTy::ByteSlice {
-                    Some((&mc.receiver, ty))
+                    Some(IterSource::Bytes {
+                        src: &mc.receiver,
+                        src_ty: ty,
+                    })
                 } else {
                     None
                 }
@@ -1691,7 +2512,7 @@ impl<'ctx> LeanTranslator<'ctx> {
             return None;
         }
         if let syn::ReturnType::Type(_, rt) = &cl.output {
-            return LeanTy::from_syn(rt);
+            return LeanTy::from_syn_with_adts(rt, &self.ctx.adts);
         }
         self.infer_expr_ty_with_extra(&cl.body, extra)
     }
@@ -1709,10 +2530,10 @@ impl<'ctx> LeanTranslator<'ctx> {
             return None;
         }
         if let syn::ReturnType::Type(_, rt) = &cl.output {
-            return LeanTy::from_syn(rt);
+            return LeanTy::from_syn_with_adts(rt, &self.ctx.adts);
         }
         let mut inner_extra = extra.clone();
-        collect_inferred_pat_bindings(&cl.inputs[0], arg_ty, &mut inner_extra);
+        collect_inferred_pat_bindings(&cl.inputs[0], arg_ty, &self.ctx.adts, &mut inner_extra);
         self.infer_expr_ty_with_extra(&cl.body, &inner_extra)
     }
 
@@ -1730,14 +2551,14 @@ impl<'ctx> LeanTranslator<'ctx> {
                 && let Some(init) = &local.init
                 && init.diverge.is_none()
             {
-                let (pat, explicit) = match strip_pat_type_and_parens(&local.pat) {
+                let (pat, explicit) = match strip_pat_type_and_parens(&local.pat, &self.ctx.adts) {
                     Some(v) => v,
                     None => continue,
                 };
                 if let Some(ty) =
                     explicit.or_else(|| self.infer_expr_ty_with_extra(&init.expr, &local_extra))
                 {
-                    collect_inferred_pat_bindings(pat, &ty, &mut local_extra);
+                    collect_inferred_pat_bindings(pat, &ty, &self.ctx.adts, &mut local_extra);
                 }
             }
         }
@@ -1864,9 +2685,11 @@ impl<'ctx> LeanTranslator<'ctx> {
     }
 
     fn translate_block(&mut self, block: &syn::Block, expected: &LeanTy) -> Option<String> {
+        let saved_nonempty = self.nonempty_vars.clone();
         self.push_scope();
         let res = self.translate_stmts(&block.stmts, expected);
         self.pop_scope();
+        self.nonempty_vars = saved_nonempty;
         res
     }
 
@@ -1886,20 +2709,21 @@ impl<'ctx> LeanTranslator<'ctx> {
         let rest = &stmts[1..];
         let allow_try = *expected == self.fn_ret_ty;
 
-        // 1. `let` statement (immutable binding, tuple destructuring, or `let ... else`)
+        // 1. `let` statement (immutable binding, tuple/struct destructuring, or `let ... else`)
         if let syn::Stmt::Local(local) = first {
             let init = local.init.as_ref()?;
             if let Some((_, diverge)) = &init.diverge {
                 return self.translate_let_else(local, &init.expr, diverge, rest, expected);
             }
             return self.with_try_frame(allow_try, |tr| {
-                let (pat, explicit_ty) = strip_pat_type_and_parens(&local.pat)?;
+                let (pat, explicit_ty) = strip_pat_type_and_parens(&local.pat, &tr.ctx.adts)?;
                 let var_ty = explicit_ty
                     .or_else(|| tr.infer_expr_ty(&init.expr))
                     .or_else(|| {
                         let ident = simple_immutable_ident_pat(pat)?;
                         tr.infer_local_ty_from_rest(&ident, rest, expected)
                     })?;
+                let init_is_nonempty = tr.is_guarded_nonempty(&init.expr);
                 let (init_code, actual_ty) = tr.translate_expr(&init.expr, Some(&var_ty))?;
                 if actual_ty != var_ty {
                     return None;
@@ -1908,8 +2732,14 @@ impl<'ctx> LeanTranslator<'ctx> {
                     if matches!(var_ty, LeanTy::Option(_)) && simple_name == "None" {
                         return None;
                     }
-                    let lean_var = tr.bind(simple_name, var_ty.clone());
-                    let rest_code = tr.translate_stmts(rest, expected)?;
+                    let saved_nonempty = tr.nonempty_vars.clone();
+                    let lean_var = tr.bind(simple_name.clone(), var_ty.clone());
+                    if init_is_nonempty && matches!(var_ty, LeanTy::Str | LeanTy::ByteSlice) {
+                        tr.nonempty_vars.insert(simple_name);
+                    }
+                    let rest_code = tr.translate_stmts(rest, expected);
+                    tr.nonempty_vars = saved_nonempty;
+                    let rest_code = rest_code?;
                     return Some(format!(
                         "(let {lean_var} : {} := {init_code}; {rest_code})",
                         var_ty.lean_type()
@@ -1979,27 +2809,35 @@ impl<'ctx> LeanTranslator<'ctx> {
                 if cond_ty != LeanTy::Scalar(ScalarTy::Bool) {
                     return None;
                 }
-                let ret_code = tr.with_try_frame(true, |inner| {
-                    let fn_ret = inner.fn_ret_ty.clone();
-                    let (code, ret_ty) = inner.translate_expr(ret_expr, Some(&fn_ret))?;
-                    if &ret_ty != expected {
-                        return None;
-                    }
-                    Some(code)
+                let mut then_nonempty = BTreeSet::new();
+                collect_nonempty_vars_from_cond(&expr_if.cond, true, &mut then_nonempty);
+                let ret_code = tr.with_extra_nonempty(&then_nonempty, |inner| {
+                    inner.with_try_frame(true, |inner2| {
+                        let fn_ret = inner2.fn_ret_ty.clone();
+                        let (code, ret_ty) = inner2.translate_expr(ret_expr, Some(&fn_ret))?;
+                        if &ret_ty != expected {
+                            return None;
+                        }
+                        Some(code)
+                    })
                 })?;
-                let rest_code = tr.translate_stmts(rest, expected)?;
+                let mut rest_nonempty = BTreeSet::new();
+                collect_nonempty_vars_from_cond(&expr_if.cond, false, &mut rest_nonempty);
+                let rest_code = tr.with_extra_nonempty(&rest_nonempty, |inner| {
+                    inner.translate_stmts(rest, expected)
+                })?;
                 Some(format!("(if {cond_code} then {ret_code} else {rest_code})"))
             });
         }
 
-        // 3. Early-return byte-iterator `for` loop:
+        // 3. Early-return byte/split iterator `for` loop:
         //    `for b in s.bytes() { if cond { return false; } } rest`
-        //    `for b in s.bytes() { if cond { return true; } } rest`
+        //    `for p in s.split('/') { if cond { return false; } } rest`
         if let syn::Stmt::Expr(syn::Expr::ForLoop(for_loop), _) = first
             && *expected == LeanTy::Scalar(ScalarTy::Bool)
             && *expected == self.fn_ret_ty
             && !self.in_closure
-            && let Some(loop_code) = self.translate_early_return_byte_for_loop(for_loop, rest)
+            && let Some(loop_code) = self.translate_early_return_iter_for_loop(for_loop, rest)
         {
             return Some(loop_code);
         }
@@ -2018,34 +2856,65 @@ impl<'ctx> LeanTranslator<'ctx> {
         None
     }
 
-    fn translate_early_return_byte_for_loop(
+    fn translate_early_return_iter_for_loop(
         &mut self,
         for_loop: &syn::ExprForLoop,
         rest: &[syn::Stmt],
     ) -> Option<String> {
-        if for_loop.label.is_some() || for_loop.body.stmts.len() != 1 {
+        if for_loop.label.is_some() || for_loop.body.stmts.is_empty() {
             return None;
         }
-        let syn::Stmt::Expr(syn::Expr::If(inner_if), _) = &for_loop.body.stmts[0] else {
-            return None;
+        // Every statement in the loop body must be `if cond_i { return <same bool lit>; }`.
+        let mut guard_conds: Vec<&syn::Expr> = Vec::with_capacity(for_loop.body.stmts.len());
+        let mut expected_ret_lit: Option<bool> = None;
+        for stmt in &for_loop.body.stmts {
+            let syn::Stmt::Expr(syn::Expr::If(inner_if), _) = stmt else {
+                return None;
+            };
+            if inner_if.else_branch.is_some() {
+                return None;
+            }
+            let ret_expr = extract_single_return_from_block(&inner_if.then_branch)?;
+            let ret_lit = match strip_parens_expr(ret_expr) {
+                syn::Expr::Lit(syn::ExprLit {
+                    lit: syn::Lit::Bool(b),
+                    ..
+                }) => b.value,
+                _ => return None,
+            };
+            if let Some(prev) = expected_ret_lit {
+                if prev != ret_lit {
+                    return None;
+                }
+            } else {
+                expected_ret_lit = Some(ret_lit);
+            }
+            guard_conds.push(&inner_if.cond);
+        }
+        let ret_lit = expected_ret_lit?;
+
+        let iter_src = self.extract_iter_source_with_extra(&for_loop.expr, &BTreeMap::new())?;
+        let (list_code, item_ty) = match iter_src {
+            IterSource::Bytes { src, src_ty } => {
+                let (src_code, actual_src_ty) = self.translate_expr(src, Some(&src_ty))?;
+                if actual_src_ty != src_ty {
+                    return None;
+                }
+                (src_code, LeanTy::Scalar(ScalarTy::U8))
+            }
+            IterSource::SplitByte { src, sep } => {
+                let (src_code, actual_src_ty) = self.translate_expr(src, Some(&LeanTy::Str))?;
+                if actual_src_ty != LeanTy::Str {
+                    return None;
+                }
+                self.needs_split_byte = true;
+                (
+                    format!("(__vein_splitByte {src_code} ({sep} : UInt8))"),
+                    LeanTy::Str,
+                )
+            }
         };
-        if inner_if.else_branch.is_some() {
-            return None;
-        }
-        let ret_expr = extract_single_return_from_block(&inner_if.then_branch)?;
-        let ret_lit = match strip_parens_expr(ret_expr) {
-            syn::Expr::Lit(syn::ExprLit {
-                lit: syn::Lit::Bool(b),
-                ..
-            }) => b.value,
-            _ => return None,
-        };
-        let (src_expr, src_ty) = self
-            .extract_byte_iter_source_with_extra(&for_loop.expr, &BTreeMap::new())?;
-        let (src_code, actual_src_ty) = self.translate_expr(src_expr, Some(&src_ty))?;
-        if actual_src_ty != src_ty {
-            return None;
-        }
+
         let item_name = match strip_pat_parens(&for_loop.pat) {
             syn::Pat::Reference(pr) if pr.mutability.is_none() => {
                 simple_immutable_ident_pat(&pr.pat)?
@@ -2053,39 +2922,60 @@ impl<'ctx> LeanTranslator<'ctx> {
             other => simple_immutable_ident_pat(other)?,
         };
         let bool_ty = LeanTy::Scalar(ScalarTy::Bool);
-        let u8_ty = LeanTy::Scalar(ScalarTy::U8);
 
         let prev_in_closure = self.in_closure;
         let prev_try_allowed = self.try_allowed;
         let prev_thresh = self.outer_lookup_threshold;
         let prev_hit = self.outer_lookup_hit.get();
+        let saved_nonempty = self.nonempty_vars.clone();
         self.in_closure = true;
         self.try_allowed = false;
         self.push_scope();
-        let lean_item = self.bind(item_name, u8_ty);
+        let lean_item = self.bind(item_name, item_ty.clone());
         self.outer_lookup_threshold = Some(self.scopes.len() - 1);
         self.outer_lookup_hit.set(false);
-        let cond_res = self.translate_expr(&inner_if.cond, Some(&bool_ty));
+        let mut cond_parts = Vec::with_capacity(guard_conds.len());
+        let mut ok = true;
+        for gc in guard_conds {
+            match self.translate_expr(gc, Some(&bool_ty)) {
+                Some((code, ty)) if ty == bool_ty => {
+                    cond_parts.push(code);
+                    // Subsequent guards only run if `gc` was false!
+                    let mut extra_ne = BTreeSet::new();
+                    collect_nonempty_vars_from_cond(gc, false, &mut extra_ne);
+                    self.nonempty_vars.extend(extra_ne);
+                }
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
         let is_closed = !self.outer_lookup_hit.get();
         self.pop_scope();
+        self.nonempty_vars = saved_nonempty;
         self.in_closure = prev_in_closure;
         self.try_allowed = prev_try_allowed;
         self.outer_lookup_threshold = prev_thresh;
         self.outer_lookup_hit.set(prev_hit || !is_closed);
 
-        let (cond_code, cond_ty) = cond_res?;
-        if cond_ty != bool_ty {
+        if !ok || cond_parts.is_empty() {
             return None;
         }
+        let cond_code = if cond_parts.len() == 1 {
+            cond_parts.into_iter().next()?
+        } else {
+            format!("({})", cond_parts.join(" || "))
+        };
         let rest_code = self.translate_stmts(rest, &bool_ty)?;
+        let item_lean_ty = item_ty.lean_type();
 
         if !ret_lit {
-            let pred_lam = format!("(fun {lean_item} : UInt8 => !{cond_code})");
+            let pred_lam = format!("(fun {lean_item} : {item_lean_ty} => !{cond_code})");
             if is_closed {
-                self.iter_predicates
-                    .insert((ScalarTy::U8, pred_lam.clone()));
+                self.iter_predicates.insert((item_ty, pred_lam.clone()));
             }
-            let all_code = format!("(({src_code}).all {pred_lam})");
+            let all_code = format!("(({list_code}).all {pred_lam})");
             if rest_code == "true" {
                 Some(all_code)
             } else {
@@ -2093,14 +2983,16 @@ impl<'ctx> LeanTranslator<'ctx> {
             }
         } else {
             self.uses_list_any = true;
-            let pred_lam = format!("(fun {lean_item} : UInt8 => {cond_code})");
+            let pred_lam = format!("(fun {lean_item} : {item_lean_ty} => {cond_code})");
             if is_closed {
                 self.iter_predicates
-                    .insert((ScalarTy::U8, pred_lam.clone()));
-                self.iter_predicates
-                    .insert((ScalarTy::U8, format!("(fun {lean_item} : UInt8 => !{cond_code})")));
+                    .insert((item_ty.clone(), pred_lam.clone()));
+                self.iter_predicates.insert((
+                    item_ty,
+                    format!("(fun {lean_item} : {item_lean_ty} => !{cond_code})"),
+                ));
             }
-            let any_code = format!("(({src_code}).any {pred_lam})");
+            let any_code = format!("(({list_code}).any {pred_lam})");
             if rest_code == "false" {
                 Some(any_code)
             } else {
@@ -2125,7 +3017,7 @@ impl<'ctx> LeanTranslator<'ctx> {
             syn::Expr::Return(r) => r.expr.as_deref()?,
             _ => return None,
         };
-        let (pat, explicit_ty) = strip_pat_type_and_parens(&local.pat)?;
+        let (pat, explicit_ty) = strip_pat_type_and_parens(&local.pat, &self.ctx.adts)?;
         self.with_try_frame(true, |tr| {
             let scrut_ty = explicit_ty.or_else(|| tr.infer_expr_ty(scrutinee))?;
             let (scrut_code, actual_ty) = tr.translate_expr(scrutinee, Some(&scrut_ty))?;
@@ -2253,16 +3145,37 @@ impl<'ctx> LeanTranslator<'ctx> {
             }
             syn::Expr::Lit(el) => self.translate_lit(&el.lit, expected),
             syn::Expr::Tuple(et) => self.translate_tuple(et, expected),
+            syn::Expr::Struct(es) => self.translate_struct(es, expected),
+            syn::Expr::Index(ei) => self.translate_index(ei, expected),
             syn::Expr::Field(ef) => self.translate_field(ef, expected),
             syn::Expr::Path(ep) if ep.qself.is_none() => self.translate_path(ep, expected),
             syn::Expr::Call(ec) => self.translate_call(ec, expected),
             syn::Expr::Try(et) => self.translate_try(et, expected),
             syn::Expr::Reference(er) if er.mutability.is_none() => {
-                let (code, ty) = self.translate_expr(&er.expr, expected)?;
-                if matches!(ty, LeanTy::Scalar(_) | LeanTy::Str | LeanTy::ByteSlice) {
-                    Some((code, ty))
-                } else {
-                    None
+                let inner_exp = match expected {
+                    Some(LeanTy::RefNamed(n)) => Some(LeanTy::Named(n.clone())),
+                    other => other.cloned(),
+                };
+                let (code, ty) = self.translate_expr(&er.expr, inner_exp.as_ref())?;
+                match ty {
+                    LeanTy::Scalar(_) | LeanTy::Str | LeanTy::ByteSlice | LeanTy::RefNamed(_) => {
+                        if let Some(exp) = expected
+                            && exp != &ty
+                        {
+                            return None;
+                        }
+                        Some((code, ty))
+                    }
+                    LeanTy::Named(name) => {
+                        let out_ty = LeanTy::RefNamed(name);
+                        if let Some(exp) = expected
+                            && exp != &out_ty
+                        {
+                            return None;
+                        }
+                        Some((code, out_ty))
+                    }
+                    _ => None,
                 }
             }
             syn::Expr::Unary(u) => self.translate_unary(u, expected),
@@ -2272,6 +3185,108 @@ impl<'ctx> LeanTranslator<'ctx> {
             syn::Expr::Match(em) => self.translate_match(em, expected),
             syn::Expr::Macro(em) => self.translate_macro(em, expected),
             syn::Expr::MethodCall(mc) => self.translate_method_call(mc, expected),
+            _ => None,
+        }
+    }
+
+    fn translate_struct(
+        &mut self,
+        es: &syn::ExprStruct,
+        expected: Option<&LeanTy>,
+    ) -> Option<(String, LeanTy)> {
+        if es.qself.is_some() || es.rest.is_some() {
+            return None;
+        }
+        let sname = es.path.get_ident()?.to_string();
+        let FlatAdtDef::Struct(sdef) = self.ctx.adts.get(&sname)?.clone() else {
+            return None;
+        };
+        let struct_ty = LeanTy::Named(sdef.name.clone());
+        if let Some(exp) = expected
+            && exp != &struct_ty
+        {
+            return None;
+        }
+        self.note_ty(&struct_ty);
+        if es.fields.len() != sdef.fields.len() {
+            return None;
+        }
+        let mut provided: BTreeMap<String, &syn::Expr> = BTreeMap::new();
+        for fval in &es.fields {
+            let syn::Member::Named(fident) = &fval.member else {
+                return None;
+            };
+            let fname = fident.to_string();
+            if provided.insert(fname, &fval.expr).is_some() {
+                return None;
+            }
+        }
+        let mut field_codes = Vec::with_capacity(sdef.fields.len());
+        for (fname, fty) in &sdef.fields {
+            let expr = provided.get(fname)?;
+            let (code, actual_ty) = self.translate_expr(expr, Some(fty))?;
+            if &actual_ty != fty {
+                return None;
+            }
+            field_codes.push(code);
+        }
+        let lean_type_name = sanitize_lean_ident(&sdef.name);
+        let rendered = if field_codes.is_empty() {
+            format!("{lean_type_name}.mk")
+        } else {
+            format!("({lean_type_name}.mk {})", field_codes.join(" "))
+        };
+        Some((rendered, struct_ty))
+    }
+
+    fn translate_index(
+        &mut self,
+        ei: &syn::ExprIndex,
+        expected: Option<&LeanTy>,
+    ) -> Option<(String, LeanTy)> {
+        // Strictly fail closed unless base is a `&[u8]` byte slice guarded by non-emptiness.
+        if !self.is_guarded_nonempty(&ei.expr) {
+            return None;
+        }
+        let base_ty = self.infer_expr_ty(&ei.expr)?;
+        if base_ty != LeanTy::ByteSlice {
+            return None;
+        }
+        let (base_code, actual_base_ty) =
+            self.translate_expr(&ei.expr, Some(&LeanTy::ByteSlice))?;
+        if actual_base_ty != LeanTy::ByteSlice {
+            return None;
+        }
+        match strip_parens_expr(&ei.index) {
+            syn::Expr::Range(er)
+                if matches!(er.limits, syn::RangeLimits::HalfOpen(_)) && er.end.is_none() =>
+            {
+                let start = er.start.as_deref().and_then(expr_nonneg_int_lit)?;
+                if start > 1 {
+                    return None;
+                }
+                let out_ty = LeanTy::ByteSlice;
+                if let Some(exp) = expected
+                    && exp != &out_ty
+                {
+                    return None;
+                }
+                let code = if start == 0 {
+                    base_code
+                } else {
+                    format!("(({base_code}).drop 1)")
+                };
+                Some((code, out_ty))
+            }
+            other if expr_nonneg_int_lit(other) == Some(0) => {
+                let out_ty = LeanTy::Scalar(ScalarTy::U8);
+                if let Some(exp) = expected
+                    && exp != &out_ty
+                {
+                    return None;
+                }
+                Some((format!("((({base_code}).head?).getD (0 : UInt8))"), out_ty))
+            }
             _ => None,
         }
     }
@@ -2313,30 +3328,53 @@ impl<'ctx> LeanTranslator<'ctx> {
         ef: &syn::ExprField,
         expected: Option<&LeanTy>,
     ) -> Option<(String, LeanTy)> {
-        let syn::Member::Unnamed(idx) = &ef.member else {
-            return None;
-        };
-        let field_idx = idx.index as usize;
         let base_ty = self.infer_expr_ty(&ef.base)?;
-        let LeanTy::Tuple(elems) = &base_ty else {
-            return None;
-        };
-        let field_ty = elems.get(field_idx)?.clone();
-        if let Some(exp) = expected
-            && exp != &field_ty
-        {
-            return None;
+        match &ef.member {
+            syn::Member::Unnamed(idx) => {
+                let field_idx = idx.index as usize;
+                let LeanTy::Tuple(elems) = &base_ty else {
+                    return None;
+                };
+                let field_ty = elems.get(field_idx)?.clone();
+                if let Some(exp) = expected
+                    && exp != &field_ty
+                {
+                    return None;
+                }
+                let (base_code, actual_base_ty) = self.translate_expr(&ef.base, Some(&base_ty))?;
+                if actual_base_ty != base_ty {
+                    return None;
+                }
+                let proj = emit_tuple_proj(&base_code, field_idx, elems.len())?;
+                Some((proj, field_ty))
+            }
+            syn::Member::Named(ident) => {
+                let sname = base_ty.named_adt_name()?.to_owned();
+                let FlatAdtDef::Struct(sdef) = self.ctx.adts.get(&sname)?.clone() else {
+                    return None;
+                };
+                let fname = ident.to_string();
+                let (_, field_ty) = sdef.fields.iter().find(|(n, _)| n == &fname)?;
+                let field_ty = field_ty.clone();
+                if let Some(exp) = expected
+                    && exp != &field_ty
+                {
+                    return None;
+                }
+                self.note_ty(&base_ty);
+                self.note_ty(&field_ty);
+                let (base_code, actual_base_ty) = self.translate_expr(&ef.base, Some(&base_ty))?;
+                if actual_base_ty != base_ty {
+                    return None;
+                }
+                let lean_fname = sanitize_lean_ident(&fname);
+                Some((format!("({base_code}).{lean_fname}"), field_ty))
+            }
         }
-        let (base_code, actual_base_ty) = self.translate_expr(&ef.base, Some(&base_ty))?;
-        if actual_base_ty != base_ty {
-            return None;
-        }
-        let proj = emit_tuple_proj(&base_code, field_idx, elems.len())?;
-        Some((proj, field_ty))
     }
 
     fn translate_path(
-        &self,
+        &mut self,
         ep: &syn::ExprPath,
         expected: Option<&LeanTy>,
     ) -> Option<(String, LeanTy)> {
@@ -2344,7 +3382,7 @@ impl<'ctx> LeanTranslator<'ctx> {
 
         // `None` / `Option::None` / `core::option::Option::None` / `std::option::Option::None`
         if is_none_path_segments(&segs) {
-            let opt_ty = extract_adt_turbofish_ty(&ep.path)
+            let opt_ty = extract_adt_turbofish_ty(&ep.path, &self.ctx.adts)
                 .or_else(|| expected.cloned())
                 .filter(|t| matches!(t, LeanTy::Option(_)))?;
             if let Some(exp) = expected
@@ -2352,6 +3390,7 @@ impl<'ctx> LeanTranslator<'ctx> {
             {
                 return None;
             }
+            self.note_ty(&opt_ty);
             return Some((format!("(Option.none : {})", opt_ty.lean_type()), opt_ty));
         }
 
@@ -2374,15 +3413,37 @@ impl<'ctx> LeanTranslator<'ctx> {
             return Some((lit, ty));
         }
 
-        // Local variable or parameter lookup, falling back to unambiguous same-file `const`.
-        let ident = ep.path.get_ident()?.to_string();
-        if let Some(binding) = self.lookup(&ident) {
+        // Flat enum unit variant: `OutputBlocker::NarDigestInvalid`
+        if segs.len() == 2
+            && let Some(FlatAdtDef::Enum(edef)) = self.ctx.adts.get(&segs[0])
+            && edef
+                .variants
+                .iter()
+                .any(|v| v.name == segs[1] && v.payload.is_none())
+        {
+            let ty = LeanTy::Named(edef.name.clone());
             if let Some(exp) = expected
-                && exp != &binding.ty
+                && exp != &ty
             {
                 return None;
             }
-            return Some((binding.lean_name.clone(), binding.ty.clone()));
+            let lean_ename = sanitize_lean_ident(&edef.name);
+            let lean_vname = sanitize_lean_ident(&segs[1]);
+            self.note_ty(&ty);
+            return Some((format!("{lean_ename}.{lean_vname}"), ty));
+        }
+
+        // Local variable or parameter lookup, falling back to unambiguous same-file `const`.
+        let ident = ep.path.get_ident()?.to_string();
+        if let Some(binding) = self.lookup(&ident) {
+            let b_name = binding.lean_name.clone();
+            let b_ty = binding.ty.clone();
+            if let Some(exp) = expected
+                && exp != &b_ty
+            {
+                return None;
+            }
+            return Some((b_name, b_ty));
         }
         let const_lit = self.lookup_const(&ident)?;
         let (code, ty) = translate_const_literal(const_lit)?;
@@ -2406,7 +3467,7 @@ impl<'ctx> LeanTranslator<'ctx> {
             return None;
         }
         let segs = path_segments(&ep.path);
-        let turbofish = extract_adt_turbofish_ty(&ep.path);
+        let turbofish = extract_adt_turbofish_ty(&ep.path, &self.ctx.adts);
 
         if ec.args.len() == 1 {
             if is_some_path_segments(&segs) {
@@ -2423,6 +3484,7 @@ impl<'ctx> LeanTranslator<'ctx> {
                 {
                     return None;
                 }
+                self.note_ty(&opt_ty);
                 return Some((format!("(Option.some {arg_code})"), opt_ty));
             }
 
@@ -2440,6 +3502,7 @@ impl<'ctx> LeanTranslator<'ctx> {
                 if &arg_ty != ok.as_ref() {
                     return None;
                 }
+                self.note_ty(&res_ty);
                 return Some((
                     format!("(Except.ok {arg_code} : {})", res_ty.lean_type()),
                     res_ty,
@@ -2460,6 +3523,7 @@ impl<'ctx> LeanTranslator<'ctx> {
                 if &arg_ty != err.as_ref() {
                     return None;
                 }
+                self.note_ty(&res_ty);
                 return Some((
                     format!("(Except.error {arg_code} : {})", res_ty.lean_type()),
                     res_ty,
@@ -2484,6 +3548,31 @@ impl<'ctx> LeanTranslator<'ctx> {
                 let code = self.emit_int_try_from(&arg_code, src_st, dst_st, &res_ty)?;
                 return Some((code, res_ty));
             }
+
+            // Flat enum 1-field tuple variant: `OutputBlocker::InvalidSize(n)`
+            if segs.len() == 2
+                && let Some(FlatAdtDef::Enum(edef)) = self.ctx.adts.get(&segs[0]).cloned()
+                && let Some(variant) = edef
+                    .variants
+                    .iter()
+                    .find(|v| v.name == segs[1] && v.payload.is_some())
+                && let Some(payload_ty) = &variant.payload
+            {
+                let enum_ty = LeanTy::Named(edef.name.clone());
+                if let Some(exp) = expected
+                    && exp != &enum_ty
+                {
+                    return None;
+                }
+                let (arg_code, arg_ty) = self.translate_expr(&ec.args[0], Some(payload_ty))?;
+                if &arg_ty != payload_ty {
+                    return None;
+                }
+                self.note_ty(&enum_ty);
+                let lean_ename = sanitize_lean_ident(&edef.name);
+                let lean_vname = sanitize_lean_ident(&variant.name);
+                return Some((format!("({lean_ename}.{lean_vname} {arg_code})"), enum_ty));
+            }
         }
 
         // Pure same-file helper call (bounded by `MAX_LEAN_HELPER_INLINE_DEPTH`).
@@ -2492,7 +3581,8 @@ impl<'ctx> LeanTranslator<'ctx> {
             && let Some(helper_fn) = self.ctx.helpers.get(&ident.to_string())
             && helper_fn.sig.inputs.len() == ec.args.len()
         {
-            let (helper_params, helper_ret) = extract_pure_sig(helper_fn)?;
+            let (helper_params, helper_ret) =
+                extract_pure_sig_with_adts(helper_fn, &self.ctx.adts)?;
             if let Some(exp) = expected
                 && exp != &helper_ret
             {
@@ -2510,6 +3600,7 @@ impl<'ctx> LeanTranslator<'ctx> {
             // Translate helper body in an isolated lexical scope stack so it cannot capture
             // caller locals, while sharing temp names and collected iterator predicates.
             let saved_scopes = std::mem::take(&mut self.scopes);
+            let saved_nonempty = std::mem::take(&mut self.nonempty_vars);
             let saved_ret = std::mem::replace(&mut self.fn_ret_ty, helper_ret.clone());
             let saved_try_frames = std::mem::take(&mut self.try_frames);
             let saved_try_allowed = self.try_allowed;
@@ -2532,6 +3623,7 @@ impl<'ctx> LeanTranslator<'ctx> {
 
             self.inline_depth -= 1;
             self.scopes = saved_scopes;
+            self.nonempty_vars = saved_nonempty;
             self.fn_ret_ty = saved_ret;
             self.try_frames = saved_try_frames;
             self.try_allowed = saved_try_allowed;
@@ -2578,7 +3670,10 @@ impl<'ctx> LeanTranslator<'ctx> {
                 checks.join(" && ")
             )
         };
-        Some(format!("(let {v} : {} := {arg_code}; {body})", src.lean_name()))
+        Some(format!(
+            "(let {v} : {} := {arg_code}; {body})",
+            src.lean_name()
+        ))
     }
 
     fn translate_try(
@@ -2755,14 +3850,31 @@ impl<'ctx> LeanTranslator<'ctx> {
                 Some((format!("(-{inner_code})"), inner_ty))
             }
             syn::UnOp::Deref(_) => {
-                let (inner_code, inner_ty) = self.translate_expr(&unary.expr, expected)?;
-                if matches!(
-                    inner_ty,
-                    LeanTy::Scalar(_) | LeanTy::Str | LeanTy::ByteSlice
-                ) {
-                    Some((inner_code, inner_ty))
-                } else {
-                    None
+                let inner_exp = match expected {
+                    Some(LeanTy::Named(n)) => Some(LeanTy::RefNamed(n.clone())),
+                    other => other.cloned(),
+                };
+                let (inner_code, inner_ty) =
+                    self.translate_expr(&unary.expr, inner_exp.as_ref())?;
+                match inner_ty {
+                    LeanTy::Scalar(_) | LeanTy::Str | LeanTy::ByteSlice | LeanTy::Named(_) => {
+                        if let Some(exp) = expected
+                            && exp != &inner_ty
+                        {
+                            return None;
+                        }
+                        Some((inner_code, inner_ty))
+                    }
+                    LeanTy::RefNamed(name) => {
+                        let out_ty = LeanTy::Named(name);
+                        if let Some(exp) = expected
+                            && exp != &out_ty
+                        {
+                            return None;
+                        }
+                        Some((inner_code, out_ty))
+                    }
+                    _ => None,
                 }
             }
             _ => None,
@@ -2782,18 +3894,19 @@ impl<'ctx> LeanTranslator<'ctx> {
                 {
                     return None;
                 }
+                let is_and = matches!(bin.op, syn::BinOp::And(_));
                 let (l_code, l_ty) = self.translate_expr(&bin.left, Some(&bool_ty))?;
-                // RHS of `&&`/`||` is short-circuiting: forbid `?` inside RHS.
-                let (r_code, r_ty) =
-                    self.with_try_disabled(|tr| tr.translate_expr(&bin.right, Some(&bool_ty)))?;
+                // RHS of `&&`/`||` is short-circuiting: forbid `?` inside RHS, and propagate
+                // non-empty slice guards proven by LHS (`&&` => LHS true; `||` => LHS false).
+                let mut rhs_nonempty = BTreeSet::new();
+                collect_nonempty_vars_from_cond(&bin.left, is_and, &mut rhs_nonempty);
+                let (r_code, r_ty) = self.with_extra_nonempty(&rhs_nonempty, |tr| {
+                    tr.with_try_disabled(|tr2| tr2.translate_expr(&bin.right, Some(&bool_ty)))
+                })?;
                 if l_ty != bool_ty || r_ty != bool_ty {
                     return None;
                 }
-                let op = if matches!(bin.op, syn::BinOp::And(_)) {
-                    "&&"
-                } else {
-                    "||"
-                };
+                let op = if is_and { "&&" } else { "||" };
                 Some((format!("({l_code} {op} {r_code})"), bool_ty))
             }
             syn::BinOp::Eq(_) | syn::BinOp::Ne(_) => {
@@ -2971,6 +4084,59 @@ impl<'ctx> LeanTranslator<'ctx> {
                     parts.join(" && ")
                 ))
             }
+            LeanTy::Named(name) | LeanTy::RefNamed(name) => {
+                if !ty.contains_result_with_adts(&self.ctx.adts) {
+                    return Some(format!("({lhs} == {rhs})"));
+                }
+                let def = self.ctx.adts.get(name)?.clone();
+                match def {
+                    FlatAdtDef::Struct(sdef) => {
+                        if sdef.fields.is_empty() {
+                            return Some("true".to_owned());
+                        }
+                        let lv = self.fresh_temp("eql");
+                        let rv = self.fresh_temp("eqr");
+                        let mut parts = Vec::with_capacity(sdef.fields.len());
+                        for (fname, fty) in &sdef.fields {
+                            let lfn = sanitize_lean_ident(fname);
+                            parts.push(self.emit_structural_eq(
+                                fty,
+                                &format!("({lv}).{lfn}"),
+                                &format!("({rv}).{lfn}"),
+                            )?);
+                        }
+                        let ty_str = ty.lean_type();
+                        Some(format!(
+                            "(let {lv} : {ty_str} := {lhs}; let {rv} : {ty_str} := {rhs}; ({}))",
+                            parts.join(" && ")
+                        ))
+                    }
+                    FlatAdtDef::Enum(edef) => {
+                        let lean_ename = sanitize_lean_ident(&edef.name);
+                        let mut arms = Vec::with_capacity(edef.variants.len() + 1);
+                        for v in &edef.variants {
+                            let lean_vname = sanitize_lean_ident(&v.name);
+                            match &v.payload {
+                                None => {
+                                    arms.push(format!(
+                                        "| {lean_ename}.{lean_vname}, {lean_ename}.{lean_vname} => true"
+                                    ));
+                                }
+                                Some(pty) => {
+                                    let lv = self.fresh_temp("eqa");
+                                    let rv = self.fresh_temp("eqb");
+                                    let peq = self.emit_structural_eq(pty, &lv, &rv)?;
+                                    arms.push(format!(
+                                        "| {lean_ename}.{lean_vname} {lv}, {lean_ename}.{lean_vname} {rv} => {peq}"
+                                    ));
+                                }
+                            }
+                        }
+                        arms.push("| _, _ => false".to_owned());
+                        Some(format!("(match {lhs}, {rhs} with {})", arms.join(" ")))
+                    }
+                }
+            }
         }
     }
 
@@ -2979,7 +4145,7 @@ impl<'ctx> LeanTranslator<'ctx> {
         cast: &syn::ExprCast,
         expected: Option<&LeanTy>,
     ) -> Option<(String, LeanTy)> {
-        let dst_ty = LeanTy::from_syn(&cast.ty)?;
+        let dst_ty = LeanTy::from_syn_with_adts(&cast.ty, &self.ctx.adts)?;
         let dst_st = dst_ty.as_scalar()?;
         if let Some(exp) = expected
             && exp != &dst_ty
@@ -3013,7 +4179,12 @@ impl<'ctx> LeanTranslator<'ctx> {
                 .cloned()
                 .or_else(|| {
                     let mut extra = BTreeMap::new();
-                    collect_inferred_pat_bindings(&expr_let.pat, &scrut_ty, &mut extra);
+                    collect_inferred_pat_bindings(
+                        &expr_let.pat,
+                        &scrut_ty,
+                        &self.ctx.adts,
+                        &mut extra,
+                    );
                     self.infer_block_ty_with_extra(&if_expr.then_branch, &extra)
                 })
                 .or_else(|| self.infer_expr_ty(else_expr))?;
@@ -3050,15 +4221,23 @@ impl<'ctx> LeanTranslator<'ctx> {
             .or_else(|| self.infer_block_ty_with_extra(&if_expr.then_branch, &BTreeMap::new()))
             .or_else(|| self.infer_expr_ty(else_expr))?;
         let branch_allow_try = branch_ty == self.fn_ret_ty && self.try_allowed;
-        let then_code = self.with_try_frame(branch_allow_try, |tr| {
-            tr.translate_block(&if_expr.then_branch, &branch_ty)
+        let mut then_nonempty = BTreeSet::new();
+        collect_nonempty_vars_from_cond(&if_expr.cond, true, &mut then_nonempty);
+        let then_code = self.with_extra_nonempty(&then_nonempty, |tr| {
+            tr.with_try_frame(branch_allow_try, |tr2| {
+                tr2.translate_block(&if_expr.then_branch, &branch_ty)
+            })
         })?;
-        let else_code = self.with_try_frame(branch_allow_try, |tr| {
-            let (code, else_ty) = tr.translate_expr(else_expr, Some(&branch_ty))?;
-            if else_ty != branch_ty {
-                return None;
-            }
-            Some(code)
+        let mut else_nonempty = BTreeSet::new();
+        collect_nonempty_vars_from_cond(&if_expr.cond, false, &mut else_nonempty);
+        let else_code = self.with_extra_nonempty(&else_nonempty, |tr| {
+            tr.with_try_frame(branch_allow_try, |tr2| {
+                let (code, else_ty) = tr2.translate_expr(else_expr, Some(&branch_ty))?;
+                if else_ty != branch_ty {
+                    return None;
+                }
+                Some(code)
+            })
         })?;
         Some((
             format!("(if {cond_code} then {then_code} else {else_code})"),
@@ -3083,7 +4262,7 @@ impl<'ctx> LeanTranslator<'ctx> {
         let arm_ty = expected.cloned().or_else(|| {
             for arm in &expr_match.arms {
                 let mut extra = BTreeMap::new();
-                collect_inferred_pat_bindings(&arm.pat, &scrut_ty, &mut extra);
+                collect_inferred_pat_bindings(&arm.pat, &scrut_ty, &self.ctx.adts, &mut extra);
                 if let Some(ty) = self.infer_expr_ty_with_extra(&arm.body, &extra) {
                     return Some(ty);
                 }
@@ -3181,7 +4360,10 @@ impl<'ctx> LeanTranslator<'ctx> {
         {
             let row0 = &mut rows[0];
             while !row0.cols.is_empty() {
-                let pat_opt = row0.cols[0].2.map(strip_pat_parens);
+                let col_ty_ref = &row0.cols[0].1;
+                let pat_opt = row0.cols[0]
+                    .2
+                    .map(|p| strip_pat_parens_and_ref(p, col_ty_ref));
                 row0.cols[0].2 = pat_opt;
                 match pat_opt {
                     None | Some(syn::Pat::Wild(_)) => {
@@ -3440,6 +4622,159 @@ impl<'ctx> LeanTranslator<'ctx> {
                 let else_code = self.compile_match_matrix(else_rows, arm_ty)?;
                 Some(format!("(if {cond} then {then_code} else {else_code})"))
             }
+            LeanTy::Named(type_name) | LeanTy::RefNamed(type_name) => {
+                let def = self.ctx.adts.get(type_name)?.clone();
+                match def {
+                    FlatAdtDef::Struct(sdef) => {
+                        let expanded = expand_or_rows_on_col(rows, &col_var)?;
+                        let mut next_rows = Vec::with_capacity(expanded.len());
+                        for mut row in expanded {
+                            if let Some(pos) = row.cols.iter().position(|(v, _, _)| v == &col_var) {
+                                let (_, ty, pat_opt) = row.cols.remove(pos);
+                                let pat_opt = pat_opt.map(|p| strip_pat_parens_and_ref(p, &ty));
+                                match pat_opt {
+                                    None | Some(syn::Pat::Wild(_)) => {}
+                                    Some(syn::Pat::Ident(pi))
+                                        if pi.by_ref.is_none()
+                                            && pi.mutability.is_none()
+                                            && pi.subpat.is_none() =>
+                                    {
+                                        row.bindings.push((
+                                            pi.ident.to_string(),
+                                            col_var.clone(),
+                                            ty,
+                                        ));
+                                    }
+                                    Some(syn::Pat::Struct(ps))
+                                        if ps.qself.is_none()
+                                            && ps
+                                                .path
+                                                .get_ident()
+                                                .is_some_and(|id| id == &sdef.name) =>
+                                    {
+                                        if ps.rest.is_none() && ps.fields.len() != sdef.fields.len()
+                                        {
+                                            return None;
+                                        }
+                                        for (insert_at, fp) in (pos..).zip(&ps.fields) {
+                                            let syn::Member::Named(fident) = &fp.member else {
+                                                return None;
+                                            };
+                                            let fname = fident.to_string();
+                                            let (_, fty) =
+                                                sdef.fields.iter().find(|(n, _)| n == &fname)?;
+                                            let proj = format!(
+                                                "({col_var}).{}",
+                                                sanitize_lean_ident(&fname)
+                                            );
+                                            row.cols.insert(
+                                                insert_at,
+                                                (proj, fty.clone(), Some(&fp.pat)),
+                                            );
+                                        }
+                                    }
+                                    _ => return None,
+                                }
+                            }
+                            next_rows.push(row);
+                        }
+                        self.compile_match_matrix(next_rows, arm_ty)
+                    }
+                    FlatAdtDef::Enum(edef) => {
+                        let expanded = expand_or_rows_on_col(rows, &col_var)?;
+                        let mut variant_vars: Vec<Option<String>> =
+                            Vec::with_capacity(edef.variants.len());
+                        let mut variant_rows: Vec<Vec<MatchRow<'a>>> =
+                            vec![Vec::new(); edef.variants.len()];
+                        for v in &edef.variants {
+                            if v.payload.is_some() {
+                                variant_vars.push(Some(self.fresh_temp("v")));
+                            } else {
+                                variant_vars.push(None);
+                            }
+                        }
+
+                        for mut row in expanded {
+                            let Some(pos) = row.cols.iter().position(|(v, _, _)| v == &col_var)
+                            else {
+                                for bucket in &mut variant_rows {
+                                    bucket.push(row.clone());
+                                }
+                                continue;
+                            };
+                            let (_, ty, pat_opt) = row.cols.remove(pos);
+                            let pat_opt = pat_opt.map(|p| strip_pat_parens_and_ref(p, &ty));
+                            match pat_opt {
+                                None | Some(syn::Pat::Wild(_)) => {
+                                    for bucket in &mut variant_rows {
+                                        bucket.push(row.clone());
+                                    }
+                                }
+                                Some(syn::Pat::Ident(pi))
+                                    if pi.by_ref.is_none()
+                                        && pi.mutability.is_none()
+                                        && pi.subpat.is_none() =>
+                                {
+                                    row.bindings
+                                        .push((pi.ident.to_string(), col_var.clone(), ty));
+                                    for bucket in &mut variant_rows {
+                                        bucket.push(row.clone());
+                                    }
+                                }
+                                Some(syn::Pat::Path(pp)) if pp.qself.is_none() => {
+                                    let segs = path_segments(&pp.path);
+                                    if segs.len() != 2 || segs[0] != edef.name {
+                                        return None;
+                                    }
+                                    let vidx = edef
+                                        .variants
+                                        .iter()
+                                        .position(|v| v.name == segs[1] && v.payload.is_none())?;
+                                    variant_rows[vidx].push(row);
+                                }
+                                Some(syn::Pat::TupleStruct(pts))
+                                    if pts.qself.is_none() && pts.elems.len() == 1 =>
+                                {
+                                    let segs = path_segments(&pts.path);
+                                    if segs.len() != 2 || segs[0] != edef.name {
+                                        return None;
+                                    }
+                                    let vidx = edef
+                                        .variants
+                                        .iter()
+                                        .position(|v| v.name == segs[1] && v.payload.is_some())?;
+                                    let pty = edef.variants[vidx].payload.as_ref()?.clone();
+                                    let pvar = variant_vars[vidx].as_ref()?.clone();
+                                    row.cols.insert(pos, (pvar, pty, Some(&pts.elems[0])));
+                                    variant_rows[vidx].push(row);
+                                }
+                                _ => return None,
+                            }
+                        }
+
+                        let lean_ename = sanitize_lean_ident(&edef.name);
+                        let mut arms = Vec::with_capacity(edef.variants.len());
+                        for (idx, v) in edef.variants.iter().enumerate() {
+                            let lean_vname = sanitize_lean_ident(&v.name);
+                            let branch_rows = std::mem::take(&mut variant_rows[idx]);
+                            let branch_code = self.compile_match_matrix(branch_rows, arm_ty)?;
+                            match &variant_vars[idx] {
+                                None => {
+                                    arms.push(format!(
+                                        "| {lean_ename}.{lean_vname} => {branch_code}"
+                                    ));
+                                }
+                                Some(pvar) => {
+                                    arms.push(format!(
+                                        "| {lean_ename}.{lean_vname} {pvar} => {branch_code}"
+                                    ));
+                                }
+                            }
+                        }
+                        Some(format!("(match {col_var} with {})", arms.join(" ")))
+                    }
+                }
+            }
             LeanTy::ByteSlice | LeanTy::Unit => None,
         }
     }
@@ -3492,20 +4827,54 @@ impl<'ctx> LeanTranslator<'ctx> {
             return self.translate_range_contains(er, &mc.args[0], expected);
         }
 
-        // Byte-iterator combinators: `s.bytes().all(|b| ...)` / `s.bytes().any(|b| ...)` /
-        // `slice.iter().copied().all(|b| ...)`
+        // Byte-string literal membership: `b"_/.-[]$".contains(&c)` -> `bv_decide`-native `==` disjunction.
+        if method == "contains"
+            && mc.args.len() == 1
+            && let syn::Expr::Lit(syn::ExprLit {
+                lit: syn::Lit::ByteStr(lbs),
+                ..
+            }) = strip_parens_expr(&mc.receiver)
+        {
+            let bool_ty = LeanTy::Scalar(ScalarTy::Bool);
+            if let Some(exp) = expected
+                && exp != &bool_ty
+            {
+                return None;
+            }
+            let inner_arg = match strip_parens_expr(&mc.args[0]) {
+                syn::Expr::Reference(r) if r.mutability.is_none() => &r.expr,
+                other => other,
+            };
+            let u8_ty = LeanTy::Scalar(ScalarTy::U8);
+            let (arg_code, arg_ty) = self.translate_expr(inner_arg, Some(&u8_ty))?;
+            if arg_ty != u8_ty {
+                return None;
+            }
+            let bytes = lbs.value();
+            if bytes.is_empty() {
+                return Some(("false".to_owned(), bool_ty));
+            }
+            let v = self.fresh_temp("c");
+            let mut seen = BTreeSet::new();
+            let mut checks = Vec::new();
+            for b in bytes {
+                if seen.insert(b) {
+                    checks.push(format!("({v} == ({b} : UInt8))"));
+                }
+            }
+            return Some((
+                format!("(let {v} : UInt8 := {arg_code}; ({}))", checks.join(" || ")),
+                bool_ty,
+            ));
+        }
+
+        // Byte & split iterator combinators: `s.bytes().all(|b| ...)`, `s.split('/').all(|p| ...)`
         if matches!(method.as_str(), "all" | "any")
             && mc.args.len() == 1
-            && let Some((src_expr, src_ty)) =
-                self.extract_byte_iter_source_with_extra(&mc.receiver, &BTreeMap::new())
+            && let Some(iter_src) =
+                self.extract_iter_source_with_extra(&mc.receiver, &BTreeMap::new())
         {
-            return self.translate_byte_iter_method(
-                src_expr,
-                src_ty,
-                &method,
-                &mc.args[0],
-                expected,
-            );
+            return self.translate_iter_method(iter_src, &method, &mc.args[0], expected);
         }
 
         let recv_hint = self
@@ -3539,7 +4908,9 @@ impl<'ctx> LeanTranslator<'ctx> {
             LeanTy::Result { ok, err } => {
                 self.translate_result_method(*ok, *err, &recv_code, &method, &mc.args, expected)?
             }
-            LeanTy::Unit | LeanTy::Tuple(_) => return None,
+            LeanTy::Unit | LeanTy::Tuple(_) | LeanTy::Named(_) | LeanTy::RefNamed(_) => {
+                return None;
+            }
         };
 
         if let Some(exp) = expected
@@ -3614,10 +4985,9 @@ impl<'ctx> LeanTranslator<'ctx> {
         ))
     }
 
-    fn translate_byte_iter_method(
+    fn translate_iter_method(
         &mut self,
-        src_expr: &syn::Expr,
-        src_ty: LeanTy,
+        iter_src: IterSource<'_>,
         method: &str,
         closure_expr: &syn::Expr,
         expected: Option<&LeanTy>,
@@ -3628,10 +4998,26 @@ impl<'ctx> LeanTranslator<'ctx> {
         {
             return None;
         }
-        let (src_code, actual_src_ty) = self.translate_expr(src_expr, Some(&src_ty))?;
-        if actual_src_ty != src_ty {
-            return None;
-        }
+        let (list_code, item_ty) = match iter_src {
+            IterSource::Bytes { src, src_ty } => {
+                let (src_code, actual_src_ty) = self.translate_expr(src, Some(&src_ty))?;
+                if actual_src_ty != src_ty {
+                    return None;
+                }
+                (src_code, LeanTy::Scalar(ScalarTy::U8))
+            }
+            IterSource::SplitByte { src, sep } => {
+                let (src_code, actual_src_ty) = self.translate_expr(src, Some(&LeanTy::Str))?;
+                if actual_src_ty != LeanTy::Str {
+                    return None;
+                }
+                self.needs_split_byte = true;
+                (
+                    format!("(__vein_splitByte {src_code} ({sep} : UInt8))"),
+                    LeanTy::Str,
+                )
+            }
+        };
         let syn::Expr::Closure(cl) = strip_parens_expr(closure_expr) else {
             return None;
         };
@@ -3643,22 +5029,22 @@ impl<'ctx> LeanTranslator<'ctx> {
             return None;
         }
         if let syn::ReturnType::Type(_, rt) = &cl.output
-            && LeanTy::from_syn(rt)? != bool_ty
+            && LeanTy::from_syn_with_adts(rt, &self.ctx.adts)? != bool_ty
         {
             return None;
         }
-        let (param_pat, explicit_ty) = strip_pat_type_and_parens(&cl.inputs[0])?;
+        let (param_pat, explicit_ty) = strip_pat_type_and_parens(&cl.inputs[0], &self.ctx.adts)?;
         if let Some(ty) = explicit_ty
-            && ty != LeanTy::Scalar(ScalarTy::U8)
+            && ty != item_ty
         {
             return None;
         }
-        let u8_ty = LeanTy::Scalar(ScalarTy::U8);
 
         let prev_in_closure = self.in_closure;
         let prev_try_allowed = self.try_allowed;
         let prev_thresh = self.outer_lookup_threshold;
         let prev_hit = self.outer_lookup_hit.get();
+        let saved_nonempty = self.nonempty_vars.clone();
         self.in_closure = true;
         self.try_allowed = false;
         self.push_scope();
@@ -3666,11 +5052,11 @@ impl<'ctx> LeanTranslator<'ctx> {
             syn::Pat::Wild(_) => self.fresh_temp("b"),
             syn::Pat::Reference(pr) if pr.mutability.is_none() => {
                 let name = simple_immutable_ident_pat(&pr.pat)?;
-                self.bind(name, u8_ty)
+                self.bind(name, item_ty.clone())
             }
             other => {
                 let name = simple_immutable_ident_pat(other)?;
-                self.bind(name, u8_ty)
+                self.bind(name, item_ty.clone())
             }
         };
         self.outer_lookup_threshold = Some(self.scopes.len() - 1);
@@ -3678,6 +5064,7 @@ impl<'ctx> LeanTranslator<'ctx> {
         let body_res = self.translate_expr(&cl.body, Some(&bool_ty));
         let is_closed = !self.outer_lookup_hit.get();
         self.pop_scope();
+        self.nonempty_vars = saved_nonempty;
         self.in_closure = prev_in_closure;
         self.try_allowed = prev_try_allowed;
         self.outer_lookup_threshold = prev_thresh;
@@ -3687,21 +5074,22 @@ impl<'ctx> LeanTranslator<'ctx> {
         if body_ty != bool_ty {
             return None;
         }
-        let pred_lam = format!("(fun {lean_param} : UInt8 => {body_code})");
+        let item_lean_ty = item_ty.lean_type();
+        let pred_lam = format!("(fun {lean_param} : {item_lean_ty} => {body_code})");
         if is_closed {
             self.iter_predicates
-                .insert((ScalarTy::U8, pred_lam.clone()));
+                .insert((item_ty.clone(), pred_lam.clone()));
             if method == "any" {
                 self.iter_predicates.insert((
-                    ScalarTy::U8,
-                    format!("(fun {lean_param} : UInt8 => !{body_code})"),
+                    item_ty,
+                    format!("(fun {lean_param} : {item_lean_ty} => !{body_code})"),
                 ));
             }
         }
         if method == "any" {
             self.uses_list_any = true;
         }
-        Some((format!("(({src_code}).{method} {pred_lam})"), bool_ty))
+        Some((format!("(({list_code}).{method} {pred_lam})"), bool_ty))
     }
 
     fn translate_seq_method(
@@ -3748,6 +5136,52 @@ impl<'ctx> LeanTranslator<'ctx> {
                     format!("(({recv_code}).contains {arg_code})"),
                     LeanTy::Scalar(ScalarTy::Bool),
                 ))
+            }
+            ("first", 0) if recv_ty == LeanTy::ByteSlice => Some((
+                format!("(({recv_code}).head?)"),
+                LeanTy::Option(Box::new(LeanTy::Scalar(ScalarTy::U8))),
+            )),
+            ("get", 1) if recv_ty == LeanTy::ByteSlice => {
+                if let syn::Expr::Range(er) = strip_parens_expr(&args[0]) {
+                    if !matches!(er.limits, syn::RangeLimits::HalfOpen(_)) || er.end.is_some() {
+                        return None;
+                    }
+                    let start_expr = er.start.as_deref()?;
+                    let opt_slice_ty = LeanTy::Option(Box::new(LeanTy::ByteSlice));
+                    let opt_str = opt_slice_ty.lean_type();
+                    if let Some(k) = expr_nonneg_int_lit(start_expr) {
+                        let k_lit = ScalarTy::Usize.emit_int_lit(i128::from(k))?;
+                        return Some((
+                            format!(
+                                "(if ((({recv_code}).length.toUInt64) >= {k_lit}) then (Option.some (({recv_code}).drop {k})) else (Option.none : {opt_str}))"
+                            ),
+                            opt_slice_ty,
+                        ));
+                    }
+                    let usize_ty = LeanTy::Scalar(ScalarTy::Usize);
+                    let (start_code, start_ty) =
+                        self.translate_expr(start_expr, Some(&usize_ty))?;
+                    if start_ty != usize_ty {
+                        return None;
+                    }
+                    let kv = self.fresh_temp("k");
+                    return Some((
+                        format!(
+                            "(let {kv} : UInt64 := {start_code}; if ((({recv_code}).length.toUInt64) >= {kv}) then (Option.some (({recv_code}).drop {kv}.toNat)) else (Option.none : {opt_str}))"
+                        ),
+                        opt_slice_ty,
+                    ));
+                }
+                let opt_u8 = LeanTy::Option(Box::new(LeanTy::Scalar(ScalarTy::U8)));
+                if expr_nonneg_int_lit(&args[0]) == Some(0) {
+                    return Some((format!("(({recv_code}).head?)"), opt_u8));
+                }
+                let usize_ty = LeanTy::Scalar(ScalarTy::Usize);
+                let (idx_code, idx_ty) = self.translate_expr(&args[0], Some(&usize_ty))?;
+                if idx_ty != usize_ty {
+                    return None;
+                }
+                Some((format!("(({recv_code})[({idx_code}).toNat]?)"), opt_u8))
             }
             _ => None,
         }
@@ -3963,6 +5397,18 @@ impl<'ctx> LeanTranslator<'ctx> {
         match (method, args.len()) {
             ("is_some", 0) => Some((format!("({recv_code}).isSome"), bool_ty)),
             ("is_none", 0) => Some((format!("({recv_code}).isNone"), bool_ty)),
+            ("copied" | "cloned", 0)
+                if matches!(
+                    inner,
+                    LeanTy::Scalar(_)
+                        | LeanTy::Str
+                        | LeanTy::ByteSlice
+                        | LeanTy::Named(_)
+                        | LeanTy::RefNamed(_)
+                ) =>
+            {
+                Some((recv_code.to_owned(), LeanTy::Option(Box::new(inner))))
+            }
             ("unwrap_or", 1) => {
                 let (def_code, def_ty) = self.translate_expr(&args[0], Some(&inner))?;
                 if def_ty != inner {
@@ -4292,7 +5738,7 @@ impl<'ctx> LeanTranslator<'ctx> {
         let body_exp = match &cl.output {
             syn::ReturnType::Default => expected.cloned(),
             syn::ReturnType::Type(_, rt) => {
-                let explicit = LeanTy::from_syn(rt)?;
+                let explicit = LeanTy::from_syn_with_adts(rt, &self.ctx.adts)?;
                 if let Some(exp) = expected
                     && exp != &explicit
                 {
@@ -4331,7 +5777,7 @@ impl<'ctx> LeanTranslator<'ctx> {
         let body_exp = match &cl.output {
             syn::ReturnType::Default => expected.cloned(),
             syn::ReturnType::Type(_, rt) => {
-                let explicit = LeanTy::from_syn(rt)?;
+                let explicit = LeanTy::from_syn_with_adts(rt, &self.ctx.adts)?;
                 if let Some(exp) = expected
                     && exp != &explicit
                 {
@@ -4342,6 +5788,7 @@ impl<'ctx> LeanTranslator<'ctx> {
         };
         let prev_in_closure = self.in_closure;
         let prev_try_allowed = self.try_allowed;
+        let saved_nonempty = self.nonempty_vars.clone();
         self.in_closure = true;
         self.try_allowed = false;
         self.push_scope();
@@ -4353,6 +5800,7 @@ impl<'ctx> LeanTranslator<'ctx> {
             None
         };
         self.pop_scope();
+        self.nonempty_vars = saved_nonempty;
         self.in_closure = prev_in_closure;
         self.try_allowed = prev_try_allowed;
         let (mut body_code, body_ty) = res?;
@@ -4377,11 +5825,34 @@ fn strip_pat_parens(mut pat: &syn::Pat) -> &syn::Pat {
     pat
 }
 
-fn collect_inferred_pat_bindings(pat: &syn::Pat, ty: &LeanTy, out: &mut BTreeMap<String, LeanTy>) {
-    match strip_pat_parens(pat) {
+fn strip_pat_parens_and_ref<'a>(mut pat: &'a syn::Pat, ty: &LeanTy) -> &'a syn::Pat {
+    let allow_ref = matches!(
+        ty,
+        LeanTy::Scalar(_)
+            | LeanTy::Str
+            | LeanTy::ByteSlice
+            | LeanTy::Named(_)
+            | LeanTy::RefNamed(_)
+    );
+    loop {
+        match pat {
+            syn::Pat::Paren(pp) => pat = &pp.pat,
+            syn::Pat::Reference(pr) if allow_ref && pr.mutability.is_none() => pat = &pr.pat,
+            _ => return pat,
+        }
+    }
+}
+
+fn collect_inferred_pat_bindings(
+    pat: &syn::Pat,
+    ty: &LeanTy,
+    adts: &FlatAdtMap,
+    out: &mut BTreeMap<String, LeanTy>,
+) {
+    match strip_pat_parens_and_ref(pat, ty) {
         syn::Pat::Type(pt) => {
-            let inner_ty = LeanTy::from_syn(&pt.ty).unwrap_or_else(|| ty.clone());
-            collect_inferred_pat_bindings(&pt.pat, &inner_ty, out);
+            let inner_ty = LeanTy::from_syn_with_adts(&pt.ty, adts).unwrap_or_else(|| ty.clone());
+            collect_inferred_pat_bindings(&pt.pat, &inner_ty, adts, out);
         }
         syn::Pat::Ident(pi)
             if pi.by_ref.is_none() && pi.mutability.is_none() && pi.subpat.is_none() =>
@@ -4396,7 +5867,21 @@ fn collect_inferred_pat_bindings(pat: &syn::Pat, ty: &LeanTy, out: &mut BTreeMap
                 && pt.elems.len() == elems.len()
             {
                 for (sub_pat, sub_ty) in pt.elems.iter().zip(elems.iter()) {
-                    collect_inferred_pat_bindings(sub_pat, sub_ty, out);
+                    collect_inferred_pat_bindings(sub_pat, sub_ty, adts, out);
+                }
+            }
+        }
+        syn::Pat::Struct(ps) if ps.qself.is_none() => {
+            if let Some(sname) = ty.named_adt_name()
+                && let Some(FlatAdtDef::Struct(sdef)) = adts.get(sname)
+            {
+                for fp in &ps.fields {
+                    if let syn::Member::Named(fident) = &fp.member {
+                        let fname = fident.to_string();
+                        if let Some((_, fty)) = sdef.fields.iter().find(|(n, _)| n == &fname) {
+                            collect_inferred_pat_bindings(&fp.pat, fty, adts, out);
+                        }
+                    }
                 }
             }
         }
@@ -4404,20 +5889,30 @@ fn collect_inferred_pat_bindings(pat: &syn::Pat, ty: &LeanTy, out: &mut BTreeMap
             let segs = path_segments(&pts.path);
             match ty {
                 LeanTy::Option(inner) if is_some_path_segments(&segs) => {
-                    collect_inferred_pat_bindings(&pts.elems[0], inner, out);
+                    collect_inferred_pat_bindings(&pts.elems[0], inner, adts, out);
                 }
                 LeanTy::Result { ok, .. } if is_ok_path_segments(&segs) => {
-                    collect_inferred_pat_bindings(&pts.elems[0], ok, out);
+                    collect_inferred_pat_bindings(&pts.elems[0], ok, adts, out);
                 }
                 LeanTy::Result { err, .. } if is_err_path_segments(&segs) => {
-                    collect_inferred_pat_bindings(&pts.elems[0], err, out);
+                    collect_inferred_pat_bindings(&pts.elems[0], err, adts, out);
+                }
+                LeanTy::Named(ename) | LeanTy::RefNamed(ename)
+                    if segs.len() == 2 && segs[0] == *ename =>
+                {
+                    if let Some(FlatAdtDef::Enum(edef)) = adts.get(ename)
+                        && let Some(v) = edef.variants.iter().find(|v| v.name == segs[1])
+                        && let Some(pty) = &v.payload
+                    {
+                        collect_inferred_pat_bindings(&pts.elems[0], pty, adts, out);
+                    }
                 }
                 _ => {}
             }
         }
         syn::Pat::Or(po) => {
             if let Some(first) = po.cases.first() {
-                collect_inferred_pat_bindings(first, ty, out);
+                collect_inferred_pat_bindings(first, ty, adts, out);
             }
         }
         _ => {}
@@ -4636,15 +6131,18 @@ fn is_ident_expr(expr: &syn::Expr, name: &str) -> bool {
 struct ProofScriptContext<'a> {
     params: &'a [(String, LeanTy)],
     ret_ty: &'a LeanTy,
+    adts: &'a FlatAdtMap,
     uses_list_any: bool,
-    left_iter_preds: &'a BTreeSet<(ScalarTy, String)>,
-    right_iter_preds: &'a BTreeSet<(ScalarTy, String)>,
+    left_iter_preds: &'a BTreeSet<(LeanTy, String)>,
+    right_iter_preds: &'a BTreeSet<(LeanTy, String)>,
 }
 
-/// Build an `rcases` pattern for `ty`, destructuring `Unit`, `Tuple`, `Option`, `Result`,
-/// and `Bool` up to `MAX_CASE_SPLIT_BRANCHES` total leaf goals. Returns `(pattern, did_split)`.
+/// Build an `rcases` pattern for `ty`, destructuring `Unit`, `Tuple`, `Struct`, `Enum`,
+/// `Option`, `Result`, and `Bool` up to `MAX_CASE_SPLIT_BRANCHES` total leaf goals.
+/// Returns `(pattern, did_split)`.
 fn build_rcases_pattern(
     ty: &LeanTy,
+    adts: &FlatAdtMap,
     stem: &str,
     branches: &mut usize,
     counter: &mut usize,
@@ -4667,13 +6165,13 @@ fn build_rcases_pattern(
             (format!("{stem}_{id}"), false)
         }
         LeanTy::Tuple(elems) => {
-            let pat = build_tuple_rcases_pattern(elems, stem, branches, counter);
+            let pat = build_tuple_rcases_pattern(elems, adts, stem, branches, counter);
             (pat, true)
         }
         LeanTy::Option(inner) => {
             if *branches * 2 <= MAX_CASE_SPLIT_BRANCHES {
                 *branches *= 2;
-                let (inner_pat, _) = build_rcases_pattern(inner, stem, branches, counter);
+                let (inner_pat, _) = build_rcases_pattern(inner, adts, stem, branches, counter);
                 (format!("(_ | {inner_pat})"), true)
             } else {
                 let id = *counter;
@@ -4684,8 +6182,8 @@ fn build_rcases_pattern(
         LeanTy::Result { ok, err } => {
             if *branches * 2 <= MAX_CASE_SPLIT_BRANCHES {
                 *branches *= 2;
-                let (err_pat, _) = build_rcases_pattern(err, stem, branches, counter);
-                let (ok_pat, _) = build_rcases_pattern(ok, stem, branches, counter);
+                let (err_pat, _) = build_rcases_pattern(err, adts, stem, branches, counter);
+                let (ok_pat, _) = build_rcases_pattern(ok, adts, stem, branches, counter);
                 (format!("({err_pat} | {ok_pat})"), true)
             } else {
                 let id = *counter;
@@ -4693,21 +6191,63 @@ fn build_rcases_pattern(
                 (format!("{stem}_{id}"), false)
             }
         }
+        LeanTy::Named(name) | LeanTy::RefNamed(name) => match adts.get(name) {
+            Some(FlatAdtDef::Struct(sdef)) => {
+                if sdef.fields.is_empty() {
+                    ("⟨⟩".to_owned(), true)
+                } else {
+                    let mut field_pats = Vec::with_capacity(sdef.fields.len());
+                    for (_, fty) in &sdef.fields {
+                        let (fp, _) = build_rcases_pattern(fty, adts, stem, branches, counter);
+                        field_pats.push(fp);
+                    }
+                    (format!("⟨{}⟩", field_pats.join(", ")), true)
+                }
+            }
+            Some(FlatAdtDef::Enum(edef)) => {
+                let count = edef.variants.len();
+                if count > 0 && *branches * count <= MAX_CASE_SPLIT_BRANCHES {
+                    *branches *= count;
+                    let mut var_pats = Vec::with_capacity(count);
+                    for v in &edef.variants {
+                        match &v.payload {
+                            None => var_pats.push("_".to_owned()),
+                            Some(pty) => {
+                                let (vp, _) =
+                                    build_rcases_pattern(pty, adts, stem, branches, counter);
+                                var_pats.push(vp);
+                            }
+                        }
+                    }
+                    (format!("({})", var_pats.join(" | ")), true)
+                } else {
+                    let id = *counter;
+                    *counter += 1;
+                    (format!("{stem}_{id}"), false)
+                }
+            }
+            None => {
+                let id = *counter;
+                *counter += 1;
+                (format!("{stem}_{id}"), false)
+            }
+        },
     }
 }
 
 fn build_tuple_rcases_pattern(
     elems: &[LeanTy],
+    adts: &FlatAdtMap,
     stem: &str,
     branches: &mut usize,
     counter: &mut usize,
 ) -> String {
     match elems {
         [] => "⟨⟩".to_owned(),
-        [single] => build_rcases_pattern(single, stem, branches, counter).0,
+        [single] => build_rcases_pattern(single, adts, stem, branches, counter).0,
         [head, tail @ ..] => {
-            let (head_pat, _) = build_rcases_pattern(head, stem, branches, counter);
-            let tail_pat = build_tuple_rcases_pattern(tail, stem, branches, counter);
+            let (head_pat, _) = build_rcases_pattern(head, adts, stem, branches, counter);
+            let tail_pat = build_tuple_rcases_pattern(tail, adts, stem, branches, counter);
             format!("⟨{head_pat}, {tail_pat}⟩")
         }
     }
@@ -4721,7 +6261,8 @@ fn emit_proof_tactic_script(body: &mut String, script_ctx: &ProofScriptContext<'
     for (idx, (_, ty)) in script_ctx.params.iter().enumerate() {
         let arg_name = format!("arg_{idx}");
         let mut counter = 0usize;
-        let (pat, did_split) = build_rcases_pattern(ty, &arg_name, &mut branches, &mut counter);
+        let (pat, did_split) =
+            build_rcases_pattern(ty, script_ctx.adts, &arg_name, &mut branches, &mut counter);
         if did_split {
             if split_commands.is_empty() {
                 split_commands.push(format!("  rcases {arg_name} with {pat}"));
@@ -4735,31 +6276,82 @@ fn emit_proof_tactic_script(body: &mut String, script_ctx: &ProofScriptContext<'
         let _ = writeln!(body, "{cmd}");
     }
 
-    let has_seq = script_ctx.params.iter().any(|(_, t)| t.contains_seq())
-        || script_ctx.ret_ty.contains_seq()
+    let has_seq = script_ctx
+        .params
+        .iter()
+        .any(|(_, t)| t.contains_seq_with_adts(script_ctx.adts))
+        || script_ctx.ret_ty.contains_seq_with_adts(script_ctx.adts)
         || script_ctx.uses_list_any
         || !script_ctx.left_iter_preds.is_empty()
         || !script_ctx.right_iter_preds.is_empty();
 
+    let peel_ctors = "repeat (first | apply congrArg Option.some | apply congrArg Except.ok | apply congrArg Except.error | apply congrArg₂ Prod.mk)";
+
     if has_seq {
         if script_ctx.uses_list_any {
-            let _ = writeln!(
-                body,
-                "  all_goals try simp only [List.any_eq_not_all_not, Bool.not_not]"
-            );
+            let _ = writeln!(body, "  all_goals try simp only [List.any_eq_not_all_not]");
         }
-        // Bridge any non-syntactically-identical closed iterator predicates via `funext` + `bv_decide`.
+        // Collect `UInt8` byte-predicate bridge rewrites first (also used inside nested `Str`
+        // predicates from `s.split('/').all(|p| ... p.bytes().all(...) ...)`).
+        let mut u8_bridges: Vec<String> = Vec::new();
+        for (l_ty, l_pred) in script_ctx.left_iter_preds {
+            if *l_ty != LeanTy::Scalar(ScalarTy::U8) {
+                continue;
+            }
+            for (r_ty, r_pred) in script_ctx.right_iter_preds {
+                if *r_ty == LeanTy::Scalar(ScalarTy::U8) && l_pred != r_pred && u8_bridges.len() < 8
+                {
+                    u8_bridges.push(format!(
+                        "(try rw [show {l_pred} = {r_pred} by funext __vein_y; first | bv_decide (config := {{ acNf := true }}) | bv_decide | grind | decide])"
+                    ));
+                }
+            }
+        }
+        // Bridge outer `Str`/`ByteSlice` predicates (e.g. `s.split('/').all(...)`) first so
+        // nested byte-predicate rewrites can apply inside their `funext` proof.
         let mut emitted_bridges = 0usize;
         for (l_ty, l_pred) in script_ctx.left_iter_preds {
+            if !matches!(l_ty, LeanTy::Str | LeanTy::ByteSlice) {
+                continue;
+            }
             for (r_ty, r_pred) in script_ctx.right_iter_preds {
                 if l_ty == r_ty && l_pred != r_pred && emitted_bridges < 16 {
                     emitted_bridges += 1;
+                    let mut inner_steps = String::new();
+                    if script_ctx.uses_list_any {
+                        inner_steps.push_str("(try simp only [List.any_eq_not_all_not]); ");
+                    }
+                    for ub in &u8_bridges {
+                        let _ = write!(inner_steps, "{ub}; ");
+                    }
+                    if script_ctx.uses_list_any {
+                        inner_steps.push_str("(try simp only [Bool.not_not]); ");
+                    }
                     let _ = writeln!(
                         body,
-                        "  all_goals try rw [show {l_pred} = {r_pred} by funext __vein_x; first | bv_decide (config := {{ acNf := true }}) | bv_decide | grind]"
+                        "  all_goals try rw [show {l_pred} = {r_pred} by funext __vein_x; {inner_steps}(first | bv_decide (config := {{ acNf := true }}) | bv_decide | grind | decide)]"
                     );
                 }
             }
+        }
+        // Bridge top-level `UInt8` predicates via `funext` + `bv_decide`.
+        for (l_ty, l_pred) in script_ctx.left_iter_preds {
+            if *l_ty != LeanTy::Scalar(ScalarTy::U8) {
+                continue;
+            }
+            for (r_ty, r_pred) in script_ctx.right_iter_preds {
+                if *r_ty == LeanTy::Scalar(ScalarTy::U8) && l_pred != r_pred && emitted_bridges < 16
+                {
+                    emitted_bridges += 1;
+                    let _ = writeln!(
+                        body,
+                        "  all_goals try rw [show {l_pred} = {r_pred} by funext __vein_x; first | bv_decide (config := {{ acNf := true }}) | bv_decide | grind | decide]"
+                    );
+                }
+            }
+        }
+        if script_ctx.uses_list_any {
+            let _ = writeln!(body, "  all_goals try simp only [Bool.not_not]");
         }
         let leaf_first = "first | with_reducible rfl | rfl | bv_decide (config := { acNf := true }) | bv_decide | ac_rfl | grind | decide | omega | simp";
         let _ = writeln!(body, "  all_goals");
@@ -4773,9 +6365,10 @@ fn emit_proof_tactic_script(body: &mut String, script_ctx: &ProofScriptContext<'
         let _ = writeln!(body, "    | decide");
         let _ = writeln!(body, "    | omega");
         let _ = writeln!(body, "    | simp");
+        let _ = writeln!(body, "    | ({peel_ctors}; all_goals {leaf_first})");
         let _ = writeln!(
             body,
-            "    | (try dsimp only; repeat split; all_goals first | {leaf_first} | (exfalso; first | bv_decide (config := {{ acNf := true }}) | bv_decide | grind | omega))"
+            "    | (try dsimp only; repeat split; all_goals first | {leaf_first} | (exfalso; first | bv_decide (config := {{ acNf := true }}) | bv_decide | grind | omega) | ({peel_ctors}; all_goals {leaf_first}))"
         );
         return;
     }
@@ -4803,7 +6396,6 @@ fn emit_proof_tactic_script(body: &mut String, script_ctx: &ProofScriptContext<'
         "    "
     };
     let leaf_first = "first | with_reducible rfl | bv_decide (config := { acNf := true }) | bv_decide | rfl | ac_rfl | grind | decide | omega | simp";
-    let peel_ctors = "repeat (first | apply congrArg Option.some | apply congrArg Except.ok | apply congrArg Except.error | apply congrArg₂ Prod.mk)";
     let _ = writeln!(body, "{indent}first");
     let _ = writeln!(body, "{indent}| with_reducible rfl");
     let _ = writeln!(body, "{indent}| bv_decide (config := {{ acNf := true }})");
@@ -4825,6 +6417,57 @@ fn emit_proof_tactic_script(body: &mut String, script_ctx: &ProofScriptContext<'
 // Public Synthesis API
 // ---------------------------------------------------------------------------
 
+const LEAN_STRIP_PREFIX_HELPER: &str = concat!(
+    "def __vein_stripPrefix {α : Type} [BEq α] : List α → List α → Option (List α)\n",
+    "  | rest, [] => Option.some rest\n",
+    "  | x :: rest, p :: ps => if x == p then __vein_stripPrefix rest ps else Option.none\n",
+    "  | [], _ :: _ => Option.none\n\n",
+);
+
+const LEAN_SPLIT_BYTE_HELPER: &str = concat!(
+    "def __vein_splitByte (xs : List UInt8) (sep : UInt8) : List (List UInt8) :=\n",
+    "  let rec go : List UInt8 → List UInt8 → List (List UInt8)\n",
+    "    | acc, [] => [acc.reverse]\n",
+    "    | acc, b :: rest =>\n",
+    "      if b == sep then acc.reverse :: go [] rest\n",
+    "      else go (b :: acc) rest\n",
+    "  go [] xs\n\n",
+);
+
+/// Reconcile referenced flat ADT definitions between `left_ctx` and `right_ctx`, failing
+/// closed if any signature ADT is missing on either side or any shared ADT differs.
+fn reconcile_flat_adts(
+    left_ctx: &LeanSynthesisContext,
+    right_ctx: &LeanSynthesisContext,
+    sig_adts: &BTreeSet<String>,
+    all_needed: &BTreeSet<String>,
+) -> Option<FlatAdtMap> {
+    let mut merged: FlatAdtMap = BTreeMap::new();
+    let mut frontier: Vec<String> = all_needed.iter().cloned().collect();
+    let mut visited: BTreeSet<String> = all_needed.clone();
+    while let Some(name) = frontier.pop() {
+        let ldef = left_ctx.adts.get(&name);
+        let rdef = right_ctx.adts.get(&name);
+        if sig_adts.contains(&name) && (ldef.is_none() || rdef.is_none()) {
+            return None;
+        }
+        let chosen = match (ldef, rdef) {
+            (Some(l), Some(r)) if l == r => l.clone(),
+            (Some(_), Some(_)) => return None,
+            (Some(l), None) => l.clone(),
+            (None, Some(r)) => r.clone(),
+            (None, None) => return None,
+        };
+        for dep in chosen.direct_adt_deps() {
+            if visited.insert(dep.clone()) {
+                frontier.push(dep);
+            }
+        }
+        merged.insert(name, chosen);
+    }
+    Some(merged)
+}
+
 fn render_lean_equiv_body(
     left: &syn::ItemFn,
     right: &syn::ItemFn,
@@ -4832,8 +6475,8 @@ fn render_lean_equiv_body(
     right_ctx: &LeanSynthesisContext,
     theorem_name: &str,
 ) -> Option<String> {
-    let (left_params, left_ret) = extract_pure_sig(left)?;
-    let (right_params, right_ret) = extract_pure_sig(right)?;
+    let (left_params, left_ret) = extract_pure_sig_with_adts(left, &left_ctx.adts)?;
+    let (right_params, right_ret) = extract_pure_sig_with_adts(right, &right_ctx.adts)?;
     if left_ret != right_ret || left_params.len() != right_params.len() {
         return None;
     }
@@ -4841,6 +6484,12 @@ fn render_lean_equiv_body(
         if lt != rt {
             return None;
         }
+    }
+
+    let mut sig_adts = BTreeSet::new();
+    left_ret.collect_adt_names(&mut sig_adts);
+    for (_, ty) in &left_params {
+        ty.collect_adt_names(&mut sig_adts);
     }
 
     let mut left_tr = LeanTranslator::new(left_ret.clone(), left_ctx);
@@ -4858,6 +6507,12 @@ fn render_lean_equiv_body(
         right_lean_params.push(format!("({lname} : {})", ty.lean_type()));
     }
     let right_body = right_tr.translate_block(&right.block, &right_ret)?;
+
+    let mut all_adts = sig_adts.clone();
+    all_adts.extend(left_tr.referenced_adts.iter().cloned());
+    all_adts.extend(right_tr.referenced_adts.iter().cloned());
+    let merged_adts = reconcile_flat_adts(left_ctx, right_ctx, &sig_adts, &all_adts)?;
+    let adt_decls = render_lean_adt_decls(&all_adts, &merged_adts)?;
 
     let thm_ident = sanitize_lean_ident(theorem_name);
     let ret_lean = left_ret.lean_type();
@@ -4899,17 +6554,14 @@ fn render_lean_equiv_body(
     };
 
     let mut body = String::new();
+    if !adt_decls.is_empty() {
+        body.push_str(&adt_decls);
+    }
     if left_tr.needs_strip_prefix || right_tr.needs_strip_prefix {
-        let _ = writeln!(
-            body,
-            "def __vein_stripPrefix {{α : Type}} [BEq α] : List α → List α → Option (List α)"
-        );
-        let _ = writeln!(body, "  | rest, [] => Option.some rest");
-        let _ = writeln!(
-            body,
-            "  | x :: rest, p :: ps => if x == p then __vein_stripPrefix rest ps else Option.none"
-        );
-        let _ = writeln!(body, "  | [], _ :: _ => Option.none\n");
+        body.push_str(LEAN_STRIP_PREFIX_HELPER);
+    }
+    if left_tr.needs_split_byte || right_tr.needs_split_byte {
+        body.push_str(LEAN_SPLIT_BYTE_HELPER);
     }
     let _ = writeln!(body, "def __vein_left{left_sig_args} : {ret_lean} :=");
     let _ = writeln!(body, "  {left_body}\n");
@@ -4920,6 +6572,7 @@ fn render_lean_equiv_body(
     let script_ctx = ProofScriptContext {
         params: &left_params,
         ret_ty: &left_ret,
+        adts: &merged_adts,
         uses_list_any: left_tr.uses_list_any || right_tr.uses_list_any,
         left_iter_preds: &left_tr.iter_predicates,
         right_iter_preds: &right_tr.iter_predicates,
@@ -4955,14 +6608,14 @@ pub(crate) fn extract_lean_sig_key(func: &syn::ItemFn) -> Option<String> {
 }
 
 struct ImplicationProbeInput<'a> {
+    preamble_defs: &'a str,
     left_def: &'a str,
     right_def: &'a str,
-    strip_prefix_def: &'a str,
     proof_param_clause: &'a str,
     antecedent_call: &'a str,
     consequent_call: &'a str,
-    antecedent_preds: &'a BTreeSet<(ScalarTy, String)>,
-    consequent_preds: &'a BTreeSet<(ScalarTy, String)>,
+    antecedent_preds: &'a BTreeSet<(LeanTy, String)>,
+    consequent_preds: &'a BTreeSet<(LeanTy, String)>,
 }
 
 fn render_implication_probe(input: &ImplicationProbeInput<'_>) -> Option<String> {
@@ -4970,8 +6623,8 @@ fn render_implication_probe(input: &ImplicationProbeInput<'_>) -> Option<String>
     let _ = writeln!(out, "{LEAN_EQUIV_HEADER}");
     let _ = writeln!(out, "import Std.Tactic.BVDecide\n");
     let _ = writeln!(out, "set_option linter.unusedVariables false\n");
-    if !input.strip_prefix_def.is_empty() {
-        out.push_str(input.strip_prefix_def);
+    if !input.preamble_defs.is_empty() {
+        out.push_str(input.preamble_defs);
     }
     out.push_str(input.left_def);
     out.push_str(input.right_def);
@@ -4996,7 +6649,10 @@ fn render_implication_probe(input: &ImplicationProbeInput<'_>) -> Option<String>
     let mut bridges = 0usize;
     for (lt, lp) in input.antecedent_preds {
         for (rt, rp) in input.consequent_preds {
-            if *lt == ScalarTy::U8 && *rt == ScalarTy::U8 && bridges < 8 {
+            if *lt == LeanTy::Scalar(ScalarTy::U8)
+                && *rt == LeanTy::Scalar(ScalarTy::U8)
+                && bridges < 8
+            {
                 bridges += 1;
                 let _ = writeln!(
                     out,
@@ -5018,10 +6674,16 @@ pub(crate) fn synthesize_lean_drift_probes(
     right_ctx: &LeanSynthesisContext,
 ) -> Option<LeanDriftProbes> {
     let equiv_lean = synthesize_lean_equiv_theorem_with_context(left, right, left_ctx, right_ctx)?;
-    let (left_params, left_ret) = extract_pure_sig(left)?;
-    let (right_params, right_ret) = extract_pure_sig(right)?;
+    let (left_params, left_ret) = extract_pure_sig_with_adts(left, &left_ctx.adts)?;
+    let (right_params, right_ret) = extract_pure_sig_with_adts(right, &right_ctx.adts)?;
     if left_ret != right_ret || left_params.len() != right_params.len() {
         return None;
+    }
+
+    let mut sig_adts = BTreeSet::new();
+    left_ret.collect_adt_names(&mut sig_adts);
+    for (_, ty) in &left_params {
+        ty.collect_adt_names(&mut sig_adts);
     }
 
     let mut left_tr = LeanTranslator::new(left_ret.clone(), left_ctx);
@@ -5040,6 +6702,12 @@ pub(crate) fn synthesize_lean_drift_probes(
     }
     let right_body = right_tr.translate_block(&right.block, &right_ret)?;
 
+    let mut all_adts = sig_adts.clone();
+    all_adts.extend(left_tr.referenced_adts.iter().cloned());
+    all_adts.extend(right_tr.referenced_adts.iter().cloned());
+    let merged_adts = reconcile_flat_adts(left_ctx, right_ctx, &sig_adts, &all_adts)?;
+    let adt_decls = render_lean_adt_decls(&all_adts, &merged_adts)?;
+
     let ret_lean = left_ret.lean_type();
     let left_sig_args = if left_lean_params.is_empty() {
         String::new()
@@ -5053,16 +6721,13 @@ pub(crate) fn synthesize_lean_drift_probes(
     };
     let left_def = format!("def __vein_left{left_sig_args} : {ret_lean} :=\n  {left_body}\n\n");
     let right_def = format!("def __vein_right{right_sig_args} : {ret_lean} :=\n  {right_body}\n\n");
-    let strip_prefix_def = if left_tr.needs_strip_prefix || right_tr.needs_strip_prefix {
-        concat!(
-            "def __vein_stripPrefix {α : Type} [BEq α] : List α → List α → Option (List α)\n",
-            "  | rest, [] => Option.some rest\n",
-            "  | x :: rest, p :: ps => if x == p then __vein_stripPrefix rest ps else Option.none\n",
-            "  | [], _ :: _ => Option.none\n\n",
-        )
-    } else {
-        ""
-    };
+    let mut preamble_defs = adt_decls;
+    if left_tr.needs_strip_prefix || right_tr.needs_strip_prefix {
+        preamble_defs.push_str(LEAN_STRIP_PREFIX_HELPER);
+    }
+    if left_tr.needs_split_byte || right_tr.needs_split_byte {
+        preamble_defs.push_str(LEAN_SPLIT_BYTE_HELPER);
+    }
 
     let proof_params: Vec<String> = left_params
         .iter()
@@ -5092,9 +6757,9 @@ pub(crate) fn synthesize_lean_drift_probes(
         if left_ret == LeanTy::Scalar(ScalarTy::Bool) {
             (
                 render_implication_probe(&ImplicationProbeInput {
+                    preamble_defs: &preamble_defs,
                     left_def: &left_def,
                     right_def: &right_def,
-                    strip_prefix_def,
                     proof_param_clause: &proof_param_clause,
                     antecedent_call: &left_call,
                     consequent_call: &right_call,
@@ -5102,9 +6767,9 @@ pub(crate) fn synthesize_lean_drift_probes(
                     consequent_preds: &right_tr.iter_predicates,
                 }),
                 render_implication_probe(&ImplicationProbeInput {
+                    preamble_defs: &preamble_defs,
                     left_def: &left_def,
                     right_def: &right_def,
-                    strip_prefix_def,
                     proof_param_clause: &proof_param_clause,
                     antecedent_call: &right_call,
                     consequent_call: &left_call,
@@ -5120,6 +6785,16 @@ pub(crate) fn synthesize_lean_drift_probes(
     // - For pure scalar functions, directly run `bv_decide` on `__vein_left = __vein_right`.
     // - For byte-slice / `&str` functions with single closed `UInt8` predicates, compare the
     //   byte predicates pointwise so `bv_decide` reports the exact diverging byte (e.g. `b = 65` = `'A'`).
+    let u8_preds_left: Vec<&String> = left_tr
+        .iter_predicates
+        .iter()
+        .filter_map(|(t, p)| (*t == LeanTy::Scalar(ScalarTy::U8)).then_some(p))
+        .collect();
+    let u8_preds_right: Vec<&String> = right_tr
+        .iter_predicates
+        .iter()
+        .filter_map(|(t, p)| (*t == LeanTy::Scalar(ScalarTy::U8)).then_some(p))
+        .collect();
     let pointwise_cex_lean = if left_params.iter().all(|(_, ty)| ty.as_scalar().is_some())
         && left_ret.as_scalar().is_some()
     {
@@ -5134,14 +6809,12 @@ pub(crate) fn synthesize_lean_drift_probes(
         let _ = writeln!(cex, "  unfold __vein_left __vein_right");
         let _ = writeln!(cex, "  bv_decide");
         Some(cex)
-    } else if left_tr.iter_predicates.len() == 1
-        && right_tr.iter_predicates.len() == 1
-        && let (Some((ScalarTy::U8, lp)), Some((ScalarTy::U8, rp))) = (
-            left_tr.iter_predicates.iter().next(),
-            right_tr.iter_predicates.iter().next(),
-        )
-        && lp != rp
+    } else if u8_preds_left.len() == 1
+        && u8_preds_right.len() == 1
+        && u8_preds_left[0] != u8_preds_right[0]
     {
+        let lp = u8_preds_left[0];
+        let rp = u8_preds_right[0];
         let mut cex = String::new();
         let _ = writeln!(cex, "{LEAN_EQUIV_HEADER}");
         let _ = writeln!(cex, "import Std.Tactic.BVDecide\n");
@@ -5554,9 +7227,7 @@ mod tests {
         let tf_a = parse_fn(
             "pub fn exceeds_a(count: usize, limit: u32) -> bool { u32::try_from(count).map_or(true, |v| v > limit) }",
         );
-        let tf_b = parse_fn(
-            "pub fn exceeds_b(n: usize, max: u32) -> bool { n > (max as usize) }",
-        );
+        let tf_b = parse_fn("pub fn exceeds_b(n: usize, max: u32) -> bool { n > (max as usize) }");
         let lean_tf = synthesize_lean_equiv_theorem(&tf_a, &tf_b)
             .expect("should synthesize Lean 4 proof for u32::try_from + map_or");
         assert!(check_lean_proof_soundness_tokens(&lean_tf).is_ok());
@@ -5673,5 +7344,169 @@ mod tests {
         assert!(bundle.contains("namespace VeinEquiv_001_f_g"), "{bundle}");
         assert!(bundle.contains("namespace VeinEquiv_002_f_g"), "{bundle}");
         assert!(check_lean_proof_soundness_tokens(&bundle).is_ok());
+    }
+
+    #[test]
+    fn wave21_split_byte_and_guarded_slice_synthesis() {
+        let a = parse_fn(
+            r#"
+            pub fn valid_path_a(s: &str) -> bool {
+                s.split('/').all(|p| !p.is_empty() && p != "." && p != "..")
+            }
+            "#,
+        );
+        let b = parse_fn(
+            r#"
+            pub fn valid_path_b(s: &str) -> bool {
+                for p in s.split('/') {
+                    if p.is_empty() || p == "." || p == ".." {
+                        return false;
+                    }
+                }
+                true
+            }
+            "#,
+        );
+        let lean = synthesize_lean_equiv_theorem(&a, &b).expect("split('/') should synthesize");
+        assert!(lean.contains("def __vein_splitByte"), "{lean}");
+        assert!(lean.contains("(47 : UInt8)"), "{lean}");
+        assert!(check_lean_proof_soundness_tokens(&lean).is_ok());
+
+        // Byte-slice literal `.contains(&c)` emits bv_decide-native disjunction (not `List.contains`).
+        let c1 = parse_fn(
+            r#"
+            pub fn ok_byte_a(b: u8) -> bool {
+                b"_.-".contains(&b)
+            }
+            "#,
+        );
+        let c2 = parse_fn(
+            r#"
+            pub fn ok_byte_b(b: u8) -> bool {
+                matches!(b, b'-' | b'.' | b'_')
+            }
+            "#,
+        );
+        let byte_lean =
+            synthesize_lean_equiv_theorem(&c1, &c2).expect("byte-set contains should synthesize");
+        assert!(!byte_lean.contains("List.contains"), "{byte_lean}");
+        assert!(check_lean_proof_soundness_tokens(&byte_lean).is_ok());
+
+        // Unguarded `bytes[1..]` and `bytes[0]` MUST fail closed (return None).
+        let bad_tail = parse_fn(
+            r#"
+            pub fn unguarded_tail(bytes: &[u8]) -> bool {
+                bytes[1..].iter().all(|&b| b.is_ascii_alphanumeric())
+            }
+            "#,
+        );
+        assert!(synthesize_lean_equiv_theorem(&bad_tail, &bad_tail).is_none());
+
+        let bad_zero = parse_fn(
+            r#"
+            pub fn unguarded_zero(bytes: &[u8]) -> bool {
+                bytes[0] == b'a'
+            }
+            "#,
+        );
+        assert!(synthesize_lean_equiv_theorem(&bad_zero, &bad_zero).is_none());
+
+        // Guarded `bytes[1..]` and `bytes.first()` / `bytes.get(0)` synthesize cleanly.
+        let good_a = parse_fn(
+            r#"
+            pub fn guarded_a(bytes: &[u8]) -> bool {
+                if bytes.is_empty() {
+                    return false;
+                }
+                bytes.first().copied().is_some_and(|b| b.is_ascii_lowercase())
+                    && bytes[1..].iter().all(|&b| b.is_ascii_alphanumeric())
+            }
+            "#,
+        );
+        let good_b = parse_fn(
+            r#"
+            pub fn guarded_b(bytes: &[u8]) -> bool {
+                bytes.len() >= 1
+                    && bytes.get(0).copied().is_some_and(|b| b.is_ascii_lowercase())
+                    && bytes[1..].iter().copied().all(|b| b.is_ascii_alphanumeric())
+            }
+            "#,
+        );
+        let guarded_lean = synthesize_lean_equiv_theorem(&good_a, &good_b)
+            .expect("guarded slice should synthesize");
+        assert!(guarded_lean.contains(".head?"), "{guarded_lean}");
+        assert!(guarded_lean.contains(".drop 1"), "{guarded_lean}");
+        assert!(check_lean_proof_soundness_tokens(&guarded_lean).is_ok());
+    }
+
+    #[test]
+    fn wave21_collect_flat_adts_and_context_synthesis() {
+        let src = r#"
+            pub enum OutputBlocker {
+                NarDigestInvalid,
+                MissingSize,
+                BadCount(u32),
+            }
+
+            pub struct NarSummaryFacts<'a> {
+                pub digest_ok: bool,
+                pub size: Option<u64>,
+                pub tag: &'a str,
+            }
+
+            // Unsupported ADTs must be skipped without breaking valid ones:
+            pub struct GenericBox<T> { pub v: T }
+            pub enum Recursive { Node(Box<Recursive>), Nil }
+            pub enum ExplicitDisc { A = 1, B = 2 }
+            pub enum StructVariant { Named { x: u32 } }
+            #[cfg(feature = "extra")]
+            pub struct CfgOnly { pub flag: bool }
+
+            pub fn admit_a(facts: NarSummaryFacts<'_>) -> Result<(), OutputBlocker> {
+                if !facts.digest_ok {
+                    return Err(OutputBlocker::NarDigestInvalid);
+                }
+                if facts.size.is_none() {
+                    return Err(OutputBlocker::MissingSize);
+                }
+                Ok(())
+            }
+
+            pub fn admit_b(f: NarSummaryFacts<'_>) -> Result<(), OutputBlocker> {
+                if !f.digest_ok {
+                    Err(OutputBlocker::NarDigestInvalid)
+                } else if f.size.is_none() {
+                    Err(OutputBlocker::MissingSize)
+                } else {
+                    Ok(())
+                }
+            }
+        "#;
+        let file = syn::parse_file(src).expect("valid Rust");
+        let adts = collect_flat_adts(&file.items);
+        assert!(adts.contains_key("OutputBlocker"));
+        assert!(adts.contains_key("NarSummaryFacts"));
+        assert!(!adts.contains_key("GenericBox"));
+        assert!(!adts.contains_key("Recursive"));
+        assert!(!adts.contains_key("ExplicitDisc"));
+        assert!(!adts.contains_key("StructVariant"));
+        assert!(!adts.contains_key("CfgOnly"));
+
+        // Verify backwards-compatible `LeanSynthesisContext::new` + `with_adts`.
+        let ctx = LeanSynthesisContext::new(BTreeMap::new(), BTreeMap::new()).with_adts(adts);
+        let fns: Vec<&syn::ItemFn> = file
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                syn::Item::Fn(f) => Some(f),
+                _ => None,
+            })
+            .collect();
+        let lean = synthesize_lean_equiv_theorem_with_context(fns[0], fns[1], &ctx, &ctx)
+            .expect("flat struct+enum admission should synthesize");
+        assert!(lean.contains("inductive OutputBlocker where"), "{lean}");
+        assert!(lean.contains("structure NarSummaryFacts where"), "{lean}");
+        assert!(lean.contains("deriving BEq, DecidableEq"), "{lean}");
+        assert!(check_lean_proof_soundness_tokens(&lean).is_ok());
     }
 }

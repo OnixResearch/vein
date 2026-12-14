@@ -14,6 +14,10 @@ use std::fmt::Write as _;
 
 use syn::visit::Visit;
 
+use crate::extract::lean_proof::{
+    FlatAdtMap, collect_flat_adts, collect_nonempty_vars_from_cond, expr_nonneg_int_lit,
+    expr_seq_base_ident,
+};
 use crate::extract::{
     LeanSynthesisContext, synthesize_differential_test, synthesize_lean_equiv_theorem_with_context,
     synthesize_vermilion_equiv_harness,
@@ -41,11 +45,13 @@ const MAX_HELPER_INLINE_DEPTH: usize = 2;
 /// Primitive literal in [`AlgoExpr`].
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum AlgoLit {
+    Unit,
     Bool(bool),
     Int(i128),
     Char(char),
     Byte(u8),
     Str(String),
+    ByteStr(Vec<u8>),
 }
 
 /// Pure unary operator in [`AlgoExpr`].
@@ -72,6 +78,10 @@ pub enum AlgoBinOp {
     WrappingAdd,
     WrappingSub,
     WrappingMul,
+    CheckedAdd,
+    CheckedSub,
+    SaturatingAdd,
+    SaturatingSub,
     BitOr,
     BitXor,
     BitAnd,
@@ -87,6 +97,8 @@ impl AlgoBinOp {
                 | Self::Ne
                 | Self::Add
                 | Self::WrappingAdd
+                | Self::CheckedAdd
+                | Self::SaturatingAdd
                 | Self::Mul
                 | Self::WrappingMul
                 | Self::BitOr
@@ -133,6 +145,10 @@ impl AlgoBinOp {
             Self::WrappingAdd => "wrapping_add",
             Self::WrappingSub => "wrapping_sub",
             Self::WrappingMul => "wrapping_mul",
+            Self::CheckedAdd => "checked_add",
+            Self::CheckedSub => "checked_sub",
+            Self::SaturatingAdd => "saturating_add",
+            Self::SaturatingSub => "saturating_sub",
             Self::BitOr => "bitor",
             Self::BitXor => "bitxor",
             Self::BitAnd => "bitand",
@@ -171,11 +187,38 @@ pub enum AlgoExpr {
     },
     Bytes(Box<AlgoExpr>),
     Chars(Box<AlgoExpr>),
+    SplitByte {
+        input: Box<AlgoExpr>,
+        sep: u8,
+    },
     Len(Box<AlgoExpr>),
+    SliceFirst(Box<AlgoExpr>),
+    SliceTail(Box<AlgoExpr>),
+    SliceGetTail(Box<AlgoExpr>),
+    SliceIndexZero(Box<AlgoExpr>),
     IsAsciiLowerHex(Box<AlgoExpr>),
     IsAsciiHexDigit(Box<AlgoExpr>),
     IsAsciiDigit(Box<AlgoExpr>),
     IsAsciiUppercase(Box<AlgoExpr>),
+    IsAsciiLowercase(Box<AlgoExpr>),
+    IsAsciiAlphabetic(Box<AlgoExpr>),
+    IsAsciiAlphanumeric(Box<AlgoExpr>),
+    ByteSetContains {
+        needle: Box<AlgoExpr>,
+        bytes: Vec<u8>,
+    },
+    Contains(Box<AlgoExpr>, Box<AlgoExpr>),
+    IntTryFrom {
+        target: String,
+        value: Box<AlgoExpr>,
+    },
+    ResultOk(Box<AlgoExpr>),
+    MapOr {
+        scrut: Box<AlgoExpr>,
+        default: Box<AlgoExpr>,
+        binder: usize,
+        body: Box<AlgoExpr>,
+    },
     OptionIsSomeAnd {
         opt: Box<AlgoExpr>,
         binder: usize,
@@ -186,6 +229,7 @@ pub enum AlgoExpr {
         default: Box<AlgoExpr>,
     },
     StripPrefix(Box<AlgoExpr>, Box<AlgoExpr>),
+    Field(Box<AlgoExpr>, String),
     If {
         cond: Box<AlgoExpr>,
         then_e: Box<AlgoExpr>,
@@ -205,12 +249,25 @@ impl AlgoExpr {
             Self::Unary(_, a)
             | Self::Bytes(a)
             | Self::Chars(a)
+            | Self::SplitByte { input: a, .. }
             | Self::Len(a)
+            | Self::SliceFirst(a)
+            | Self::SliceTail(a)
+            | Self::SliceGetTail(a)
+            | Self::SliceIndexZero(a)
             | Self::IsAsciiLowerHex(a)
             | Self::IsAsciiHexDigit(a)
             | Self::IsAsciiDigit(a)
-            | Self::IsAsciiUppercase(a) => 1 + a.node_count(),
+            | Self::IsAsciiUppercase(a)
+            | Self::IsAsciiLowercase(a)
+            | Self::IsAsciiAlphabetic(a)
+            | Self::IsAsciiAlphanumeric(a)
+            | Self::ByteSetContains { needle: a, .. }
+            | Self::IntTryFrom { value: a, .. }
+            | Self::ResultOk(a)
+            | Self::Field(a, _) => 1 + a.node_count(),
             Self::Binary(_, a, b)
+            | Self::Contains(a, b)
             | Self::OptionUnwrapOr { opt: a, default: b }
             | Self::StripPrefix(a, b) => 1 + a.node_count() + b.node_count(),
             Self::IterAll { iter, pred, .. }
@@ -218,6 +275,12 @@ impl AlgoExpr {
             | Self::OptionIsSomeAnd {
                 opt: iter, pred, ..
             } => 1 + iter.node_count() + pred.node_count(),
+            Self::MapOr {
+                scrut,
+                default,
+                body,
+                ..
+            } => 1 + scrut.node_count() + default.node_count() + body.node_count(),
             Self::IterFold {
                 iter, init, body, ..
             } => 1 + iter.node_count() + init.node_count() + body.node_count(),
@@ -292,7 +355,31 @@ impl AlgoExpr {
                 depth_shift,
                 budget,
             )?)),
+            Self::SplitByte { input, sep } => Self::SplitByte {
+                input: Box::new(input.substitute_params_inner(param_args, depth_shift, budget)?),
+                sep: *sep,
+            },
             Self::Len(a) => Self::Len(Box::new(a.substitute_params_inner(
+                param_args,
+                depth_shift,
+                budget,
+            )?)),
+            Self::SliceFirst(a) => Self::SliceFirst(Box::new(a.substitute_params_inner(
+                param_args,
+                depth_shift,
+                budget,
+            )?)),
+            Self::SliceTail(a) => Self::SliceTail(Box::new(a.substitute_params_inner(
+                param_args,
+                depth_shift,
+                budget,
+            )?)),
+            Self::SliceGetTail(a) => Self::SliceGetTail(Box::new(a.substitute_params_inner(
+                param_args,
+                depth_shift,
+                budget,
+            )?)),
+            Self::SliceIndexZero(a) => Self::SliceIndexZero(Box::new(a.substitute_params_inner(
                 param_args,
                 depth_shift,
                 budget,
@@ -311,6 +398,51 @@ impl AlgoExpr {
             Self::IsAsciiUppercase(a) => Self::IsAsciiUppercase(Box::new(
                 a.substitute_params_inner(param_args, depth_shift, budget)?,
             )),
+            Self::IsAsciiLowercase(a) => Self::IsAsciiLowercase(Box::new(
+                a.substitute_params_inner(param_args, depth_shift, budget)?,
+            )),
+            Self::IsAsciiAlphabetic(a) => Self::IsAsciiAlphabetic(Box::new(
+                a.substitute_params_inner(param_args, depth_shift, budget)?,
+            )),
+            Self::IsAsciiAlphanumeric(a) => Self::IsAsciiAlphanumeric(Box::new(
+                a.substitute_params_inner(param_args, depth_shift, budget)?,
+            )),
+            Self::ByteSetContains { needle, bytes } => Self::ByteSetContains {
+                needle: Box::new(needle.substitute_params_inner(
+                    param_args,
+                    depth_shift,
+                    budget,
+                )?),
+                bytes: bytes.clone(),
+            },
+            Self::Contains(a, b) => Self::Contains(
+                Box::new(a.substitute_params_inner(param_args, depth_shift, budget)?),
+                Box::new(b.substitute_params_inner(param_args, depth_shift, budget)?),
+            ),
+            Self::IntTryFrom { target, value } => Self::IntTryFrom {
+                target: target.clone(),
+                value: Box::new(value.substitute_params_inner(param_args, depth_shift, budget)?),
+            },
+            Self::ResultOk(a) => Self::ResultOk(Box::new(a.substitute_params_inner(
+                param_args,
+                depth_shift,
+                budget,
+            )?)),
+            Self::MapOr {
+                scrut,
+                default,
+                binder,
+                body,
+            } => Self::MapOr {
+                scrut: Box::new(scrut.substitute_params_inner(param_args, depth_shift, budget)?),
+                default: Box::new(default.substitute_params_inner(
+                    param_args,
+                    depth_shift,
+                    budget,
+                )?),
+                binder: *binder + depth_shift,
+                body: Box::new(body.substitute_params_inner(param_args, depth_shift, budget)?),
+            },
             Self::OptionIsSomeAnd { opt, binder, pred } => Self::OptionIsSomeAnd {
                 opt: Box::new(opt.substitute_params_inner(param_args, depth_shift, budget)?),
                 binder: *binder + depth_shift,
@@ -327,6 +459,10 @@ impl AlgoExpr {
             Self::StripPrefix(a, b) => Self::StripPrefix(
                 Box::new(a.substitute_params_inner(param_args, depth_shift, budget)?),
                 Box::new(b.substitute_params_inner(param_args, depth_shift, budget)?),
+            ),
+            Self::Field(a, name) => Self::Field(
+                Box::new(a.substitute_params_inner(param_args, depth_shift, budget)?),
+                name.clone(),
             ),
             Self::If {
                 cond,
@@ -366,6 +502,8 @@ impl AlgoExpr {
 struct LowerEnv<'h> {
     /// Active lexical bindings: name -> lowered expression.
     scopes: Vec<BTreeMap<String, AlgoExpr>>,
+    /// Variables provably non-empty (`len >= 1`) in the current control-flow path.
+    nonempty_vars: BTreeSet<String>,
     /// Current binder nesting depth (for alpha- and commutation-invariant `$B<depth>`).
     binder_depth: usize,
     /// Node budget counter to prevent exponential expansion.
@@ -380,11 +518,30 @@ impl<'h> LowerEnv<'h> {
     fn new(helpers: &'h BTreeMap<String, (usize, AlgoExpr)>) -> Self {
         Self {
             scopes: vec![BTreeMap::new()],
+            nonempty_vars: BTreeSet::new(),
             binder_depth: 0,
             nodes: 0,
             helpers,
             inline_depth: MAX_HELPER_INLINE_DEPTH,
         }
+    }
+
+    fn is_guarded_nonempty(&self, expr: &syn::Expr) -> bool {
+        expr_seq_base_ident(expr).is_some_and(|name| self.nonempty_vars.contains(&name))
+    }
+
+    fn with_extra_nonempty<T, F>(&mut self, extra: &BTreeSet<String>, f: F) -> T
+    where
+        F: FnOnce(&mut Self) -> T,
+    {
+        if extra.is_empty() {
+            return f(self);
+        }
+        let saved = self.nonempty_vars.clone();
+        self.nonempty_vars.extend(extra.iter().cloned());
+        let res = f(self);
+        self.nonempty_vars = saved;
+        res
     }
 
     fn charge(&mut self, count: usize) -> Option<()> {
@@ -405,6 +562,7 @@ impl<'h> LowerEnv<'h> {
     }
 
     fn bind(&mut self, name: String, expr: AlgoExpr) {
+        self.nonempty_vars.remove(&name);
         if let Some(top) = self.scopes.last_mut() {
             top.insert(name, expr);
         }
@@ -550,12 +708,10 @@ fn lower_stmts(stmts: &[syn::Stmt], env: &mut LowerEnv<'_>) -> Option<AlgoExpr> 
     let first = &stmts[0];
     let rest = &stmts[1..];
 
-    // 1. Local `let` binding (including mutable accumulator fold and `let Some(v) = opt else { ... }`).
+    // 1. Local `let` binding (including mutable accumulator fold and `let Some(v) / Ok(v) = ... else { ... }`).
     if let syn::Stmt::Local(local) = first {
         let init = local.init.as_ref()?;
 
-        // `let Some(v) = opt else { return false; }; rest` -> `OptionIsSomeAnd`
-        // `let Some(v) = opt else { return default; }; v` -> `OptionUnwrapOr`
         if let Some((_, diverge)) = &init.diverge {
             return lower_let_else(local, &init.expr, diverge, rest, env);
         }
@@ -566,20 +722,28 @@ fn lower_stmts(stmts: &[syn::Stmt], env: &mut LowerEnv<'_>) -> Option<AlgoExpr> 
             && let Some(syn::Stmt::Expr(syn::Expr::ForLoop(for_loop), _)) = rest.first()
             && let Some(fold_expr) = try_lower_fold_loop(&acc_name, &init.expr, for_loop, env)
         {
+            let saved_nonempty = env.nonempty_vars.clone();
             env.push_scope();
             env.bind(acc_name, fold_expr);
             let res = lower_stmts(&rest[1..], env);
             env.pop_scope();
+            env.nonempty_vars = saved_nonempty;
             return res;
         }
 
         // Immutable pure `let x = init; rest`
         let name = simple_pat_ident(&local.pat)?;
+        let init_is_nonempty = env.is_guarded_nonempty(&init.expr);
         let init_expr = lower_expr(&init.expr, env)?;
+        let saved_nonempty = env.nonempty_vars.clone();
         env.push_scope();
-        env.bind(name, init_expr);
+        env.bind(name.clone(), init_expr);
+        if init_is_nonempty {
+            env.nonempty_vars.insert(name);
+        }
         let res = lower_stmts(rest, env);
         env.pop_scope();
+        env.nonempty_vars = saved_nonempty;
         return res;
     }
 
@@ -589,8 +753,12 @@ fn lower_stmts(stmts: &[syn::Stmt], env: &mut LowerEnv<'_>) -> Option<AlgoExpr> 
         && let Some(ret_expr) = extract_single_return_from_block(&expr_if.then_branch)
     {
         let cond = lower_expr(&expr_if.cond, env)?;
-        let ret_val = lower_expr(ret_expr, env)?;
-        let tail = lower_stmts(rest, env)?;
+        let mut then_nonempty = BTreeSet::new();
+        collect_nonempty_vars_from_cond(&expr_if.cond, true, &mut then_nonempty);
+        let ret_val = env.with_extra_nonempty(&then_nonempty, |e| lower_expr(ret_expr, e))?;
+        let mut rest_nonempty = BTreeSet::new();
+        collect_nonempty_vars_from_cond(&expr_if.cond, false, &mut rest_nonempty);
+        let tail = env.with_extra_nonempty(&rest_nonempty, |e| lower_stmts(rest, e))?;
         env.charge(2)?;
         return Some(match ret_val {
             AlgoExpr::Lit(AlgoLit::Bool(false)) => AlgoExpr::Binary(
@@ -636,7 +804,7 @@ fn lower_let_else(
     rest: &[syn::Stmt],
     env: &mut LowerEnv<'_>,
 ) -> Option<AlgoExpr> {
-    let some_binder = extract_some_pat_ident(&local.pat)?;
+    let some_binder = extract_some_or_ok_pat_ident(&local.pat)?;
     let diverge_ret = match diverge {
         syn::Expr::Block(eb) => extract_single_return_from_block(&eb.block)?,
         syn::Expr::Return(r) => r.expr.as_deref()?,
@@ -645,29 +813,50 @@ fn lower_let_else(
     let opt_expr = lower_expr(scrutinee, env)?;
     let default_expr = lower_expr(diverge_ret, env)?;
     let binder_id = env.binder_depth;
+    let saved_nonempty = env.nonempty_vars.clone();
     env.binder_depth += 1;
     env.push_scope();
     env.bind(some_binder, AlgoExpr::Bound(binder_id));
     let body_expr = lower_stmts(rest, env);
     env.pop_scope();
     env.binder_depth -= 1;
+    env.nonempty_vars = saved_nonempty;
     let body_expr = body_expr?;
     env.charge(1)?;
 
-    if default_expr == AlgoExpr::Lit(AlgoLit::Bool(false)) {
-        return Some(AlgoExpr::OptionIsSomeAnd {
-            opt: Box::new(opt_expr),
-            binder: binder_id,
-            pred: Box::new(body_expr),
-        });
+    Some(build_map_or_expr(
+        opt_expr,
+        default_expr,
+        binder_id,
+        body_expr,
+    ))
+}
+
+fn build_map_or_expr(
+    scrut: AlgoExpr,
+    default: AlgoExpr,
+    binder: usize,
+    body: AlgoExpr,
+) -> AlgoExpr {
+    if default == AlgoExpr::Lit(AlgoLit::Bool(false)) {
+        return AlgoExpr::OptionIsSomeAnd {
+            opt: Box::new(scrut),
+            binder,
+            pred: Box::new(body),
+        };
     }
-    if body_expr == AlgoExpr::Bound(binder_id) {
-        return Some(AlgoExpr::OptionUnwrapOr {
-            opt: Box::new(opt_expr),
-            default: Box::new(default_expr),
-        });
+    if body == AlgoExpr::Bound(binder) {
+        return AlgoExpr::OptionUnwrapOr {
+            opt: Box::new(scrut),
+            default: Box::new(default),
+        };
     }
-    None
+    AlgoExpr::MapOr {
+        scrut: Box::new(scrut),
+        default: Box::new(default),
+        binder,
+        body: Box::new(body),
+    }
 }
 
 pub(crate) fn extract_single_return_from_block(block: &syn::Block) -> Option<&syn::Expr> {
@@ -685,35 +874,67 @@ fn try_lower_early_return_for_loop(
     rest: &[syn::Stmt],
     env: &mut LowerEnv<'_>,
 ) -> Option<AlgoExpr> {
-    if for_loop.label.is_some() || for_loop.body.stmts.len() != 1 {
+    if for_loop.label.is_some() || for_loop.body.stmts.is_empty() {
         return None;
     }
-    let syn::Stmt::Expr(syn::Expr::If(inner_if), _) = &for_loop.body.stmts[0] else {
-        return None;
-    };
-    if inner_if.else_branch.is_some() {
-        return None;
+    let mut guard_conds: Vec<&syn::Expr> = Vec::with_capacity(for_loop.body.stmts.len());
+    let mut expected_ret_lit: Option<bool> = None;
+    for stmt in &for_loop.body.stmts {
+        let syn::Stmt::Expr(syn::Expr::If(inner_if), _) = stmt else {
+            return None;
+        };
+        if inner_if.else_branch.is_some() {
+            return None;
+        }
+        let ret_expr = extract_single_return_from_block(&inner_if.then_branch)?;
+        let ret_lit = match strip_parens_and_refs(ret_expr) {
+            syn::Expr::Lit(syn::ExprLit {
+                lit: syn::Lit::Bool(b),
+                ..
+            }) => b.value,
+            _ => return None,
+        };
+        if let Some(prev) = expected_ret_lit {
+            if prev != ret_lit {
+                return None;
+            }
+        } else {
+            expected_ret_lit = Some(ret_lit);
+        }
+        guard_conds.push(&inner_if.cond);
     }
-    let ret_expr = extract_single_return_from_block(&inner_if.then_branch)?;
-    let ret_lit = match strip_parens_and_refs(ret_expr) {
-        syn::Expr::Lit(syn::ExprLit {
-            lit: syn::Lit::Bool(b),
-            ..
-        }) => b.value,
-        _ => return None,
-    };
+    let ret_lit = expected_ret_lit?;
 
     let item_name = simple_pat_ident(&for_loop.pat)?;
     let iter_expr = lower_iter_expr(&for_loop.expr, env)?;
 
     let binder_id = env.binder_depth;
+    let saved_nonempty = env.nonempty_vars.clone();
     env.binder_depth += 1;
     env.push_scope();
     env.bind(item_name, AlgoExpr::Bound(binder_id));
-    let cond_expr = lower_expr(&inner_if.cond, env);
+    let mut cond_acc: Option<AlgoExpr> = None;
+    let mut ok = true;
+    for gc in guard_conds {
+        let Some(c) = lower_expr(gc, env) else {
+            ok = false;
+            break;
+        };
+        let mut extra_ne = BTreeSet::new();
+        collect_nonempty_vars_from_cond(gc, false, &mut extra_ne);
+        env.nonempty_vars.extend(extra_ne);
+        cond_acc = Some(match cond_acc {
+            None => c,
+            Some(prev) => AlgoExpr::Binary(AlgoBinOp::Or, Box::new(prev), Box::new(c)),
+        });
+    }
     env.pop_scope();
     env.binder_depth -= 1;
-    let cond_expr = cond_expr?;
+    env.nonempty_vars = saved_nonempty;
+    if !ok {
+        return None;
+    }
+    let cond_expr = cond_acc?;
 
     let tail_expr = lower_stmts(rest, env)?;
     env.charge(2)?;
@@ -768,6 +989,7 @@ fn try_lower_fold_loop(
 
     let acc_binder = env.binder_depth;
     let item_binder = env.binder_depth + 1;
+    let saved_nonempty = env.nonempty_vars.clone();
     env.binder_depth += 2;
     env.push_scope();
     env.bind(acc_name.to_owned(), AlgoExpr::Bound(acc_binder));
@@ -800,6 +1022,7 @@ fn try_lower_fold_loop(
 
     env.pop_scope();
     env.binder_depth -= 2;
+    env.nonempty_vars = saved_nonempty;
     let body_expr = body_expr?;
     env.charge(1)?;
 
@@ -832,28 +1055,46 @@ fn compound_assign_op(op: &syn::BinOp) -> Option<AlgoBinOp> {
 }
 
 /// Lower an iterator receiver expression, transparently stripping `.iter()`, `.into_iter()`,
-/// `.copied()`, `.cloned()`, and normalizing `.as_bytes()` to `Bytes`.
+/// `.copied()`, `.cloned()`, normalizing `.as_bytes()` to `Bytes`, and recognizing single-ASCII
+/// `s.split('/')`.
 fn lower_iter_expr(expr: &syn::Expr, env: &mut LowerEnv<'_>) -> Option<AlgoExpr> {
     let expr = strip_parens_and_refs(expr);
     if let syn::Expr::MethodCall(mc) = expr
         && mc.turbofish.is_none()
-        && mc.args.is_empty()
     {
-        match mc.method.to_string().as_str() {
-            "iter" | "into_iter" | "copied" | "cloned" => {
-                return lower_iter_expr(&mc.receiver, env);
-            }
-            "bytes" | "as_bytes" => {
+        if mc.method == "split" && mc.args.len() == 1 {
+            if let syn::Expr::Lit(syn::ExprLit {
+                lit: syn::Lit::Char(lc),
+                ..
+            }) = strip_parens_and_refs(&mc.args[0])
+                && lc.value().is_ascii()
+            {
                 let inner = lower_expr(&mc.receiver, env)?;
                 env.charge(1)?;
-                return Some(AlgoExpr::Bytes(Box::new(inner)));
+                return Some(AlgoExpr::SplitByte {
+                    input: Box::new(inner),
+                    sep: lc.value() as u8,
+                });
             }
-            "chars" => {
-                let inner = lower_expr(&mc.receiver, env)?;
-                env.charge(1)?;
-                return Some(AlgoExpr::Chars(Box::new(inner)));
+            return None;
+        }
+        if mc.args.is_empty() {
+            match mc.method.to_string().as_str() {
+                "iter" | "into_iter" | "copied" | "cloned" => {
+                    return lower_iter_expr(&mc.receiver, env);
+                }
+                "bytes" | "as_bytes" => {
+                    let inner = lower_expr(&mc.receiver, env)?;
+                    env.charge(1)?;
+                    return Some(AlgoExpr::Bytes(Box::new(inner)));
+                }
+                "chars" => {
+                    let inner = lower_expr(&mc.receiver, env)?;
+                    env.charge(1)?;
+                    return Some(AlgoExpr::Chars(Box::new(inner)));
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
     lower_expr(expr, env)
@@ -864,8 +1105,44 @@ fn lower_expr(expr: &syn::Expr, env: &mut LowerEnv<'_>) -> Option<AlgoExpr> {
     env.charge(1)?;
 
     match expr {
-        syn::Expr::Block(eb) if eb.label.is_none() => lower_stmts(&eb.block.stmts, env),
+        syn::Expr::Block(eb) if eb.label.is_none() => {
+            let saved_nonempty = env.nonempty_vars.clone();
+            let res = lower_stmts(&eb.block.stmts, env);
+            env.nonempty_vars = saved_nonempty;
+            res
+        }
         syn::Expr::Lit(el) => lower_lit(&el.lit),
+        syn::Expr::Tuple(et) if et.elems.is_empty() => Some(AlgoExpr::Lit(AlgoLit::Unit)),
+        syn::Expr::Field(ef) => {
+            let base = lower_expr(&ef.base, env)?;
+            let field_name = match &ef.member {
+                syn::Member::Named(id) => id.to_string(),
+                syn::Member::Unnamed(idx) => idx.index.to_string(),
+            };
+            Some(AlgoExpr::Field(Box::new(base), field_name))
+        }
+        syn::Expr::Index(ei) => {
+            // Strictly fail closed unless the slice variable is guarded by non-emptiness.
+            if !env.is_guarded_nonempty(&ei.expr) {
+                return None;
+            }
+            let base = lower_expr(&ei.expr, env)?;
+            match strip_parens_and_refs(&ei.index) {
+                syn::Expr::Range(er)
+                    if matches!(er.limits, syn::RangeLimits::HalfOpen(_)) && er.end.is_none() =>
+                {
+                    match er.start.as_deref().and_then(expr_nonneg_int_lit)? {
+                        0 => Some(base),
+                        1 => Some(AlgoExpr::SliceTail(Box::new(base))),
+                        _ => None,
+                    }
+                }
+                other if expr_nonneg_int_lit(other) == Some(0) => {
+                    Some(AlgoExpr::SliceIndexZero(Box::new(base)))
+                }
+                _ => None,
+            }
+        }
         syn::Expr::Path(ep) if ep.qself.is_none() => {
             if let Some(ident) = ep.path.get_ident() {
                 let name = ident.to_string();
@@ -913,7 +1190,13 @@ fn lower_expr(expr: &syn::Expr, env: &mut LowerEnv<'_>) -> Option<AlgoExpr> {
                 _ => return None,
             };
             let lhs = lower_expr(&b.left, env)?;
-            let rhs = lower_expr(&b.right, env)?;
+            let rhs = if matches!(op, AlgoBinOp::And | AlgoBinOp::Or) {
+                let mut rhs_nonempty = BTreeSet::new();
+                collect_nonempty_vars_from_cond(&b.left, op == AlgoBinOp::And, &mut rhs_nonempty);
+                env.with_extra_nonempty(&rhs_nonempty, |e| lower_expr(&b.right, e))?
+            } else {
+                lower_expr(&b.right, env)?
+            };
             Some(AlgoExpr::Binary(op, Box::new(lhs), Box::new(rhs)))
         }
         syn::Expr::If(ei) => lower_if_expr(ei, env),
@@ -932,6 +1215,7 @@ fn lower_lit(lit: &syn::Lit) -> Option<AlgoExpr> {
         syn::Lit::Char(c) => Some(AlgoExpr::Lit(AlgoLit::Char(c.value()))),
         syn::Lit::Byte(b) => Some(AlgoExpr::Lit(AlgoLit::Byte(b.value()))),
         syn::Lit::Str(s) => Some(AlgoExpr::Lit(AlgoLit::Str(s.value()))),
+        syn::Lit::ByteStr(bs) => Some(AlgoExpr::Lit(AlgoLit::ByteStr(bs.value()))),
         _ => None,
     }
 }
@@ -939,39 +1223,33 @@ fn lower_lit(lit: &syn::Lit) -> Option<AlgoExpr> {
 fn lower_if_expr(ei: &syn::ExprIf, env: &mut LowerEnv<'_>) -> Option<AlgoExpr> {
     let (_, else_syn) = ei.else_branch.as_ref()?;
 
-    // `if let Some(v) = opt { body } else { default }`
+    // `if let Some(v) | Ok(v) = scrut { body } else { default }`
     if let syn::Expr::Let(el) = strip_parens_and_refs(&ei.cond) {
-        let some_binder = extract_some_pat_ident(&el.pat)?;
+        let some_binder = extract_some_or_ok_pat_ident(&el.pat)?;
         let opt_expr = lower_expr(&el.expr, env)?;
         let else_expr = lower_expr(else_syn, env)?;
         let binder_id = env.binder_depth;
+        let saved_nonempty = env.nonempty_vars.clone();
         env.binder_depth += 1;
         env.push_scope();
         env.bind(some_binder, AlgoExpr::Bound(binder_id));
         let then_expr = lower_stmts(&ei.then_branch.stmts, env);
         env.pop_scope();
         env.binder_depth -= 1;
+        env.nonempty_vars = saved_nonempty;
         let then_expr = then_expr?;
 
-        if else_expr == AlgoExpr::Lit(AlgoLit::Bool(false)) {
-            return Some(AlgoExpr::OptionIsSomeAnd {
-                opt: Box::new(opt_expr),
-                binder: binder_id,
-                pred: Box::new(then_expr),
-            });
-        }
-        if then_expr == AlgoExpr::Bound(binder_id) {
-            return Some(AlgoExpr::OptionUnwrapOr {
-                opt: Box::new(opt_expr),
-                default: Box::new(else_expr),
-            });
-        }
-        return None;
+        return Some(build_map_or_expr(opt_expr, else_expr, binder_id, then_expr));
     }
 
     let cond = lower_expr(&ei.cond, env)?;
-    let then_e = lower_stmts(&ei.then_branch.stmts, env)?;
-    let else_e = lower_expr(else_syn, env)?;
+    let mut then_nonempty = BTreeSet::new();
+    collect_nonempty_vars_from_cond(&ei.cond, true, &mut then_nonempty);
+    let then_e =
+        env.with_extra_nonempty(&then_nonempty, |e| lower_stmts(&ei.then_branch.stmts, e))?;
+    let mut else_nonempty = BTreeSet::new();
+    collect_nonempty_vars_from_cond(&ei.cond, false, &mut else_nonempty);
+    let else_e = env.with_extra_nonempty(&else_nonempty, |e| lower_expr(else_syn, e))?;
     Some(AlgoExpr::If {
         cond: Box::new(cond),
         then_e: Box::new(then_e),
@@ -979,18 +1257,18 @@ fn lower_if_expr(ei: &syn::ExprIf, env: &mut LowerEnv<'_>) -> Option<AlgoExpr> {
     })
 }
 
-fn extract_some_pat_ident(pat: &syn::Pat) -> Option<String> {
+fn extract_some_or_ok_pat_ident(pat: &syn::Pat) -> Option<String> {
     let syn::Pat::TupleStruct(pts) = pat else {
         return None;
     };
     let last = pts.path.segments.last()?;
-    if last.ident != "Some" || pts.elems.len() != 1 {
+    if !matches!(last.ident.to_string().as_str(), "Some" | "Ok") || pts.elems.len() != 1 {
         return None;
     }
     simple_pat_ident(&pts.elems[0])
 }
 
-fn is_none_or_wild_pat(pat: &syn::Pat) -> bool {
+fn is_none_err_or_wild_pat(pat: &syn::Pat) -> bool {
     match pat {
         syn::Pat::Wild(_) => true,
         syn::Pat::Ident(pi) if pi.subpat.is_none() && pi.ident == "None" => true,
@@ -999,6 +1277,15 @@ fn is_none_or_wild_pat(pat: &syn::Pat) -> bool {
             .segments
             .last()
             .is_some_and(|seg| seg.ident == "None"),
+        syn::Pat::TupleStruct(pts) => {
+            pts.path
+                .segments
+                .last()
+                .is_some_and(|seg| seg.ident == "Err")
+                && pts.elems.len() == 1
+                && matches!(pts.elems[0], syn::Pat::Wild(_))
+        }
+        syn::Pat::Paren(pp) => is_none_err_or_wild_pat(&pp.pat),
         _ => false,
     }
 }
@@ -1007,45 +1294,34 @@ fn lower_match_expr(em: &syn::ExprMatch, env: &mut LowerEnv<'_>) -> Option<AlgoE
     if em.arms.len() != 2 || em.arms.iter().any(|a| a.guard.is_some()) {
         return None;
     }
-    let (some_arm, none_arm) = if extract_some_pat_ident(&em.arms[0].pat).is_some()
-        && is_none_or_wild_pat(&em.arms[1].pat)
+    let (some_arm, none_arm) = if extract_some_or_ok_pat_ident(&em.arms[0].pat).is_some()
+        && is_none_err_or_wild_pat(&em.arms[1].pat)
     {
         (&em.arms[0], &em.arms[1])
-    } else if extract_some_pat_ident(&em.arms[1].pat).is_some()
-        && is_none_or_wild_pat(&em.arms[0].pat)
+    } else if extract_some_or_ok_pat_ident(&em.arms[1].pat).is_some()
+        && is_none_err_or_wild_pat(&em.arms[0].pat)
     {
         (&em.arms[1], &em.arms[0])
     } else {
         return None;
     };
 
-    let some_binder = extract_some_pat_ident(&some_arm.pat)?;
+    let some_binder = extract_some_or_ok_pat_ident(&some_arm.pat)?;
     let opt_expr = lower_expr(&em.expr, env)?;
     let none_expr = lower_expr(&none_arm.body, env)?;
 
     let binder_id = env.binder_depth;
+    let saved_nonempty = env.nonempty_vars.clone();
     env.binder_depth += 1;
     env.push_scope();
     env.bind(some_binder, AlgoExpr::Bound(binder_id));
     let some_expr = lower_expr(&some_arm.body, env);
     env.pop_scope();
     env.binder_depth -= 1;
+    env.nonempty_vars = saved_nonempty;
     let some_expr = some_expr?;
 
-    if none_expr == AlgoExpr::Lit(AlgoLit::Bool(false)) {
-        return Some(AlgoExpr::OptionIsSomeAnd {
-            opt: Box::new(opt_expr),
-            binder: binder_id,
-            pred: Box::new(some_expr),
-        });
-    }
-    if some_expr == AlgoExpr::Bound(binder_id) {
-        return Some(AlgoExpr::OptionUnwrapOr {
-            opt: Box::new(opt_expr),
-            default: Box::new(none_expr),
-        });
-    }
-    None
+    Some(build_map_or_expr(opt_expr, none_expr, binder_id, some_expr))
 }
 
 fn lower_unary_closure(expr: &syn::Expr, env: &mut LowerEnv<'_>) -> Option<(usize, AlgoExpr)> {
@@ -1057,12 +1333,14 @@ fn lower_unary_closure(expr: &syn::Expr, env: &mut LowerEnv<'_>) -> Option<(usiz
     }
     let param_name = simple_pat_ident(&cl.inputs[0])?;
     let binder_id = env.binder_depth;
+    let saved_nonempty = env.nonempty_vars.clone();
     env.binder_depth += 1;
     env.push_scope();
     env.bind(param_name, AlgoExpr::Bound(binder_id));
     let body = lower_expr(&cl.body, env);
     env.pop_scope();
     env.binder_depth -= 1;
+    env.nonempty_vars = saved_nonempty;
     Some((binder_id, body?))
 }
 
@@ -1080,6 +1358,7 @@ fn lower_binary_closure(
     let p1 = simple_pat_ident(&cl.inputs[1])?;
     let b0 = env.binder_depth;
     let b1 = env.binder_depth + 1;
+    let saved_nonempty = env.nonempty_vars.clone();
     env.binder_depth += 2;
     env.push_scope();
     env.bind(p0, AlgoExpr::Bound(b0));
@@ -1087,6 +1366,7 @@ fn lower_binary_closure(
     let body = lower_expr(&cl.body, env);
     env.pop_scope();
     env.binder_depth -= 2;
+    env.nonempty_vars = saved_nonempty;
     Some((b0, b1, body?))
 }
 
@@ -1095,6 +1375,73 @@ fn lower_method_call(mc: &syn::ExprMethodCall, env: &mut LowerEnv<'_>) -> Option
         return None;
     }
     let method = mc.method.to_string();
+
+    // Range membership: `(lo..=hi).contains(&x)` / `(lo..hi).contains(&x)`
+    if method == "contains"
+        && mc.args.len() == 1
+        && let syn::Expr::Range(er) = strip_parens_and_refs(&mc.receiver)
+    {
+        let needle = lower_expr(&mc.args[0], env)?;
+        if matches!(er.limits, syn::RangeLimits::Closed(_))
+            && let (Some(start), Some(end)) = (er.start.as_deref(), er.end.as_deref())
+            && let (Some(lo), Some(hi)) = (lower_expr(start, env), lower_expr(end, env))
+            && let Some(ascii_pred) = try_fold_ascii_closed_range(&needle, &lo, &hi)
+        {
+            return Some(ascii_pred);
+        }
+        let mut checks = Vec::new();
+        if let Some(start) = er.start.as_deref() {
+            let lo = lower_expr(start, env)?;
+            checks.push(AlgoExpr::Binary(
+                AlgoBinOp::Ge,
+                Box::new(needle.clone()),
+                Box::new(lo),
+            ));
+        }
+        if let Some(end) = er.end.as_deref() {
+            let hi = lower_expr(end, env)?;
+            let hi_op = match er.limits {
+                syn::RangeLimits::Closed(_) => AlgoBinOp::Le,
+                syn::RangeLimits::HalfOpen(_) => AlgoBinOp::Lt,
+            };
+            checks.push(AlgoExpr::Binary(hi_op, Box::new(needle), Box::new(hi)));
+        }
+        return match checks.len() {
+            0 => Some(AlgoExpr::Lit(AlgoLit::Bool(true))),
+            1 => checks.into_iter().next(),
+            _ => {
+                let mut iter = checks.into_iter();
+                let a = iter.next()?;
+                let b = iter.next()?;
+                Some(AlgoExpr::Binary(AlgoBinOp::And, Box::new(a), Box::new(b)))
+            }
+        };
+    }
+
+    // Byte-string literal membership: `b"_/.-[]$".contains(&c)`
+    if method == "contains"
+        && mc.args.len() == 1
+        && let syn::Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::ByteStr(lbs),
+            ..
+        }) = strip_parens_and_refs(&mc.receiver)
+    {
+        let needle = lower_expr(&mc.args[0], env)?;
+        let bytes: Vec<u8> = lbs
+            .value()
+            .into_iter()
+            .collect::<BTreeSet<u8>>()
+            .into_iter()
+            .collect();
+        if bytes.is_empty() {
+            return Some(AlgoExpr::Lit(AlgoLit::Bool(false)));
+        }
+        return Some(AlgoExpr::ByteSetContains {
+            needle: Box::new(needle),
+            bytes,
+        });
+    }
+
     match (method.as_str(), mc.args.len()) {
         ("bytes" | "as_bytes", 0) => {
             Some(AlgoExpr::Bytes(Box::new(lower_expr(&mc.receiver, env)?)))
@@ -1106,6 +1453,29 @@ fn lower_method_call(mc: &syn::ExprMethodCall, env: &mut LowerEnv<'_>) -> Option
             Box::new(AlgoExpr::Len(Box::new(lower_expr(&mc.receiver, env)?))),
             Box::new(AlgoExpr::Lit(AlgoLit::Int(0))),
         )),
+        ("first", 0) => Some(AlgoExpr::SliceFirst(Box::new(lower_expr(
+            &mc.receiver,
+            env,
+        )?))),
+        ("get", 1) => {
+            let recv = lower_expr(&mc.receiver, env)?;
+            if expr_nonneg_int_lit(&mc.args[0]) == Some(0) {
+                return Some(AlgoExpr::SliceFirst(Box::new(recv)));
+            }
+            if let syn::Expr::Range(er) = strip_parens_and_refs(&mc.args[0])
+                && matches!(er.limits, syn::RangeLimits::HalfOpen(_))
+                && er.end.is_none()
+                && er.start.as_deref().and_then(expr_nonneg_int_lit) == Some(1)
+            {
+                return Some(AlgoExpr::SliceGetTail(Box::new(recv)));
+            }
+            None
+        }
+        ("copied" | "cloned", 0) => lower_expr(&mc.receiver, env),
+        ("contains", 1) => Some(AlgoExpr::Contains(
+            Box::new(lower_expr(&mc.receiver, env)?),
+            Box::new(lower_expr(&mc.args[0], env)?),
+        )),
         ("is_ascii_hexdigit", 0) => Some(AlgoExpr::IsAsciiHexDigit(Box::new(lower_expr(
             &mc.receiver,
             env,
@@ -1115,6 +1485,18 @@ fn lower_method_call(mc: &syn::ExprMethodCall, env: &mut LowerEnv<'_>) -> Option
             env,
         )?))),
         ("is_ascii_uppercase", 0) => Some(AlgoExpr::IsAsciiUppercase(Box::new(lower_expr(
+            &mc.receiver,
+            env,
+        )?))),
+        ("is_ascii_lowercase", 0) => Some(AlgoExpr::IsAsciiLowercase(Box::new(lower_expr(
+            &mc.receiver,
+            env,
+        )?))),
+        ("is_ascii_alphabetic", 0) => Some(AlgoExpr::IsAsciiAlphabetic(Box::new(lower_expr(
+            &mc.receiver,
+            env,
+        )?))),
+        ("is_ascii_alphanumeric", 0) => Some(AlgoExpr::IsAsciiAlphanumeric(Box::new(lower_expr(
             &mc.receiver,
             env,
         )?))),
@@ -1137,6 +1519,33 @@ fn lower_method_call(mc: &syn::ExprMethodCall, env: &mut LowerEnv<'_>) -> Option
             Box::new(lower_expr(&mc.receiver, env)?),
             Box::new(lower_expr(&mc.args[0], env)?),
         )),
+        ("checked_add", 1) => Some(AlgoExpr::Binary(
+            AlgoBinOp::CheckedAdd,
+            Box::new(lower_expr(&mc.receiver, env)?),
+            Box::new(lower_expr(&mc.args[0], env)?),
+        )),
+        ("checked_sub", 1) => Some(AlgoExpr::Binary(
+            AlgoBinOp::CheckedSub,
+            Box::new(lower_expr(&mc.receiver, env)?),
+            Box::new(lower_expr(&mc.args[0], env)?),
+        )),
+        ("saturating_add", 1) => Some(AlgoExpr::Binary(
+            AlgoBinOp::SaturatingAdd,
+            Box::new(lower_expr(&mc.receiver, env)?),
+            Box::new(lower_expr(&mc.args[0], env)?),
+        )),
+        ("saturating_sub", 1) => Some(AlgoExpr::Binary(
+            AlgoBinOp::SaturatingSub,
+            Box::new(lower_expr(&mc.receiver, env)?),
+            Box::new(lower_expr(&mc.args[0], env)?),
+        )),
+        ("ok", 0) => Some(AlgoExpr::ResultOk(Box::new(lower_expr(&mc.receiver, env)?))),
+        ("map_or", 2) => {
+            let scrut = lower_expr(&mc.receiver, env)?;
+            let default = lower_expr(&mc.args[0], env)?;
+            let (binder, body) = lower_unary_closure(&mc.args[1], env)?;
+            Some(build_map_or_expr(scrut, default, binder, body))
+        }
         ("all", 1) => {
             let iter = lower_iter_expr(&mc.receiver, env)?;
             let (binder, pred) = lower_unary_closure(&mc.args[0], env)?;
@@ -1167,7 +1576,7 @@ fn lower_method_call(mc: &syn::ExprMethodCall, env: &mut LowerEnv<'_>) -> Option
                 body: Box::new(body),
             })
         }
-        ("is_some_and", 1) => {
+        ("is_some_and" | "is_ok_and", 1) => {
             let opt = lower_expr(&mc.receiver, env)?;
             let (binder, pred) = lower_unary_closure(&mc.args[0], env)?;
             Some(AlgoExpr::OptionIsSomeAnd {
@@ -1176,12 +1585,29 @@ fn lower_method_call(mc: &syn::ExprMethodCall, env: &mut LowerEnv<'_>) -> Option
                 pred: Box::new(pred),
             })
         }
+        ("is_none_or", 1) => {
+            let scrut = lower_expr(&mc.receiver, env)?;
+            let (binder, body) = lower_unary_closure(&mc.args[0], env)?;
+            Some(AlgoExpr::MapOr {
+                scrut: Box::new(scrut),
+                default: Box::new(AlgoExpr::Lit(AlgoLit::Bool(true))),
+                binder,
+                body: Box::new(body),
+            })
+        }
         ("unwrap_or", 1) => Some(AlgoExpr::OptionUnwrapOr {
             opt: Box::new(lower_expr(&mc.receiver, env)?),
             default: Box::new(lower_expr(&mc.args[0], env)?),
         }),
         _ => None,
     }
+}
+
+fn is_primitive_int_name(name: &str) -> bool {
+    matches!(
+        name,
+        "u8" | "u16" | "u32" | "u64" | "usize" | "i8" | "i16" | "i32" | "i64" | "isize"
+    )
 }
 
 fn lower_call_expr(ec: &syn::ExprCall, env: &mut LowerEnv<'_>) -> Option<AlgoExpr> {
@@ -1207,6 +1633,19 @@ fn lower_call_expr(ec: &syn::ExprCall, env: &mut LowerEnv<'_>) -> Option<AlgoExp
     {
         let arg = lower_expr(&ec.args[0], env)?;
         return Some(AlgoExpr::IsAsciiLowerHex(Box::new(arg)));
+    }
+
+    // Checked integer conversion: `u8::try_from(x)`..`usize::try_from(x)`, `i8::try_from(x)`..`isize::try_from(x)`
+    if segs.len() == 2
+        && segs[1] == "try_from"
+        && is_primitive_int_name(&segs[0])
+        && ec.args.len() == 1
+    {
+        let value = lower_expr(&ec.args[0], env)?;
+        return Some(AlgoExpr::IntTryFrom {
+            target: segs[0].clone(),
+            value: Box::new(value),
+        });
     }
 
     let callee = segs.join("::");
@@ -1255,6 +1694,13 @@ fn lower_pat_predicate(
 ) -> Option<AlgoExpr> {
     match pat {
         syn::Pat::Or(po) => {
+            if let Some(bytes) = extract_or_byte_literals(&po.cases) {
+                env.charge(1)?;
+                return Some(AlgoExpr::ByteSetContains {
+                    needle: Box::new(subj.clone()),
+                    bytes,
+                });
+            }
             let mut iter = po.cases.iter();
             let first = lower_pat_predicate(subj, iter.next()?, env)?;
             let mut acc = first;
@@ -1270,6 +1716,12 @@ fn lower_pat_predicate(
             let end = pr.end.as_deref()?;
             let lo = lower_expr(start, env)?;
             let hi = lower_expr(end, env)?;
+            if matches!(pr.limits, syn::RangeLimits::Closed(_))
+                && let Some(ascii_pred) = try_fold_ascii_closed_range(subj, &lo, &hi)
+            {
+                env.charge(1)?;
+                return Some(ascii_pred);
+            }
             let hi_op = match pr.limits {
                 syn::RangeLimits::Closed(_) => AlgoBinOp::Le,
                 syn::RangeLimits::HalfOpen(_) => AlgoBinOp::Lt,
@@ -1298,7 +1750,63 @@ fn lower_pat_predicate(
                 Box::new(lit),
             ))
         }
+        syn::Pat::Path(pp) if pp.qself.is_none() => {
+            let rendered = pp
+                .path
+                .segments
+                .iter()
+                .map(|s| s.ident.to_string())
+                .collect::<Vec<_>>()
+                .join("::");
+            env.charge(1)?;
+            Some(AlgoExpr::Binary(
+                AlgoBinOp::Eq,
+                Box::new(subj.clone()),
+                Box::new(AlgoExpr::Free(rendered)),
+            ))
+        }
         syn::Pat::Paren(pp) => lower_pat_predicate(subj, &pp.pat, env),
+        _ => None,
+    }
+}
+
+fn extract_or_byte_literals(
+    cases: &syn::punctuated::Punctuated<syn::Pat, syn::Token![|]>,
+) -> Option<Vec<u8>> {
+    if cases.is_empty() {
+        return None;
+    }
+    let mut set = BTreeSet::new();
+    for pat in cases {
+        let mut cur = pat;
+        while let syn::Pat::Paren(pp) = cur {
+            cur = &pp.pat;
+        }
+        let syn::Pat::Lit(pl) = cur else {
+            return None;
+        };
+        let syn::Lit::Byte(lb) = &pl.lit else {
+            return None;
+        };
+        set.insert(lb.value());
+    }
+    Some(set.into_iter().collect())
+}
+
+fn try_fold_ascii_closed_range(subj: &AlgoExpr, lo: &AlgoExpr, hi: &AlgoExpr) -> Option<AlgoExpr> {
+    match (lo, hi) {
+        (AlgoExpr::Lit(AlgoLit::Byte(b'0')), AlgoExpr::Lit(AlgoLit::Byte(b'9')))
+        | (AlgoExpr::Lit(AlgoLit::Char('0')), AlgoExpr::Lit(AlgoLit::Char('9'))) => {
+            Some(AlgoExpr::IsAsciiDigit(Box::new(subj.clone())))
+        }
+        (AlgoExpr::Lit(AlgoLit::Byte(b'a')), AlgoExpr::Lit(AlgoLit::Byte(b'z')))
+        | (AlgoExpr::Lit(AlgoLit::Char('a')), AlgoExpr::Lit(AlgoLit::Char('z'))) => {
+            Some(AlgoExpr::IsAsciiLowercase(Box::new(subj.clone())))
+        }
+        (AlgoExpr::Lit(AlgoLit::Byte(b'A')), AlgoExpr::Lit(AlgoLit::Byte(b'Z')))
+        | (AlgoExpr::Lit(AlgoLit::Char('A')), AlgoExpr::Lit(AlgoLit::Char('Z'))) => {
+            Some(AlgoExpr::IsAsciiUppercase(Box::new(subj.clone())))
+        }
         _ => None,
     }
 }
@@ -1322,14 +1830,28 @@ enum ENode {
     IterFold(EClassId, EClassId, usize, usize, EClassId),
     Bytes(EClassId),
     Chars(EClassId),
+    SplitByte(EClassId, u8),
     Len(EClassId),
+    SliceFirst(EClassId),
+    SliceTail(EClassId),
+    SliceGetTail(EClassId),
+    SliceIndexZero(EClassId),
     IsAsciiLowerHex(EClassId),
     IsAsciiHexDigit(EClassId),
     IsAsciiDigit(EClassId),
     IsAsciiUppercase(EClassId),
+    IsAsciiLowercase(EClassId),
+    IsAsciiAlphabetic(EClassId),
+    IsAsciiAlphanumeric(EClassId),
+    ByteSetContains(EClassId, Vec<u8>),
+    Contains(EClassId, EClassId),
+    IntTryFrom(String, EClassId),
+    ResultOk(EClassId),
+    MapOr(EClassId, EClassId, usize, EClassId),
     OptionIsSomeAnd(EClassId, usize, EClassId),
     OptionUnwrapOr(EClassId, EClassId),
     StripPrefix(EClassId, EClassId),
+    Field(EClassId, String),
     If(EClassId, EClassId, EClassId),
     Call(String, Vec<EClassId>),
 }
@@ -1356,6 +1878,53 @@ enum RewriteAction {
         target: EClassId,
         unary: AlgoUnaryOp,
         inner: ENode,
+    },
+    AddBinaryWithRightLitAndUnion {
+        target: EClassId,
+        op: AlgoBinOp,
+        lhs: EClassId,
+        rhs_lit: AlgoLit,
+    },
+    AddNegatedMapOrAndUnion {
+        target: EClassId,
+        scrut: EClassId,
+        default: EClassId,
+        binder: usize,
+        body: EClassId,
+    },
+    AddNegatedIsSomeAndUnion {
+        target: EClassId,
+        scrut: EClassId,
+        binder: usize,
+        pred: EClassId,
+    },
+    AddIterDualAndUnion {
+        target: EClassId,
+        to_all: bool,
+        iter: EClassId,
+        binder: usize,
+        pred: EClassId,
+    },
+    AddLeftAssocAndUnion {
+        target: EClassId,
+        op: AlgoBinOp,
+        a: EClassId,
+        b: EClassId,
+        c: EClassId,
+    },
+    AddIfFlipBinaryAndUnion {
+        target: EClassId,
+        cond_node: ENode,
+        then_e: EClassId,
+        else_e: EClassId,
+    },
+    AddIfFlipDeMorganAndUnion {
+        target: EClassId,
+        dual_op: AlgoBinOp,
+        a: EClassId,
+        b: EClassId,
+        then_e: EClassId,
+        else_e: EClassId,
     },
 }
 
@@ -1401,16 +1970,32 @@ impl AlgoEGraph {
             }
             ENode::Bytes(a) => ENode::Bytes(self.find(a)),
             ENode::Chars(a) => ENode::Chars(self.find(a)),
+            ENode::SplitByte(a, sep) => ENode::SplitByte(self.find(a), sep),
             ENode::Len(a) => ENode::Len(self.find(a)),
+            ENode::SliceFirst(a) => ENode::SliceFirst(self.find(a)),
+            ENode::SliceTail(a) => ENode::SliceTail(self.find(a)),
+            ENode::SliceGetTail(a) => ENode::SliceGetTail(self.find(a)),
+            ENode::SliceIndexZero(a) => ENode::SliceIndexZero(self.find(a)),
             ENode::IsAsciiLowerHex(a) => ENode::IsAsciiLowerHex(self.find(a)),
             ENode::IsAsciiHexDigit(a) => ENode::IsAsciiHexDigit(self.find(a)),
             ENode::IsAsciiDigit(a) => ENode::IsAsciiDigit(self.find(a)),
             ENode::IsAsciiUppercase(a) => ENode::IsAsciiUppercase(self.find(a)),
+            ENode::IsAsciiLowercase(a) => ENode::IsAsciiLowercase(self.find(a)),
+            ENode::IsAsciiAlphabetic(a) => ENode::IsAsciiAlphabetic(self.find(a)),
+            ENode::IsAsciiAlphanumeric(a) => ENode::IsAsciiAlphanumeric(self.find(a)),
+            ENode::ByteSetContains(a, bytes) => ENode::ByteSetContains(self.find(a), bytes),
+            ENode::Contains(a, b) => ENode::Contains(self.find(a), self.find(b)),
+            ENode::IntTryFrom(t, a) => ENode::IntTryFrom(t, self.find(a)),
+            ENode::ResultOk(a) => ENode::ResultOk(self.find(a)),
+            ENode::MapOr(s, d, b, body) => {
+                ENode::MapOr(self.find(s), self.find(d), b, self.find(body))
+            }
             ENode::OptionIsSomeAnd(o, b, p) => {
                 ENode::OptionIsSomeAnd(self.find(o), b, self.find(p))
             }
             ENode::OptionUnwrapOr(o, d) => ENode::OptionUnwrapOr(self.find(o), self.find(d)),
             ENode::StripPrefix(a, b) => ENode::StripPrefix(self.find(a), self.find(b)),
+            ENode::Field(a, name) => ENode::Field(self.find(a), name),
             ENode::If(c, t, e) => ENode::If(self.find(c), self.find(t), self.find(e)),
             ENode::Call(name, args) => {
                 let canon_args = args.into_iter().map(|a| self.find(a)).collect();
@@ -1524,11 +2109,38 @@ impl AlgoEGraph {
             ),
             AlgoExpr::Bytes(a) => ENode::Bytes(self.add_expr(a)?),
             AlgoExpr::Chars(a) => ENode::Chars(self.add_expr(a)?),
+            AlgoExpr::SplitByte { input, sep } => ENode::SplitByte(self.add_expr(input)?, *sep),
             AlgoExpr::Len(a) => ENode::Len(self.add_expr(a)?),
+            AlgoExpr::SliceFirst(a) => ENode::SliceFirst(self.add_expr(a)?),
+            AlgoExpr::SliceTail(a) => ENode::SliceTail(self.add_expr(a)?),
+            AlgoExpr::SliceGetTail(a) => ENode::SliceGetTail(self.add_expr(a)?),
+            AlgoExpr::SliceIndexZero(a) => ENode::SliceIndexZero(self.add_expr(a)?),
             AlgoExpr::IsAsciiLowerHex(a) => ENode::IsAsciiLowerHex(self.add_expr(a)?),
             AlgoExpr::IsAsciiHexDigit(a) => ENode::IsAsciiHexDigit(self.add_expr(a)?),
             AlgoExpr::IsAsciiDigit(a) => ENode::IsAsciiDigit(self.add_expr(a)?),
             AlgoExpr::IsAsciiUppercase(a) => ENode::IsAsciiUppercase(self.add_expr(a)?),
+            AlgoExpr::IsAsciiLowercase(a) => ENode::IsAsciiLowercase(self.add_expr(a)?),
+            AlgoExpr::IsAsciiAlphabetic(a) => ENode::IsAsciiAlphabetic(self.add_expr(a)?),
+            AlgoExpr::IsAsciiAlphanumeric(a) => ENode::IsAsciiAlphanumeric(self.add_expr(a)?),
+            AlgoExpr::ByteSetContains { needle, bytes } => {
+                ENode::ByteSetContains(self.add_expr(needle)?, bytes.clone())
+            }
+            AlgoExpr::Contains(a, b) => ENode::Contains(self.add_expr(a)?, self.add_expr(b)?),
+            AlgoExpr::IntTryFrom { target, value } => {
+                ENode::IntTryFrom(target.clone(), self.add_expr(value)?)
+            }
+            AlgoExpr::ResultOk(a) => ENode::ResultOk(self.add_expr(a)?),
+            AlgoExpr::MapOr {
+                scrut,
+                default,
+                binder,
+                body,
+            } => ENode::MapOr(
+                self.add_expr(scrut)?,
+                self.add_expr(default)?,
+                *binder,
+                self.add_expr(body)?,
+            ),
             AlgoExpr::OptionIsSomeAnd { opt, binder, pred } => {
                 ENode::OptionIsSomeAnd(self.add_expr(opt)?, *binder, self.add_expr(pred)?)
             }
@@ -1536,6 +2148,7 @@ impl AlgoEGraph {
                 ENode::OptionUnwrapOr(self.add_expr(opt)?, self.add_expr(default)?)
             }
             AlgoExpr::StripPrefix(a, b) => ENode::StripPrefix(self.add_expr(a)?, self.add_expr(b)?),
+            AlgoExpr::Field(a, name) => ENode::Field(self.add_expr(a)?, name.clone()),
             AlgoExpr::If {
                 cond,
                 then_e,
@@ -1604,6 +2217,115 @@ impl AlgoEGraph {
                             changed = true;
                         }
                     }
+                    RewriteAction::AddBinaryWithRightLitAndUnion {
+                        target,
+                        op,
+                        lhs,
+                        rhs_lit,
+                    } => {
+                        if let Some(rhs) = self.add_node(ENode::Lit(rhs_lit))
+                            && let Some(outer) = self.add_node(ENode::Binary(op, lhs, rhs))
+                            && self.union(target, outer)
+                        {
+                            changed = true;
+                        }
+                    }
+                    RewriteAction::AddNegatedMapOrAndUnion {
+                        target,
+                        scrut,
+                        default,
+                        binder,
+                        body,
+                    } => {
+                        if let (Some(nd), Some(nb)) = (
+                            self.add_node(ENode::Unary(AlgoUnaryOp::Not, default)),
+                            self.add_node(ENode::Unary(AlgoUnaryOp::Not, body)),
+                        ) && let Some(outer) = self.add_node(ENode::MapOr(scrut, nd, binder, nb))
+                            && self.union(target, outer)
+                        {
+                            changed = true;
+                        }
+                    }
+                    RewriteAction::AddNegatedIsSomeAndUnion {
+                        target,
+                        scrut,
+                        binder,
+                        pred,
+                    } => {
+                        if let (Some(tr), Some(np)) = (
+                            self.add_node(ENode::Lit(AlgoLit::Bool(true))),
+                            self.add_node(ENode::Unary(AlgoUnaryOp::Not, pred)),
+                        ) && let Some(outer) = self.add_node(ENode::MapOr(scrut, tr, binder, np))
+                            && self.union(target, outer)
+                        {
+                            changed = true;
+                        }
+                    }
+                    RewriteAction::AddIterDualAndUnion {
+                        target,
+                        to_all,
+                        iter,
+                        binder,
+                        pred,
+                    } => {
+                        if let Some(np) = self.add_node(ENode::Unary(AlgoUnaryOp::Not, pred)) {
+                            let dual = if to_all {
+                                ENode::IterAll(iter, binder, np)
+                            } else {
+                                ENode::IterAny(iter, binder, np)
+                            };
+                            if let Some(outer) = self.add_node(dual)
+                                && self.union(target, outer)
+                            {
+                                changed = true;
+                            }
+                        }
+                    }
+                    RewriteAction::AddLeftAssocAndUnion {
+                        target,
+                        op,
+                        a,
+                        b,
+                        c,
+                    } => {
+                        if let Some(ab) = self.add_node(ENode::Binary(op, a, b))
+                            && let Some(outer) = self.add_node(ENode::Binary(op, ab, c))
+                            && self.union(target, outer)
+                        {
+                            changed = true;
+                        }
+                    }
+                    RewriteAction::AddIfFlipBinaryAndUnion {
+                        target,
+                        cond_node,
+                        then_e,
+                        else_e,
+                    } => {
+                        if let Some(nc) = self.add_node(cond_node)
+                            && let Some(outer) = self.add_node(ENode::If(nc, then_e, else_e))
+                            && self.union(target, outer)
+                        {
+                            changed = true;
+                        }
+                    }
+                    RewriteAction::AddIfFlipDeMorganAndUnion {
+                        target,
+                        dual_op,
+                        a,
+                        b,
+                        then_e,
+                        else_e,
+                    } => {
+                        if let (Some(na), Some(nb)) = (
+                            self.add_node(ENode::Unary(AlgoUnaryOp::Not, a)),
+                            self.add_node(ENode::Unary(AlgoUnaryOp::Not, b)),
+                        ) && let Some(nc) = self.add_node(ENode::Binary(dual_op, na, nb))
+                            && let Some(outer) = self.add_node(ENode::If(nc, then_e, else_e))
+                            && self.union(target, outer)
+                        {
+                            changed = true;
+                        }
+                    }
                 }
                 if self.node_count >= MAX_ENODES {
                     break;
@@ -1625,6 +2347,27 @@ impl AlgoEGraph {
         self.classes
             .get(&root)
             .is_some_and(|nodes| nodes.contains(&ENode::Lit(AlgoLit::Bool(expected))))
+    }
+
+    fn class_has_int(&self, id: EClassId, expected: i128) -> bool {
+        let root = self.find_const(id);
+        self.classes
+            .get(&root)
+            .is_some_and(|nodes| nodes.contains(&ENode::Lit(AlgoLit::Int(expected))))
+    }
+
+    fn class_has_bound(&self, id: EClassId, binder: usize) -> bool {
+        let root = self.find_const(id);
+        self.classes
+            .get(&root)
+            .is_some_and(|nodes| nodes.contains(&ENode::Bound(binder)))
+    }
+
+    fn class_has_len(&self, id: EClassId) -> bool {
+        let root = self.find_const(id);
+        self.classes
+            .get(&root)
+            .is_some_and(|nodes| nodes.iter().any(|n| matches!(n, ENode::Len(_))))
     }
 
     fn collect_rewrites(&self) -> Vec<RewriteAction> {
@@ -1649,8 +2392,23 @@ impl AlgoEGraph {
                             if self.class_has_bool(a, true) {
                                 actions.push(RewriteAction::UnionClasses(cid, b));
                             }
+                            // Left-associativity normalization: `a && (b && c)` -> `(a && b) && c`
+                            if let Some(bnodes) = self.classes.get(&self.find_const(b)) {
+                                for bn in bnodes {
+                                    if let ENode::Binary(AlgoBinOp::And, b1, b2) = *bn {
+                                        actions.push(RewriteAction::AddLeftAssocAndUnion {
+                                            target: cid,
+                                            op: AlgoBinOp::And,
+                                            a,
+                                            b: b1,
+                                            c: b2,
+                                        });
+                                    }
+                                }
+                            }
                             self.collect_demorgan_reverse(cid, a, b, AlgoBinOp::Or, &mut actions);
                             self.collect_lower_hex_and(cid, a, b, &mut actions);
+                            self.collect_ascii_range_and(cid, a, b, &mut actions);
                         }
                         if op == AlgoBinOp::Or {
                             if self.class_has_bool(b, false) {
@@ -1659,7 +2417,128 @@ impl AlgoEGraph {
                             if self.class_has_bool(a, false) {
                                 actions.push(RewriteAction::UnionClasses(cid, b));
                             }
+                            // Left-associativity normalization: `a || (b || c)` -> `(a || b) || c`
+                            if let Some(bnodes) = self.classes.get(&self.find_const(b)) {
+                                for bn in bnodes {
+                                    if let ENode::Binary(AlgoBinOp::Or, b1, b2) = *bn {
+                                        actions.push(RewriteAction::AddLeftAssocAndUnion {
+                                            target: cid,
+                                            op: AlgoBinOp::Or,
+                                            a,
+                                            b: b1,
+                                            c: b2,
+                                        });
+                                    }
+                                }
+                            }
                             self.collect_demorgan_reverse(cid, a, b, AlgoBinOp::And, &mut actions);
+                            self.collect_ascii_pred_or(cid, a, b, &mut actions);
+                            self.collect_byte_set_or(cid, a, b, &mut actions);
+                        }
+                        if op == AlgoBinOp::Eq {
+                            let rb = self.find_const(b);
+                            if let Some(bnodes) = self.classes.get(&rb) {
+                                for bn in bnodes {
+                                    if let ENode::Lit(AlgoLit::Byte(bv)) = *bn {
+                                        actions.push(RewriteAction::AddAndUnion(
+                                            cid,
+                                            ENode::ByteSetContains(a, vec![bv]),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        // Unsigned `len()` non-empty / empty normalizations:
+                        // `len > 0` == `len >= 1` == `len != 0`; `len < 1` == `len <= 0` == `len == 0`
+                        if self.class_has_len(a) {
+                            if op == AlgoBinOp::Gt && self.class_has_int(b, 0) {
+                                actions.push(RewriteAction::AddBinaryWithRightLitAndUnion {
+                                    target: cid,
+                                    op: AlgoBinOp::Ge,
+                                    lhs: a,
+                                    rhs_lit: AlgoLit::Int(1),
+                                });
+                                actions.push(RewriteAction::AddBinaryWithRightLitAndUnion {
+                                    target: cid,
+                                    op: AlgoBinOp::Ne,
+                                    lhs: a,
+                                    rhs_lit: AlgoLit::Int(0),
+                                });
+                            } else if op == AlgoBinOp::Ge && self.class_has_int(b, 1) {
+                                actions.push(RewriteAction::AddBinaryWithRightLitAndUnion {
+                                    target: cid,
+                                    op: AlgoBinOp::Ne,
+                                    lhs: a,
+                                    rhs_lit: AlgoLit::Int(0),
+                                });
+                            } else if op == AlgoBinOp::Ne && self.class_has_int(b, 0) {
+                                actions.push(RewriteAction::AddBinaryWithRightLitAndUnion {
+                                    target: cid,
+                                    op: AlgoBinOp::Ge,
+                                    lhs: a,
+                                    rhs_lit: AlgoLit::Int(1),
+                                });
+                            } else if (op == AlgoBinOp::Lt && self.class_has_int(b, 1))
+                                || (op == AlgoBinOp::Le && self.class_has_int(b, 0))
+                            {
+                                actions.push(RewriteAction::AddBinaryWithRightLitAndUnion {
+                                    target: cid,
+                                    op: AlgoBinOp::Eq,
+                                    lhs: a,
+                                    rhs_lit: AlgoLit::Int(0),
+                                });
+                            }
+                        }
+                    }
+                    ENode::MapOr(scrut, def, binder, body) => {
+                        if self.class_has_bool(def, false) {
+                            actions.push(RewriteAction::AddAndUnion(
+                                cid,
+                                ENode::OptionIsSomeAnd(scrut, binder, body),
+                            ));
+                        }
+                        if self.class_has_bound(body, binder) {
+                            actions.push(RewriteAction::AddAndUnion(
+                                cid,
+                                ENode::OptionUnwrapOr(scrut, def),
+                            ));
+                        }
+                        let rs = self.find_const(scrut);
+                        if let Some(snodes) = self.classes.get(&rs) {
+                            for sn in snodes {
+                                if let ENode::ResultOk(inner_res) = *sn {
+                                    actions.push(RewriteAction::AddAndUnion(
+                                        cid,
+                                        ENode::MapOr(inner_res, def, binder, body),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    ENode::OptionIsSomeAnd(opt, binder, pred) => {
+                        let ro = self.find_const(opt);
+                        if let Some(onodes) = self.classes.get(&ro) {
+                            for on in onodes {
+                                if let ENode::ResultOk(inner_res) = *on {
+                                    actions.push(RewriteAction::AddAndUnion(
+                                        cid,
+                                        ENode::OptionIsSomeAnd(inner_res, binder, pred),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    ENode::OptionUnwrapOr(opt, def) => {
+                        let ro = self.find_const(opt);
+                        if let Some(onodes) = self.classes.get(&ro) {
+                            for on in onodes {
+                                if let ENode::ResultOk(inner_res) = *on {
+                                    actions.push(RewriteAction::AddAndUnion(
+                                        cid,
+                                        ENode::OptionUnwrapOr(inner_res, def),
+                                    ));
+                                }
+                            }
                         }
                     }
                     ENode::Unary(AlgoUnaryOp::Not, x) => {
@@ -1703,14 +2582,35 @@ impl AlgoEGraph {
                                             ));
                                         }
                                     }
+                                    // `!(s.map_or(d, |v| body))` == `s.map_or(!d, |v| !body)`
+                                    ENode::MapOr(s, d, b, body) => {
+                                        actions.push(RewriteAction::AddNegatedMapOrAndUnion {
+                                            target: cid,
+                                            scrut: s,
+                                            default: d,
+                                            binder: b,
+                                            body,
+                                        });
+                                    }
+                                    // `!(opt.is_some_and(|v| pred))` == `opt.map_or(true, |v| !pred)`
+                                    ENode::OptionIsSomeAnd(s, b, pred) => {
+                                        actions.push(RewriteAction::AddNegatedIsSomeAndUnion {
+                                            target: cid,
+                                            scrut: s,
+                                            binder: b,
+                                            pred,
+                                        });
+                                    }
                                     // Iterator duality:
-                                    // Not(IterAny(it, v, Not(p))) == IterAll(it, v, p)
-                                    // Not(IterAll(it, v, Not(p))) == IterAny(it, v, p)
+                                    // Not(IterAny(it, v, p)) == IterAll(it, v, Not(p))
+                                    // Not(IterAll(it, v, p)) == IterAny(it, v, Not(p))
                                     ENode::IterAny(it, v, pred_class) => {
                                         let rp = self.find_const(pred_class);
+                                        let mut peeled = false;
                                         if let Some(p_nodes) = self.classes.get(&rp) {
                                             for pn in p_nodes {
                                                 if let ENode::Unary(AlgoUnaryOp::Not, p) = *pn {
+                                                    peeled = true;
                                                     actions.push(RewriteAction::AddAndUnion(
                                                         cid,
                                                         ENode::IterAll(it, v, p),
@@ -1718,18 +2618,38 @@ impl AlgoEGraph {
                                                 }
                                             }
                                         }
+                                        if !peeled {
+                                            actions.push(RewriteAction::AddIterDualAndUnion {
+                                                target: cid,
+                                                to_all: true,
+                                                iter: it,
+                                                binder: v,
+                                                pred: pred_class,
+                                            });
+                                        }
                                     }
                                     ENode::IterAll(it, v, pred_class) => {
                                         let rp = self.find_const(pred_class);
+                                        let mut peeled = false;
                                         if let Some(p_nodes) = self.classes.get(&rp) {
                                             for pn in p_nodes {
                                                 if let ENode::Unary(AlgoUnaryOp::Not, p) = *pn {
+                                                    peeled = true;
                                                     actions.push(RewriteAction::AddAndUnion(
                                                         cid,
                                                         ENode::IterAny(it, v, p),
                                                     ));
                                                 }
                                             }
+                                        }
+                                        if !peeled {
+                                            actions.push(RewriteAction::AddIterDualAndUnion {
+                                                target: cid,
+                                                to_all: false,
+                                                iter: it,
+                                                binder: v,
+                                                pred: pred_class,
+                                            });
                                         }
                                     }
                                     _ => {}
@@ -1759,6 +2679,52 @@ impl AlgoEGraph {
                                 cid,
                                 ENode::Binary(AlgoBinOp::And, c, t),
                             ));
+                        }
+                        // Branch-flip under negation / comparison negation / De Morgan:
+                        // `if !c { t } else { e }` == `if c { e } else { t }`
+                        let rc = self.find_const(c);
+                        if let Some(cnodes) = self.classes.get(&rc) {
+                            for cn in cnodes {
+                                match *cn {
+                                    ENode::Unary(AlgoUnaryOp::Not, inner_c) => {
+                                        actions.push(RewriteAction::AddAndUnion(
+                                            cid,
+                                            ENode::If(inner_c, e, t),
+                                        ));
+                                    }
+                                    ENode::Binary(AlgoBinOp::Or, a, b) => {
+                                        actions.push(RewriteAction::AddIfFlipDeMorganAndUnion {
+                                            target: cid,
+                                            dual_op: AlgoBinOp::And,
+                                            a,
+                                            b,
+                                            then_e: e,
+                                            else_e: t,
+                                        });
+                                    }
+                                    ENode::Binary(AlgoBinOp::And, a, b) => {
+                                        actions.push(RewriteAction::AddIfFlipDeMorganAndUnion {
+                                            target: cid,
+                                            dual_op: AlgoBinOp::Or,
+                                            a,
+                                            b,
+                                            then_e: e,
+                                            else_e: t,
+                                        });
+                                    }
+                                    ENode::Binary(cmp, a, b) => {
+                                        if let Some(neg_cmp) = cmp.negate_cmp() {
+                                            actions.push(RewriteAction::AddIfFlipBinaryAndUnion {
+                                                target: cid,
+                                                cond_node: ENode::Binary(neg_cmp, a, b),
+                                                then_e: e,
+                                                else_e: t,
+                                            });
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
                         }
                     }
                     _ => {}
@@ -1831,6 +2797,138 @@ impl AlgoEGraph {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    fn collect_ascii_range_and(
+        &self,
+        cid: EClassId,
+        a: EClassId,
+        b: EClassId,
+        actions: &mut Vec<RewriteAction>,
+    ) {
+        let ra = self.find_const(a);
+        let rb = self.find_const(b);
+        let (Some(anodes), Some(bnodes)) = (self.classes.get(&ra), self.classes.get(&rb)) else {
+            return;
+        };
+        for an in anodes {
+            let ENode::Binary(AlgoBinOp::Ge, subj_a, lo_cls) = *an else {
+                continue;
+            };
+            let Some(lo_nodes) = self.classes.get(&self.find_const(lo_cls)) else {
+                continue;
+            };
+            for bn in bnodes {
+                let ENode::Binary(AlgoBinOp::Le, subj_b, hi_cls) = *bn else {
+                    continue;
+                };
+                if self.find_const(subj_a) != self.find_const(subj_b) {
+                    continue;
+                }
+                let Some(hi_nodes) = self.classes.get(&self.find_const(hi_cls)) else {
+                    continue;
+                };
+                for lo_n in lo_nodes {
+                    for hi_n in hi_nodes {
+                        match (lo_n, hi_n) {
+                            (ENode::Lit(AlgoLit::Byte(b'0')), ENode::Lit(AlgoLit::Byte(b'9')))
+                            | (ENode::Lit(AlgoLit::Char('0')), ENode::Lit(AlgoLit::Char('9'))) => {
+                                actions.push(RewriteAction::AddAndUnion(
+                                    cid,
+                                    ENode::IsAsciiDigit(subj_a),
+                                ));
+                            }
+                            (ENode::Lit(AlgoLit::Byte(b'a')), ENode::Lit(AlgoLit::Byte(b'z')))
+                            | (ENode::Lit(AlgoLit::Char('a')), ENode::Lit(AlgoLit::Char('z'))) => {
+                                actions.push(RewriteAction::AddAndUnion(
+                                    cid,
+                                    ENode::IsAsciiLowercase(subj_a),
+                                ));
+                            }
+                            (ENode::Lit(AlgoLit::Byte(b'A')), ENode::Lit(AlgoLit::Byte(b'Z')))
+                            | (ENode::Lit(AlgoLit::Char('A')), ENode::Lit(AlgoLit::Char('Z'))) => {
+                                actions.push(RewriteAction::AddAndUnion(
+                                    cid,
+                                    ENode::IsAsciiUppercase(subj_a),
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn collect_ascii_pred_or(
+        &self,
+        cid: EClassId,
+        a: EClassId,
+        b: EClassId,
+        actions: &mut Vec<RewriteAction>,
+    ) {
+        let ra = self.find_const(a);
+        let rb = self.find_const(b);
+        let (Some(anodes), Some(bnodes)) = (self.classes.get(&ra), self.classes.get(&rb)) else {
+            return;
+        };
+        for an in anodes {
+            for bn in bnodes {
+                match (an, bn) {
+                    (&ENode::IsAsciiUppercase(sa), &ENode::IsAsciiLowercase(sb))
+                        if self.find_const(sa) == self.find_const(sb) =>
+                    {
+                        actions.push(RewriteAction::AddAndUnion(
+                            cid,
+                            ENode::IsAsciiAlphabetic(sa),
+                        ));
+                    }
+                    (&ENode::IsAsciiAlphabetic(sa), &ENode::IsAsciiDigit(sb))
+                        if self.find_const(sa) == self.find_const(sb) =>
+                    {
+                        actions.push(RewriteAction::AddAndUnion(
+                            cid,
+                            ENode::IsAsciiAlphanumeric(sa),
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn collect_byte_set_or(
+        &self,
+        cid: EClassId,
+        a: EClassId,
+        b: EClassId,
+        actions: &mut Vec<RewriteAction>,
+    ) {
+        let ra = self.find_const(a);
+        let rb = self.find_const(b);
+        let (Some(anodes), Some(bnodes)) = (self.classes.get(&ra), self.classes.get(&rb)) else {
+            return;
+        };
+        for an in anodes {
+            let ENode::ByteSetContains(subj_a, set_a) = an else {
+                continue;
+            };
+            for bn in bnodes {
+                let ENode::ByteSetContains(subj_b, set_b) = bn else {
+                    continue;
+                };
+                if self.find_const(*subj_a) != self.find_const(*subj_b) {
+                    continue;
+                }
+                let mut merged: BTreeSet<u8> = set_a.iter().copied().collect();
+                merged.extend(set_b.iter().copied());
+                let vec: Vec<u8> = merged.into_iter().collect();
+                actions.push(RewriteAction::AddAndUnion(
+                    cid,
+                    ENode::ByteSetContains(*subj_a, vec),
+                ));
             }
         }
     }
@@ -1920,9 +3018,29 @@ fn format_enode_with_best(
             let (ca, sa) = get(*a)?;
             Some((1 + ca, format!("(chars {sa})")))
         }
+        ENode::SplitByte(a, sep) => {
+            let (ca, sa) = get(*a)?;
+            Some((1 + ca, format!("(split_byte {sa} {sep})")))
+        }
         ENode::Len(a) => {
             let (ca, sa) = get(*a)?;
             Some((1 + ca, format!("(len {sa})")))
+        }
+        ENode::SliceFirst(a) => {
+            let (ca, sa) = get(*a)?;
+            Some((1 + ca, format!("(slice_first {sa})")))
+        }
+        ENode::SliceTail(a) => {
+            let (ca, sa) = get(*a)?;
+            Some((1 + ca, format!("(slice_tail {sa})")))
+        }
+        ENode::SliceGetTail(a) => {
+            let (ca, sa) = get(*a)?;
+            Some((1 + ca, format!("(slice_get_tail {sa})")))
+        }
+        ENode::SliceIndexZero(a) => {
+            let (ca, sa) = get(*a)?;
+            Some((1 + ca, format!("(slice_index_zero {sa})")))
         }
         ENode::IsAsciiLowerHex(a) => {
             let (ca, sa) = get(*a)?;
@@ -1939,6 +3057,48 @@ fn format_enode_with_best(
         ENode::IsAsciiUppercase(a) => {
             let (ca, sa) = get(*a)?;
             Some((1 + ca, format!("(is_ascii_uppercase {sa})")))
+        }
+        ENode::IsAsciiLowercase(a) => {
+            let (ca, sa) = get(*a)?;
+            Some((1 + ca, format!("(is_ascii_lowercase {sa})")))
+        }
+        ENode::IsAsciiAlphabetic(a) => {
+            let (ca, sa) = get(*a)?;
+            Some((1 + ca, format!("(is_ascii_alphabetic {sa})")))
+        }
+        ENode::IsAsciiAlphanumeric(a) => {
+            let (ca, sa) = get(*a)?;
+            Some((1 + ca, format!("(is_ascii_alphanumeric {sa})")))
+        }
+        ENode::ByteSetContains(a, bytes) => {
+            let (ca, sa) = get(*a)?;
+            let rendered_bytes: Vec<String> = bytes.iter().map(u8::to_string).collect();
+            Some((
+                1 + ca,
+                format!("(byte_set_contains {sa} [{}])", rendered_bytes.join(",")),
+            ))
+        }
+        ENode::Contains(a, b) => {
+            let (ca, sa) = get(*a)?;
+            let (cb, sb) = get(*b)?;
+            Some((1 + ca + cb, format!("(contains {sa} {sb})")))
+        }
+        ENode::IntTryFrom(target, a) => {
+            let (ca, sa) = get(*a)?;
+            Some((1 + ca, format!("(int_try_from {target} {sa})")))
+        }
+        ENode::ResultOk(a) => {
+            let (ca, sa) = get(*a)?;
+            Some((1 + ca, format!("(result_ok {sa})")))
+        }
+        ENode::MapOr(s, d, binder, body) => {
+            let (cs, ss) = get(*s)?;
+            let (cd, sd) = get(*d)?;
+            let (cb, sb) = get(*body)?;
+            Some((
+                1 + cs + cd + cb,
+                format!("(map_or {ss} {sd} $B{binder} {sb})"),
+            ))
         }
         ENode::OptionIsSomeAnd(o, binder, p) => {
             let (co, so) = get(*o)?;
@@ -1957,6 +3117,10 @@ fn format_enode_with_best(
             let (ca, sa) = get(*a)?;
             let (cb, sb) = get(*b)?;
             Some((1 + ca + cb, format!("(strip_prefix {sa} {sb})")))
+        }
+        ENode::Field(a, name) => {
+            let (ca, sa) = get(*a)?;
+            Some((1 + ca, format!("(field {sa} {name})")))
         }
         ENode::If(c, t, e) => {
             let (cc, sc) = get(*c)?;
@@ -1980,11 +3144,13 @@ fn format_enode_with_best(
 
 fn format_lit(lit: &AlgoLit) -> String {
     match lit {
+        AlgoLit::Unit => "unit".to_owned(),
         AlgoLit::Bool(b) => format!("bool({b})"),
         AlgoLit::Int(i) => format!("int({i})"),
         AlgoLit::Char(c) => format!("char({c:?})"),
         AlgoLit::Byte(b) => format!("byte({b})"),
         AlgoLit::Str(s) => format!("str({s:?})"),
+        AlgoLit::ByteStr(bs) => format!("bstr({bs:?})"),
     }
 }
 
@@ -2080,12 +3246,13 @@ pub(crate) fn index_algo_functions(
 
         let mut fns = Vec::new();
         let empty_consts = PrimitiveConstMap::new();
-        collect_non_test_fns_with_consts(&file.items, &empty_consts, &mut fns);
+        let empty_adts = FlatAdtMap::new();
+        collect_non_test_fns_with_context(&file.items, &empty_consts, &empty_adts, &mut fns);
 
         let mut helpers: BTreeMap<String, (usize, AlgoExpr)> = BTreeMap::new();
         let mut helper_asts: BTreeMap<String, &syn::ItemFn> = BTreeMap::new();
         let empty_helpers = BTreeMap::new();
-        for (f, consts) in &fns {
+        for (f, consts, _) in &fns {
             if let Some(ir) = lower_item_fn_with_context(f, &empty_helpers, consts)
                 && ir.node_count() <= 32
             {
@@ -2095,7 +3262,7 @@ pub(crate) fn index_algo_functions(
             }
         }
 
-        for (f, consts) in fns {
+        for (f, consts, adts) in fns {
             let Some(ir) = lower_item_fn_with_context(f, &helpers, &consts) else {
                 continue;
             };
@@ -2110,7 +3277,7 @@ pub(crate) fn index_algo_functions(
             let exact_hash = exact_hashes.get(&(symbol.clone(), line)).cloned();
             let param_count = f.sig.inputs.len();
             let picked_helpers = collect_referenced_helpers(f, &helper_asts);
-            let lean_ctx = LeanSynthesisContext::new(consts, picked_helpers);
+            let lean_ctx = LeanSynthesisContext::new(consts, picked_helpers).with_adts(adts);
 
             groups
                 .entry((param_count, algo_hash.clone()))
@@ -2142,20 +3309,25 @@ pub(crate) fn index_algo_functions(
     groups
 }
 
-fn collect_non_test_fns_with_consts<'a>(
+fn collect_non_test_fns_with_context<'a>(
     items: &'a [syn::Item],
     outer_consts: &PrimitiveConstMap,
-    out: &mut Vec<(&'a syn::ItemFn, PrimitiveConstMap)>,
+    outer_adts: &FlatAdtMap,
+    out: &mut Vec<(&'a syn::ItemFn, PrimitiveConstMap, FlatAdtMap)>,
 ) {
     let mut local_consts = outer_consts.clone();
     for (k, v) in collect_primitive_consts(items) {
         local_consts.insert(k, v);
     }
+    let mut local_adts = outer_adts.clone();
+    for (k, v) in collect_flat_adts(items) {
+        local_adts.insert(k, v);
+    }
     for item in items {
         match item {
             syn::Item::Fn(f) => {
                 if !f.attrs.iter().any(is_test_attr) {
-                    out.push((f, local_consts.clone()));
+                    out.push((f, local_consts.clone(), local_adts.clone()));
                 }
             }
             syn::Item::Mod(m) => {
@@ -2163,7 +3335,7 @@ fn collect_non_test_fns_with_consts<'a>(
                     continue;
                 }
                 if let Some((_, inner)) = &m.content {
-                    collect_non_test_fns_with_consts(inner, &local_consts, out);
+                    collect_non_test_fns_with_context(inner, &local_consts, &local_adts, out);
                 }
             }
             _ => {}
@@ -2538,5 +3710,121 @@ mod tests {
         eg.saturate();
         assert!(eg.node_count <= MAX_ENODES);
         assert!(eg.extract_canonical(root).is_some());
+    }
+
+    #[test]
+    fn wave21_path_split_ascii_byte_set_and_guarded_slices() {
+        let split_a = parse_fn(
+            r#"
+            fn valid_path_a(s: &str) -> bool {
+                s.split('/').all(|p| !p.is_empty() && p != "." && p != "..")
+            }
+            "#,
+        );
+        let split_b = parse_fn(
+            r#"
+            fn valid_path_b(s: &str) -> bool {
+                for p in s.split('/') {
+                    if p.is_empty() || p == "." || p == ".." {
+                        return false;
+                    }
+                }
+                true
+            }
+            "#,
+        );
+        assert!(are_algorithmically_equivalent(&split_a, &split_b));
+
+        let ident_a = parse_fn(
+            r#"
+            fn is_nix_ident_a(s: &str) -> bool {
+                let bytes = s.as_bytes();
+                if bytes.is_empty() {
+                    return false;
+                }
+                bytes.first().copied().is_some_and(|b| b.is_ascii_lowercase())
+                    && bytes[1..].iter().all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_/.-[]$".contains(&b))
+            }
+            "#,
+        );
+        let ident_b = parse_fn(
+            r#"
+            fn is_nix_ident_b(v: &str) -> bool {
+                let bs = v.as_bytes();
+                bs.len() >= 1
+                    && bs.get(0).copied().is_some_and(|c| (b'a'..=b'z').contains(&c))
+                    && bs[1..].iter().copied().all(|c| (b'a'..=b'z').contains(&c) || (b'0'..=b'9').contains(&c) || b"$[]-./_".contains(&c))
+            }
+            "#,
+        );
+        let ca = lower_item_fn(&ident_a).and_then(|e| canonicalize_algo_expr(&e));
+        let cb = lower_item_fn(&ident_b).and_then(|e| canonicalize_algo_expr(&e));
+        assert_eq!(ca, cb, "ident_a={ca:?}\nident_b={cb:?}");
+
+        // Unguarded slice indexing must fail closed (cannot lower).
+        let unguarded_tail = parse_fn(
+            r#"
+            fn bad_tail(bytes: &[u8]) -> bool {
+                bytes[1..].iter().all(|&b| b.is_ascii_alphanumeric())
+            }
+            "#,
+        );
+        assert!(lower_item_fn(&unguarded_tail).is_none());
+
+        let unguarded_zero = parse_fn(
+            r#"
+            fn bad_zero(bytes: &[u8]) -> bool {
+                bytes[0].is_ascii_alphabetic()
+            }
+            "#,
+        );
+        assert!(lower_item_fn(&unguarded_zero).is_none());
+    }
+
+    #[test]
+    fn wave21_overflow_try_from_map_or_and_checked_arith() {
+        let map_or = parse_fn(
+            r#"
+            fn exceeds_a(count: usize, limit: u32) -> bool {
+                u32::try_from(count).map_or(true, |v| v > limit)
+            }
+            "#,
+        );
+        let match_ok = parse_fn(
+            r#"
+            fn exceeds_b(n: usize, max: u32) -> bool {
+                match u32::try_from(n) {
+                    Ok(v) => v > max,
+                    Err(_) => true,
+                }
+            }
+            "#,
+        );
+        let ok_map_or = parse_fn(
+            r#"
+            fn exceeds_c(n: usize, max: u32) -> bool {
+                u32::try_from(n).ok().map_or(true, |v| max < v)
+            }
+            "#,
+        );
+        assert!(are_algorithmically_equivalent(&map_or, &match_ok));
+        assert!(are_algorithmically_equivalent(&map_or, &ok_map_or));
+
+        // Commutativity of checked_add / saturating_add vs non-commutativity of sub.
+        let cadd_ab = parse_fn("fn f(a: u64, b: u64) -> Option<u64> { a.checked_add(b) }");
+        let cadd_ba = parse_fn("fn g(a: u64, b: u64) -> Option<u64> { b.checked_add(a) }");
+        assert!(are_algorithmically_equivalent(&cadd_ab, &cadd_ba));
+
+        let csub_ab = parse_fn("fn f(a: u64, b: u64) -> Option<u64> { a.checked_sub(b) }");
+        let csub_ba = parse_fn("fn g(a: u64, b: u64) -> Option<u64> { b.checked_sub(a) }");
+        assert!(!are_algorithmically_equivalent(&csub_ab, &csub_ba));
+
+        let sadd_ab = parse_fn("fn f(a: u32, b: u32) -> u32 { a.saturating_add(b) }");
+        let sadd_ba = parse_fn("fn g(a: u32, b: u32) -> u32 { b.saturating_add(a) }");
+        assert!(are_algorithmically_equivalent(&sadd_ab, &sadd_ba));
+
+        let ssub_ab = parse_fn("fn f(a: u32, b: u32) -> u32 { a.saturating_sub(b) }");
+        let ssub_ba = parse_fn("fn g(a: u32, b: u32) -> u32 { b.saturating_sub(a) }");
+        assert!(!are_algorithmically_equivalent(&ssub_ab, &ssub_ba));
     }
 }

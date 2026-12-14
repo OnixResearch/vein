@@ -92,6 +92,127 @@ pub struct SemanticDriftFinding {
     pub drift_sites: Vec<DriftSite>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub counterexample: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_input_witness: Option<String>,
+    #[serde(default)]
+    pub high_confidence: bool,
+}
+
+/// Return whether two canonical IRs differ *only* in their integer literal constants
+/// (e.g., 40-char git SHA-1 vs 64-char BLAKE3 hex), which typically reflects distinct domain
+/// formats rather than accidental policy weakening.
+pub fn is_length_constant_only_diff(canonical_ir: &str, drift_ir: &str) -> bool {
+    fn mask_ints(ir: &str) -> String {
+        let mut out = String::with_capacity(ir.len());
+        let bytes = ir.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if ir[i..].starts_with("int(")
+                && let Some(close) = ir[i + 4..].find(')')
+            {
+                out.push_str("int(*)");
+                i += 4 + close + 1;
+                continue;
+            }
+            if let Some(ch) = ir[i..].chars().next() {
+                out.push(ch);
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        out
+    }
+    canonical_ir != drift_ir && mask_ints(canonical_ir) == mask_ints(drift_ir)
+}
+
+/// Evaluate whether a semantic-drift finding is high-confidence enough to gate CI under
+/// `--fail-on-weaker-drift`: excludes intentional length-constant-only diffs (like 40 vs 64)
+/// and requires either an exact shared function name or a multi-site canonical majority with
+/// a concrete counterexample.
+pub fn is_high_confidence_drift(
+    relation: DriftRelation,
+    canonical_ir: &str,
+    drift_ir: &str,
+    shared_names: &[String],
+    canonical_site_count: usize,
+    counterexample: Option<&str>,
+) -> bool {
+    if relation == DriftRelation::ProvenEquivalent {
+        return false;
+    }
+    if is_length_constant_only_diff(canonical_ir, drift_ir) {
+        return false;
+    }
+    if !shared_names.is_empty()
+        && (canonical_site_count >= 2
+            || (relation == DriftRelation::StrictlyWeaker && counterexample.is_some()))
+    {
+        return true;
+    }
+    relation == DriftRelation::StrictlyWeaker
+        && canonical_site_count >= 2
+        && counterexample.is_some()
+}
+
+fn extract_ir_len_constant(ir: &str) -> Option<usize> {
+    let marker = "(eq (len $";
+    let start = ir.find(marker)?;
+    let tail = &ir[start + marker.len()..];
+    let int_start = tail.find("int(")?;
+    let after = &tail[int_start + 4..];
+    let end = after.find(')')?;
+    after[..end]
+        .parse::<usize>()
+        .ok()
+        .filter(|&n| n > 0 && n <= 256)
+}
+
+fn extract_ir_strip_prefix(ir: &str) -> Option<String> {
+    let marker = "(strip_prefix $P0 str(\"";
+    let start = ir.find(marker)?;
+    let tail = &ir[start + marker.len()..];
+    let end = tail.find("\"))")?;
+    Some(tail[..end].to_owned())
+}
+
+fn extract_cex_byte(counterexample: &str) -> Option<u8> {
+    let (_, rhs) = counterexample.split_once('=')?;
+    let num_tok = rhs.split_whitespace().next()?;
+    num_tok.parse::<u8>().ok()
+}
+
+/// Lift a byte-level `bv_decide` counterexample (or structural guard difference like the
+/// non-zero record guard `byte(48)`) into a concrete full `&str` witness input (e.g.
+/// `"CCCC...C"` or `"0000...0"`).
+pub fn synthesize_full_input_witness(
+    canonical_ir: &str,
+    drift_ir: &str,
+    counterexample: Option<&str>,
+) -> Option<String> {
+    let prefix = extract_ir_strip_prefix(canonical_ir)
+        .or_else(|| extract_ir_strip_prefix(drift_ir))
+        .unwrap_or_default();
+    let len = extract_ir_len_constant(canonical_ir).or_else(|| extract_ir_len_constant(drift_ir));
+
+    if let Some(cex) = counterexample
+        && let Some(b) = extract_cex_byte(cex)
+        && b.is_ascii_graphic()
+    {
+        let ch = char::from(b);
+        let body = ch.to_string().repeat(len.unwrap_or(1));
+        return Some(format!("{prefix}{body}"));
+    }
+
+    // All-zero record digest refinement (`iter_any (bytes $P0) $B0 (ne $B0 byte(48))`):
+    let zero_guard = "(ne $B0 byte(48))";
+    if (canonical_ir.contains(zero_guard) ^ drift_ir.contains(zero_guard))
+        && let Some(n) = len
+    {
+        return Some(format!("{prefix}{}", "0".repeat(n)));
+    }
+
+    None
 }
 
 /// Classify a candidate pair from the boolean pass/fail outcomes of its Lean 4 probes.
@@ -365,5 +486,43 @@ mod tests {
         assert!(c.left_implies_right_lean.is_some());
         assert!(c.right_implies_left_lean.is_some());
         assert!(c.pointwise_cex_lean.is_some());
+    }
+
+    #[test]
+    fn high_confidence_filter_suppresses_length_only_diffs_and_synthesizes_full_witness() {
+        let ir_64 =
+            "(and (eq (len $P0) int(64)) (iter_all (bytes $P0) $B0 (is_ascii_lower_hex $B0)))";
+        let ir_40 =
+            "(and (eq (len $P0) int(40)) (iter_all (bytes $P0) $B0 (is_ascii_lower_hex $B0)))";
+        let ir_any =
+            "(and (eq (len $P0) int(64)) (iter_all (bytes $P0) $B0 (is_ascii_hexdigit $B0)))";
+        let ir_rec = "(and (and (eq (len $P0) int(64)) (iter_all (bytes $P0) $B0 (is_ascii_lower_hex $B0))) (iter_any (bytes $P0) $B0 (ne $B0 byte(48))))";
+
+        assert!(is_length_constant_only_diff(ir_64, ir_40));
+        assert!(!is_length_constant_only_diff(ir_64, ir_any));
+        assert!(!is_high_confidence_drift(
+            DriftRelation::Incomparable,
+            ir_64,
+            ir_40,
+            &["is_hex".to_owned()],
+            10,
+            None
+        ));
+        assert!(is_high_confidence_drift(
+            DriftRelation::StrictlyWeaker,
+            ir_64,
+            ir_any,
+            &["is_blake3_hex".to_owned()],
+            28,
+            Some("b = 67 ('C')")
+        ));
+        assert_eq!(
+            synthesize_full_input_witness(ir_64, ir_any, Some("b = 67 ('C')")),
+            Some("C".repeat(64))
+        );
+        assert_eq!(
+            synthesize_full_input_witness(ir_64, ir_rec, None),
+            Some("0".repeat(64))
+        );
     }
 }

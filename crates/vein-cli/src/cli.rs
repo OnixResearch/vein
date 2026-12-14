@@ -523,6 +523,10 @@ struct RawArgs {
     /// concrete counterexamples.
     #[arg(long)]
     find_semantic_drift: bool,
+    /// Exit non-zero when `--find-semantic-drift` reports any high-confidence
+    /// `strictly-weaker` semantic drift finding (CI regression gate).
+    #[arg(long, requires = "find_semantic_drift")]
+    fail_on_weaker_drift: bool,
     /// Proof-carrying algorithmic consolidation: verify cross-crate pure equivalence classes
     /// in Lean 4, scaffold a `#![no_std]` zero-dependency shared crate, delegate every verified
     /// duplicate, and prune dead `const`/`use` items (dry-run by default; `--apply` writes).
@@ -530,12 +534,38 @@ struct RawArgs {
     consolidate_algo_equiv: bool,
     /// Name of the `#![no_std]` shared crate synthesized by `--consolidate-algo-equiv`
     /// (default `vein-shared-core`).
-    #[arg(long, value_name = "NAME", requires = "consolidate_algo_equiv")]
+    #[arg(
+        long,
+        value_name = "NAME",
+        requires = "consolidate_algo_equiv",
+        conflicts_with = "into_crate"
+    )]
     shared_crate_name: Option<String>,
+    /// Incrementally consolidate into an existing workspace shared crate `crates/<NAME>`,
+    /// reusing existing `pub fn` items as canonical roots and appending newly verified ones.
+    #[arg(
+        long,
+        value_name = "NAME",
+        requires = "consolidate_algo_equiv",
+        conflicts_with = "shared_crate_name"
+    )]
+    into_crate: Option<String>,
+    /// Disable automatic hierarchical factoring of specialized canonical helpers inside the
+    /// shared crate synthesized by `--consolidate-algo-equiv`.
+    #[arg(long, requires = "consolidate_algo_equiv")]
+    no_factor_shared: bool,
     /// Opt-in with `--consolidate-algo-equiv`: also fix and consolidate Lean-proven
     /// `strictly-weaker` drift sites that share a function name with the canonical class.
     #[arg(long, requires = "consolidate_algo_equiv")]
     adopt_drift: bool,
+    /// Query `kiln-fleet claims` and automatically exclude paths claimed by peer sessions on
+    /// the scanned repositories (refuses to proceed if a peer holds whole-repo `.`).
+    #[arg(long)]
+    respect_kiln_claims: bool,
+    /// Own Kiln session ID to ignore when `--respect-kiln-claims` filters active claims
+    /// (defaults to `$KILN_SESSION` when unset).
+    #[arg(long, value_name = "SESSION", requires = "respect_kiln_claims")]
+    kiln_session: Option<String>,
     /// Repository directories to scan (or single target repo for `--apply-edits`, defaulting to `.`).
     #[arg(
         value_name = "REPO_DIR",
@@ -623,12 +653,24 @@ pub struct CliArgs {
     pub emit_lean_proofs: Option<PathBuf>,
     /// Run Lean 4 semantic-drift counterexample finder (`--find-semantic-drift`).
     pub find_semantic_drift: bool,
+    /// Exit non-zero when `--find-semantic-drift` reports high-confidence `strictly-weaker`
+    /// findings (`--fail-on-weaker-drift`).
+    pub fail_on_weaker_drift: bool,
     /// Run proof-carrying algorithmic consolidation (`--consolidate-algo-equiv`).
     pub consolidate_algo_equiv: bool,
-    /// Shared crate name for `--consolidate-algo-equiv` (`--shared-crate-name`).
+    /// Shared crate name for `--consolidate-algo-equiv` (`--shared-crate-name` or `--into-crate`).
     pub shared_crate_name: Option<String>,
+    /// Incrementally consolidate into an already-existing shared crate (`--into-crate`).
+    pub into_existing_crate: bool,
+    /// Hierarchically factor specialized helpers inside the shared crate (default `true`;
+    /// disabled by `--no-factor-shared`).
+    pub factor_shared_crate: bool,
     /// Adopt Lean-proven `strictly-weaker` same-named drift sites (`--adopt-drift`).
     pub adopt_drift: bool,
+    /// Auto-exclude peer-claimed Kiln scopes on scanned repos (`--respect-kiln-claims`).
+    pub respect_kiln_claims: bool,
+    /// Own Kiln session ID ignored by `--respect-kiln-claims` (`--kiln-session`).
+    pub kiln_session: Option<String>,
 }
 
 impl CliArgs {
@@ -832,9 +874,14 @@ impl From<RawArgs> for CliArgs {
             find_algo_equiv: raw.find_algo_equiv,
             emit_lean_proofs: raw.emit_lean_proofs,
             find_semantic_drift: raw.find_semantic_drift,
+            fail_on_weaker_drift: raw.fail_on_weaker_drift,
             consolidate_algo_equiv: raw.consolidate_algo_equiv,
-            shared_crate_name: raw.shared_crate_name,
+            into_existing_crate: raw.into_crate.is_some(),
+            shared_crate_name: raw.into_crate.or(raw.shared_crate_name),
+            factor_shared_crate: !raw.no_factor_shared,
             adopt_drift: raw.adopt_drift,
+            respect_kiln_claims: raw.respect_kiln_claims,
+            kiln_session: raw.kiln_session,
         }
     }
 }
@@ -1406,13 +1453,16 @@ mod tests {
                 .is_err()
         );
         assert!(
-            parse_args_from(
-                ["--verify-lake", "--verify-cmd", "true", "/tmp/a"].map(str::to_owned)
-            )
-            .is_err()
+            parse_args_from(["--verify-lake", "--verify-cmd", "true", "/tmp/a"].map(str::to_owned))
+                .is_err()
         );
 
-        let vrml_apply = parse(&["--extract", "--apply", "--verify-vermilion", "/tmp/verus-repo"]);
+        let vrml_apply = parse(&[
+            "--extract",
+            "--apply",
+            "--verify-vermilion",
+            "/tmp/verus-repo",
+        ]);
         assert_eq!(vrml_apply.verify_mode, VerifyMode::VermilionCheck);
 
         // `--emit-lean-dumper` and `--lean-elab-json` do not require a positional repo dir.
@@ -1443,7 +1493,10 @@ mod tests {
             "/tmp/rust-repo",
         ]);
         assert!(emit.find_algo_equiv);
-        assert_eq!(emit.emit_lean_proofs, Some(PathBuf::from("/tmp/lean-proofs")));
+        assert_eq!(
+            emit.emit_lean_proofs,
+            Some(PathBuf::from("/tmp/lean-proofs"))
+        );
         assert_eq!(emit.verify_mode, VerifyMode::LakeCheck);
         assert_eq!(emit.format, OutputFormat::Json);
 
@@ -1452,5 +1505,68 @@ mod tests {
             parse_args_from(["--emit-lean-proofs", "/tmp/out", "/tmp/a"].map(str::to_owned))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn wave21_drift_consolidate_and_kiln_flags_parse() {
+        let drift = parse(&[
+            "--find-semantic-drift",
+            "--fail-on-weaker-drift",
+            "--respect-kiln-claims",
+            "--kiln-session",
+            "sess-1",
+            "/tmp/repo",
+        ]);
+        assert!(drift.find_semantic_drift);
+        assert!(drift.fail_on_weaker_drift);
+        assert!(drift.respect_kiln_claims);
+        assert_eq!(drift.kiln_session.as_deref(), Some("sess-1"));
+
+        let cons = parse(&[
+            "--consolidate-algo-equiv",
+            "--into-crate",
+            "crunch-digest-core",
+            "--no-factor-shared",
+            "--inline-private",
+            "/tmp/repo",
+        ]);
+        assert!(cons.consolidate_algo_equiv);
+        assert!(cons.into_existing_crate);
+        assert_eq!(
+            cons.shared_crate_name.as_deref(),
+            Some("crunch-digest-core")
+        );
+        assert!(!cons.factor_shared_crate);
+        assert_eq!(
+            cons.features.inline_private,
+            PrivateInlineMode::InlineSingleFilePrivate
+        );
+
+        let default_cons = parse(&["--consolidate-algo-equiv", "/tmp/repo"]);
+        assert!(default_cons.factor_shared_crate);
+        assert!(!default_cons.into_existing_crate);
+
+        // Flag dependency & conflict checks.
+        assert!(
+            parse_args_from(["--fail-on-weaker-drift", "/tmp/repo"].map(str::to_owned)).is_err()
+        );
+        assert!(
+            parse_args_from(["--into-crate", "shared", "/tmp/repo"].map(str::to_owned)).is_err()
+        );
+        assert!(
+            parse_args_from(
+                [
+                    "--consolidate-algo-equiv",
+                    "--into-crate",
+                    "a",
+                    "--shared-crate-name",
+                    "b",
+                    "/tmp/repo"
+                ]
+                .map(str::to_owned)
+            )
+            .is_err()
+        );
+        assert!(parse_args_from(["--kiln-session", "s", "/tmp/repo"].map(str::to_owned)).is_err());
     }
 }

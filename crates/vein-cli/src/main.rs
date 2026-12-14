@@ -26,6 +26,7 @@
 mod cache;
 mod cli;
 mod deps;
+mod kiln;
 mod mcp;
 mod render;
 mod runner;
@@ -66,7 +67,8 @@ use vein_core::schema_drift::{
 };
 use vein_core::semantic_drift::{
     DriftCandidate, DriftRelation, DriftSite, SemanticDriftConfig, SemanticDriftFinding,
-    classify_drift_probes, find_semantic_drift_candidates, parse_bv_decide_counterexample,
+    classify_drift_probes, find_semantic_drift_candidates, is_high_confidence_drift,
+    parse_bv_decide_counterexample, synthesize_full_input_witness,
 };
 use vein_core::unit_graph::{UnitGraph, plan_shared_lib_bundles};
 use vein_core::workspace::WorkspaceGraph;
@@ -184,22 +186,36 @@ fn reject_sarif(cli: &CliArgs, flag: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn resolve_kiln_excludes(cli: &CliArgs) -> Result<Vec<String>, String> {
+    if !cli.respect_kiln_claims {
+        return Ok(Vec::new());
+    }
+    let env_session = std::env::var("KILN_SESSION")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let own_session = cli.kiln_session.as_deref().or(env_session.as_deref());
+    kiln::resolve_kiln_claim_excludes(&cli.repos, own_session)
+}
+
 fn load_walk_options(
     cli: &CliArgs,
     include_tests: bool,
-) -> Result<(VeinFileConfig, WalkOptions), String> {
+) -> Result<(VeinFileConfig, WalkOptions, Vec<String>), String> {
     let file_cfg = load_file_config(cli)?;
+    let kiln_excludes = resolve_kiln_excludes(cli)?;
     let mut excludes = file_cfg.exclude.clone();
     excludes.extend(cli.excludes.iter().cloned());
+    excludes.extend(kiln_excludes.iter().cloned());
     let walk_opts = WalkOptions {
         include_tests,
         excludes,
     };
-    Ok((file_cfg, walk_opts))
+    Ok((file_cfg, walk_opts, kiln_excludes))
 }
 
 struct WalkedRepos {
     excludes: Vec<String>,
+    kiln_excludes: Vec<String>,
     repo_roots: BTreeMap<String, PathBuf>,
     owned_repo_roots: BTreeMap<String, String>,
     files: Vec<(SourceLanguage, String, String, String)>,
@@ -209,7 +225,7 @@ fn walk_cli_repos(
     cli: &CliArgs,
     languages: &BTreeSet<SourceLanguage>,
 ) -> Result<WalkedRepos, String> {
-    let (_, walk_opts) = load_walk_options(cli, cli.include_tests)?;
+    let (_, walk_opts, kiln_excludes) = load_walk_options(cli, cli.include_tests)?;
     let repos = resolve_repo_names(&cli.repos)?;
     let mut repo_roots = BTreeMap::new();
     let mut owned_repo_roots = BTreeMap::new();
@@ -224,6 +240,7 @@ fn walk_cli_repos(
     }
     Ok(WalkedRepos {
         excludes: walk_opts.excludes,
+        kiln_excludes,
         repo_roots,
         owned_repo_roots,
         files,
@@ -281,6 +298,7 @@ fn scan(cli: &CliArgs, file_cfg: &VeinFileConfig) -> Result<Scan, String> {
     let min_block_tokens = block_token_threshold(cfg.block_detection);
     let mut excludes = file_cfg.exclude.clone();
     excludes.extend(cli.excludes.iter().cloned());
+    excludes.extend(resolve_kiln_excludes(cli)?);
     let walk_opts = WalkOptions {
         include_tests: cfg.test_policy != TestPolicy::ExcludeTests,
         excludes: excludes.clone(),
@@ -435,12 +453,7 @@ fn scan(cli: &CliArgs, file_cfg: &VeinFileConfig) -> Result<Scan, String> {
             .unwrap_or("lean-elab");
         let count = analyzer
             .ingest_elaborated_lean_json(repo_label, &raw)
-            .map_err(|e| {
-                format!(
-                    "invalid elaborated Lean JSON {}: {e}",
-                    json_path.display()
-                )
-            })?;
+            .map_err(|e| format!("invalid elaborated Lean JSON {}: {e}", json_path.display()))?;
         *language_counts.entry(SourceLanguage::Lean).or_default() += count;
     }
 
@@ -1083,7 +1096,7 @@ use vein_core::fleet_index::normalize_rel_path as normalize_crate_rel_path;
 
 fn run_build_fleet_index(cli: &CliArgs, out_path: &Path) -> Result<(), String> {
     reject_sarif(cli, "--build-fleet-index")?;
-    let (file_cfg, walk_opts) = load_walk_options(cli, false)?;
+    let (file_cfg, walk_opts, _) = load_walk_options(cli, false)?;
     let mut cfg = file_cfg.apply_to_analysis_config(AnalysisConfig {
         test_policy: TestPolicy::ExcludeTests,
         ..Default::default()
@@ -1893,49 +1906,64 @@ fn probe_semantic_drift_candidates(
     lean_bin: &Path,
     candidates: &[DriftCandidate],
 ) -> Vec<SemanticDriftFinding> {
-    let mut findings: Vec<SemanticDriftFinding> = candidates
-        .par_iter()
-        .enumerate()
-        .filter_map(|(idx, cand)| {
-            let (equiv_ok, _) =
-                run_lean_probe_source(lean_bin, &cand.equiv_probe_lean, &format!("eq-{idx}"));
-            if equiv_ok {
-                return None;
-            }
-            let left_imp_right = cand
-                .left_implies_right_lean
-                .as_deref()
-                .is_some_and(|src| run_lean_probe_source(lean_bin, src, &format!("lr-{idx}")).0);
-            let right_imp_left = cand
-                .right_implies_left_lean
-                .as_deref()
-                .is_some_and(|src| run_lean_probe_source(lean_bin, src, &format!("rl-{idx}")).0);
-            let relation = classify_drift_probes(false, left_imp_right, right_imp_left);
-
-            let counterexample = cand.pointwise_cex_lean.as_deref().and_then(|src| {
-                let (ok, out) = run_lean_probe_source(lean_bin, src, &format!("cex-{idx}"));
-                if ok {
-                    None
-                } else {
-                    parse_bv_decide_counterexample(&out)
+    let mut findings: Vec<SemanticDriftFinding> =
+        candidates
+            .par_iter()
+            .enumerate()
+            .filter_map(|(idx, cand)| {
+                let (equiv_ok, _) =
+                    run_lean_probe_source(lean_bin, &cand.equiv_probe_lean, &format!("eq-{idx}"));
+                if equiv_ok {
+                    return None;
                 }
-            });
+                let left_imp_right = cand.left_implies_right_lean.as_deref().is_some_and(|src| {
+                    run_lean_probe_source(lean_bin, src, &format!("lr-{idx}")).0
+                });
+                let right_imp_left = cand.right_implies_left_lean.as_deref().is_some_and(|src| {
+                    run_lean_probe_source(lean_bin, src, &format!("rl-{idx}")).0
+                });
+                let relation = classify_drift_probes(false, left_imp_right, right_imp_left);
 
-            Some(SemanticDriftFinding {
-                canonical_algo_hash: cand.canonical_algo_hash.clone(),
-                drift_algo_hash: cand.drift_algo_hash.clone(),
-                relation,
-                signature_key: cand.signature_key.clone(),
-                shared_names: cand.shared_names.clone(),
-                token_similarity: cand.token_similarity,
-                canonical_ir: cand.canonical_ir.clone(),
-                drift_ir: cand.drift_ir.clone(),
-                canonical_sites: cand.canonical_sites.clone(),
-                drift_sites: cand.drift_sites.clone(),
-                counterexample,
+                let counterexample = cand.pointwise_cex_lean.as_deref().and_then(|src| {
+                    let (ok, out) = run_lean_probe_source(lean_bin, src, &format!("cex-{idx}"));
+                    if ok {
+                        None
+                    } else {
+                        parse_bv_decide_counterexample(&out)
+                    }
+                });
+
+                let full_input_witness = synthesize_full_input_witness(
+                    &cand.canonical_ir,
+                    &cand.drift_ir,
+                    counterexample.as_deref(),
+                );
+                let high_confidence = is_high_confidence_drift(
+                    relation,
+                    &cand.canonical_ir,
+                    &cand.drift_ir,
+                    &cand.shared_names,
+                    cand.canonical_sites.len(),
+                    counterexample.as_deref(),
+                );
+
+                Some(SemanticDriftFinding {
+                    canonical_algo_hash: cand.canonical_algo_hash.clone(),
+                    drift_algo_hash: cand.drift_algo_hash.clone(),
+                    relation,
+                    signature_key: cand.signature_key.clone(),
+                    shared_names: cand.shared_names.clone(),
+                    token_similarity: cand.token_similarity,
+                    canonical_ir: cand.canonical_ir.clone(),
+                    drift_ir: cand.drift_ir.clone(),
+                    canonical_sites: cand.canonical_sites.clone(),
+                    drift_sites: cand.drift_sites.clone(),
+                    counterexample,
+                    full_input_witness,
+                    high_confidence,
+                })
             })
-        })
-        .collect();
+            .collect();
 
     findings.sort_by(|a, b| {
         let rank = |r: DriftRelation| match r {
@@ -1945,6 +1973,7 @@ fn probe_semantic_drift_candidates(
             DriftRelation::ProvenEquivalent => 3u8,
         };
         (
+            !a.high_confidence,
             rank(a.relation),
             a.shared_names.is_empty(),
             std::cmp::Reverse(a.canonical_sites.len()),
@@ -1953,6 +1982,7 @@ fn probe_semantic_drift_candidates(
             a.drift_sites.first(),
         )
             .cmp(&(
+                !b.high_confidence,
                 rank(b.relation),
                 b.shared_names.is_empty(),
                 std::cmp::Reverse(b.canonical_sites.len()),
@@ -1968,6 +1998,7 @@ fn run_find_semantic_drift(cli: &CliArgs) -> Result<(), String> {
     reject_sarif(cli, "--find-semantic-drift")?;
     let rust_only = BTreeSet::from([SourceLanguage::Rust]);
     let walked = walk_cli_repos(cli, &rust_only)?;
+    let kiln_excluded_paths = walked.kiln_excludes;
     let sources: Vec<(String, String, String)> = walked
         .files
         .into_iter()
@@ -1989,6 +2020,10 @@ fn run_find_semantic_drift(cli: &CliArgs) -> Result<(), String> {
         .iter()
         .filter(|f| f.relation == DriftRelation::StrictlyWeaker)
         .count();
+    let high_confidence_weaker = findings
+        .iter()
+        .filter(|f| f.high_confidence && f.relation == DriftRelation::StrictlyWeaker)
+        .count();
     let strictly_stronger = findings
         .iter()
         .filter(|f| f.relation == DriftRelation::StrictlyStronger)
@@ -2008,8 +2043,10 @@ fn run_find_semantic_drift(cli: &CliArgs) -> Result<(), String> {
                 "mode": "semantic-drift",
                 "finding_count": findings.len(),
                 "strictly_weaker_count": strictly_weaker,
+                "high_confidence_weaker_count": high_confidence_weaker,
                 "strictly_stronger_count": strictly_stronger,
                 "incomparable_count": incomparable,
+                "kiln_excluded_paths": kiln_excluded_paths,
                 "findings": findings,
             });
             serde_json::to_writer_pretty(&mut out, &payload)
@@ -2019,13 +2056,18 @@ fn run_find_semantic_drift(cli: &CliArgs) -> Result<(), String> {
         OutputFormat::Human => {
             writeln!(
                 out,
-                "semantic-drift: {} finding(s) ({} strictly-weaker, {} strictly-stronger, {} incomparable)",
+                "semantic-drift: {} finding(s) ({} strictly-weaker [{} high-confidence], {} strictly-stronger, {} incomparable)",
                 findings.len(),
                 strictly_weaker,
+                high_confidence_weaker,
                 strictly_stronger,
                 incomparable
             )
             .map_err(|e| format!("failed to write output: {e}"))?;
+            if !kiln_excluded_paths.is_empty() {
+                writeln!(out, "  kiln-excluded: {}", kiln_excluded_paths.join(", "))
+                    .map_err(|e| format!("failed to write output: {e}"))?;
+            }
             for f in &findings {
                 let rel = match f.relation {
                     DriftRelation::StrictlyWeaker => "strictly-weaker",
@@ -2033,10 +2075,20 @@ fn run_find_semantic_drift(cli: &CliArgs) -> Result<(), String> {
                     DriftRelation::Incomparable => "incomparable",
                     DriftRelation::ProvenEquivalent => "proven-equivalent",
                 };
+                let conf = if f.high_confidence {
+                    ""
+                } else {
+                    " [low-confidence]"
+                };
                 let cex = f
                     .counterexample
                     .as_deref()
                     .map(|c| format!(" | counterexample: {c}"))
+                    .unwrap_or_default();
+                let witness = f
+                    .full_input_witness
+                    .as_deref()
+                    .map(|w| format!(" | witness: {w:?}"))
                     .unwrap_or_default();
                 let shared = if f.shared_names.is_empty() {
                     String::new()
@@ -2045,7 +2097,7 @@ fn run_find_semantic_drift(cli: &CliArgs) -> Result<(), String> {
                 };
                 writeln!(
                     out,
-                    "  [{rel}] {} fn(s) vs {} canonical fn(s) ({}){shared}{cex}",
+                    "  [{rel}]{conf} {} fn(s) vs {} canonical fn(s) ({}){shared}{cex}{witness}",
                     f.drift_sites.len(),
                     f.canonical_sites.len(),
                     f.signature_key
@@ -2063,13 +2115,20 @@ fn run_find_semantic_drift(cli: &CliArgs) -> Result<(), String> {
         }
     }
     out.flush()
-        .map_err(|e| format!("failed to flush output: {e}"))
+        .map_err(|e| format!("failed to flush output: {e}"))?;
+    if cli.fail_on_weaker_drift && high_confidence_weaker > 0 {
+        return Err(format!(
+            "--fail-on-weaker-drift: found {high_confidence_weaker} high-confidence strictly-weaker semantic drift finding(s)"
+        ));
+    }
+    Ok(())
 }
 
 fn run_consolidate_algo_equiv(cli: &CliArgs) -> Result<(), String> {
     reject_sarif(cli, "--consolidate-algo-equiv")?;
     let rust_only = BTreeSet::from([SourceLanguage::Rust]);
     let walked = walk_cli_repos(cli, &rust_only)?;
+    let kiln_excluded_paths = walked.kiln_excludes;
 
     let mut sources_map: BTreeMap<SourceKey, String> = BTreeMap::new();
     let mut flat_sources: Vec<(String, String, String)> = Vec::new();
@@ -2082,7 +2141,7 @@ fn run_consolidate_algo_equiv(cli: &CliArgs) -> Result<(), String> {
     let mut repo_roots: BTreeMap<String, PathBuf> = BTreeMap::new();
     let manifest_walk_opts = WalkOptions {
         include_tests: false,
-        excludes: cli.excludes.clone(),
+        excludes: walked.excludes,
     };
     for (repo_name, repo_dir) in resolve_repo_names(&cli.repos)? {
         let canonical_dir = canonical_or_self(repo_dir);
@@ -2100,6 +2159,9 @@ fn run_consolidate_algo_equiv(cli: &CliArgs) -> Result<(), String> {
             .clone()
             .unwrap_or_else(|| DEFAULT_SHARED_CRATE_NAME.to_owned()),
         symbol_filter: None,
+        inline_private: cli.features.inline_private != PrivateInlineMode::KeepWrappers,
+        into_existing_crate: cli.into_existing_crate,
+        factor_shared_crate: cli.factor_shared_crate,
     };
     let plan = plan_algo_consolidation(&sources_map, &manifests_map, &config)?;
     let lean_bin = resolve_lean_binary()?;
@@ -2131,7 +2193,11 @@ fn run_consolidate_algo_equiv(cli: &CliArgs) -> Result<(), String> {
             let jobs: Vec<(String, String)> = plan
                 .classes
                 .iter()
-                .flat_map(|c| c.members.iter().map(|m| (m.id.clone(), m.lean_proof.clone())))
+                .flat_map(|c| {
+                    c.members
+                        .iter()
+                        .map(|m| (m.id.clone(), m.lean_proof.clone()))
+                })
                 .collect();
             let results: Vec<(String, bool)> = jobs
                 .into_par_iter()
@@ -2161,7 +2227,10 @@ fn run_consolidate_algo_equiv(cli: &CliArgs) -> Result<(), String> {
         let cands = find_semantic_drift_candidates(&flat_sources, &drift_cfg);
         drift_findings = probe_semantic_drift_candidates(&lean_bin, &cands);
         for f in &drift_findings {
-            if f.relation == DriftRelation::StrictlyWeaker && !f.shared_names.is_empty() {
+            if f.high_confidence
+                && f.relation == DriftRelation::StrictlyWeaker
+                && !f.shared_names.is_empty()
+            {
                 adopted_drift
                     .entry(f.canonical_algo_hash.clone())
                     .or_default()
@@ -2177,6 +2246,13 @@ fn run_consolidate_algo_equiv(cli: &CliArgs) -> Result<(), String> {
         &sources_map,
         &manifests_map,
     )?;
+
+    let factored_classes = plan
+        .classes
+        .iter()
+        .filter(|c| c.factored_from.is_some())
+        .count();
+    let reused_existing_classes = plan.classes.iter().filter(|c| c.reused_existing).count();
 
     let apply = cli.extract_mode == ExtractMode::Apply;
     let mut apply_outcomes: Vec<serde_json::Value> = Vec::new();
@@ -2216,12 +2292,17 @@ fn run_consolidate_algo_equiv(cli: &CliArgs) -> Result<(), String> {
                 "mode": "consolidate-algo-equiv",
                 "applied": apply,
                 "shared_crate_name": built.shared_crate_name,
+                "into_existing_crate": cli.into_existing_crate,
                 "lean_verified_members": verified_ids.len(),
                 "consolidated_classes": built.consolidated_classes,
+                "reused_existing_classes": reused_existing_classes,
+                "factored_classes": factored_classes,
                 "rewritten_functions": built.rewritten_functions,
+                "inlined_wrappers": built.inlined_wrappers,
                 "adopted_drift_functions": built.adopted_drift_functions,
                 "pruned_dead_items": built.pruned_dead_items,
                 "touched_crates": built.touched_crates,
+                "kiln_excluded_paths": kiln_excluded_paths,
                 "drift_findings": drift_findings,
                 "unified_diff": built.unified_diff,
                 "outcomes": apply_outcomes,
@@ -2234,16 +2315,23 @@ fn run_consolidate_algo_equiv(cli: &CliArgs) -> Result<(), String> {
             let verb = if apply { "applied" } else { "dry-run" };
             writeln!(
                 out,
-                "consolidate-algo-equiv ({verb}): shared crate `{}`, {} class(es), {} function(s) rewritten ({} Lean-verified, {} adopted drift), {} dead item(s) pruned across {} crate(s)",
+                "consolidate-algo-equiv ({verb}): shared crate `{}`, {} class(es) ({} reused, {} factored), {} function(s) rewritten ({} Lean-verified, {} inlined, {} adopted drift), {} dead item(s) pruned across {} crate(s)",
                 built.shared_crate_name,
                 built.consolidated_classes,
+                reused_existing_classes,
+                factored_classes,
                 built.rewritten_functions,
                 verified_ids.len(),
+                built.inlined_wrappers,
                 built.adopted_drift_functions,
                 built.pruned_dead_items,
                 built.touched_crates.len()
             )
             .map_err(|e| format!("failed to write output: {e}"))?;
+            if !kiln_excluded_paths.is_empty() {
+                writeln!(out, "  kiln-excluded: {}", kiln_excluded_paths.join(", "))
+                    .map_err(|e| format!("failed to write output: {e}"))?;
+            }
             if !apply && !built.unified_diff.is_empty() {
                 write!(out, "{}", built.unified_diff)
                     .map_err(|e| format!("failed to write diff: {e}"))?;
@@ -2385,10 +2473,8 @@ fn run_find_algo_equiv(cli: &CliArgs) -> Result<(), String> {
                 });
                 if all_files_sound {
                     let bundle_src = synthesize_lean_equiv_bundle(&matches);
-                    let bundle_tmp = out_dir.join(format!(
-                        ".vein_bundle_verify_{}.lean",
-                        std::process::id()
-                    ));
+                    let bundle_tmp =
+                        out_dir.join(format!(".vein_bundle_verify_{}.lean", std::process::id()));
                     let verified_bundle = fs::write(&bundle_tmp, &bundle_src)
                         .ok()
                         .is_some_and(|()| verify_emitted_lean_file(bin, &bundle_tmp).is_ok());
@@ -2728,14 +2814,15 @@ fn run(cli: &CliArgs) -> Result<(), String> {
         );
     }
 
-    let check_ratchet_passed = |diff: Option<&vein_core::ratchet::RatchetDiff>| -> Result<(), String> {
-        if let Some(diff) = diff
-            && !diff.passed
-        {
-            return Err(format!("baseline ratchet failed: {}", diff.summary));
-        }
-        Ok(())
-    };
+    let check_ratchet_passed =
+        |diff: Option<&vein_core::ratchet::RatchetDiff>| -> Result<(), String> {
+            if let Some(diff) = diff
+                && !diff.passed
+            {
+                return Err(format!("baseline ratchet failed: {}", diff.summary));
+            }
+            Ok(())
+        };
     let render_human_sections = |out: &mut std::io::StdoutLock<'_>,
                                  diff_sources: &BTreeMap<SourceKey, String>|
      -> Result<(), String> {
