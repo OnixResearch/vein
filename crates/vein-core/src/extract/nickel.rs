@@ -543,8 +543,36 @@ fn token_texts(toks: &[Tok<'_>]) -> Vec<String> {
     toks.iter().map(|t| t.text.to_owned()).collect()
 }
 
-/// `(import "...").Name`: the shape every rewritten consumer binding takes.
-fn is_import_projection(rhs: &[Tok<'_>]) -> bool {
+/// `(import "...").Name` (optionally wrapped in outer parentheses): the terminal shape
+/// every rewritten consumer binding takes, always skipped on Pass 2.
+fn is_import_projection(mut rhs: &[Tok<'_>]) -> bool {
+    while rhs.len() >= 2
+        && rhs[0].kind == TokKind::Open
+        && rhs[0].text == "("
+        && rhs[rhs.len() - 1].kind == TokKind::Close
+        && rhs[rhs.len() - 1].text == ")"
+    {
+        let mut depth = 0usize;
+        let mut wraps_whole = true;
+        for (idx, t) in rhs.iter().enumerate() {
+            match t.kind {
+                TokKind::Open => depth += 1,
+                TokKind::Close => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 && idx + 1 < rhs.len() {
+                        wraps_whole = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if wraps_whole && depth == 0 {
+            rhs = &rhs[1..rhs.len() - 1];
+        } else {
+            break;
+        }
+    }
     matches!(
         rhs,
         [open, import, path, close, dot, name]
@@ -555,6 +583,155 @@ fn is_import_projection(rhs: &[Tok<'_>]) -> bool {
                 && dot.is_punct(".")
                 && name.kind == TokKind::Ident
     )
+}
+
+/// Normalize a repository-relative POSIX path by removing redundant `.` and empty segments.
+fn normalize_repo_path(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        parts.push(seg);
+    }
+    parts.join("/")
+}
+
+/// Unquote a plain double-quoted Nickel string literal (`"..."`).
+fn unquote_plain_nickel_str(text: &str) -> Option<String> {
+    let inner = text.strip_prefix('"')?.strip_suffix('"')?;
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            let escaped = chars.next()?;
+            out.push(escaped);
+        } else {
+            out.push(c);
+        }
+    }
+    Some(out)
+}
+
+/// Resolve a relative Nickel `import "..."` path against `from_file`'s directory within
+/// the repository. Returns `None` for empty, absolute, or repository-escaping paths.
+fn resolve_relative_nickel_import(from_file: &str, raw_import: &str) -> Option<String> {
+    if raw_import.is_empty() || raw_import.starts_with('/') {
+        return None;
+    }
+    let mut parts: Vec<String> = from_file
+        .split('/')
+        .filter(|c| !c.is_empty() && *c != ".")
+        .map(str::to_owned)
+        .collect();
+    // Drop `from_file`'s filename to start from its parent directory.
+    parts.pop();
+    for seg in raw_import.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            other => parts.push(other.to_owned()),
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+/// Collect `(raw_import_path, resolved_repo_path)` pairs for every non-interpolated
+/// relative `import "..."` appearing in `toks`.
+fn collect_relative_imports_with_raw(from_file: &str, toks: &[Tok<'_>]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for (idx, t) in toks.iter().enumerate() {
+        if t.is_keyword("import")
+            && let Some(next) = toks.get(idx + 1)
+            && next.kind == TokKind::Str
+            && !next.interpolated
+            && let Some(raw_path) = unquote_plain_nickel_str(next.text)
+            && let Some(resolved) = resolve_relative_nickel_import(from_file, &raw_path)
+        {
+            out.push((raw_path, resolved));
+        }
+    }
+    out
+}
+
+/// Build a pure repo-level Nickel relative-import graph (`file -> imported files`) across
+/// all `.ncl` files (including `existing_target` when present).
+fn build_nickel_import_graph(
+    files: &[(&str, &str)],
+    target: Result<&str, &str>,
+    target_src: Option<&str>,
+) -> BTreeMap<String, BTreeSet<String>> {
+    let mut graph: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (path, src) in files {
+        let norm = normalize_repo_path(path);
+        if let Ok(toks) = lex(src) {
+            let entry = graph.entry(norm.clone()).or_default();
+            for (_, resolved) in collect_relative_imports_with_raw(&norm, &toks) {
+                entry.insert(resolved);
+            }
+        }
+    }
+    if let (Ok(target_path), Some(src)) = (target, target_src) {
+        let norm = normalize_repo_path(target_path);
+        if let Ok(toks) = lex(src) {
+            let entry = graph.entry(norm.clone()).or_default();
+            for (_, resolved) in collect_relative_imports_with_raw(&norm, &toks) {
+                entry.insert(resolved);
+            }
+        }
+    }
+    graph
+}
+
+/// Return `true` if `src` can reach `dst` in `>= 1` directed `import` hops in `graph`.
+fn can_reach_nickel_file(graph: &BTreeMap<String, BTreeSet<String>>, src: &str, dst: &str) -> bool {
+    let mut visited: BTreeSet<&str> = BTreeSet::new();
+    let mut stack: Vec<&str> = Vec::new();
+    if let Some(neighbors) = graph.get(src) {
+        for n in neighbors {
+            stack.push(n.as_str());
+        }
+    }
+    while let Some(curr) = stack.pop() {
+        if curr == dst {
+            return true;
+        }
+        if !visited.insert(curr) {
+            continue;
+        }
+        if let Some(neighbors) = graph.get(curr) {
+            for n in neighbors {
+                if !visited.contains(n.as_str()) {
+                    stack.push(n.as_str());
+                }
+            }
+        }
+    }
+    false
+}
+
+/// If `target` directly or transitively imports `consumer`, return `(first_hop, is_direct)`.
+fn find_nickel_cycle_hop(
+    graph: &BTreeMap<String, BTreeSet<String>>,
+    target: &str,
+    consumer: &str,
+) -> Option<(String, bool)> {
+    let deps = graph.get(target)?;
+    if deps.contains(consumer) {
+        return Some((consumer.to_owned(), true));
+    }
+    for dep in deps {
+        if can_reach_nickel_file(graph, dep, consumer) {
+            return Some((dep.clone(), false));
+        }
+    }
+    None
 }
 
 /// Fields of an existing record module: name -> normalized definition (`None` for
@@ -697,6 +874,7 @@ fn distinct_files(occs: &[Occ]) -> usize {
 struct Planner<'p, 'a> {
     ctx: &'p RepoCtx<'a>,
     files: &'p [ParsedFile<'a>],
+    import_graph: &'p BTreeMap<String, BTreeSet<String>>,
     plan: &'p mut ExtractionPlan,
 }
 
@@ -781,10 +959,49 @@ impl Planner<'_, '_> {
     }
 
     /// Group-wide blocker of a definition (identical for every copy).
-    fn group_blocker(&self, name: &str, first: Occ) -> Option<String> {
+    fn group_blocker(&self, name: &str, occs: &[Occ]) -> Option<String> {
+        let first = *occs.first()?;
         let f = self.file(first)?;
         let rhs = f.rhs_toks(first.binding);
         if rhs.iter().any(|t| t.is_keyword("import")) {
+            let target_label = self.ctx.target.unwrap_or(self.ctx.raw_target);
+            let consumer_paths: BTreeSet<String> = occs
+                .iter()
+                .filter_map(|o| self.file(*o).map(|pf| normalize_repo_path(pf.path)))
+                .collect();
+            for occ in occs {
+                let Some(pf) = self.file(*occ) else {
+                    continue;
+                };
+                let from_norm = normalize_repo_path(pf.path);
+                let occ_rhs = pf.rhs_toks(occ.binding);
+                for (raw_path, resolved) in collect_relative_imports_with_raw(&from_norm, occ_rhs) {
+                    if let Ok(target_norm) = self.ctx.target.map(normalize_repo_path) {
+                        if resolved == target_norm {
+                            return Some(format!(
+                                "`{name}` contains `import` (`{raw_path}`), which would create a self import cycle (`{target_norm}` -> `{target_norm}`)"
+                            ));
+                        }
+                        if can_reach_nickel_file(self.import_graph, &resolved, &target_norm) {
+                            return Some(format!(
+                                "`{name}` contains `import` (`{raw_path}`), which would create a transitive import cycle (`{target_norm}` -> `{resolved}` -> ... -> `{target_norm}`)"
+                            ));
+                        }
+                    }
+                    for consumer in &consumer_paths {
+                        if resolved == *consumer {
+                            return Some(format!(
+                                "`{name}` contains `import` (`{raw_path}`), which would create a direct import cycle (`{consumer}` -> `{target_label}` -> `{resolved}`)"
+                            ));
+                        }
+                        if can_reach_nickel_file(self.import_graph, &resolved, consumer) {
+                            return Some(format!(
+                                "`{name}` contains `import` (`{raw_path}`), which would create a transitive import cycle (`{consumer}` -> `{target_label}` -> `{resolved}` -> ... -> `{consumer}`)"
+                            ));
+                        }
+                    }
+                }
+            }
             return Some(format!(
                 "`{name}` contains `import`, whose relative path would change meaning in the shared module"
             ));
@@ -798,6 +1015,81 @@ impl Planner<'_, '_> {
             return Some(format!("`{name}` refers to its own name"));
         }
         None
+    }
+
+    /// Reject any consumer occurrence that would form a direct or transitive Nickel
+    /// relative-import cycle with `target` (Theorem 1 of `VeinAcyclicity.lean`).
+    fn prune_import_cycles(&mut self, live: &mut BTreeMap<String, Group>) {
+        let Ok(raw_target) = self.ctx.target else {
+            return;
+        };
+        let target = normalize_repo_path(raw_target);
+        let target_self_cycle = can_reach_nickel_file(self.import_graph, &target, &target);
+
+        let mut drops: Vec<(String, Occ, String)> = Vec::new();
+        for (name, group) in live.iter() {
+            for &occ in &group.live {
+                let Some(f) = self.file(occ) else {
+                    continue;
+                };
+                let consumer = normalize_repo_path(f.path);
+                if consumer == target {
+                    drops.push((
+                        name.clone(),
+                        occ,
+                        format!(
+                            "import cycle: consumer `{consumer}` is the shared target module `{target}`"
+                        ),
+                    ));
+                } else if let Some((via, is_direct)) =
+                    find_nickel_cycle_hop(self.import_graph, &target, &consumer)
+                {
+                    let detail = if is_direct {
+                        format!(
+                            "importing `{target}` from `{consumer}` would create a direct import cycle (`{consumer}` -> `{target}` -> `{via}`)"
+                        )
+                    } else {
+                        format!(
+                            "importing `{target}` from `{consumer}` would create a transitive import cycle (`{consumer}` -> `{target}` -> `{via}` -> ... -> `{consumer}`)"
+                        )
+                    };
+                    drops.push((name.clone(), occ, detail));
+                } else if target_self_cycle {
+                    drops.push((
+                        name.clone(),
+                        occ,
+                        format!(
+                            "existing target `{target}` already participates in a relative import cycle (`{target}` -> ... -> `{target}`)"
+                        ),
+                    ));
+                }
+            }
+        }
+        for (name, occ, why) in drops {
+            if let Some(group) = live.get_mut(&name) {
+                group.live.retain(|o| *o != occ);
+                let peers = group.all.clone();
+                self.manual(occ, &peers, why);
+            }
+        }
+        let thin: Vec<String> = live
+            .iter()
+            .filter(|(_, g)| distinct_files(&g.live) < 2)
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in thin {
+            if let Some(group) = live.remove(&name) {
+                for occ in group.live {
+                    self.manual(
+                        occ,
+                        &group.all,
+                        format!(
+                            "fewer than two extractable copies of `{name}` remain after import-cycle pruning"
+                        ),
+                    );
+                }
+            }
+        }
     }
 
     /// Why `occ` cannot be rewritten given the `live` groups and shared record `fields`.
@@ -844,6 +1136,7 @@ impl Planner<'_, '_> {
         let mut groups = self.candidate_groups();
         self.reject_group_blockers(&mut groups);
         let mut live = self.pick_definitions(groups);
+        self.prune_import_cycles(&mut live);
         let Some(existing) = self.reconcile_target(&mut live) else {
             return;
         };
@@ -878,9 +1171,7 @@ impl Planner<'_, '_> {
     fn reject_group_blockers(&mut self, groups: &mut CandidateGroups) {
         let mut blocked = Vec::new();
         for ((name, tokens), occs) in groups.iter() {
-            if let Some(first) = occs.first()
-                && let Some(why) = self.group_blocker(name, *first)
-            {
+            if let Some(why) = self.group_blocker(name, occs) {
                 blocked.push(((name.clone(), tokens.clone()), why));
             }
         }
@@ -1202,6 +1493,7 @@ fn has_top_level_annotation(rhs: &[Tok<'_>]) -> bool {
 }
 
 fn plan_repo(ctx: &RepoCtx<'_>, files: &[(&str, &str)], plan: &mut ExtractionPlan) {
+    let import_graph = build_nickel_import_graph(files, ctx.target, ctx.target_src);
     let parsed: Vec<ParsedFile<'_>> = files
         .iter()
         .filter(|(path, _)| synced_mirror_root(path).is_none())
@@ -1211,6 +1503,7 @@ fn plan_repo(ctx: &RepoCtx<'_>, files: &[(&str, &str)], plan: &mut ExtractionPla
     let mut planner = Planner {
         ctx,
         files: &parsed,
+        import_graph: &import_graph,
         plan,
     };
     planner.run();
@@ -2912,5 +3205,159 @@ mod tests {
                 && d.contains("captures unextracted local binding `local_cfg`")),
             "expected MatchRef to fail closed on captured `local_cfg`: {reasons:?}"
         );
+    }
+
+    #[test]
+    fn rejects_direct_and_transitive_nickel_import_cycles_fail_closed() {
+        let edge_file = format!("let Edge = {EDGE} in\n{{ ok = true }}\n");
+
+        // 1. Direct cycle via existing target: `workflows/shared.ncl` directly imports `workflows/a.ncl`.
+        let direct_target = format!("{{\n  Edge = {EDGE},\n  a_mod = import \"./a.ncl\",\n}}\n");
+        let direct_srcs = sources(&[
+            ("workflows/a.ncl", &edge_file),
+            ("workflows/b.ncl", &edge_file),
+            ("workflows/shared.ncl", &direct_target),
+        ]);
+        let direct_plan = plan_nickel_extractions(&direct_srcs, &config("workflows/shared.ncl"));
+        assert!(
+            direct_plan.actions.is_empty(),
+            "direct import cycle (a -> shared -> a) must refuse extraction: {:?}",
+            direct_plan.actions
+        );
+        let direct_details = details(&direct_plan);
+        assert!(
+            direct_details
+                .iter()
+                .any(|d| d.contains("direct import cycle") && d.contains("workflows/a.ncl")),
+            "expected direct import cycle manual plan: {direct_details:?}"
+        );
+
+        // 2. Transitive cycle via existing target: `shared.ncl` -> `lib/mid.ncl` -> `workflows/a.ncl`.
+        //    With only `a.ncl` and `b.ncl`, rejecting `a.ncl` leaves <2 copies -> 0 actions.
+        let trans_target =
+            format!("{{\n  Edge = {EDGE},\n  mid = import \"../lib/mid.ncl\",\n}}\n");
+        let mid_src = "{ from_a = import \"../workflows/a.ncl\" }\n";
+        let trans_srcs = sources(&[
+            ("workflows/a.ncl", &edge_file),
+            ("workflows/b.ncl", &edge_file),
+            ("lib/mid.ncl", mid_src),
+            ("workflows/shared.ncl", &trans_target),
+        ]);
+        let trans_plan = plan_nickel_extractions(&trans_srcs, &config("workflows/shared.ncl"));
+        assert!(
+            trans_plan.actions.is_empty(),
+            "transitive import cycle (a -> shared -> mid -> a) must refuse extraction: {:?}",
+            trans_plan.actions
+        );
+        let trans_details = details(&trans_plan);
+        assert!(
+            trans_details
+                .iter()
+                .any(|d| d.contains("transitive import cycle")
+                    && d.contains("lib/mid.ncl")
+                    && d.contains("workflows/a.ncl")),
+            "expected transitive import cycle manual plan: {trans_details:?}"
+        );
+
+        // 3. Partial transitive cycle with 3 consumers (`a`, `b`, `c`): `a.ncl` is rejected fail-closed
+        //    for transitive import cycle while `b.ncl` and `c.ncl` still safely reuse `shared.ncl`.
+        let mut partial_srcs = trans_srcs;
+        partial_srcs.insert(
+            ("demo".to_owned(), "workflows/c.ncl".to_owned()),
+            edge_file.clone(),
+        );
+        let partial_plan = plan_nickel_extractions(&partial_srcs, &config("workflows/shared.ncl"));
+        assert_eq!(
+            partial_plan.actions.len(),
+            1,
+            "{:?}",
+            details(&partial_plan)
+        );
+        let touched: BTreeSet<&str> = partial_plan.actions[0]
+            .edits
+            .iter()
+            .map(|e| e.path.as_str())
+            .collect();
+        assert_eq!(
+            touched,
+            BTreeSet::from(["workflows/b.ncl", "workflows/c.ncl"]),
+            "cyclic consumer workflows/a.ncl must remain untouched"
+        );
+        assert!(
+            details(&partial_plan)
+                .iter()
+                .any(|d| d.contains("transitive import cycle") && d.contains("workflows/a.ncl")),
+            "{:?}",
+            details(&partial_plan)
+        );
+
+        // 4. Direct & transitive cycle via binding RHS `import "..."`.
+        let rhs_direct =
+            "let Dep = (import \"./a.ncl\") & { extra | Number, tag | String } in\n{}\n";
+        let rhs_direct_plan = plan_nickel_extractions(
+            &sources(&[("a.ncl", rhs_direct), ("b.ncl", rhs_direct)]),
+            &config("shared.ncl"),
+        );
+        assert!(rhs_direct_plan.actions.is_empty());
+        assert!(
+            details(&rhs_direct_plan)
+                .iter()
+                .any(|d| d.contains("direct import cycle") && d.contains("a.ncl")),
+            "{:?}",
+            details(&rhs_direct_plan)
+        );
+
+        let rhs_trans =
+            "let Dep = (import \"./mid.ncl\") & { extra | Number, tag | String } in\n{}\n";
+        let rhs_trans_plan = plan_nickel_extractions(
+            &sources(&[
+                ("a.ncl", rhs_trans),
+                ("b.ncl", rhs_trans),
+                ("mid.ncl", "{ back = import \"./a.ncl\" }\n"),
+            ]),
+            &config("shared.ncl"),
+        );
+        assert!(rhs_trans_plan.actions.is_empty());
+        assert!(
+            details(&rhs_trans_plan)
+                .iter()
+                .any(|d| d.contains("transitive import cycle") && d.contains("mid.ncl")),
+            "{:?}",
+            details(&rhs_trans_plan)
+        );
+    }
+
+    #[test]
+    fn nickel_two_pass_idempotency_skips_terminal_import_projections_even_at_min_tokens_one() {
+        let a = workflow("{ nodes | Array Node = [] }");
+        let b = workflow("{ edges | Array Edge = [] }");
+        let mut srcs = sources(&[("workflows/a.ncl", &a), ("workflows/sub/b.ncl", &b)]);
+        let low_cfg = NickelExtractConfig {
+            target_module: "workflows/shared.ncl".to_owned(),
+            min_tokens: 1,
+        };
+
+        let pass1 = plan_nickel_extractions(&srcs, &low_cfg);
+        assert_eq!(pass1.actions.len(), 1, "{:?}", details(&pass1));
+        assert!(pass1.manual_plans.is_empty(), "{:?}", details(&pass1));
+        apply(&mut srcs, &pass1);
+
+        // Even with `min_tokens = 1`, Pass 2 must skip all `(import "<rel_target>").<field>`
+        // terminal forwarding bindings and emit 0 actions and 0 manual plans.
+        let pass2 = plan_nickel_extractions(&srcs, &low_cfg);
+        assert!(
+            pass2.actions.is_empty(),
+            "Pass 2 must be an exact no-op: {:?}",
+            pass2.actions
+        );
+        assert!(
+            pass2.manual_plans.is_empty(),
+            "Pass 2 must not emit manual plans for terminal forwards: {:?}",
+            details(&pass2)
+        );
+
+        // Parenthesized terminal import projections are also recognized as terminal.
+        let toks = lex("((import \"./shared.ncl\").Port)").unwrap();
+        assert!(is_import_projection(&toks));
     }
 }

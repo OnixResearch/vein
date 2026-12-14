@@ -25,8 +25,8 @@ use crate::normalize::{UnitKind, Visibility};
 use super::diff::render_unified_diff;
 use super::edits::apply_file_edits;
 use super::lean_anti_unify::{
-    DEFAULT_LEAN_MAX_PARAMS, SpanTokKind, anti_unify_lean_decls, collect_header_binder_names,
-    lex_lean_spans, strip_leading_attrs_and_modifiers,
+    DEFAULT_LEAN_MAX_PARAMS, SpanTok, SpanTokKind, anti_unify_lean_decls,
+    collect_header_binder_names, lex_lean_spans, strip_leading_attrs_and_modifiers,
 };
 use super::{
     ExtractionAction, ExtractionActionKind, ExtractionPlan, FileEdit, FileEditKind,
@@ -238,6 +238,163 @@ pub fn plan_lean_extractions(
     plan
 }
 
+#[derive(Debug, Clone)]
+struct ExistingSharedDecl {
+    name: String,
+    opens: Vec<String>,
+    unit_ref: CodeUnitRef,
+}
+
+#[derive(Debug, Default)]
+struct ExistingTargetIndex {
+    /// `(kw_family, strict_blake3) -> existing declarations in `namespace VeinShared``
+    decls_by_hash: BTreeMap<(String, String), Vec<ExistingSharedDecl>>,
+    /// `(active_opens, exact_tactic_tokens) -> existing tactic macro name`
+    macros_by_body: BTreeMap<(Vec<String>, Vec<String>), String>,
+    /// All top-level declaration names already present in `existing_target`.
+    decl_names: BTreeSet<String>,
+    /// All tactic macro names already present in `existing_target`.
+    macro_names: BTreeSet<String>,
+}
+
+impl ExistingTargetIndex {
+    fn find_matching_decl(
+        &self,
+        kw_fam: &str,
+        strict_blake3: &str,
+        opens: &[String],
+    ) -> Option<&ExistingSharedDecl> {
+        self.decls_by_hash
+            .get(&(kw_fam.to_owned(), strict_blake3.to_owned()))?
+            .iter()
+            .find(|d| d.opens == opens)
+    }
+}
+
+/// Live repo-level Lean module import DAG (`module -> imported modules`) plus imports
+/// accumulated into the shared target module across passes.
+#[derive(Debug, Default)]
+struct LeanImportGraphState {
+    graph: BTreeMap<String, BTreeSet<String>>,
+    target_imports: BTreeSet<String>,
+}
+
+impl LeanImportGraphState {
+    fn build(ctx: &RepoLeanCtx<'_>, existing_target: Option<&str>) -> Self {
+        let mut graph: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for ((repo, path), src) in ctx.all_sources {
+            if repo != ctx.repo || SourceLanguage::from_path(path) != Some(SourceLanguage::Lean) {
+                continue;
+            }
+            let mod_name = if path == ctx.target {
+                ctx.import_mod.to_owned()
+            } else {
+                lean_module_name_from_path(path)
+            };
+            let imports = parse_file_lean_imports(src);
+            graph.entry(mod_name).or_default().extend(imports);
+        }
+        let target_imports = existing_target
+            .map(parse_file_lean_imports)
+            .unwrap_or_default();
+        if existing_target.is_some() {
+            graph
+                .entry(ctx.import_mod.to_owned())
+                .or_default()
+                .extend(target_imports.iter().cloned());
+        }
+        Self {
+            graph,
+            target_imports,
+        }
+    }
+
+    /// Theorem 1 (`VeinAcyclicity.import_dag_preserves_acyclic`): refuse extraction whenever
+    /// any candidate import of `import_mod` equals or transitively reaches a consumer module
+    /// (or `import_mod` itself), or when `import_mod` already transitively reaches a consumer.
+    fn check_extraction(
+        &self,
+        import_mod: &str,
+        consumer_mods: &BTreeSet<String>,
+        group_new_imports: &BTreeSet<String>,
+    ) -> Option<String> {
+        for c in consumer_mods {
+            if c == import_mod {
+                return Some(format!(
+                    "import cycle: consumer module `{c}` is the shared target module `{import_mod}`"
+                ));
+            }
+            if can_reach_node(&self.graph, import_mod, c) {
+                return Some(format!(
+                    "import cycle: existing shared target `{import_mod}` already transitively imports consumer `{c}` (`{c}` -> `{import_mod}` -> ... -> `{c}`)"
+                ));
+            }
+        }
+
+        let candidate_target_imports: BTreeSet<&str> = self
+            .target_imports
+            .iter()
+            .chain(group_new_imports.iter())
+            .map(String::as_str)
+            .collect();
+
+        for d in candidate_target_imports {
+            if d == import_mod {
+                return Some(format!(
+                    "import cycle: shared target `{import_mod}` would import itself"
+                ));
+            }
+            if can_reach_node(&self.graph, d, import_mod) {
+                return Some(format!(
+                    "import cycle: adding `import {d}` to `{import_mod}` would reach back to `{import_mod}` (`{import_mod}` -> `{d}` -> ... -> `{import_mod}`)"
+                ));
+            }
+            for c in consumer_mods {
+                if d == c.as_str() {
+                    return Some(format!(
+                        "direct import cycle: extracting into `{import_mod}` requires `import {d}` while consumer `{c}` imports `{import_mod}` (`{c}` -> `{import_mod}` -> `{d}`)"
+                    ));
+                }
+                if can_reach_node(&self.graph, d, c) {
+                    return Some(format!(
+                        "transitive import cycle: extracting into `{import_mod}` requires `import {d}` which transitively imports consumer `{c}` (`{c}` -> `{import_mod}` -> `{d}` -> ... -> `{c}`)"
+                    ));
+                }
+            }
+        }
+        None
+    }
+
+    fn record_accepted(
+        &mut self,
+        import_mod: &str,
+        consumer_mods: &BTreeSet<String>,
+        group_new_imports: &BTreeSet<String>,
+    ) {
+        self.target_imports
+            .extend(group_new_imports.iter().cloned());
+        self.graph
+            .entry(import_mod.to_owned())
+            .or_default()
+            .extend(group_new_imports.iter().cloned());
+        for c in consumer_mods {
+            self.graph
+                .entry(c.clone())
+                .or_default()
+                .insert(import_mod.to_owned());
+        }
+    }
+}
+
+struct RepoLeanPlanState<'a> {
+    existing_target: Option<&'a str>,
+    existing_index: ExistingTargetIndex,
+    import_state: LeanImportGraphState,
+    used_shared_names: BTreeSet<String>,
+    extracted_decl_keys: BTreeSet<(String, usize)>,
+    same_file_call_graphs: BTreeMap<String, BTreeMap<String, BTreeSet<String>>>,
+}
+
 fn plan_repo_lean_extractions(ctx: &RepoLeanCtx<'_>, plan: &mut ExtractionPlan) {
     let mut all_decls: Vec<TopLevelLeanDecl> = Vec::new();
     for (path, src) in ctx.files {
@@ -256,40 +413,30 @@ fn plan_repo_lean_extractions(ctx: &RepoLeanCtx<'_>, plan: &mut ExtractionPlan) 
         .all_sources
         .get(&(ctx.repo.to_owned(), ctx.target.to_owned()))
         .map(String::as_str);
-    let mut used_shared_names: BTreeSet<String> = BTreeSet::new();
-    let mut extracted_decl_keys: BTreeSet<(String, usize)> = BTreeSet::new();
+    let mut state = RepoLeanPlanState {
+        existing_target,
+        existing_index: scan_existing_target_index(ctx.repo, ctx.target, existing_target),
+        import_state: LeanImportGraphState::build(ctx, existing_target),
+        used_shared_names: BTreeSet::new(),
+        extracted_decl_keys: BTreeSet::new(),
+        same_file_call_graphs: BTreeMap::new(),
+    };
     let mut target_batches: Vec<PlannedTargetBatch> = Vec::new();
 
     // Pass 1: Exact alpha-equivalent clones across distinct files (or same-file delegation).
-    if let Some(batch) = plan_exact_lean_clones(
-        ctx,
-        &all_decls,
-        existing_target,
-        &mut used_shared_names,
-        &mut extracted_decl_keys,
-        plan,
-    ) {
+    if let Some(batch) = plan_exact_lean_clones(ctx, &all_decls, &mut state, plan) {
         target_batches.push(batch);
     }
 
     // Pass 2: Literal anti-unification for near-clone Lean declarations (`--parameterize`).
     if ctx.parameterize
-        && let Some(batch) = plan_parameterized_lean_clones(
-            ctx,
-            &all_decls,
-            existing_target,
-            &mut used_shared_names,
-            &mut extracted_decl_keys,
-            plan,
-        )
+        && let Some(batch) = plan_parameterized_lean_clones(ctx, &all_decls, &mut state, plan)
     {
         target_batches.push(batch);
     }
 
     // Pass 3: Tier-1 tactic-macro auto-extraction (and Tier-2 fallback) for repeated `#proof`s.
-    if let Some(batch) =
-        plan_proof_macro_extractions(ctx, &all_decls, existing_target, &extracted_decl_keys, plan)
-    {
+    if let Some(batch) = plan_proof_macro_extractions(ctx, &all_decls, &mut state, plan) {
         target_batches.push(batch);
     }
 
@@ -304,16 +451,32 @@ fn decl_kw_family(kw: &str) -> String {
     }
 }
 
+fn collect_group_import_modules<'a>(
+    imports_iter: impl Iterator<Item = &'a str>,
+    import_mod: &str,
+) -> BTreeSet<String> {
+    let mut mods = BTreeSet::new();
+    for line in imports_iter {
+        for m in parse_lean_import_modules(line) {
+            if m != import_mod {
+                mods.insert(m);
+            }
+        }
+    }
+    mods
+}
+
 fn plan_exact_lean_clones(
     ctx: &RepoLeanCtx<'_>,
     all_decls: &[TopLevelLeanDecl],
-    existing_target: Option<&str>,
-    used_shared_names: &mut BTreeSet<String>,
-    extracted_decl_keys: &mut BTreeSet<(String, usize)>,
+    state: &mut RepoLeanPlanState<'_>,
     plan: &mut ExtractionPlan,
 ) -> Option<PlannedTargetBatch> {
     let mut groups: BTreeMap<(String, String), Vec<TopLevelLeanDecl>> = BTreeMap::new();
     for d in all_decls {
+        if is_terminal_lean_delegation(d, ctx.import_mod) {
+            continue;
+        }
         groups
             .entry((decl_kw_family(&d.kw), d.strict_blake3.clone()))
             .or_default()
@@ -322,12 +485,13 @@ fn plan_exact_lean_clones(
 
     let self_import = format!("import {}", ctx.import_mod);
     let mut extracted_items: Vec<(String, String)> = Vec::new();
+    let mut all_names: Vec<String> = Vec::new();
     let mut shared_imports: BTreeSet<String> = BTreeSet::new();
     let mut shared_opens: BTreeSet<String> = BTreeSet::new();
     let mut per_file_edits: BTreeMap<String, Vec<FileEdit>> = BTreeMap::new();
-    let mut group_pairs: Vec<(TopLevelLeanDecl, TopLevelLeanDecl)> = Vec::new();
+    let mut group_pairs: Vec<(CodeUnitRef, CodeUnitRef)> = Vec::new();
 
-    for ((_, _hash), mut members) in groups {
+    for ((kw_fam, hash), mut members) in groups {
         members.sort_by(|a, b| {
             a.path
                 .cmp(&b.path)
@@ -335,23 +499,31 @@ fn plan_exact_lean_clones(
                 .then_with(|| a.name.cmp(&b.name))
         });
         let distinct_files: BTreeSet<&str> = members.iter().map(|m| m.path.as_str()).collect();
-        if distinct_files.len() < 2 {
-            plan_same_file_lean_delegation(
-                ctx.repo,
-                &members,
-                ctx.all_sources,
-                extracted_decl_keys,
-                plan,
-            );
+        let canonical = members[0].clone();
+        let existing_match = state
+            .existing_index
+            .find_matching_decl(&kw_fam, &hash, &canonical.opens)
+            .cloned();
+
+        if existing_match.is_none() && distinct_files.len() < 2 {
+            plan_same_file_lean_delegation(ctx, &members, state, plan);
             continue;
         }
-        let canonical = members[0].clone();
-        let duplicate = members[1].clone();
+        let duplicate = members.get(1).cloned().unwrap_or_else(|| canonical.clone());
+        let left_ref = existing_match
+            .as_ref()
+            .map(|e| e.unit_ref.clone())
+            .unwrap_or_else(|| decl_to_unit_ref(&canonical));
+        let right_ref = if existing_match.is_some() {
+            decl_to_unit_ref(&canonical)
+        } else {
+            decl_to_unit_ref(&duplicate)
+        };
 
         if let Some(reason) = check_group_safety(&members) {
             plan.manual_plans.push(ManualExtractionPlan {
-                left: decl_to_unit_ref(&canonical),
-                right: decl_to_unit_ref(&duplicate),
+                left: left_ref,
+                right: right_ref,
                 jaccard: 1.0,
                 containment: 1.0,
                 exact_ast_match: ExactMatchKind::ExactNormalizedAst,
@@ -371,25 +543,81 @@ fn plan_exact_lean_clones(
             continue;
         }
 
-        let shared_name = allocate_shared_name(&canonical.name, existing_target, used_shared_names);
-        used_shared_names.insert(shared_name.clone());
-        for m in &members {
-            extracted_decl_keys.insert((m.path.clone(), m.start_line));
-            for imp in &m.imports {
-                if imp.trim() != self_import {
-                    shared_imports.insert(imp.clone());
+        let consumer_mods: BTreeSet<String> = distinct_files
+            .iter()
+            .map(|p| lean_module_name_from_path(p))
+            .collect();
+        let group_new_imports = if existing_match.is_some() {
+            BTreeSet::new()
+        } else {
+            collect_group_import_modules(
+                members
+                    .iter()
+                    .flat_map(|m| m.imports.iter().map(String::as_str)),
+                ctx.import_mod,
+            )
+        };
+        if let Some(reason) =
+            state
+                .import_state
+                .check_extraction(ctx.import_mod, &consumer_mods, &group_new_imports)
+        {
+            plan.manual_plans.push(ManualExtractionPlan {
+                left: left_ref,
+                right: right_ref,
+                jaccard: 1.0,
+                containment: 1.0,
+                exact_ast_match: ExactMatchKind::ExactNormalizedAst,
+                reason: ManualPlanReason::NotAutoExtractable {
+                    detail: format!(
+                        "Lean declaration `{}` was not auto-extracted into `{}`: {reason}",
+                        canonical.name, ctx.target
+                    ),
+                },
+                suggested_signature: None,
+                guidance: format!(
+                    "Break the Lean module import cycle before extracting `{}` into `{}`.",
+                    canonical.name, ctx.target
+                ),
+            });
+            continue;
+        }
+
+        let shared_name = if let Some(ref existing_decl) = existing_match {
+            existing_decl.name.clone()
+        } else {
+            let name = allocate_shared_name(
+                &canonical.name,
+                state.existing_target,
+                &state.existing_index.decl_names,
+                &state.used_shared_names,
+            );
+            state.used_shared_names.insert(name.clone());
+            let shared_body = prepare_shared_decl_text(&canonical.raw_text, &canonical.name, &name);
+            extracted_items.push((name.clone(), shared_body));
+            for m in &members {
+                for imp in &m.imports {
+                    if imp.trim() != self_import {
+                        shared_imports.insert(imp.clone());
+                    }
+                }
+                for open_stmt in &m.opens {
+                    shared_opens.insert(open_stmt.clone());
                 }
             }
-            for open_stmt in &m.opens {
-                shared_opens.insert(open_stmt.clone());
-            }
-        }
-        let shared_body =
-            prepare_shared_decl_text(&canonical.raw_text, &canonical.name, &shared_name);
-        extracted_items.push((shared_name.clone(), shared_body));
-        group_pairs.push((canonical, duplicate));
+            name
+        };
+
+        state
+            .import_state
+            .record_accepted(ctx.import_mod, &consumer_mods, &group_new_imports);
+        all_names.push(shared_name.clone());
+        group_pairs.push((left_ref, right_ref));
 
         for m in &members {
+            state
+                .extracted_decl_keys
+                .insert((m.path.clone(), m.start_line));
             let (Some(assign_byte), Some(params)) = (m.assign_byte, &m.forward_params) else {
                 continue;
             };
@@ -418,27 +646,39 @@ fn plan_exact_lean_clones(
         }
     }
 
-    if extracted_items.is_empty() {
+    if per_file_edits.is_empty() {
         return None;
     }
     let (first_canon, first_dup) = group_pairs.first()?;
-    let names: Vec<String> = extracted_items.iter().map(|(n, _)| n.clone()).collect();
-    let chunk = render_namespace_chunk(&shared_opens, &extracted_items);
-    let summary = format!(
-        "extract {} shared Lean declaration(s) ({}) into `{}`",
-        extracted_items.len(),
-        names.join(", "),
-        ctx.target
-    );
+    let chunk = if extracted_items.is_empty() {
+        String::new()
+    } else {
+        render_namespace_chunk(&shared_opens, &extracted_items)
+    };
+    let summary = if extracted_items.is_empty() {
+        format!(
+            "reuse {} existing shared Lean declaration(s) ({}) from `{}`",
+            all_names.len(),
+            all_names.join(", "),
+            ctx.target
+        )
+    } else {
+        format!(
+            "extract {} shared Lean declaration(s) ({}) into `{}`",
+            all_names.len(),
+            all_names.join(", "),
+            ctx.target
+        )
+    };
     Some(PlannedTargetBatch {
         kind: ExtractionActionKind::LeanSharedExtract,
         id_prefix: "lean-extract",
-        names,
+        names: all_names,
         chunk,
         imports: shared_imports,
         per_file_edits,
-        canonical: decl_to_unit_ref(first_canon),
-        duplicate: decl_to_unit_ref(first_dup),
+        canonical: first_canon.clone(),
+        duplicate: first_dup.clone(),
         summary,
     })
 }
@@ -446,14 +686,16 @@ fn plan_exact_lean_clones(
 fn plan_parameterized_lean_clones(
     ctx: &RepoLeanCtx<'_>,
     all_decls: &[TopLevelLeanDecl],
-    existing_target: Option<&str>,
-    used_shared_names: &mut BTreeSet<String>,
-    extracted_decl_keys: &mut BTreeSet<(String, usize)>,
+    state: &mut RepoLeanPlanState<'_>,
     plan: &mut ExtractionPlan,
 ) -> Option<PlannedTargetBatch> {
     let mut groups: BTreeMap<(String, String), Vec<TopLevelLeanDecl>> = BTreeMap::new();
     for d in all_decls {
-        if extracted_decl_keys.contains(&(d.path.clone(), d.start_line)) {
+        if state
+            .extracted_decl_keys
+            .contains(&(d.path.clone(), d.start_line))
+            || is_terminal_lean_delegation(d, ctx.import_mod)
+        {
             continue;
         }
         groups
@@ -464,12 +706,13 @@ fn plan_parameterized_lean_clones(
 
     let self_import = format!("import {}", ctx.import_mod);
     let mut extracted_items: Vec<(String, String)> = Vec::new();
+    let mut all_names: Vec<String> = Vec::new();
     let mut shared_imports: BTreeSet<String> = BTreeSet::new();
     let mut shared_opens: BTreeSet<String> = BTreeSet::new();
     let mut per_file_edits: BTreeMap<String, Vec<FileEdit>> = BTreeMap::new();
-    let mut group_pairs: Vec<(TopLevelLeanDecl, TopLevelLeanDecl)> = Vec::new();
+    let mut group_pairs: Vec<(CodeUnitRef, CodeUnitRef)> = Vec::new();
 
-    for ((_, _lit_hash), mut members) in groups {
+    for ((kw_fam, _lit_hash), mut members) in groups {
         if members.len() < 2 {
             continue;
         }
@@ -514,14 +757,19 @@ fn plan_parameterized_lean_clones(
         }
 
         let base_gen_name = format!("{}_gen", canonical.name);
-        let shared_name = allocate_shared_name(&base_gen_name, existing_target, used_shared_names);
+        let candidate_name = allocate_shared_name(
+            &base_gen_name,
+            state.existing_target,
+            &state.existing_index.decl_names,
+            &state.used_shared_names,
+        );
         let decl_texts: Vec<&str> = members.iter().map(|m| m.raw_text.as_str()).collect();
         let orig_names: Vec<&str> = members.iter().map(|m| m.name.as_str()).collect();
 
         let anti = match anti_unify_lean_decls(
             &decl_texts,
             &orig_names,
-            &shared_name,
+            &candidate_name,
             ctx.max_params,
         ) {
             Ok(res) => res,
@@ -548,22 +796,86 @@ fn plan_parameterized_lean_clones(
             }
         };
 
-        used_shared_names.insert(shared_name.clone());
-        for m in &members {
-            extracted_decl_keys.insert((m.path.clone(), m.start_line));
-            for imp in &m.imports {
-                if imp.trim() != self_import {
-                    shared_imports.insert(imp.clone());
+        let gen_hash = extract_lean(&anti.generalized_decl, 1, usize::MAX)
+            .units
+            .into_iter()
+            .find(|u| u.kind == UnitKind::Function)
+            .map(|u| u.strict_blake3);
+        let existing_match = gen_hash.as_deref().and_then(|h| {
+            state
+                .existing_index
+                .find_matching_decl(&kw_fam, h, &canonical.opens)
+                .cloned()
+        });
+
+        let consumer_mods: BTreeSet<String> = members
+            .iter()
+            .map(|m| lean_module_name_from_path(&m.path))
+            .collect();
+        let group_new_imports = if existing_match.is_some() {
+            BTreeSet::new()
+        } else {
+            collect_group_import_modules(
+                members
+                    .iter()
+                    .flat_map(|m| m.imports.iter().map(String::as_str)),
+                ctx.import_mod,
+            )
+        };
+        if let Some(reason) =
+            state
+                .import_state
+                .check_extraction(ctx.import_mod, &consumer_mods, &group_new_imports)
+        {
+            plan.manual_plans.push(ManualExtractionPlan {
+                left: decl_to_unit_ref(&canonical),
+                right: decl_to_unit_ref(&duplicate),
+                jaccard: 1.0,
+                containment: 1.0,
+                exact_ast_match: ExactMatchKind::ExactNormalizedAst,
+                reason: ManualPlanReason::NotAutoExtractable {
+                    detail: format!(
+                        "Near-clone Lean declarations (`{}` / `{}`) were not auto-generalized into `{}`: {reason}",
+                        canonical.name, duplicate.name, ctx.target
+                    ),
+                },
+                suggested_signature: None,
+                guidance: format!(
+                    "Break the Lean module import cycle before extracting `{}` / `{}` into `{}`.",
+                    canonical.name, duplicate.name, ctx.target
+                ),
+            });
+            continue;
+        }
+
+        let shared_name = if let Some(ref existing_decl) = existing_match {
+            existing_decl.name.clone()
+        } else {
+            state.used_shared_names.insert(candidate_name.clone());
+            for m in &members {
+                for imp in &m.imports {
+                    if imp.trim() != self_import {
+                        shared_imports.insert(imp.clone());
+                    }
+                }
+                for open_stmt in &m.opens {
+                    shared_opens.insert(open_stmt.clone());
                 }
             }
-            for open_stmt in &m.opens {
-                shared_opens.insert(open_stmt.clone());
-            }
-        }
-        extracted_items.push((shared_name.clone(), anti.generalized_decl));
-        group_pairs.push((canonical, duplicate));
+            extracted_items.push((candidate_name.clone(), anti.generalized_decl));
+            candidate_name
+        };
+
+        state
+            .import_state
+            .record_accepted(ctx.import_mod, &consumer_mods, &group_new_imports);
+        all_names.push(shared_name.clone());
+        group_pairs.push((decl_to_unit_ref(&canonical), decl_to_unit_ref(&duplicate)));
 
         for (m_idx, m) in members.iter().enumerate() {
+            state
+                .extracted_decl_keys
+                .insert((m.path.clone(), m.start_line));
             let (Some(assign_byte), Some(params)) = (m.assign_byte, &m.forward_params) else {
                 continue;
             };
@@ -597,27 +909,39 @@ fn plan_parameterized_lean_clones(
         }
     }
 
-    if extracted_items.is_empty() {
+    if per_file_edits.is_empty() {
         return None;
     }
     let (first_canon, first_dup) = group_pairs.first()?;
-    let names: Vec<String> = extracted_items.iter().map(|(n, _)| n.clone()).collect();
-    let chunk = render_namespace_chunk(&shared_opens, &extracted_items);
-    let summary = format!(
-        "anti-unify {} parameterized Lean declaration(s) ({}) into `{}`",
-        extracted_items.len(),
-        names.join(", "),
-        ctx.target
-    );
+    let chunk = if extracted_items.is_empty() {
+        String::new()
+    } else {
+        render_namespace_chunk(&shared_opens, &extracted_items)
+    };
+    let summary = if extracted_items.is_empty() {
+        format!(
+            "reuse {} existing parameterized Lean declaration(s) ({}) from `{}`",
+            all_names.len(),
+            all_names.join(", "),
+            ctx.target
+        )
+    } else {
+        format!(
+            "anti-unify {} parameterized Lean declaration(s) ({}) into `{}`",
+            all_names.len(),
+            all_names.join(", "),
+            ctx.target
+        )
+    };
     Some(PlannedTargetBatch {
         kind: ExtractionActionKind::LeanParameterizedExtract,
         id_prefix: "lean-param",
-        names,
+        names: all_names,
         chunk,
         imports: shared_imports,
         per_file_edits,
-        canonical: decl_to_unit_ref(first_canon),
-        duplicate: decl_to_unit_ref(first_dup),
+        canonical: first_canon.clone(),
+        duplicate: first_dup.clone(),
         summary,
     })
 }
@@ -640,8 +964,7 @@ struct ExactTacticSlice<'a> {
 fn plan_proof_macro_extractions(
     ctx: &RepoLeanCtx<'_>,
     all_decls: &[TopLevelLeanDecl],
-    existing_target: Option<&str>,
-    extracted_decl_keys: &BTreeSet<(String, usize)>,
+    state: &mut RepoLeanPlanState<'_>,
     plan: &mut ExtractionPlan,
 ) -> Option<PlannedTargetBatch> {
     let mut proof_groups: BTreeMap<String, Vec<ProofMember<'_>>> = BTreeMap::new();
@@ -660,9 +983,15 @@ fn plan_proof_macro_extractions(
                     && unit.start_line >= d.start_line
                     && unit.end_line <= d.end_line
             });
-            if extracted_decl_keys.contains(&(path.clone(), unit.start_line))
-                || enclosing
-                    .is_some_and(|d| extracted_decl_keys.contains(&(d.path.clone(), d.start_line)))
+            if state
+                .extracted_decl_keys
+                .contains(&(path.clone(), unit.start_line))
+                || enclosing.is_some_and(|d| {
+                    state
+                        .extracted_decl_keys
+                        .contains(&(d.path.clone(), d.start_line))
+                        || is_terminal_lean_delegation(d, ctx.import_mod)
+                })
             {
                 continue;
             }
@@ -695,6 +1024,7 @@ fn plan_proof_macro_extractions(
     let self_import = format!("import {}", ctx.import_mod);
     let mut used_macro_names: BTreeSet<String> = BTreeSet::new();
     let mut macro_defs: Vec<(String, String)> = Vec::new();
+    let mut all_names: Vec<String> = Vec::new();
     let mut shared_imports: BTreeSet<String> = BTreeSet::new();
     let mut per_file_edits: BTreeMap<String, Vec<FileEdit>> = BTreeMap::new();
     let mut group_pairs: Vec<(CodeUnitRef, CodeUnitRef)> = Vec::new();
@@ -708,28 +1038,160 @@ fn plan_proof_macro_extractions(
                 .then_with(|| a.unit.symbol.cmp(&b.unit.symbol))
         });
         let distinct_files: BTreeSet<&str> = members.iter().map(|m| m.unit.path.as_str()).collect();
+        let left = members[0].unit.clone();
+        let right = members
+            .get(1)
+            .map(|m| m.unit.clone())
+            .unwrap_or_else(|| left.clone());
+
         if distinct_files.len() < 2 {
+            // Single-file proof can still reuse an exact matching macro already in `existing_target`.
+            if state.existing_target.is_none() {
+                continue;
+            }
+            let Ok(slices) = validate_tactic_macro_group(&members) else {
+                continue;
+            };
+            let first = &slices[0];
+            let Some(existing_macro) = state
+                .existing_index
+                .macros_by_body
+                .get(&(first.decl.opens.clone(), first.exact_tokens.clone()))
+                .cloned()
+            else {
+                continue;
+            };
+            let consumer_mods: BTreeSet<String> = distinct_files
+                .iter()
+                .map(|p| lean_module_name_from_path(p))
+                .collect();
+            if let Some(reason) = state.import_state.check_extraction(
+                ctx.import_mod,
+                &consumer_mods,
+                &BTreeSet::new(),
+            ) {
+                plan.manual_plans.push(ManualExtractionPlan {
+                    left: placeholder_ref(ctx.repo, ctx.target, &existing_macro),
+                    right: left,
+                    jaccard: 1.0,
+                    containment: 1.0,
+                    exact_ast_match: ExactMatchKind::ExactNormalizedAst,
+                    reason: ManualPlanReason::NotAutoExtractable {
+                        detail: format!(
+                            "Lean tactic macro `{existing_macro}` could not be reused from `{}`: {reason}",
+                            ctx.target
+                        ),
+                    },
+                    suggested_signature: None,
+                    guidance: format!(
+                        "Break the Lean module import cycle before importing `{}`.",
+                        ctx.import_mod
+                    ),
+                });
+                continue;
+            }
+            state
+                .import_state
+                .record_accepted(ctx.import_mod, &consumer_mods, &BTreeSet::new());
+            for s in &slices {
+                per_file_edits
+                    .entry(s.decl.path.clone())
+                    .or_default()
+                    .push(FileEdit {
+                        repo: ctx.repo.to_owned(),
+                        path: s.decl.path.clone(),
+                        kind: FileEditKind::ReplaceSpan,
+                        start_byte: s.by_start_byte,
+                        end_byte: s.decl.end_byte,
+                        replacement: format!("by {existing_macro}"),
+                        description: format!(
+                            "replace repeated proof body in `{}` with `by {existing_macro}`",
+                            s.decl.name
+                        ),
+                    });
+            }
+            all_names.push(existing_macro.clone());
+            group_pairs.push((placeholder_ref(ctx.repo, ctx.target, &existing_macro), left));
             continue;
         }
-        let left = members[0].unit.clone();
-        let right = members[1].unit.clone();
 
         match validate_tactic_macro_group(&members) {
             Ok(slices) => {
                 let first = &slices[0];
-                let macro_name = allocate_tactic_macro_name(
-                    &first.decl.name,
-                    existing_target,
-                    &used_macro_names,
-                );
-                used_macro_names.insert(macro_name.clone());
+                let existing_macro = state
+                    .existing_index
+                    .macros_by_body
+                    .get(&(first.decl.opens.clone(), first.exact_tokens.clone()))
+                    .cloned();
+                let consumer_mods: BTreeSet<String> = distinct_files
+                    .iter()
+                    .map(|p| lean_module_name_from_path(p))
+                    .collect();
+                let group_new_imports = if existing_macro.is_some() {
+                    BTreeSet::new()
+                } else {
+                    collect_group_import_modules(
+                        slices
+                            .iter()
+                            .flat_map(|s| s.decl.imports.iter().map(String::as_str)),
+                        ctx.import_mod,
+                    )
+                };
+                if let Some(reason) = state.import_state.check_extraction(
+                    ctx.import_mod,
+                    &consumer_mods,
+                    &group_new_imports,
+                ) {
+                    plan.manual_plans.push(ManualExtractionPlan {
+                        left,
+                        right,
+                        jaccard: 1.0,
+                        containment: 1.0,
+                        exact_ast_match: ExactMatchKind::ExactNormalizedAst,
+                        reason: ManualPlanReason::NotAutoExtractable {
+                            detail: format!(
+                                "Repeated Lean proof tactic script across {} files was not auto-extracted into `{}`: {reason}",
+                                distinct_files.len(),
+                                ctx.target
+                            ),
+                        },
+                        suggested_signature: None,
+                        guidance: format!(
+                            "Break the Lean module import cycle before extracting tactic macros into `{}`.",
+                            ctx.target
+                        ),
+                    });
+                    continue;
+                }
 
-                for s in &slices {
-                    for imp in &s.decl.imports {
-                        if imp.trim() != self_import {
-                            shared_imports.insert(imp.clone());
+                let macro_name = if let Some(existing_name) = existing_macro {
+                    existing_name
+                } else {
+                    let name = allocate_tactic_macro_name(
+                        &first.decl.name,
+                        state.existing_target,
+                        &state.existing_index.macro_names,
+                        &used_macro_names,
+                    );
+                    used_macro_names.insert(name.clone());
+                    for s in &slices {
+                        for imp in &s.decl.imports {
+                            if imp.trim() != self_import {
+                                shared_imports.insert(imp.clone());
+                            }
                         }
                     }
+                    let rendered = render_tactic_macro(&name, first.tactics_raw, &first.decl.opens);
+                    macro_defs.push((name.clone(), rendered));
+                    name
+                };
+
+                state.import_state.record_accepted(
+                    ctx.import_mod,
+                    &consumer_mods,
+                    &group_new_imports,
+                );
+                for s in &slices {
                     per_file_edits
                         .entry(s.decl.path.clone())
                         .or_default()
@@ -747,9 +1209,7 @@ fn plan_proof_macro_extractions(
                         });
                 }
 
-                let rendered =
-                    render_tactic_macro(&macro_name, first.tactics_raw, &first.decl.opens);
-                macro_defs.push((macro_name, rendered));
+                all_names.push(macro_name);
                 group_pairs.push((left, right));
             }
             Err(reason) => {
@@ -781,27 +1241,39 @@ fn plan_proof_macro_extractions(
         }
     }
 
-    if macro_defs.is_empty() {
+    if per_file_edits.is_empty() {
         return None;
     }
     let (first_left, first_right) = group_pairs.first()?;
-    let names: Vec<String> = macro_defs.iter().map(|(n, _)| n.clone()).collect();
-    let chunk = macro_defs
-        .iter()
-        .map(|(_, def)| def.trim_end())
-        .collect::<Vec<_>>()
-        .join("\n\n")
-        + "\n";
-    let summary = format!(
-        "extract {} shared Lean tactic macro(s) ({}) into `{}`",
-        macro_defs.len(),
-        names.join(", "),
-        ctx.target
-    );
+    let chunk = if macro_defs.is_empty() {
+        String::new()
+    } else {
+        macro_defs
+            .iter()
+            .map(|(_, def)| def.trim_end())
+            .collect::<Vec<_>>()
+            .join("\n\n")
+            + "\n"
+    };
+    let summary = if macro_defs.is_empty() {
+        format!(
+            "reuse {} existing shared Lean tactic macro(s) ({}) from `{}`",
+            all_names.len(),
+            all_names.join(", "),
+            ctx.target
+        )
+    } else {
+        format!(
+            "extract {} shared Lean tactic macro(s) ({}) into `{}`",
+            all_names.len(),
+            all_names.join(", "),
+            ctx.target
+        )
+    };
     Some(PlannedTargetBatch {
         kind: ExtractionActionKind::LeanTacticMacroExtract,
         id_prefix: "lean-tactic-macro",
-        names,
+        names: all_names,
         chunk,
         imports: shared_imports,
         per_file_edits,
@@ -1121,6 +1593,7 @@ fn sanitize_lean_ident_segment(raw: &str) -> String {
 fn allocate_tactic_macro_name(
     base_decl_name: &str,
     existing_target: Option<&str>,
+    existing_macro_names: &BTreeSet<String>,
     used_macro_names: &BTreeSet<String>,
 ) -> String {
     let base = format!(
@@ -1129,6 +1602,7 @@ fn allocate_tactic_macro_name(
     );
     let is_taken = |cand: &str| {
         used_macro_names.contains(cand)
+            || existing_macro_names.contains(cand)
             || existing_target.is_some_and(|existing| existing.contains(&format!("\"{cand}\"")))
     };
     if !is_taken(&base) {
@@ -1153,10 +1627,14 @@ fn emit_target_batches(
     if batches.is_empty() {
         return;
     }
-    let multi_writer = batches.len() > 1;
+    let target_writers = batches.iter().filter(|b| !b.chunk.is_empty()).count();
+    let multi_writer = target_writers > 1;
     let self_import = format!("import {}", ctx.import_mod);
     let mut all_imports: BTreeSet<String> = BTreeSet::new();
     for b in &batches {
+        if b.chunk.is_empty() {
+            continue;
+        }
         for imp in &b.imports {
             if imp.trim() != self_import {
                 all_imports.insert(imp.clone());
@@ -1167,87 +1645,92 @@ fn emit_target_batches(
     let import_line = format!("import {}", ctx.import_mod);
     for batch in batches {
         let mut edits: Vec<FileEdit> = Vec::new();
-        if !multi_writer {
-            // Single target writer: emit one `CreateFile` or full `ReplaceSpan` edit.
-            let full_content =
-                render_single_target_file(existing_target, &all_imports, &batch.chunk);
-            if let Some(existing) = existing_target {
-                edits.push(FileEdit {
-                    repo: ctx.repo.to_owned(),
-                    path: ctx.target.to_owned(),
-                    kind: FileEditKind::ReplaceSpan,
-                    start_byte: 0,
-                    end_byte: existing.len(),
-                    replacement: full_content,
-                    description: format!("update shared Lean module `{}`", ctx.target),
-                });
-            } else {
-                edits.push(FileEdit {
-                    repo: ctx.repo.to_owned(),
-                    path: ctx.target.to_owned(),
-                    kind: FileEditKind::CreateFile,
-                    start_byte: 0,
-                    end_byte: 0,
-                    replacement: full_content,
-                    description: format!("create shared Lean module `{}`", ctx.target),
-                });
-            }
-        } else {
-            // Multiple actions write to `ctx.target`: use composable, deduplicated edits.
-            if let Some(existing) = existing_target {
-                let missing_imports: Vec<&str> = all_imports
-                    .iter()
-                    .map(String::as_str)
-                    .filter(|imp| !existing.lines().any(|l| l.trim() == *imp))
-                    .collect();
-                if !missing_imports.is_empty() {
-                    let insert_at = import_insert_byte(existing);
-                    edits.push(FileEdit {
-                        repo: ctx.repo.to_owned(),
-                        path: ctx.target.to_owned(),
-                        kind: FileEditKind::ReplaceSpan,
-                        start_byte: insert_at,
-                        end_byte: insert_at,
-                        replacement: format!("{}\n", missing_imports.join("\n")),
-                        description: format!("add imports to shared Lean module `{}`", ctx.target),
-                    });
-                }
-            } else {
-                edits.push(FileEdit {
-                    repo: ctx.repo.to_owned(),
-                    path: ctx.target.to_owned(),
-                    kind: FileEditKind::EnsureHeader,
-                    start_byte: 0,
-                    end_byte: 0,
-                    replacement: LEAN_MODULE_HEADER.to_owned(),
-                    description: format!("ensure header in `{}`", ctx.target),
-                });
-                if !all_imports.is_empty() {
-                    let imports_block = all_imports
-                        .iter()
-                        .map(String::as_str)
-                        .collect::<Vec<_>>()
-                        .join("\n");
+        if !batch.chunk.is_empty() {
+            if !multi_writer {
+                // Single target writer: emit one `CreateFile` or full `ReplaceSpan` edit.
+                let full_content =
+                    render_single_target_file(existing_target, &all_imports, &batch.chunk);
+                if let Some(existing) = existing_target {
                     edits.push(FileEdit {
                         repo: ctx.repo.to_owned(),
                         path: ctx.target.to_owned(),
                         kind: FileEditKind::ReplaceSpan,
                         start_byte: 0,
+                        end_byte: existing.len(),
+                        replacement: full_content,
+                        description: format!("update shared Lean module `{}`", ctx.target),
+                    });
+                } else {
+                    edits.push(FileEdit {
+                        repo: ctx.repo.to_owned(),
+                        path: ctx.target.to_owned(),
+                        kind: FileEditKind::CreateFile,
+                        start_byte: 0,
                         end_byte: 0,
-                        replacement: format!("{imports_block}\n"),
-                        description: format!("add imports to `{}`", ctx.target),
+                        replacement: full_content,
+                        description: format!("create shared Lean module `{}`", ctx.target),
                     });
                 }
+            } else {
+                // Multiple actions write to `ctx.target`: use composable, deduplicated edits.
+                if let Some(existing) = existing_target {
+                    let missing_imports: Vec<&str> = all_imports
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|imp| !existing.lines().any(|l| l.trim() == *imp))
+                        .collect();
+                    if !missing_imports.is_empty() {
+                        let insert_at = import_insert_byte(existing);
+                        edits.push(FileEdit {
+                            repo: ctx.repo.to_owned(),
+                            path: ctx.target.to_owned(),
+                            kind: FileEditKind::ReplaceSpan,
+                            start_byte: insert_at,
+                            end_byte: insert_at,
+                            replacement: format!("{}\n", missing_imports.join("\n")),
+                            description: format!(
+                                "add imports to shared Lean module `{}`",
+                                ctx.target
+                            ),
+                        });
+                    }
+                } else {
+                    edits.push(FileEdit {
+                        repo: ctx.repo.to_owned(),
+                        path: ctx.target.to_owned(),
+                        kind: FileEditKind::EnsureHeader,
+                        start_byte: 0,
+                        end_byte: 0,
+                        replacement: LEAN_MODULE_HEADER.to_owned(),
+                        description: format!("ensure header in `{}`", ctx.target),
+                    });
+                    if !all_imports.is_empty() {
+                        let imports_block = all_imports
+                            .iter()
+                            .map(String::as_str)
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        edits.push(FileEdit {
+                            repo: ctx.repo.to_owned(),
+                            path: ctx.target.to_owned(),
+                            kind: FileEditKind::ReplaceSpan,
+                            start_byte: 0,
+                            end_byte: 0,
+                            replacement: format!("{imports_block}\n"),
+                            description: format!("add imports to `{}`", ctx.target),
+                        });
+                    }
+                }
+                edits.push(FileEdit {
+                    repo: ctx.repo.to_owned(),
+                    path: ctx.target.to_owned(),
+                    kind: FileEditKind::CreateOrAppendFile,
+                    start_byte: 0,
+                    end_byte: 0,
+                    replacement: batch.chunk,
+                    description: format!("append extracted Lean items to `{}`", ctx.target),
+                });
             }
-            edits.push(FileEdit {
-                repo: ctx.repo.to_owned(),
-                path: ctx.target.to_owned(),
-                kind: FileEditKind::CreateOrAppendFile,
-                start_byte: 0,
-                end_byte: 0,
-                replacement: batch.chunk,
-                description: format!("append extracted Lean items to `{}`", ctx.target),
-            });
         }
 
         // Consumer edits + missing `import <import_mod>`.
@@ -1363,10 +1846,11 @@ fn render_single_target_file(
 fn allocate_shared_name(
     base: &str,
     existing_target: Option<&str>,
+    existing_decl_names: &BTreeSet<String>,
     used_shared_names: &BTreeSet<String>,
 ) -> String {
     let is_taken = |cand: &str| {
-        if used_shared_names.contains(cand) {
+        if used_shared_names.contains(cand) || existing_decl_names.contains(cand) {
             return true;
         }
         if let Some(existing) = existing_target {
@@ -1394,10 +1878,9 @@ fn allocate_shared_name(
 }
 
 fn plan_same_file_lean_delegation(
-    repo: &str,
+    ctx: &RepoLeanCtx<'_>,
     members: &[TopLevelLeanDecl],
-    all_sources: &BTreeMap<SourceKey, String>,
-    extracted_decl_keys: &mut BTreeSet<(String, usize)>,
+    state: &mut RepoLeanPlanState<'_>,
     plan: &mut ExtractionPlan,
 ) {
     if members.len() < 2 {
@@ -1410,6 +1893,15 @@ fn plan_same_file_lean_delegation(
     if canonical.assign_byte.is_none() || canonical.forward_params.is_none() {
         return;
     }
+    let orig = ctx
+        .all_sources
+        .get(&(ctx.repo.to_owned(), canonical.path.clone()))
+        .map(String::as_str);
+    let file_graph = state
+        .same_file_call_graphs
+        .entry(canonical.path.clone())
+        .or_insert_with(|| orig.map(build_file_lean_call_graph).unwrap_or_default());
+
     let mut edits = Vec::new();
     let mut delegated_dup: Option<&TopLevelLeanDecl> = None;
     for dup in &members[1..] {
@@ -1426,13 +1918,37 @@ fn plan_same_file_lean_delegation(
         let (Some(assign_byte), Some(params)) = (dup.assign_byte, &dup.forward_params) else {
             continue;
         };
+        // Theorem 2 (`VeinAcyclicity.delegation_preserves_acyclic`): refuse delegating
+        // `dup -> canonical` when `canonical` already transitively reaches `dup`.
+        if can_reach_node(file_graph, &canonical.name, &dup.name) {
+            plan.manual_plans.push(ManualExtractionPlan {
+                left: decl_to_unit_ref(canonical),
+                right: decl_to_unit_ref(dup),
+                jaccard: 1.0,
+                containment: 1.0,
+                exact_ast_match: ExactMatchKind::ExactNormalizedAst,
+                reason: ManualPlanReason::NotAutoExtractable {
+                    detail: format!(
+                        "same-file call-graph cycle: `{}` transitively calls `{}` in `{}`, so delegating `{}` -> `{}` would create mutual recursion",
+                        canonical.name, dup.name, canonical.path, dup.name, canonical.name
+                    ),
+                },
+                suggested_signature: None,
+                guidance: format!(
+                    "Break the call dependency from `{}` to `{}` in `{}` before deduplicating them.",
+                    canonical.name, dup.name, canonical.path
+                ),
+            });
+            continue;
+        }
+
         let call_args = if params.is_empty() {
             String::new()
         } else {
             format!(" {}", params.join(" "))
         };
         edits.push(FileEdit {
-            repo: repo.to_owned(),
+            repo: ctx.repo.to_owned(),
             path: dup.path.clone(),
             kind: FileEditKind::ReplaceSpan,
             start_byte: assign_byte,
@@ -1440,7 +1956,11 @@ fn plan_same_file_lean_delegation(
             replacement: format!(":= {}{call_args}", canonical.name),
             description: format!("delegate `{}` to `{}`", dup.name, canonical.name),
         });
-        extracted_decl_keys.insert((dup.path.clone(), dup.start_line));
+        // Update live intra-file call graph (`replaceWithDelegation`): `dup` now calls only `canonical`.
+        file_graph.insert(dup.name.clone(), BTreeSet::from([canonical.name.clone()]));
+        state
+            .extracted_decl_keys
+            .insert((dup.path.clone(), dup.start_line));
         if delegated_dup.is_none() {
             delegated_dup = Some(dup);
         }
@@ -1448,18 +1968,17 @@ fn plan_same_file_lean_delegation(
     let Some(first_dup) = delegated_dup else {
         return;
     };
-    extracted_decl_keys.insert((canonical.path.clone(), canonical.start_line));
-    let orig = all_sources
-        .get(&(repo.to_owned(), canonical.path.clone()))
-        .map(String::as_str);
+    state
+        .extracted_decl_keys
+        .insert((canonical.path.clone(), canonical.start_line));
     let edit_refs: Vec<&FileEdit> = edits.iter().collect();
     let preview_diff = apply_file_edits(orig, &edit_refs)
         .map(|after| render_unified_diff(&canonical.path, orig.unwrap_or(""), &after))
         .unwrap_or_default();
     let id = format!(
         "lean-same-file-{}",
-        &blake3::hash(format!("{repo}:{}:{}", canonical.path, canonical.name).as_bytes()).to_hex()
-            [..12]
+        &blake3::hash(format!("{}:{}:{}", ctx.repo, canonical.path, canonical.name).as_bytes())
+            .to_hex()[..12]
     );
     plan.actions.push(ExtractionAction {
         id,
@@ -1473,6 +1992,485 @@ fn plan_same_file_lean_delegation(
         ),
         preview_diff,
     });
+}
+
+// ---------------------------------------------------------------------------------------
+// Acyclicity, terminal-delegation (Lyapunov), and target-reuse helpers
+// ---------------------------------------------------------------------------------------
+
+/// Return `true` if `src` can reach `dst` in `>= 1` directed edges in `graph`.
+fn can_reach_node(graph: &BTreeMap<String, BTreeSet<String>>, src: &str, dst: &str) -> bool {
+    let mut visited: BTreeSet<&str> = BTreeSet::new();
+    let mut stack: Vec<&str> = Vec::new();
+    if let Some(neighbors) = graph.get(src) {
+        for n in neighbors {
+            stack.push(n.as_str());
+        }
+    }
+    while let Some(curr) = stack.pop() {
+        if curr == dst {
+            return true;
+        }
+        if !visited.insert(curr) {
+            continue;
+        }
+        if let Some(neighbors) = graph.get(curr) {
+            for n in neighbors {
+                if !visited.contains(n.as_str()) {
+                    stack.push(n.as_str());
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Parse Lean module names imported by a single `import ...` line (supporting optional
+/// `public`/`private`/`meta` modifiers, `import all`, multiple modules per line, and
+/// trailing `--` comments).
+fn parse_lean_import_modules(line: &str) -> Vec<String> {
+    let code = line.split("--").next().unwrap_or(line).trim();
+    let mut rest = code;
+    for prefix in ["public ", "private ", "meta "] {
+        if let Some(after) = rest.strip_prefix(prefix) {
+            rest = after.trim_start();
+        }
+    }
+    let Some(after_import) = rest.strip_prefix("import ") else {
+        return Vec::new();
+    };
+    let mut modules = Vec::new();
+    let mut iter = after_import.split_whitespace().peekable();
+    if iter.peek() == Some(&"all") {
+        iter.next();
+    }
+    for tok in iter {
+        if !tok.is_empty()
+            && tok
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '\''))
+        {
+            modules.push(tok.to_owned());
+        }
+    }
+    modules
+}
+
+fn parse_file_lean_imports(src: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for line in src.lines() {
+        if line.starts_with(' ') || line.starts_with('\t') {
+            continue;
+        }
+        for m in parse_lean_import_modules(line) {
+            out.insert(m);
+        }
+    }
+    out
+}
+
+fn is_lean_body_compound_kw(word: &str) -> bool {
+    matches!(
+        word,
+        "by" | "match"
+            | "if"
+            | "then"
+            | "else"
+            | "let"
+            | "have"
+            | "fun"
+            | "λ"
+            | "do"
+            | "where"
+            | "show"
+            | "suffices"
+            | "calc"
+            | "forall"
+            | "exists"
+            | "open"
+            | "with"
+            | "in"
+            | "for"
+            | "while"
+            | "return"
+            | "try"
+            | "catch"
+            | "finally"
+            | "bif"
+            | "nomatch"
+            | "nofun"
+    )
+}
+
+fn parse_leading_callee_path<'a>(toks: &'a [SpanTok<'a>]) -> Option<(Vec<&'a str>, usize)> {
+    let first = toks.first()?;
+    if first.kind != SpanTokKind::Ident || is_lean_body_compound_kw(first.text) {
+        return None;
+    }
+    let mut segments = vec![first.text];
+    let mut i = 1usize;
+    while i + 1 < toks.len()
+        && toks[i].kind == SpanTokKind::Punct
+        && toks[i].text == "."
+        && toks[i + 1].kind == SpanTokKind::Ident
+    {
+        segments.push(toks[i + 1].text);
+        i += 2;
+    }
+    Some((segments, i))
+}
+
+fn is_simple_delegation_args(args: &[SpanTok<'_>]) -> bool {
+    let mut paren_depth = 0usize;
+    for (idx, tok) in args.iter().enumerate() {
+        match tok.kind {
+            SpanTokKind::Ident => {
+                if is_lean_body_compound_kw(tok.text) {
+                    return false;
+                }
+            }
+            SpanTokKind::Int
+            | SpanTokKind::Float
+            | SpanTokKind::Str
+            | SpanTokKind::Char
+            | SpanTokKind::Bool => {}
+            SpanTokKind::InterpStr => return false,
+            SpanTokKind::Punct => match tok.text {
+                "(" => paren_depth += 1,
+                ")" => {
+                    let Some(next) = paren_depth.checked_sub(1) else {
+                        return false;
+                    };
+                    paren_depth = next;
+                }
+                // Allow unary `-` inside parens for negative literals such as `(-5)`.
+                "-" => {
+                    let prev_open = idx > 0
+                        && args[idx - 1].kind == SpanTokKind::Punct
+                        && args[idx - 1].text == "(";
+                    let next_num = args
+                        .get(idx + 1)
+                        .is_some_and(|n| matches!(n.kind, SpanTokKind::Int | SpanTokKind::Float));
+                    if !(prev_open && next_num) {
+                        return false;
+                    }
+                }
+                _ => return false,
+            },
+        }
+    }
+    paren_depth == 0
+}
+
+fn is_vein_shared_callee(segments: &[&str], import_mod: &str) -> bool {
+    let stripped = if segments.first() == Some(&"_root_") {
+        &segments[1..]
+    } else {
+        segments
+    };
+    if stripped.len() == 2 && stripped[0] == "VeinShared" {
+        return true;
+    }
+    let mod_parts: Vec<&str> = import_mod.split('.').filter(|s| !s.is_empty()).collect();
+    !mod_parts.is_empty()
+        && stripped.len() == mod_parts.len() + 2
+        && stripped[..mod_parts.len()] == mod_parts[..]
+        && stripped[mod_parts.len()] == "VeinShared"
+}
+
+/// Terminal-delegation & Lyapunov body-size guard (Theorems 3 & 4 of `VeinAcyclicity.lean`):
+/// returns `true` when `decl`'s body after `:=` is already:
+/// 1. a single delegation call to `VeinShared.<name> ...` or `_root_.VeinShared.<name> ...`
+///    with only simple argument tokens (identifiers, literals, parens — no control flow/ops),
+/// 2. a single tactic-macro invocation `by vein_tactic_<name>`, OR
+/// 3. a single-callee forwarding call whose token count is `<= 2 + forward_params.len()`.
+fn is_terminal_lean_delegation(decl: &TopLevelLeanDecl, import_mod: &str) -> bool {
+    let Some(assign_byte) = decl.assign_byte else {
+        return false;
+    };
+    let rel_after_assign = assign_byte.saturating_sub(decl.decl_start_byte) + 2;
+    let Some(after_assign) = decl.raw_text.get(rel_after_assign..) else {
+        return false;
+    };
+    let toks = lex_lean_spans(after_assign);
+    if toks.is_empty() {
+        return false;
+    }
+    if toks.len() == 2
+        && toks[0].kind == SpanTokKind::Ident
+        && toks[0].text == "by"
+        && toks[1].kind == SpanTokKind::Ident
+        && toks[1].text.starts_with("vein_tactic_")
+    {
+        return true;
+    }
+    let Some((callee_segments, arg_start)) = parse_leading_callee_path(&toks) else {
+        return false;
+    };
+    let args = &toks[arg_start..];
+    if !is_simple_delegation_args(args) {
+        return false;
+    }
+    if is_vein_shared_callee(&callee_segments, import_mod) {
+        return true;
+    }
+    if let Some(params) = &decl.forward_params
+        && toks.len() <= 2 + params.len()
+    {
+        return true;
+    }
+    false
+}
+
+/// Compute active `open ...` statements per 1-based line number, scoping `open` inside
+/// `namespace ... end` and `section ... end` blocks accurately.
+fn compute_scoped_opens_by_line(src: &str) -> BTreeMap<usize, Vec<String>> {
+    let mut by_line: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+    let mut scope_opens: Vec<Vec<String>> = vec![Vec::new()];
+    for (idx, chunk) in src.split_inclusive('\n').enumerate() {
+        let line_no = idx + 1;
+        let is_col0 = !chunk.starts_with(' ') && !chunk.starts_with('\t');
+        let trimmed = chunk.trim();
+        if is_col0 {
+            if trimmed.starts_with("namespace ")
+                || trimmed == "section"
+                || trimmed.starts_with("section ")
+            {
+                scope_opens.push(Vec::new());
+            } else if trimmed == "end" || trimmed.starts_with("end ") {
+                if scope_opens.len() > 1 {
+                    scope_opens.pop();
+                }
+            } else if trimmed.starts_with("open ")
+                && !is_scoped_open_in(trimmed)
+                && let Some(top) = scope_opens.last_mut()
+            {
+                top.push(trimmed.to_owned());
+            }
+        }
+        let active: Vec<String> = scope_opens.iter().flat_map(|v| v.iter().cloned()).collect();
+        by_line.insert(line_no, active);
+    }
+    by_line
+}
+
+fn line_number_at_byte(src: &str, byte_off: usize) -> usize {
+    src.as_bytes()
+        .iter()
+        .take(byte_off)
+        .filter(|b| **b == b'\n')
+        .count()
+        + 1
+}
+
+/// Parse existing declarations inside `namespace VeinShared` and existing
+/// `macro "vein_tactic_..." : tactic => \`(tactic| ...)` definitions in `existing_target`
+/// for content-addressed reuse.
+fn scan_existing_target_index(
+    repo: &str,
+    target: &str,
+    existing: Option<&str>,
+) -> ExistingTargetIndex {
+    let Some(src) = existing else {
+        return ExistingTargetIndex::default();
+    };
+    let mut index = ExistingTargetIndex::default();
+    let opens_by_line = compute_scoped_opens_by_line(src);
+
+    let decls = scan_top_level_lean_decls(repo, target, src, 1);
+    for d in decls {
+        index.decl_names.insert(d.name.clone());
+        if d.namespace_path == "VeinShared" && !d.inside_section && !d.name.contains('.') {
+            let scoped_opens = opens_by_line
+                .get(&d.start_line)
+                .cloned()
+                .unwrap_or_default();
+            let key = (decl_kw_family(&d.kw), d.strict_blake3.clone());
+            index
+                .decls_by_hash
+                .entry(key)
+                .or_default()
+                .push(ExistingSharedDecl {
+                    name: d.name.clone(),
+                    opens: scoped_opens,
+                    unit_ref: decl_to_unit_ref(&d),
+                });
+        }
+    }
+
+    scan_existing_tactic_macros(src, &opens_by_line, &mut index);
+    index
+}
+
+fn scan_existing_tactic_macros(
+    src: &str,
+    opens_by_line: &BTreeMap<usize, Vec<String>>,
+    index: &mut ExistingTargetIndex,
+) {
+    let toks = lex_lean_spans(src);
+    let mut i = 0usize;
+    while i + 9 < toks.len() {
+        let is_tactic_macro = toks[i].kind == SpanTokKind::Ident
+            && toks[i].text == "macro"
+            && toks[i + 1].kind == SpanTokKind::Str
+            && toks[i + 2].kind == SpanTokKind::Punct
+            && toks[i + 2].text == ":"
+            && toks[i + 3].kind == SpanTokKind::Ident
+            && toks[i + 3].text == "tactic"
+            && toks[i + 4].kind == SpanTokKind::Punct
+            && toks[i + 4].text == "=>"
+            && toks[i + 5].kind == SpanTokKind::Punct
+            && toks[i + 5].text == "`"
+            && toks[i + 6].kind == SpanTokKind::Punct
+            && toks[i + 6].text == "("
+            && toks[i + 7].kind == SpanTokKind::Ident
+            && toks[i + 7].text == "tactic"
+            && toks[i + 8].kind == SpanTokKind::Punct
+            && toks[i + 8].text == "|";
+        if !is_tactic_macro {
+            i += 1;
+            continue;
+        }
+        let raw_name = toks[i + 1].text;
+        let Some(macro_name) = raw_name.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+            i += 1;
+            continue;
+        };
+        // Find matching `)` for `toks[i + 6]` (`(`).
+        let mut depth = 0usize;
+        let mut close_idx = None;
+        for (j, tok) in toks.iter().enumerate().skip(i + 6) {
+            if tok.kind == SpanTokKind::Punct && tok.text == "(" {
+                depth += 1;
+            } else if tok.kind == SpanTokKind::Punct && tok.text == ")" {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    close_idx = Some(j);
+                    break;
+                }
+            }
+        }
+        let Some(end_paren) = close_idx else {
+            break;
+        };
+        index.macro_names.insert(macro_name.to_owned());
+
+        let mut body = &toks[i + 9..end_paren];
+        // Unwrap a single outer `( ... )` grouping added by `render_tactic_macro`.
+        if body.len() >= 2
+            && body[0].kind == SpanTokKind::Punct
+            && body[0].text == "("
+            && body[body.len() - 1].kind == SpanTokKind::Punct
+            && body[body.len() - 1].text == ")"
+        {
+            let mut d = 0usize;
+            let mut closes_at_end = true;
+            for (k, tok) in body.iter().enumerate() {
+                if tok.kind == SpanTokKind::Punct && tok.text == "(" {
+                    d += 1;
+                } else if tok.kind == SpanTokKind::Punct && tok.text == ")" {
+                    d = d.saturating_sub(1);
+                    if d == 0 && k + 1 < body.len() {
+                        closes_at_end = false;
+                        break;
+                    }
+                }
+            }
+            if closes_at_end && d == 0 {
+                body = &body[1..body.len() - 1];
+            }
+        }
+
+        let exact_tokens: Vec<String> = body.iter().map(|t| t.text.to_owned()).collect();
+        let line_no = line_number_at_byte(src, toks[i].start);
+        let opens = opens_by_line.get(&line_no).cloned().unwrap_or_default();
+        index
+            .macros_by_body
+            .entry((opens, exact_tokens))
+            .or_insert_with(|| macro_name.to_owned());
+        i = end_paren + 1;
+    }
+}
+
+/// Build an intra-file Lean call graph (`decl_name -> called local decl names`) scanning ALL
+/// top-level declarations in `src` regardless of `min_tokens`, so short intermediate helpers
+/// in transitive call chains `canonical -> helper -> dup` are always captured.
+fn build_file_lean_call_graph(src: &str) -> BTreeMap<String, BTreeSet<String>> {
+    let lines: Vec<(usize, &str)> = {
+        let mut v = Vec::new();
+        let mut off = 0usize;
+        for chunk in src.split_inclusive('\n') {
+            v.push((off, chunk));
+            off += chunk.len();
+        }
+        v
+    };
+
+    let mut decl_spans: Vec<(String, &str)> = Vec::new();
+    let mut local_names: BTreeSet<String> = BTreeSet::new();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let (byte_off, chunk) = lines[i];
+        let is_col0 = !chunk.starts_with(' ') && !chunk.starts_with('\t');
+        let trimmed = chunk.trim();
+        if is_col0 && let Some((_, name)) = parse_top_decl_head(trimmed) {
+            let mut end_idx = i + 1;
+            while end_idx < lines.len() {
+                let (_, next_chunk) = lines[end_idx];
+                let next_col0 = !next_chunk.starts_with(' ') && !next_chunk.starts_with('\t');
+                if next_col0 && is_lean_col0_boundary(next_chunk.trim()) {
+                    break;
+                }
+                end_idx += 1;
+            }
+            let mut last_idx = end_idx.saturating_sub(1);
+            while last_idx > i {
+                let t = lines[last_idx].1.trim();
+                if t.is_empty() || t.starts_with("--") {
+                    last_idx -= 1;
+                } else {
+                    break;
+                }
+            }
+            let end_byte = lines[last_idx].0
+                + lines[last_idx]
+                    .1
+                    .trim_end_matches('\n')
+                    .trim_end_matches('\r')
+                    .len();
+            if let Some(raw) = src.get(byte_off..end_byte) {
+                local_names.insert(name.clone());
+                decl_spans.push((name, raw));
+            }
+            i = end_idx;
+            continue;
+        }
+        i += 1;
+    }
+
+    let mut graph: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (name, raw) in decl_spans {
+        let header_binders = collect_header_binder_names(raw);
+        let body_slice = match find_top_level_assign_byte(raw) {
+            Some(pos) => raw.get(pos + 2..).unwrap_or(""),
+            None => raw,
+        };
+        let toks = lex_lean_spans(body_slice);
+        let entry = graph.entry(name.clone()).or_default();
+        for (idx, tok) in toks.iter().enumerate() {
+            let after_dot =
+                idx > 0 && toks[idx - 1].kind == SpanTokKind::Punct && toks[idx - 1].text == ".";
+            if !after_dot
+                && tok.kind == SpanTokKind::Ident
+                && tok.text != name
+                && !header_binders.contains(tok.text)
+                && local_names.contains(tok.text)
+            {
+                entry.insert(tok.text.to_owned());
+            }
+        }
+    }
+    graph
 }
 
 fn check_group_safety(members: &[TopLevelLeanDecl]) -> Option<String> {
@@ -2543,5 +3541,417 @@ mod tests {
             None
         );
         assert_eq!(extract_explicit_param_names("def ignore _ : Nat"), None);
+    }
+
+    fn apply_plan_to_sources(sources: &mut BTreeMap<SourceKey, String>, plan: &ExtractionPlan) {
+        let mut by_key: BTreeMap<SourceKey, Vec<&FileEdit>> = BTreeMap::new();
+        for action in &plan.actions {
+            for edit in &action.edits {
+                by_key
+                    .entry((edit.repo.clone(), edit.path.clone()))
+                    .or_default()
+                    .push(edit);
+            }
+        }
+        for (key, edits) in by_key {
+            let orig = sources.get(&key).map(String::as_str);
+            let updated = apply_file_edits(orig, &edits)
+                .unwrap_or_else(|e| panic!("failed applying edits to {key:?}: {e}"));
+            sources.insert(key, updated);
+        }
+    }
+
+    fn manual_details(plan: &ExtractionPlan) -> Vec<String> {
+        plan.manual_plans
+            .iter()
+            .map(|p| match &p.reason {
+                ManualPlanReason::NotAutoExtractable { detail } => detail.clone(),
+                other => format!("{other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn lean_two_pass_idempotency_for_exact_parameterized_tactic_macro_and_same_file() {
+        let mut sources = BTreeMap::new();
+        sources.insert(
+            ("demo".to_owned(), "lean/A.lean".to_owned()),
+            concat!(
+                "theorem add_zero_right (n : Nat) : n + 0 = n := by\n",
+                "  have h : n + 0 = n := Nat.add_zero n\n",
+                "  exact h\n\n",
+                "theorem bounded_by_limit_16 (n : Nat) (h : n ≤ 16) : n ≤ 16 + 1 := by\n",
+                "  have h1 : n ≤ 16 := h\n",
+                "  omega\n\n",
+                "theorem tacA (a b : Nat) (h : a ≤ b) : a + 0 ≤ b + 1 := by\n",
+                "  simp [Nat.add_zero]\n",
+                "  omega\n\n",
+                "def localA (a b : Int) : Int :=\n",
+                "  let x := a * 3 + b * 5\n",
+                "  if x > 100 then x - 10 else x + 7\n\n",
+                "def localB (u v : Int) : Int :=\n",
+                "  let y := u * 3 + v * 5\n",
+                "  if y > 100 then y - 10 else y + 7\n",
+            )
+            .to_owned(),
+        );
+        sources.insert(
+            ("demo".to_owned(), "lean/B.lean".to_owned()),
+            concat!(
+                "theorem add_zero_right_b (m : Nat) : m + 0 = m := by\n",
+                "  have k : m + 0 = m := Nat.add_zero m\n",
+                "  exact k\n\n",
+                "theorem bounded_by_limit_32 (m : Nat) (k : m ≤ 32) : m ≤ 32 + 1 := by\n",
+                "  have k1 : m ≤ 32 := k\n",
+                "  omega\n\n",
+                "theorem tacB (x y z : Nat) (k : x ≤ y) : x + 0 + z ≤ y + z + 2 := by\n",
+                "  simp [Nat.add_zero]\n",
+                "  omega\n",
+            )
+            .to_owned(),
+        );
+
+        let cfg = test_cfg(6, true);
+        let pass1 = plan_lean_extractions(&sources, &cfg);
+        assert_eq!(
+            pass1.actions.len(),
+            4,
+            "expected exact + same-file + param + tactic: {pass1:?}"
+        );
+        apply_plan_to_sources(&mut sources, &pass1);
+
+        let shared_after_p1 = sources[&("demo".to_owned(), "lean/Shared.lean".to_owned())].clone();
+        assert!(
+            shared_after_p1.contains("theorem add_zero_right"),
+            "{shared_after_p1}"
+        );
+        assert!(
+            shared_after_p1.contains("theorem bounded_by_limit_16_gen"),
+            "{shared_after_p1}"
+        );
+        assert!(
+            shared_after_p1.contains("macro \"vein_tactic_taca\""),
+            "{shared_after_p1}"
+        );
+
+        // Pass 2 must be an exact fixpoint: 0 actions, 0 manual plans, no `_2` / `_gen_2`!
+        let pass2 = plan_lean_extractions(&sources, &cfg);
+        assert!(
+            pass2.actions.is_empty(),
+            "Pass 2 must produce 0 actions (no wrapper stacking): {pass2:?}"
+        );
+        assert!(
+            pass2.manual_plans.is_empty(),
+            "Pass 2 must produce 0 spurious manual plans: {:?}",
+            manual_details(&pass2)
+        );
+        assert!(!shared_after_p1.contains("_2"), "{shared_after_p1}");
+        assert!(!shared_after_p1.contains("_gen_2"), "{shared_after_p1}");
+    }
+
+    #[test]
+    fn third_file_reuses_existing_shared_decl_parameterized_and_tactic_macro_without_suffix_2() {
+        let mut sources = BTreeMap::new();
+        sources.insert(
+            ("demo".to_owned(), "lean/A.lean".to_owned()),
+            concat!(
+                "def scoreAlpha (xs : List Int) (bias : Int) : Int :=\n",
+                "  let acc := xs.foldl (fun s x => if x > 10 then s + x * 2 else s - 1) bias\n",
+                "  if acc > 0 then acc else bias\n\n",
+                "theorem add_five (n : Nat) : n + 5 = 5 + n := by\n",
+                "  have h : 5 + n = n + 5 := Nat.add_comm 5 n\n",
+                "  exact h.symm\n\n",
+                "theorem tacA (a b : Nat) (h : a ≤ b) : a + 0 ≤ b + 1 := by\n",
+                "  simp [Nat.add_zero]\n",
+                "  omega\n",
+            )
+            .to_owned(),
+        );
+        sources.insert(
+            ("demo".to_owned(), "lean/B.lean".to_owned()),
+            concat!(
+                "def scoreBeta (entries : List Int) (offset : Int) : Int :=\n",
+                "  let tot := entries.foldl (fun t y => if y > 10 then t + y * 2 else t - 1) offset\n",
+                "  if tot > 0 then tot else offset\n\n",
+                "theorem add_ten (m : Nat) : m + 10 = 10 + m := by\n",
+                "  have k : 10 + m = m + 10 := Nat.add_comm 10 m\n",
+                "  exact k.symm\n\n",
+                "theorem tacB (x y z : Nat) (k : x ≤ y) : x + 0 + z ≤ y + z + 2 := by\n",
+                "  simp [Nat.add_zero]\n",
+                "  omega\n",
+            )
+            .to_owned(),
+        );
+
+        let cfg = test_cfg(6, true);
+        let pass1 = plan_lean_extractions(&sources, &cfg);
+        assert_eq!(pass1.actions.len(), 3, "{pass1:?}");
+        apply_plan_to_sources(&mut sources, &pass1);
+        let shared_before = sources[&("demo".to_owned(), "lean/Shared.lean".to_owned())].clone();
+
+        // Add a 3rd file (exact clone + tactic macro clone) and a 3rd+4th parameterized pair.
+        sources.insert(
+            ("demo".to_owned(), "lean/C.lean".to_owned()),
+            concat!(
+                "def scoreGamma (vals : List Int) (base : Int) : Int :=\n",
+                "  let sum := vals.foldl (fun a v => if v > 10 then a + v * 2 else a - 1) base\n",
+                "  if sum > 0 then sum else base\n\n",
+                "theorem add_thirty (p : Nat) : p + 30 = 30 + p := by\n",
+                "  have hp : 30 + p = p + 30 := Nat.add_comm 30 p\n",
+                "  exact hp.symm\n\n",
+                "theorem tacC (u v : Nat) (h : u ≤ v) : u + 0 ≤ v + 5 := by\n",
+                "  simp [Nat.add_zero]\n",
+                "  omega\n",
+            )
+            .to_owned(),
+        );
+        sources.insert(
+            ("demo".to_owned(), "lean/D.lean".to_owned()),
+            concat!(
+                "theorem add_forty (q : Nat) : q + 40 = 40 + q := by\n",
+                "  have hq : 40 + q = q + 40 := Nat.add_comm 40 q\n",
+                "  exact hq.symm\n",
+            )
+            .to_owned(),
+        );
+
+        let pass2 = plan_lean_extractions(&sources, &cfg);
+        assert_eq!(
+            pass2.actions.len(),
+            3,
+            "expected reuse actions for exact + param + tactic: {pass2:?}"
+        );
+        // None of the reuse actions should touch `lean/Shared.lean`!
+        for action in &pass2.actions {
+            assert!(
+                action.edits.iter().all(|e| e.path != "lean/Shared.lean"),
+                "reuse action must not append duplicate to Shared.lean: {action:?}"
+            );
+        }
+        apply_plan_to_sources(&mut sources, &pass2);
+        assert_eq!(
+            sources[&("demo".to_owned(), "lean/Shared.lean".to_owned())],
+            shared_before,
+            "Shared.lean must remain completely unchanged on content-addressed reuse"
+        );
+        let c_after = &sources[&("demo".to_owned(), "lean/C.lean".to_owned())];
+        assert!(c_after.starts_with("import Shared\n"), "{c_after}");
+        assert!(
+            c_after.contains(":= VeinShared.scoreAlpha vals base"),
+            "{c_after}"
+        );
+        assert!(
+            c_after.contains(":= VeinShared.add_five_gen 30 p"),
+            "{c_after}"
+        );
+        assert!(c_after.contains(":= by vein_tactic_taca"), "{c_after}");
+        let d_after = &sources[&("demo".to_owned(), "lean/D.lean".to_owned())];
+        assert!(
+            d_after.contains(":= VeinShared.add_five_gen 40 q"),
+            "{d_after}"
+        );
+
+        // Pass 3 is a 0-action fixpoint.
+        let pass3 = plan_lean_extractions(&sources, &cfg);
+        assert!(pass3.actions.is_empty(), "{pass3:?}");
+    }
+
+    #[test]
+    fn rejects_direct_and_transitive_lean_import_cycles_fail_closed() {
+        // 1. Direct import cycle: B imports A, and A & B have duplicate declarations.
+        let mut direct = BTreeMap::new();
+        direct.insert(
+            ("demo".to_owned(), "lean/A.lean".to_owned()),
+            concat!(
+                "def scoreA (xs : List Int) (bias : Int) : Int :=\n",
+                "  let acc := xs.foldl (fun s x => if x > 10 then s + x * 2 else s - 1) bias\n",
+                "  if acc > 0 then acc else bias\n",
+            )
+            .to_owned(),
+        );
+        direct.insert(
+            ("demo".to_owned(), "lean/B.lean".to_owned()),
+            concat!(
+                "import A\n",
+                "def scoreB (entries : List Int) (offset : Int) : Int :=\n",
+                "  let tot := entries.foldl (fun t y => if y > 10 then t + y * 2 else t - 1) offset\n",
+                "  if tot > 0 then tot else offset\n",
+            )
+            .to_owned(),
+        );
+        let direct_plan = plan_lean_extractions(&direct, &test_cfg(8, false));
+        assert!(
+            direct_plan.actions.is_empty(),
+            "direct import cycle (B imports A) must be refused: {direct_plan:?}"
+        );
+        let direct_reasons = manual_details(&direct_plan);
+        assert!(
+            direct_reasons.iter().any(|d| d.contains("import cycle")),
+            "expected import cycle manual plan: {direct_reasons:?}"
+        );
+
+        // 2. Transitive import cycle: B imports C, C imports A; A & B have exact, parameterized,
+        //    and tactic-macro clones.
+        let mut transitive = BTreeMap::new();
+        transitive.insert(
+            ("demo".to_owned(), "lean/A.lean".to_owned()),
+            concat!(
+                "def scoreA (xs : List Int) (bias : Int) : Int :=\n",
+                "  let acc := xs.foldl (fun s x => if x > 10 then s + x * 2 else s - 1) bias\n",
+                "  if acc > 0 then acc else bias\n\n",
+                "theorem add_five (n : Nat) : n + 5 = 5 + n := by\n",
+                "  have h : 5 + n = n + 5 := Nat.add_comm 5 n\n",
+                "  exact h.symm\n\n",
+                "theorem tacA (a b : Nat) (h : a ≤ b) : a + 0 ≤ b + 1 := by\n",
+                "  simp [Nat.add_zero]\n",
+                "  omega\n",
+            )
+            .to_owned(),
+        );
+        transitive.insert(
+            ("demo".to_owned(), "lean/C.lean".to_owned()),
+            "import A\n".to_owned(),
+        );
+        transitive.insert(
+            ("demo".to_owned(), "lean/B.lean".to_owned()),
+            concat!(
+                "import C\n",
+                "def scoreB (entries : List Int) (offset : Int) : Int :=\n",
+                "  let tot := entries.foldl (fun t y => if y > 10 then t + y * 2 else t - 1) offset\n",
+                "  if tot > 0 then tot else offset\n\n",
+                "theorem add_ten (m : Nat) : m + 10 = 10 + m := by\n",
+                "  have k : 10 + m = m + 10 := Nat.add_comm 10 m\n",
+                "  exact k.symm\n\n",
+                "theorem tacB (x y z : Nat) (k : x ≤ y) : x + 0 + z ≤ y + z + 2 := by\n",
+                "  simp [Nat.add_zero]\n",
+                "  omega\n",
+            )
+            .to_owned(),
+        );
+        let trans_plan = plan_lean_extractions(&transitive, &test_cfg(6, true));
+        assert!(
+            trans_plan.actions.is_empty(),
+            "transitive import cycle (B -> C -> A) must block all 3 passes: {trans_plan:?}"
+        );
+        let trans_reasons = manual_details(&trans_plan);
+        assert!(
+            trans_reasons
+                .iter()
+                .filter(|d| d.contains("transitive import cycle"))
+                .count()
+                >= 3,
+            "expected transitive import cycle diagnostics for exact, parameterized, and tactic macro: {trans_reasons:?}"
+        );
+
+        // 3. Existing target already transitively imports a consumer (Shared -> C -> A).
+        let mut existing_cycle = BTreeMap::new();
+        existing_cycle.insert(
+            ("demo".to_owned(), "lean/Shared.lean".to_owned()),
+            "import C\n".to_owned(),
+        );
+        existing_cycle.insert(
+            ("demo".to_owned(), "lean/C.lean".to_owned()),
+            "import A\n".to_owned(),
+        );
+        existing_cycle.insert(
+            ("demo".to_owned(), "lean/A.lean".to_owned()),
+            concat!(
+                "def scoreA (xs : List Int) (bias : Int) : Int :=\n",
+                "  let acc := xs.foldl (fun s x => if x > 10 then s + x * 2 else s - 1) bias\n",
+                "  if acc > 0 then acc else bias\n",
+            )
+            .to_owned(),
+        );
+        existing_cycle.insert(
+            ("demo".to_owned(), "lean/B.lean".to_owned()),
+            concat!(
+                "def scoreB (entries : List Int) (offset : Int) : Int :=\n",
+                "  let tot := entries.foldl (fun t y => if y > 10 then t + y * 2 else t - 1) offset\n",
+                "  if tot > 0 then tot else offset\n",
+            )
+            .to_owned(),
+        );
+        let existing_plan = plan_lean_extractions(&existing_cycle, &test_cfg(8, false));
+        assert!(
+            existing_plan.actions.is_empty(),
+            "existing Shared -> C -> A must block extraction: {existing_plan:?}"
+        );
+        assert!(
+            manual_details(&existing_plan)
+                .iter()
+                .any(|d| d.contains("import cycle")),
+            "{:?}",
+            manual_details(&existing_plan)
+        );
+    }
+
+    #[test]
+    fn rejects_same_file_lean_delegation_when_canonical_transitively_calls_duplicate() {
+        let mut sources = BTreeMap::new();
+        sources.insert(
+            ("demo".to_owned(), "lean/Mutual.lean".to_owned()),
+            concat!(
+                "def alpha (x : Int) : Int :=\n",
+                "  let y := bridge x\n",
+                "  if y > 10 then y * 2 + 1 else y - 3\n\n",
+                "def bridge (z : Int) : Int := beta z\n\n",
+                "def beta (u : Int) : Int :=\n",
+                "  let v := bridge u\n",
+                "  if v > 10 then v * 2 + 1 else v - 3\n",
+            )
+            .to_owned(),
+        );
+        let plan = plan_lean_extractions(&sources, &test_cfg(8, false));
+        assert!(
+            plan.actions.is_empty(),
+            "delegating beta -> alpha when alpha -> bridge -> beta must be refused: {plan:?}"
+        );
+        let reasons = manual_details(&plan);
+        assert!(
+            reasons
+                .iter()
+                .any(|d| d.contains("same-file call-graph cycle")
+                    && d.contains("alpha")
+                    && d.contains("beta")),
+            "expected same-file call-graph cycle manual plan: {reasons:?}"
+        );
+    }
+
+    #[test]
+    fn terminal_lean_delegation_guard_distinguishes_wrappers_from_real_bodies() {
+        let scan_one = |src: &str| {
+            scan_top_level_lean_decls("demo", "lean/T.lean", src, 1)
+                .into_iter()
+                .next()
+                .expect("decl")
+        };
+        assert!(is_terminal_lean_delegation(
+            &scan_one("def a (x y : Nat) : Nat := VeinShared.a x y\n"),
+            "Shared"
+        ));
+        assert!(is_terminal_lean_delegation(
+            &scan_one("theorem b (n : Nat) : n + 5 = 5 + n := _root_.VeinShared.b_gen (-5) n\n"),
+            "Shared"
+        ));
+        assert!(is_terminal_lean_delegation(
+            &scan_one("theorem p (a : Nat) : a = a := by vein_tactic_p\n"),
+            "Shared"
+        ));
+        assert!(is_terminal_lean_delegation(
+            &scan_one("def localB (u v : Int) : Int := localA u v\n"),
+            "Shared"
+        ));
+        assert!(!is_terminal_lean_delegation(
+            &scan_one("def add1 (x : Nat) : Nat := x + 1\n"),
+            "Shared"
+        ));
+        assert!(!is_terminal_lean_delegation(
+            &scan_one("def shifted (x : Nat) : Nat := VeinShared.a x + 1\n"),
+            "Shared"
+        ));
+        assert!(!is_terminal_lean_delegation(
+            &scan_one("theorem t (a : Nat) : a + 0 = a := by\n  simp [Nat.add_zero]\n  omega\n"),
+            "Shared"
+        ));
     }
 }
