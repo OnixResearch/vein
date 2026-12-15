@@ -1471,3 +1471,55 @@ fn cli_wave32_fix_all_drift_repairs_standalone_rust_from_nickel_multi_branch_and
         String::from_utf8_lossy(&pipe_out.stderr)
     );
 }
+
+#[test]
+fn cli_wave34_survives_deep_ast_nesting_empty_files_and_bom_crlf() {
+    let _lean_bin = find_real_lean_binary()
+        .expect("expected Lean 4 binary in $HOME/.elan/bin/lean or PATH for Wave 34 test");
+    let scratch = ScratchDir::new("cli-w34-fuzz-hardening");
+    let repo = scratch.0.join("fuzz_repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+
+    // 250 nested parens previously overflowed Rayon's 2 MiB default worker stack in debug builds.
+    let deep = format!(
+        "pub fn deep(x: i32) -> i32 {{ {}x{} }}\n",
+        "(".repeat(250),
+        ")".repeat(250)
+    );
+    fs::write(repo.join("src/deep.rs"), deep).unwrap();
+    fs::write(repo.join("src/empty.rs"), "").unwrap();
+    // BOM + CRLF weak Rust validator paired with stricter Nickel contract.
+    let bom_path = repo.join("src/bom_crlf.rs");
+    fs::write(
+        &bom_path,
+        "\u{feff}pub fn is_git_revision(value: &str) -> bool {\r\n    value.len() == 40 && value.bytes().all(|b| b.is_ascii_hexdigit())\r\n}\r\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("contracts.ncl"),
+        "{\r\n  GitRevision = std.contract.from_predicate (fun s => std.string.is_match \"^[0-9a-f]{40}$\" s),\r\n}\r\n",
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_vein");
+    let out = Command::new(bin)
+        .args(["--no-cache", "--fix-all-drift", "--apply", "--json"])
+        .arg(&repo)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "Wave 34 fuzz hardening failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
+    assert_eq!(json["rust_repair_count"], 1, "{json:#}");
+    assert_eq!(json["post_fix_proven_equivalent_count"], 1, "{json:#}");
+    let repaired = fs::read_to_string(&bom_path).unwrap();
+    assert!(repaired.starts_with('\u{feff}'), "BOM must be preserved");
+    assert!(
+        repaired.contains("|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()"),
+        "BOM+CRLF repair must land at exact byte offset:\n{repaired}"
+    );
+}

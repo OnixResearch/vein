@@ -147,6 +147,7 @@ fn handle_rpc_line(line: &str) -> Option<String> {
 
 /// Serve requests from stdin until EOF.
 pub fn run_mcp_stdio() -> Result<(), String> {
+    let _ = crate::configure_rayon_pool(None);
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     serve(&mut stdin.lock(), &mut stdout.lock())

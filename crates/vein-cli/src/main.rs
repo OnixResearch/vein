@@ -4237,16 +4237,30 @@ fn run_emit_lean_dumper(out_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Worker stack size (16 MiB) for Rayon's global thread pool so recursive parsers
+/// (`syn::parse_file` and AST visitors) on worker threads never overflow the default 2 MiB stack
+/// on deeply nested expressions.
+pub(crate) const RAYON_WORKER_STACK_BYTES: usize = 16 * 1024 * 1024;
+
+pub(crate) fn configure_rayon_pool(jobs: Option<usize>) -> Result<(), String> {
+    let mut builder = rayon::ThreadPoolBuilder::new().stack_size(RAYON_WORKER_STACK_BYTES);
+    if let Some(jobs) = jobs {
+        builder = builder.num_threads(jobs);
+        builder
+            .build_global()
+            .map_err(|e| format!("failed to configure {jobs} worker threads: {e}"))?;
+    } else {
+        // Ignore `ThreadPoolBuildError` if a test or caller already initialized the global pool.
+        let _ = builder.build_global();
+    }
+    Ok(())
+}
+
 fn run(cli: &CliArgs) -> Result<(), String> {
     if let Some(out_path) = &cli.emit_lean_dumper {
         return run_emit_lean_dumper(out_path);
     }
-    if let Some(jobs) = cli.jobs {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(jobs)
-            .build_global()
-            .map_err(|e| format!("failed to configure {jobs} worker threads: {e}"))?;
-    }
+    configure_rayon_pool(cli.jobs)?;
     if let Some(edits_path) = &cli.apply_edits {
         return run_apply_edits(cli, edits_path);
     }
