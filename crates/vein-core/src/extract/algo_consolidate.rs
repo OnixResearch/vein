@@ -673,11 +673,13 @@ fn pick_prototype<'a>(members: &[&'a IndexedAlgoFn]) -> Option<&'a IndexedAlgoFn
         .filter(|m| m.lean_ctx.helpers.is_empty())
         .min_by_key(|m| {
             let is_no_std_clean = fn_is_no_std_clean(&m.item_fn);
+            let is_const_fn = m.item_fn.sig.constness.is_some();
             let no_for_loop_mutation = fn_no_for_loop_mutation(&m.item_fn);
             let ast_node_count = fn_ast_node_count(&m.item_fn);
             let line_count = m.line_count;
             (
                 !is_no_std_clean,
+                !is_const_fn,
                 !no_for_loop_mutation,
                 ast_node_count,
                 line_count,
@@ -1345,6 +1347,10 @@ fn verify_factored_candidate(
 ) -> Option<Vec<String>> {
     if target.name == *input.fn_name
         || adj_would_create_cycle(input.call_edges, input.fn_name, &target.name)
+    {
+        return None;
+    }
+    if input.unfactored_ast.sig.constness.is_some() && target.unfactored_ast.sig.constness.is_none()
     {
         return None;
     }
@@ -3136,6 +3142,19 @@ fn plan_algo_consolidation_inner(
                         });
                         continue;
                     }
+                    if m.item_fn.sig.constness.is_some()
+                        && leaf.indexed.item_fn.sig.constness.is_none()
+                    {
+                        skipped.push(SkippedConsolidationMember {
+                            repo: m.repo.clone(),
+                            path: m.path.clone(),
+                            symbol: m.symbol.clone(),
+                            line: m.line,
+                            reason: "const fn cannot delegate to non-const shared helper"
+                                .to_owned(),
+                        });
+                        continue;
+                    }
                     let Some(param_names) = extract_simple_param_names(&m.item_fn) else {
                         skipped.push(SkippedConsolidationMember {
                             repo: m.repo.clone(),
@@ -3306,6 +3325,16 @@ fn plan_algo_consolidation_inner(
                     continue;
                 };
                 if krate.name == shared_crate_name {
+                    continue;
+                }
+                if m.item_fn.sig.constness.is_some() && canonical_fn.sig.constness.is_none() {
+                    skipped.push(SkippedConsolidationMember {
+                        repo: m.repo.clone(),
+                        path: m.path.clone(),
+                        symbol: m.symbol.clone(),
+                        line: m.line,
+                        reason: "const fn cannot delegate to non-const shared helper".to_owned(),
+                    });
                     continue;
                 }
                 let Some(param_names) = extract_simple_param_names(&m.item_fn) else {
@@ -4820,6 +4849,11 @@ pub fn build_algo_consolidation_edits_with_witnesses(
                 let Some(item_fn) = find_fn_at_line(&file.items, &site.symbol, site.line) else {
                     continue;
                 };
+                let canonical_is_const = syn::parse_str::<syn::ItemFn>(&cls.canonical_fn_src)
+                    .is_ok_and(|f| f.sig.constness.is_some());
+                if item_fn.sig.constness.is_some() && !canonical_is_const {
+                    continue;
+                }
                 let Some(param_names) = extract_simple_param_names(item_fn) else {
                     continue;
                 };
@@ -4876,6 +4910,11 @@ pub fn build_algo_consolidation_edits_with_witnesses(
             let Some(item_fn) = find_fn_at_line(&file.items, &m.symbol, m.line) else {
                 continue;
             };
+            let canonical_is_const = syn::parse_str::<syn::ItemFn>(&cls.canonical_fn_src)
+                .is_ok_and(|f| f.sig.constness.is_some());
+            if item_fn.sig.constness.is_some() && !canonical_is_const {
+                continue;
+            }
             let Ok(body_span) = block_byte_span(src, &item_fn.block) else {
                 continue;
             };
@@ -7025,6 +7064,100 @@ mod tests {
         assert!(
             shared_lib.contains(&format!("pub fn {}", base.name)),
             "{shared_lib}"
+        );
+    }
+
+    #[test]
+    fn wave35_const_fn_consolidation_preserves_const_and_blocks_e0015() {
+        let mut manifests = BTreeMap::new();
+        manifests.insert(
+            ("ws".to_owned(), "Cargo.toml".to_owned()),
+            "[workspace]\nmembers = [\"crates/a\", \"crates/b\", \"crates/shared\"]\n".to_owned(),
+        );
+        manifests.insert(
+            ("ws".to_owned(), "crates/a/Cargo.toml".to_owned()),
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2024\"\n".to_owned(),
+        );
+        manifests.insert(
+            ("ws".to_owned(), "crates/b/Cargo.toml".to_owned()),
+            "[package]\nname = \"b\"\nversion = \"0.1.0\"\nedition = \"2024\"\n".to_owned(),
+        );
+        manifests.insert(
+            ("ws".to_owned(), "crates/shared/Cargo.toml".to_owned()),
+            "[package]\nname = \"shared\"\nversion = \"0.1.0\"\nedition = \"2024\"\n".to_owned(),
+        );
+
+        let const_hex = concat!(
+            "pub const fn hex_nibble(byte: u8) -> Option<u8> {\n",
+            "    match byte {\n",
+            "        b'0'..=b'9' => Some(byte - b'0'),\n",
+            "        b'a'..=b'f' => Some(byte - b'a' + 10),\n",
+            "        b'A'..=b'F' => Some(byte - b'A' + 10),\n",
+            "        _ => None,\n",
+            "    }\n",
+            "}\n",
+        );
+        let non_const_hex = const_hex.replace("pub const fn", "pub fn");
+
+        // Case 1: New shared crate with 1 `const fn` + 1 non-`const` `fn` -> canonical MUST be
+        // `pub const fn` so BOTH members can delegate legally without Rust E0015.
+        let mut sources = BTreeMap::new();
+        sources.insert(
+            ("ws".to_owned(), "crates/a/src/lib.rs".to_owned()),
+            const_hex.to_owned(),
+        );
+        sources.insert(
+            ("ws".to_owned(), "crates/b/src/lib.rs".to_owned()),
+            non_const_hex.clone(),
+        );
+        let plan = plan_algo_consolidation(
+            &sources,
+            &manifests,
+            &AlgoConsolidateConfig {
+                shared_crate_name: "vein-shared-core".to_owned(),
+                min_nodes: 3,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(plan.classes.len(), 1, "{plan:#?}");
+        assert!(
+            plan.classes[0]
+                .canonical_fn_src
+                .starts_with("pub const fn "),
+            "canonical helper must preserve `const fn`: {}",
+            plan.classes[0].canonical_fn_src
+        );
+        assert_eq!(plan.classes[0].members.len(), 2);
+
+        // Case 2: Existing non-`const` shared helper in `crates/shared/src/lib.rs` -> `const fn`
+        // member in `crates/a` MUST be skipped (never emit E0015), while non-`const` `crates/b`
+        // still delegates safely.
+        sources.insert(
+            ("ws".to_owned(), "crates/shared/src/lib.rs".to_owned()),
+            format!("#![no_std]\n\n{non_const_hex}"),
+        );
+        let plan_existing = plan_algo_consolidation(
+            &sources,
+            &manifests,
+            &AlgoConsolidateConfig {
+                shared_crate_name: "shared".to_owned(),
+                into_existing_crate: true,
+                min_nodes: 3,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(plan_existing.classes.len(), 1, "{plan_existing:#?}");
+        assert_eq!(plan_existing.classes[0].members.len(), 1);
+        assert_eq!(plan_existing.classes[0].members[0].crate_name, "b");
+        assert!(
+            plan_existing.classes[0]
+                .skipped
+                .iter()
+                .any(|s| s.path == "crates/a/src/lib.rs" && s.reason.contains("const fn")),
+            "expected const fn member to be skipped cleanly: {:?}",
+            plan_existing.classes[0].skipped
         );
     }
 }
