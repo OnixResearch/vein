@@ -1195,3 +1195,149 @@ pub fn is_canonical_digest(s: &str) -> bool {
         "Kamacite receipt must not leak host/temp checkout directory paths"
     );
 }
+
+#[test]
+fn cli_fix_all_drift_repairs_rust_and_unblocked_nickel_contracts_in_one_shot() {
+    let _lean_bin = find_real_lean_binary()
+        .expect("expected Lean 4 binary in $HOME/.elan/bin/lean or PATH for Wave 31 one-shot test");
+    let scratch = ScratchDir::new("cli-w31-fix-all-drift");
+    let repo = scratch.0.join("demo");
+    fs::create_dir_all(&repo).unwrap();
+
+    // Two canonical lowercase 64-hex validators + one weaker uppercase-hex `.chars().all(...)`
+    // validator + one canonical non-empty `is_stable_id` + one weaker empty-accepting `is_stable_id`.
+    scratch.put(
+        "demo/src/canon_a.rs",
+        r#"
+pub fn is_blake3_hex(v: &str) -> bool {
+    v.len() == 64 && v.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+pub fn is_stable_id(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+"#,
+    );
+    scratch.put(
+        "demo/src/canon_b.rs",
+        r#"
+pub fn valid_blake3_hex(v: &str) -> bool {
+    v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+pub fn check_stable_id(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+"#,
+    );
+    // Drifted Rust validators: uppercase hex (blocks Nickel tightening until fixed!) + missing !is_empty().
+    scratch.put(
+        "demo/src/drifted.rs",
+        r#"
+pub fn is_blake3_hex(value: &str) -> bool {
+    value.len() == 64 && value.chars().all(|ch| ch.is_ascii_hexdigit())
+}
+
+pub fn is_stable_id(value: &str) -> bool {
+    value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+"#,
+    );
+    // Two weaker Nickel contracts: mixed-case hex (blocked before Stage 1!) + length-only 64-byte hex!
+    scratch.put(
+        "demo/contracts.ncl",
+        r#"
+let Blake3HexContract = std.contract.from_predicate (fun value =>
+  std.is_string value && std.string.is_match "^[0-9a-fA-F]{64}$" value
+) in
+let Blake3Hex = std.contract.from_predicate (fun value =>
+  std.is_string value && std.string.length value == 64
+) in
+{ Blake3HexContract, Blake3Hex }
+"#,
+    );
+
+    let bin = env!("CARGO_BIN_EXE_vein");
+    let cert_path = repo.join("proofs/RustNickelEquivCerts.lean");
+    let mut cmd = Command::new(bin);
+    cmd.args([
+        "--no-cache",
+        "--fix-all-drift",
+        "--apply",
+        "--emit-lean-certs",
+        cert_path.to_str().unwrap(),
+        "--json",
+    ]);
+    let has_compiler_lab = std::env::var_os("HOME")
+        .map(|h| PathBuf::from(h).join(".cache/compiler-lab-target-w23/debug/compiler-lab"))
+        .is_some_and(|p| p.is_file());
+    if has_compiler_lab {
+        cmd.arg("--verify-compiler-lab");
+    }
+    let out = cmd.arg(&repo).output().unwrap();
+    assert!(
+        out.status.success(),
+        "--fix-all-drift --apply failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
+    assert_eq!(json["mode"], "fix-all-drift");
+    assert_eq!(json["applied"], true);
+    assert_eq!(
+        json["rust_repair_count"], 2,
+        "expected 2 Lean-verified Rust repairs (lowercase-hex + non-empty-guard): {json:#}"
+    );
+    assert_eq!(
+        json["nickel_repair_count"], 2,
+        "expected 2 Lean-verified Nickel repairs (mixed-case hex + length-only 64): {json:#}"
+    );
+    assert_eq!(json["post_fix_high_confidence_weaker_rust_nickel_count"], 0);
+    assert!(
+        json["post_fix_proven_equivalent_count"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 6,
+        "all 3 Rust hex validators x 2 Nickel contracts must prove equivalent: {json:#}"
+    );
+    if has_compiler_lab {
+        assert_eq!(json["compiler_lab_audit"]["passed"], true);
+        assert_eq!(
+            json["compiler_lab_audit"]["unapproved_axioms"],
+            serde_json::json!([])
+        );
+    }
+
+    // Both CI regression gates MUST now pass with 0 high-confidence weaker drift!
+    let sd_gate = Command::new(bin)
+        .args([
+            "--no-cache",
+            "--find-semantic-drift",
+            "--fail-on-weaker-drift",
+        ])
+        .arg(&repo)
+        .output()
+        .unwrap();
+    assert!(
+        sd_gate.status.success(),
+        "post-fix --fail-on-weaker-drift must pass:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&sd_gate.stdout),
+        String::from_utf8_lossy(&sd_gate.stderr)
+    );
+
+    let rn_gate = Command::new(bin)
+        .args([
+            "--no-cache",
+            "--check-rust-nickel-drift",
+            "--fail-on-weaker-rust-nickel-drift",
+        ])
+        .arg(&repo)
+        .output()
+        .unwrap();
+    assert!(
+        rn_gate.status.success(),
+        "post-fix --fail-on-weaker-rust-nickel-drift must pass:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&rn_gate.stdout),
+        String::from_utf8_lossy(&rn_gate.stderr)
+    );
+}

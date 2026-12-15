@@ -2981,6 +2981,115 @@ fn has_zero_int_counterexample(finding: &RustNickelDriftFinding) -> bool {
     lhs.trim() == "arg_0" && rhs.split_whitespace().next() == Some("0")
 }
 
+fn rust_ir_is_lowercase_hex_64(rust_ir: &str) -> bool {
+    rust_ir.contains("int(64)")
+        && (rust_ir.contains("is_ascii_lower_hex")
+            || (rust_ir.contains("is_ascii_hexdigit") && rust_ir.contains("is_ascii_uppercase"))
+            || (rust_ir.contains("byte(97)") && rust_ir.contains("byte(102)")))
+}
+
+fn has_length_only_hex_drift(finding: &RustNickelDriftFinding) -> bool {
+    finding.nickel_ir.trim() == "(eq (len $P0) int(64))"
+        && rust_ir_is_lowercase_hex_64(&finding.rust_ir)
+}
+
+fn build_length_only_hex_tightening_plan(
+    repo: &str,
+    path: &str,
+    symbol: &str,
+    line: usize,
+    source: &str,
+    matched: &ExtractedNickelPredicate,
+    paired_rust_sites: Vec<DriftSite>,
+) -> Option<NickelTighteningPlan> {
+    if matched.predicate.domain_kind != NickelDomainKind::String
+        || !matches!(
+            matched.expr,
+            NickelPredExpr::StrLenCmp {
+                op: CmpOp::Eq,
+                value: 64,
+            }
+        )
+    {
+        return None;
+    }
+    let rhs_slice = source.get(matched.rhs_byte_start..matched.rhs_byte_end)?;
+    let toks = lex_nickel(rhs_slice);
+    // Find unique `std . string . length <param> == 64` or `64 == std . string . length <param>`.
+    let mut matches: Vec<(usize, usize, String)> = Vec::new();
+    for i in 0..toks.len() {
+        // Form A: `std . string . length <param> == 64` (7 tokens)
+        if i + 6 < toks.len()
+            && toks[i].as_ident() == Some("std")
+            && toks[i + 1].is_punct(".")
+            && toks[i + 2].as_ident() == Some("string")
+            && toks[i + 3].is_punct(".")
+            && toks[i + 4].as_ident() == Some("length")
+            && let Some(param) = toks[i + 5].as_ident()
+            && toks[i + 6].is_punct("==")
+            && i + 7 < toks.len()
+            && toks[i + 7].as_int() == Some(64)
+        {
+            matches.push((
+                matched.rhs_byte_start + toks[i].start,
+                matched.rhs_byte_start + toks[i + 7].end,
+                param.to_owned(),
+            ));
+        }
+        // Form B: `64 == std . string . length <param>` (8 tokens)
+        if i + 7 < toks.len()
+            && toks[i].as_int() == Some(64)
+            && toks[i + 1].is_punct("==")
+            && toks[i + 2].as_ident() == Some("std")
+            && toks[i + 3].is_punct(".")
+            && toks[i + 4].as_ident() == Some("string")
+            && toks[i + 5].is_punct(".")
+            && toks[i + 6].as_ident() == Some("length")
+            && let Some(param) = toks[i + 7].as_ident()
+        {
+            matches.push((
+                matched.rhs_byte_start + toks[i].start,
+                matched.rhs_byte_start + toks[i + 7].end,
+                param.to_owned(),
+            ));
+        }
+    }
+    if matches.len() != 1 {
+        return None;
+    }
+    let (start_byte, end_byte, param) = matches.into_iter().next()?;
+    let old_expr = source.get(start_byte..end_byte)?.to_owned();
+    let new_expr = format!("std.string.is_match \"^[0-9a-f]{{64}}$\" {param}");
+    let edit = crate::extract::FileEdit {
+        repo: repo.to_owned(),
+        path: path.to_owned(),
+        kind: crate::extract::FileEditKind::ReplaceSpan,
+        start_byte,
+        end_byte,
+        replacement: new_expr.clone(),
+        description: format!(
+            "tighten Nickel contract `{symbol}` length-only check `{old_expr}` -> `{new_expr}`"
+        ),
+    };
+    let tightened_source = crate::extract::apply_file_edits(Some(source), &[&edit]).ok()?;
+    let summary = format!(
+        "tighten {repo}/{path}:{line} `{symbol}` `{old_expr}` -> `{new_expr}` ({} paired Rust validator(s))",
+        paired_rust_sites.len()
+    );
+    Some(NickelTighteningPlan {
+        repo: repo.to_owned(),
+        path: path.to_owned(),
+        symbol: symbol.to_owned(),
+        line,
+        old_regex: old_expr,
+        new_regex: "^[0-9a-f]{64}$".to_owned(),
+        tightened_source,
+        edit,
+        paired_rust_sites,
+        summary,
+    })
+}
+
 struct RegexTightenSpec<'a> {
     repo: &'a str,
     path: &'a str,
@@ -3163,6 +3272,7 @@ pub fn plan_rust_nickel_tightening(
         }
 
         let mut hex_paired: BTreeSet<DriftSite> = BTreeSet::new();
+        let mut len64_hex_paired: BTreeSet<DriftSite> = BTreeSet::new();
         let mut empty_paired: BTreeSet<DriftSite> = BTreeSet::new();
         let mut int_zero_paired: BTreeSet<DriftSite> = BTreeSet::new();
         for f in &group_findings {
@@ -3171,13 +3281,19 @@ pub fn plan_rust_nickel_tightening(
             }
             if has_uppercase_hex_witness(f) {
                 hex_paired.insert(f.rust_site.clone());
+            } else if has_length_only_hex_drift(f) {
+                len64_hex_paired.insert(f.rust_site.clone());
             } else if has_empty_string_witness(f) {
                 empty_paired.insert(f.rust_site.clone());
             } else if has_zero_int_counterexample(f) {
                 int_zero_paired.insert(f.rust_site.clone());
             }
         }
-        if hex_paired.is_empty() && empty_paired.is_empty() && int_zero_paired.is_empty() {
+        if hex_paired.is_empty()
+            && len64_hex_paired.is_empty()
+            && empty_paired.is_empty()
+            && int_zero_paired.is_empty()
+        {
             continue;
         }
 
@@ -3211,6 +3327,16 @@ pub fn plan_rust_nickel_tightening(
                 require_suffix: false,
                 paired_rust_sites: hex_paired.into_iter().collect(),
             })
+        } else if !len64_hex_paired.is_empty() {
+            build_length_only_hex_tightening_plan(
+                &repo,
+                &path,
+                &symbol,
+                line,
+                source,
+                matched,
+                len64_hex_paired.into_iter().collect(),
+            )
         } else if !empty_paired.is_empty() {
             build_regex_tightening_plan(RegexTightenSpec {
                 repo: &repo,

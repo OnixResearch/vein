@@ -927,3 +927,32 @@ fn generate_lean_proofs_stage4_circuit_breaker_converges_and_aborts_on_oscillati
         String::from_utf8_lossy(&run4.stderr)
     );
 }
+
+#[test]
+fn fleet_drift_fix_workflow_passes_lattice_check() {
+    let Some(lattice) = find_lattice_bin() else {
+        return;
+    };
+    let wf = repo_root().join("workflows/fleet-drift-fix.ncl");
+    let out = Command::new(&lattice)
+        .args(["import", "--check"])
+        .arg(&wf)
+        .output()
+        .unwrap();
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        out.status.success(),
+        "lattice import --check workflows/fleet-drift-fix.ncl failed:\n{combined}"
+    );
+    assert!(combined.contains("valid: true"), "{combined}");
+    assert!(combined.contains("nodes: 3"), "{combined}");
+    assert!(combined.contains("edges: 2"), "{combined}");
+    let body = fs::read_to_string(&wf).unwrap();
+    assert!(body.contains("--fix-all-drift"));
+    assert!(body.contains("--fail-on-weaker-drift"));
+    assert!(body.contains("--fail-on-weaker-rust-nickel-drift"));
+}

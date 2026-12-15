@@ -265,6 +265,11 @@ fn parse_dep_match_scope(s: &str) -> Result<DepMatchScope, String> {
         ArgGroup::new("cert_producer")
             .args(["consolidate_algo_equiv", "emit_lean_certs"])
             .multiple(true)
+    ),
+    group(
+        ArgGroup::new("rn_cert_mode")
+            .args(["check_rust_nickel_drift", "fix_all_drift"])
+            .multiple(true)
     )
 )]
 struct RawArgs {
@@ -536,6 +541,17 @@ struct RawArgs {
     /// high-confidence classification and `--fail-on-weaker-drift` gating.
     #[arg(long, requires = "find_semantic_drift")]
     drift_include_cross_domain: bool,
+    /// Synthesize and Lean-4-verify in-place repairs for high-confidence `strictly-weaker`
+    /// Rust validators during `--find-semantic-drift` (dry-run unified diff by default;
+    /// combine with `--apply` to write verified edits).
+    #[arg(long, requires = "find_semantic_drift")]
+    fix_semantic_drift: bool,
+    /// Unified one-shot proof-carrying drift fixpoint: repairs high-confidence `strictly-weaker`
+    /// Rust validators first (verified in Lean 4), then tightens unblocked weaker Nickel
+    /// contracts (verified in Lean 4), and optionally emits/audits `RustNickelEquivCerts.lean`
+    /// (dry-run by default; combine with `--apply` to write verified edits).
+    #[arg(long)]
+    fix_all_drift: bool,
     /// Restrict `--find-semantic-drift` or `--find-algo-equiv` to functions touched relative
     /// to git revision `REV` (plus working-tree edits) for sub-second PR gating.
     #[arg(long, value_name = "REV")]
@@ -555,8 +571,9 @@ struct RawArgs {
     #[arg(long, requires = "check_rust_nickel_drift")]
     fix_rust_nickel_drift: bool,
     /// Write a self-contained Lean 4 equivalence certificate bundle (`RustNickelEquivCerts.lean`)
-    /// for all `ProvenEquivalent` Rust ↔ Nickel pairs to PATH during `--check-rust-nickel-drift`.
-    #[arg(long, value_name = "PATH", requires = "check_rust_nickel_drift")]
+    /// for all `ProvenEquivalent` Rust ↔ Nickel pairs to PATH during `--check-rust-nickel-drift`
+    /// or `--fix-all-drift`.
+    #[arg(long, value_name = "PATH", requires = "rn_cert_mode")]
     emit_lean_certs: Option<PathBuf>,
     /// Write synthesized `#[kani::proof]` differential equivalence harnesses and a
     /// `compiler-lab` manifest to DIR during `--find-algo-equiv`.
@@ -725,6 +742,10 @@ pub struct CliArgs {
     pub fail_on_weaker_drift: bool,
     /// Include cross-domain pairs in high-confidence drift gating (`--drift-include-cross-domain`).
     pub drift_include_cross_domain: bool,
+    /// Synthesize and Lean-4-verify in-place Rust drift repairs (`--fix-semantic-drift`).
+    pub fix_semantic_drift: bool,
+    /// Run unified one-shot Rust + Rust ↔ Nickel proof-carrying drift fixpoint (`--fix-all-drift`).
+    pub fix_all_drift: bool,
     /// Git base revision for PR-scoped diff filtering (`--diff-base`).
     pub diff_base: Option<String>,
     /// Run cross-language Rust ↔ Nickel Lean 4 equivalence & drift check (`--check-rust-nickel-drift`).
@@ -976,6 +997,8 @@ impl From<RawArgs> for CliArgs {
             find_semantic_drift: raw.find_semantic_drift,
             fail_on_weaker_drift: raw.fail_on_weaker_drift,
             drift_include_cross_domain: raw.drift_include_cross_domain,
+            fix_semantic_drift: raw.fix_semantic_drift,
+            fix_all_drift: raw.fix_all_drift,
             diff_base: raw.diff_base,
             check_rust_nickel_drift: raw.check_rust_nickel_drift,
             fail_on_rust_nickel_drift: raw.fail_on_rust_nickel_drift,

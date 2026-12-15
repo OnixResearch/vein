@@ -82,10 +82,11 @@ use vein_core::schema_drift::{
     SchemaAlignment, SchemaDriftConfig, detect_cross_language_schema_drift,
 };
 use vein_core::semantic_drift::{
-    DriftCandidate, DriftConfidenceInput, DriftRelation, DriftSite, SemanticDriftConfig,
-    SemanticDriftFinding, classify_drift_probes, drift_probe_fingerprint,
+    DriftCandidate, DriftConfidenceInput, DriftRelation, DriftSite, RustDriftRepairPlan,
+    SemanticDriftConfig, SemanticDriftFinding, classify_drift_probes, drift_probe_fingerprint,
     find_semantic_drift_candidates_from_groups, is_high_confidence_drift_with_affinity,
-    parse_bv_decide_counterexample, synthesize_full_input_witness,
+    parse_bv_decide_counterexample, plan_semantic_drift_repairs, synthesize_full_input_witness,
+    synthesize_rust_drift_repair_lean_probe,
 };
 use vein_core::unit_graph::{UnitGraph, plan_shared_lib_bundles};
 use vein_core::workspace::WorkspaceGraph;
@@ -2893,6 +2894,332 @@ fn run_check_rust_nickel_drift(cli: &CliArgs) -> Result<(), String> {
     Ok(())
 }
 
+fn verify_rust_drift_repair_plans(
+    lean_bin: &Path,
+    plans: Vec<RustDriftRepairPlan>,
+    rust_sources: &[(String, String, String)],
+    min_nodes: usize,
+) -> Vec<RustDriftRepairPlan> {
+    if plans.is_empty() {
+        return Vec::new();
+    }
+    let source_map: BTreeMap<(&str, &str), &str> = rust_sources
+        .iter()
+        .map(|(r, p, s)| ((r.as_str(), p.as_str()), s.as_str()))
+        .collect();
+    plans
+        .into_par_iter()
+        .enumerate()
+        .filter_map(|(idx, plan)| {
+            let canonical_src = source_map.get(&(
+                plan.canonical_site.repo.as_str(),
+                plan.canonical_site.path.as_str(),
+            ))?;
+            let probe = synthesize_rust_drift_repair_lean_probe(&plan, canonical_src, min_nodes)?;
+            let (ok, _) = run_lean_probe_source(lean_bin, &probe, &format!("sd-fix-{idx}"));
+            if ok { Some(plan) } else { None }
+        })
+        .collect()
+}
+
+fn render_edits_unified_diff(edits: &[FileEdit], sources: &[(String, String, String)]) -> String {
+    let source_map: BTreeMap<(&str, &str), &str> = sources
+        .iter()
+        .map(|(r, p, s)| ((r.as_str(), p.as_str()), s.as_str()))
+        .collect();
+    let mut by_file: BTreeMap<(&str, &str), Vec<&FileEdit>> = BTreeMap::new();
+    for edit in edits {
+        by_file
+            .entry((edit.repo.as_str(), edit.path.as_str()))
+            .or_default()
+            .push(edit);
+    }
+    let mut diff_out = String::new();
+    for ((repo, path), file_edits) in by_file {
+        let Some(&orig) = source_map.get(&(repo, path)) else {
+            continue;
+        };
+        if let Ok(updated) = apply_file_edits(Some(orig), &file_edits) {
+            diff_out.push_str(&render_unified_diff(path, orig, &updated));
+        }
+    }
+    diff_out
+}
+
+fn apply_edits_in_memory(
+    sources: &mut [(String, String, String)],
+    edits: &[FileEdit],
+) -> Result<(), String> {
+    let mut by_file: BTreeMap<(&str, &str), Vec<&FileEdit>> = BTreeMap::new();
+    for edit in edits {
+        by_file
+            .entry((edit.repo.as_str(), edit.path.as_str()))
+            .or_default()
+            .push(edit);
+    }
+    for (repo, path, src) in sources.iter_mut() {
+        if let Some(file_edits) = by_file.get(&(repo.as_str(), path.as_str())) {
+            *src = apply_file_edits(Some(src.as_str()), file_edits)?;
+        }
+    }
+    Ok(())
+}
+
+fn apply_edits_by_repo(
+    edits: &[FileEdit],
+    repo_roots: &BTreeMap<String, PathBuf>,
+    verify_mode: &VerifyMode,
+) -> Result<(), String> {
+    let mut by_repo: BTreeMap<&str, Vec<FileEdit>> = BTreeMap::new();
+    for edit in edits {
+        by_repo
+            .entry(edit.repo.as_str())
+            .or_default()
+            .push(edit.clone());
+    }
+    for (repo, repo_edits) in by_repo {
+        let Some(root) = repo_roots.get(repo) else {
+            return Err(format!("repository `{repo}` missing from walkable roots"));
+        };
+        let res = apply_edits_to_repo(root, repo, &repo_edits, verify_mode);
+        if let Some(err) = res.error_message() {
+            return Err(format!(
+                "failed to apply verified drift repairs in `{repo}`: {err}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn run_fix_all_drift(cli: &CliArgs) -> Result<(), String> {
+    reject_sarif(cli, "--fix-all-drift")?;
+    let langs = BTreeSet::from([SourceLanguage::Rust, SourceLanguage::Nickel]);
+    let walked = walk_cli_repos(cli, &langs)?;
+    let diff_ranges = resolve_diff_ranges_by_repo(cli, &walked.repo_roots)?;
+    let kiln_excluded_paths = walked.kiln_excludes;
+    let mut rust_sources = Vec::new();
+    let mut nickel_sources = Vec::new();
+    for (lang, repo, path, src) in walked.files {
+        match lang {
+            SourceLanguage::Rust => rust_sources.push((repo, path, src)),
+            SourceLanguage::Nickel => nickel_sources.push((repo, path, src)),
+            _ => {}
+        }
+    }
+    let min_nodes = cli.min_tokens.unwrap_or(3);
+    let sd_cfg = SemanticDriftConfig {
+        min_nodes,
+        min_similarity: cli.explicit_min_jaccard.unwrap_or(0.55),
+    };
+    let lean_bin = resolve_lean_binary()?;
+
+    // Stage 1: Rust semantic-drift repair (Lean-4-verified against canonical sibling).
+    let rust_groups_before = parallel_index_algo_groups(&rust_sources, min_nodes);
+    let mut sd_candidates =
+        find_semantic_drift_candidates_from_groups(&rust_groups_before, &sd_cfg);
+    if diff_ranges.is_some() {
+        sd_candidates.retain(|c| {
+            c.drift_sites
+                .iter()
+                .any(|s| site_matches_diff_filter(diff_ranges.as_ref(), &s.repo, &s.path, s.line))
+        });
+    }
+    let sd_findings = if sd_candidates.is_empty() {
+        Vec::new()
+    } else {
+        probe_semantic_drift_candidates(
+            &lean_bin,
+            &sd_candidates,
+            &cli.cache,
+            cli.drift_include_cross_domain,
+        )?
+        .findings
+    };
+    let planned_rust = plan_semantic_drift_repairs(&sd_findings, &rust_sources);
+    let verified_rust =
+        verify_rust_drift_repair_plans(&lean_bin, planned_rust, &rust_sources, min_nodes);
+    let rust_edits: Vec<FileEdit> = verified_rust.iter().map(|p| p.edit.clone()).collect();
+    let mut unified_diff = render_edits_unified_diff(&rust_edits, &rust_sources);
+    if !rust_edits.is_empty() {
+        apply_edits_in_memory(&mut rust_sources, &rust_edits)?;
+        if cli.extract_mode == ExtractMode::Apply {
+            apply_edits_by_repo(&rust_edits, &walked.repo_roots, &cli.verify_mode)?;
+        }
+    }
+
+    // Stage 2: Rust <-> Nickel contract tightening on post-Stage-1 Rust sources!
+    let rust_groups_after = parallel_index_algo_groups(&rust_sources, min_nodes);
+    let mut rn_candidates =
+        find_rust_nickel_candidates_from_groups(rust_groups_after, &nickel_sources);
+    if diff_ranges.is_some() {
+        rn_candidates.retain(|c| {
+            site_matches_diff_filter(
+                diff_ranges.as_ref(),
+                &c.rust_site.repo,
+                &c.rust_site.path,
+                c.rust_site.line,
+            ) || site_matches_diff_filter(
+                diff_ranges.as_ref(),
+                &c.nickel_site.repo,
+                &c.nickel_site.path,
+                c.nickel_site.line,
+            )
+        });
+    }
+    let rn_findings = if rn_candidates.is_empty() {
+        Vec::new()
+    } else {
+        probe_rust_nickel_candidates(&lean_bin, &rn_candidates, &cli.cache)?.findings
+    };
+    let planned_nickel = plan_rust_nickel_tightening(&rn_findings, &nickel_sources);
+    let verified_nickel =
+        verify_nickel_tightening_plans(&lean_bin, planned_nickel, &rust_sources, min_nodes);
+    let nickel_edits: Vec<FileEdit> = verified_nickel.iter().map(|p| p.edit.clone()).collect();
+    unified_diff.push_str(&render_edits_unified_diff(&nickel_edits, &nickel_sources));
+    if !nickel_edits.is_empty() {
+        apply_edits_in_memory(&mut nickel_sources, &nickel_edits)?;
+        if cli.extract_mode == ExtractMode::Apply {
+            apply_edits_by_repo(&nickel_edits, &walked.repo_roots, &VerifyMode::Off)?;
+        }
+    }
+
+    // Stage 3: Post-fix Rust <-> Nickel convergence check + optional cert & Kamacite receipt.
+    let final_rust_groups = parallel_index_algo_groups(&rust_sources, min_nodes);
+    let final_rn_candidates =
+        find_rust_nickel_candidates_from_groups(final_rust_groups, &nickel_sources);
+    let final_rn_findings = if final_rn_candidates.is_empty() {
+        Vec::new()
+    } else {
+        probe_rust_nickel_candidates(&lean_bin, &final_rn_candidates, &cli.cache)?.findings
+    };
+    let final_proven_equiv = final_rn_findings
+        .iter()
+        .filter(|f| f.relation == DriftRelation::ProvenEquivalent)
+        .count();
+    let final_drifted = final_rn_findings.len().saturating_sub(final_proven_equiv);
+    let final_hc_weaker_rn = final_rn_findings
+        .iter()
+        .filter(|f| f.high_confidence && f.relation == DriftRelation::StrictlyWeaker)
+        .count();
+
+    let mut lean_cert_path: Option<String> = None;
+    let mut lean_cert_theorem_count = 0usize;
+    let mut compiler_lab_audit: Option<serde_json::Value> = None;
+    let mut kamacite_receipt_path: Option<String> = None;
+    if let Some(cert_out) = &cli.emit_lean_certs {
+        if let Some((bundle, count)) =
+            render_rust_nickel_equiv_certs_bundle(&final_rn_candidates, &final_rn_findings)
+        {
+            if let Some(parent) = cert_out.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent).map_err(|e| {
+                    format!(
+                        "failed to create parent directory for {}: {e}",
+                        cert_out.display()
+                    )
+                })?;
+            }
+            fs::write(cert_out, &bundle)
+                .map_err(|e| format!("failed to write {}: {e}", cert_out.display()))?;
+            lean_cert_path = Some(cert_out.to_string_lossy().into_owned());
+            lean_cert_theorem_count = count;
+            if cli.verify_compiler_lab {
+                compiler_lab_audit = run_compiler_lab_audit(cert_out)?;
+            }
+            if let Some(receipt_out) = &cli.emit_kamacite_receipt {
+                let summary_json = serde_json::json!({
+                    "shared_crate_name": "fix-all-drift",
+                    "consolidated_classes": 0,
+                    "lean_verified_members": count + verified_rust.len(),
+                    "rewritten_functions": verified_rust.len(),
+                    "inlined_wrappers": 0,
+                    "adopted_drift_functions": verified_rust.len(),
+                    "emitted_witness_tests": 0,
+                    "drift_findings": &final_rn_findings,
+                    "rust_nickel_verified": final_proven_equiv,
+                    "rust_nickel_drifted": final_drifted,
+                });
+                let logical_cert = derive_logical_cert_path(cert_out, &walked.repo_roots);
+                kamacite_receipt_path = Some(run_kamacite_proof_cert_receipt(
+                    cert_out,
+                    logical_cert.as_deref(),
+                    &lean_bin,
+                    &summary_json,
+                    receipt_out,
+                )?);
+            }
+        } else if cli.verify_compiler_lab || cli.emit_kamacite_receipt.is_some() {
+            return Err(
+                "--verify-compiler-lab / --emit-kamacite-receipt require at least one ProvenEquivalent Rust <-> Nickel pair"
+                    .to_owned(),
+            );
+        }
+    }
+
+    let applied = cli.extract_mode == ExtractMode::Apply
+        && (!verified_rust.is_empty() || !verified_nickel.is_empty());
+    let mut out = std::io::stdout().lock();
+    match cli.format {
+        OutputFormat::Sarif => {
+            return Err("--sarif cannot be combined with --fix-all-drift".to_owned());
+        }
+        OutputFormat::Json => {
+            let payload = serde_json::json!({
+                "mode": "fix-all-drift",
+                "applied": applied,
+                "rust_repair_count": verified_rust.len(),
+                "nickel_repair_count": verified_nickel.len(),
+                "rust_repairs": verified_rust,
+                "nickel_repairs": verified_nickel,
+                "post_fix_proven_equivalent_count": final_proven_equiv,
+                "post_fix_drifted_count": final_drifted,
+                "post_fix_high_confidence_weaker_rust_nickel_count": final_hc_weaker_rn,
+                "kiln_excluded_paths": kiln_excluded_paths,
+                "unified_diff": unified_diff,
+                "lean_cert_path": lean_cert_path,
+                "lean_cert_theorem_count": lean_cert_theorem_count,
+                "compiler_lab_audit": compiler_lab_audit,
+                "kamacite_receipt_path": kamacite_receipt_path,
+            });
+            serde_json::to_writer_pretty(&mut out, &payload)
+                .map_err(|e| format!("failed to write JSON output: {e}"))?;
+            writeln!(out).map_err(|e| format!("failed to write output: {e}"))?;
+        }
+        OutputFormat::Human => {
+            let action = if applied {
+                "applied"
+            } else {
+                "planned (dry-run)"
+            };
+            writeln!(
+                out,
+                "fix-all-drift [{action}]: {} Lean-verified Rust repair(s), {} Lean-verified Nickel repair(s); post-fix Rust<->Nickel: {} proven-equivalent, {} high-confidence weaker",
+                verified_rust.len(),
+                verified_nickel.len(),
+                final_proven_equiv,
+                final_hc_weaker_rn
+            )
+            .map_err(|e| format!("failed to write output: {e}"))?;
+            for p in &verified_rust {
+                writeln!(out, "  [rust:{}] {}", p.repair_kind, p.summary)
+                    .map_err(|e| format!("failed to write output: {e}"))?;
+            }
+            for p in &verified_nickel {
+                writeln!(out, "  [nickel] {}", p.summary)
+                    .map_err(|e| format!("failed to write output: {e}"))?;
+            }
+            if !unified_diff.is_empty() {
+                write!(out, "{unified_diff}")
+                    .map_err(|e| format!("failed to write unified diff: {e}"))?;
+            }
+        }
+    }
+    out.flush()
+        .map_err(|e| format!("failed to flush output: {e}"))?;
+    Ok(())
+}
+
 fn run_find_semantic_drift(cli: &CliArgs) -> Result<(), String> {
     let rust_only = BTreeSet::from([SourceLanguage::Rust]);
     let walked = walk_cli_repos(cli, &rust_only)?;
@@ -2933,6 +3260,22 @@ fn run_find_semantic_drift(cli: &CliArgs) -> Result<(), String> {
     };
     let findings = outcome.findings;
 
+    let mut verified_repairs: Vec<RustDriftRepairPlan> = Vec::new();
+    let mut repairs_applied = false;
+    let mut repair_diff = String::new();
+    if cli.fix_semantic_drift && !findings.is_empty() {
+        let lean_bin = resolve_lean_binary()?;
+        let planned = plan_semantic_drift_repairs(&findings, &sources);
+        verified_repairs =
+            verify_rust_drift_repair_plans(&lean_bin, planned, &sources, cfg.min_nodes);
+        let edits: Vec<FileEdit> = verified_repairs.iter().map(|p| p.edit.clone()).collect();
+        repair_diff = render_edits_unified_diff(&edits, &sources);
+        if cli.extract_mode == ExtractMode::Apply && !edits.is_empty() {
+            apply_edits_by_repo(&edits, &walked.repo_roots, &cli.verify_mode)?;
+            repairs_applied = true;
+        }
+    }
+
     let strictly_weaker = findings
         .iter()
         .filter(|f| f.relation == DriftRelation::StrictlyWeaker)
@@ -2969,6 +3312,9 @@ fn run_find_semantic_drift(cli: &CliArgs) -> Result<(), String> {
                 "cache_hits": outcome.cache_hits,
                 "cache_misses": outcome.cache_misses,
                 "kiln_excluded_paths": kiln_excluded_paths,
+                "applied": repairs_applied,
+                "planned_repairs": verified_repairs,
+                "unified_diff": repair_diff,
                 "findings": findings,
             });
             serde_json::to_writer_pretty(&mut out, &payload)
@@ -3843,6 +4189,9 @@ fn run(cli: &CliArgs) -> Result<(), String> {
     }
     if cli.audit_arch {
         return run_audit_arch(cli);
+    }
+    if cli.fix_all_drift {
+        return run_fix_all_drift(cli);
     }
     if cli.check_rust_nickel_drift {
         return run_check_rust_nickel_drift(cli);

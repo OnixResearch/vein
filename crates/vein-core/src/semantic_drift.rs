@@ -10,8 +10,45 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::algo_equiv::{IndexedAlgoFn, index_algo_functions};
-use crate::extract::lean_proof::{extract_lean_sig_key, synthesize_lean_drift_probes};
+use proc_macro2::LineColumn;
+use syn::spanned::Spanned;
+
+use crate::algo_equiv::{
+    IndexedAlgoFn, group_indexed_algo_functions, index_algo_functions, index_algo_functions_in_file,
+};
+use crate::extract::lean_proof::{
+    extract_lean_sig_key, synthesize_lean_drift_probes, synthesize_lean_equiv_theorem_with_context,
+};
+use crate::extract::{FileEdit, FileEditKind, apply_file_edits};
+
+fn line_col_to_byte_offset(src: &str, lc: LineColumn) -> Option<usize> {
+    if lc.line == 0 {
+        return None;
+    }
+    let mut line_start = 0usize;
+    let mut cur_line = 1usize;
+    while cur_line < lc.line {
+        let nl = src.get(line_start..)?.find('\n')?;
+        line_start += nl + 1;
+        cur_line += 1;
+    }
+    let line_slice = src.get(line_start..)?;
+    let mut offset = line_start;
+    for (idx, ch) in line_slice.chars().enumerate() {
+        if idx == lc.column {
+            return Some(offset);
+        }
+        if ch == '\n' {
+            return None;
+        }
+        offset += ch.len_utf8();
+    }
+    if line_slice.chars().take_while(|&c| c != '\n').count() == lc.column {
+        Some(offset)
+    } else {
+        None
+    }
+}
 
 /// Configuration for [`find_semantic_drift_candidates`].
 #[derive(Debug, Clone, Copy)]
@@ -679,6 +716,348 @@ pub fn parse_bv_decide_counterexample(lean_output: &str) -> Option<String> {
     }
 }
 
+/// One deterministic, fail-closed in-place repair plan for a high-confidence
+/// `StrictlyWeaker` Rust validator discovered by semantic-drift analysis.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RustDriftRepairPlan {
+    pub repo: String,
+    pub path: String,
+    pub symbol: String,
+    pub line: usize,
+    pub repair_kind: String,
+    pub edit: FileEdit,
+    pub repaired_source: String,
+    pub canonical_site: DriftSite,
+    pub summary: String,
+}
+
+fn find_item_fn_at_site<'a>(
+    items: &'a [syn::Item],
+    symbol: &str,
+    line: usize,
+) -> Option<&'a syn::ItemFn> {
+    let short_name = symbol.rsplit("::").next().unwrap_or(symbol);
+    for item in items {
+        match item {
+            syn::Item::Fn(func) => {
+                if func.sig.ident == short_name && func.sig.ident.span().start().line == line {
+                    return Some(func);
+                }
+            }
+            syn::Item::Mod(m) => {
+                if let Some((_, sub_items)) = &m.content
+                    && let Some(found) = find_item_fn_at_site(sub_items, symbol, line)
+                {
+                    return Some(found);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn single_str_param_name(func: &syn::ItemFn) -> Option<String> {
+    if func.sig.inputs.len() != 1 {
+        return None;
+    }
+    let syn::FnArg::Typed(pat_ty) = func.sig.inputs.first()? else {
+        return None;
+    };
+    let syn::Pat::Ident(pat_ident) = pat_ty.pat.as_ref() else {
+        return None;
+    };
+    let syn::Type::Reference(ty_ref) = pat_ty.ty.as_ref() else {
+        return None;
+    };
+    let syn::Type::Path(ty_path) = ty_ref.elem.as_ref() else {
+        return None;
+    };
+    if ty_path.path.is_ident("str") {
+        Some(pat_ident.ident.to_string())
+    } else {
+        None
+    }
+}
+
+fn ir_has_non_empty_guard(ir: &str) -> bool {
+    ir.contains("(not (is_empty $P0))")
+        || ir.contains("(ne (len $P0) int(0))")
+        || ir.contains("(ne int(0) (len $P0))")
+        || ir.contains("(gt (len $P0) int(0))")
+        || ir.contains("(ge (len $P0) int(1))")
+        || ir.contains("(lt int(0) (len $P0))")
+        || ir.contains("(le int(1) (len $P0))")
+}
+
+fn canonical_ir_is_lowercase_hex(ir: &str) -> bool {
+    ir.contains("is_ascii_lower_hex")
+        || (ir.contains("is_ascii_hexdigit") && ir.contains("is_ascii_uppercase"))
+        || (ir.contains("byte(97)") && ir.contains("byte(102)"))
+}
+
+fn finding_has_uppercase_hex_cex(finding: &SemanticDriftFinding) -> bool {
+    if let Some(cex) = finding.counterexample.as_deref()
+        && let Some(b) = extract_cex_byte(cex)
+        && matches!(b, b'A'..=b'F')
+    {
+        return true;
+    }
+    finding
+        .full_input_witness
+        .as_deref()
+        .is_some_and(|w| w.bytes().any(|b| matches!(b, b'A'..=b'F')))
+}
+
+fn build_lowercase_hex_repair(
+    source: &str,
+    body_start: usize,
+    body_end: usize,
+) -> Option<(usize, usize, String)> {
+    let body_slice = source.get(body_start..body_end)?;
+    if body_slice.contains("is_ascii_uppercase") || body_slice.contains("is_ascii_lowercase") {
+        return None;
+    }
+
+    // Strategy A: bare function-path argument `u8::is_ascii_hexdigit` / `char::is_ascii_hexdigit`.
+    for (needle, replacement) in [
+        (
+            "u8::is_ascii_hexdigit",
+            "|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()",
+        ),
+        (
+            "char::is_ascii_hexdigit",
+            "|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase()",
+        ),
+    ] {
+        let hits: Vec<(usize, &str)> = body_slice.match_indices(needle).collect();
+        if hits.len() == 1 {
+            let start = body_start + hits[0].0;
+            let end = start + needle.len();
+            return Some((start, end, replacement.to_owned()));
+        }
+    }
+
+    // Strategy B: `<ident>.is_ascii_hexdigit()` inside closure body.
+    let method_needle = ".is_ascii_hexdigit()";
+    let hits: Vec<(usize, &str)> = body_slice.match_indices(method_needle).collect();
+    if hits.len() == 1 {
+        let dot_rel = hits[0].0;
+        let prefix = body_slice.get(..dot_rel)?;
+        let ident_len = prefix
+            .bytes()
+            .rev()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            .count();
+        if ident_len > 0 {
+            let ident_start_rel = dot_rel - ident_len;
+            let ident = prefix.get(ident_start_rel..dot_rel)?;
+            // Refuse if preceded by `.` or `::` (field/path receiver like `x.y.is_ascii_hexdigit()`).
+            let before_ident = prefix.as_bytes().get(ident_start_rel.wrapping_sub(1));
+            if ident_start_rel == 0 || !matches!(before_ident, Some(b'.' | b':')) {
+                let start = body_start + ident_start_rel;
+                let end = body_start + dot_rel + method_needle.len();
+                let replacement =
+                    format!("({ident}.is_ascii_hexdigit() && !{ident}.is_ascii_uppercase())");
+                return Some((start, end, replacement));
+            }
+        }
+    }
+
+    None
+}
+
+fn build_non_empty_guard_repair(
+    source: &str,
+    func: &syn::ItemFn,
+    param_name: &str,
+) -> Option<(usize, usize, String)> {
+    if func.block.stmts.len() != 1 {
+        return None;
+    }
+    let syn::Stmt::Expr(expr, None) = &func.block.stmts[0] else {
+        return None;
+    };
+    let expr_start = line_col_to_byte_offset(source, expr.span().start())?;
+    let expr_end = line_col_to_byte_offset(source, expr.span().end())?;
+    let expr_text = source.get(expr_start..expr_end)?;
+    if expr_text.contains("is_empty") {
+        return None;
+    }
+    let replacement = format!("!{param_name}.is_empty() && ({expr_text})");
+    Some((expr_start, expr_end, replacement))
+}
+
+/// Synthesize deterministic, fail-closed in-place Rust repair plans for high-confidence
+/// `StrictlyWeaker` semantic-drift findings:
+///
+/// 1. `lowercase-hex`: tightens `.is_ascii_hexdigit()` / `u8::is_ascii_hexdigit` /
+///    `char::is_ascii_hexdigit` to reject uppercase ASCII hex digits when the canonical
+///    family enforces lowercase hex and Lean 4 produced an `'A'..='F'` counterexample.
+/// 2. `non-empty-guard`: prepends `!<param>.is_empty() && (...)` when the canonical family
+///    guards `(not (is_empty $P0))` and the drifted single-expression `&str -> bool` function
+///    omits it.
+///
+/// Every plan is syntax-checked via `syn::parse_file` and should be Lean-4-verified via
+/// [`synthesize_rust_drift_repair_lean_probe`] before writing to disk.
+pub fn plan_semantic_drift_repairs(
+    findings: &[SemanticDriftFinding],
+    rust_sources: &[(String, String, String)],
+) -> Vec<RustDriftRepairPlan> {
+    let mut source_map: BTreeMap<(&str, &str), &str> = BTreeMap::new();
+    for (repo, path, source) in rust_sources {
+        source_map.insert((repo.as_str(), path.as_str()), source.as_str());
+    }
+
+    let mut seen_sites: BTreeSet<DriftSite> = BTreeSet::new();
+    let mut plans: Vec<RustDriftRepairPlan> = Vec::new();
+
+    for finding in findings {
+        if !(finding.high_confidence && finding.relation == DriftRelation::StrictlyWeaker) {
+            continue;
+        }
+        let Some(canonical_site) = finding.canonical_sites.first().cloned() else {
+            continue;
+        };
+
+        let want_lower_hex = canonical_ir_is_lowercase_hex(&finding.canonical_ir)
+            && !canonical_ir_is_lowercase_hex(&finding.drift_ir)
+            && finding_has_uppercase_hex_cex(finding);
+        let want_non_empty = ir_has_non_empty_guard(&finding.canonical_ir)
+            && !ir_has_non_empty_guard(&finding.drift_ir)
+            && !finding.drift_ir.contains("(eq (len $P0)");
+        if !want_lower_hex && !want_non_empty {
+            continue;
+        }
+
+        for site in &finding.drift_sites {
+            if !seen_sites.insert(site.clone()) {
+                continue;
+            }
+            let Some(&source) = source_map.get(&(site.repo.as_str(), site.path.as_str())) else {
+                continue;
+            };
+            let Ok(parsed) = syn::parse_file(source) else {
+                continue;
+            };
+            let Some(func) = find_item_fn_at_site(&parsed.items, &site.symbol, site.line) else {
+                continue;
+            };
+            let Some(body_start) = line_col_to_byte_offset(source, func.block.span().start())
+            else {
+                continue;
+            };
+            let Some(body_end) = line_col_to_byte_offset(source, func.block.span().end()) else {
+                continue;
+            };
+
+            let repair_spec = if want_lower_hex {
+                build_lowercase_hex_repair(source, body_start, body_end)
+                    .map(|(s, e, r)| ("lowercase-hex", s, e, r))
+            } else if want_non_empty {
+                single_str_param_name(func)
+                    .and_then(|param| build_non_empty_guard_repair(source, func, &param))
+                    .map(|(s, e, r)| ("non-empty-guard", s, e, r))
+            } else {
+                None
+            };
+            let Some((kind, start_byte, end_byte, replacement)) = repair_spec else {
+                continue;
+            };
+
+            let edit = FileEdit {
+                repo: site.repo.clone(),
+                path: site.path.clone(),
+                kind: FileEditKind::ReplaceSpan,
+                start_byte,
+                end_byte,
+                replacement,
+                description: format!(
+                    "tighten `{}` ({kind}) to match canonical `{}`",
+                    site.symbol, canonical_site.symbol
+                ),
+            };
+            let Ok(repaired_source) = apply_file_edits(Some(source), &[&edit]) else {
+                continue;
+            };
+            // Syntax gate: never emit a repair that fails to parse cleanly.
+            if syn::parse_file(&repaired_source).is_err() {
+                continue;
+            }
+            let summary = format!(
+                "repair {}/{}:{} `{}` ({kind}) to match {}/{}:{} `{}`",
+                site.repo,
+                site.path,
+                site.line,
+                site.symbol,
+                canonical_site.repo,
+                canonical_site.path,
+                canonical_site.line,
+                canonical_site.symbol
+            );
+            plans.push(RustDriftRepairPlan {
+                repo: site.repo.clone(),
+                path: site.path.clone(),
+                symbol: site.symbol.clone(),
+                line: site.line,
+                repair_kind: kind.to_owned(),
+                edit,
+                repaired_source,
+                canonical_site: canonical_site.clone(),
+                summary,
+            });
+        }
+    }
+
+    plans.sort_by(|a, b| {
+        (a.repo.as_str(), a.path.as_str(), a.line, a.symbol.as_str()).cmp(&(
+            b.repo.as_str(),
+            b.path.as_str(),
+            b.line,
+            b.symbol.as_str(),
+        ))
+    });
+    plans
+}
+
+/// Synthesize a self-contained Lean 4 equivalence probe proving that the repaired Rust
+/// validator in `plan` is mathematically `ProvenEquivalent` to its canonical sibling
+/// (`plan.canonical_site`), with 0 `sorry` and 0 `axiom`.
+pub fn synthesize_rust_drift_repair_lean_probe(
+    plan: &RustDriftRepairPlan,
+    canonical_source: &str,
+    min_nodes: usize,
+) -> Option<String> {
+    let repaired_entries = index_algo_functions_in_file(
+        &plan.repo,
+        &plan.path,
+        &plan.repaired_source,
+        min_nodes.min(1),
+    );
+    let repaired_fn = group_indexed_algo_functions(repaired_entries)
+        .into_values()
+        .flatten()
+        .find(|m| m.symbol == plan.symbol && m.line == plan.line)?;
+
+    let canonical_entries = index_algo_functions_in_file(
+        &plan.canonical_site.repo,
+        &plan.canonical_site.path,
+        canonical_source,
+        min_nodes.min(1),
+    );
+    let canonical_fn = group_indexed_algo_functions(canonical_entries)
+        .into_values()
+        .flatten()
+        .find(|m| m.symbol == plan.canonical_site.symbol && m.line == plan.canonical_site.line)?;
+
+    synthesize_lean_equiv_theorem_with_context(
+        &repaired_fn.item_fn,
+        &canonical_fn.item_fn,
+        &repaired_fn.lean_ctx,
+        &canonical_fn.lean_ctx,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -872,5 +1251,133 @@ mod tests {
             Some("C".repeat(64)),
             "unblocked 64-hex witness must remain unchanged"
         );
+    }
+
+    #[test]
+    fn plan_semantic_drift_repairs_handles_lowercase_hex_and_non_empty_guards() {
+        let canon_hex_src = r#"pub fn is_blake3_hex(v: &str) -> bool {
+    v.len() == 64 && v.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}"#;
+        let weak_hex_method_src = r#"pub fn is_blake3_hex(value: &str) -> bool {
+    value.len() == 64 && value.chars().all(|ch| ch.is_ascii_hexdigit())
+}"#;
+        let weak_hex_path_src = r#"pub fn is_blake3_hex(value: &str) -> bool {
+    value.len() == 64 && value.as_bytes().iter().all(u8::is_ascii_hexdigit)
+}"#;
+        let canon_id_src = r#"pub fn is_stable_id(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}"#;
+        let weak_id_src = r#"pub fn is_stable_id(value: &str) -> bool {
+    value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}"#;
+        let sources = vec![
+            (
+                "r".to_owned(),
+                "src/canon.rs".to_owned(),
+                canon_hex_src.to_owned(),
+            ),
+            (
+                "r".to_owned(),
+                "src/weak_m.rs".to_owned(),
+                weak_hex_method_src.to_owned(),
+            ),
+            (
+                "r".to_owned(),
+                "src/weak_p.rs".to_owned(),
+                weak_hex_path_src.to_owned(),
+            ),
+            (
+                "r".to_owned(),
+                "src/id_canon.rs".to_owned(),
+                canon_id_src.to_owned(),
+            ),
+            (
+                "r".to_owned(),
+                "src/id_weak.rs".to_owned(),
+                weak_id_src.to_owned(),
+            ),
+        ];
+
+        let findings = vec![
+            SemanticDriftFinding {
+                canonical_algo_hash: "a".repeat(64),
+                drift_algo_hash: "b".repeat(64),
+                relation: DriftRelation::StrictlyWeaker,
+                signature_key: "(&str) -> Bool".to_owned(),
+                shared_names: vec!["is_blake3_hex".to_owned()],
+                token_similarity: 0.9,
+                canonical_ir: "(and (eq (len $P0) int(64)) (iter_all (bytes $P0) $B0 (is_ascii_lower_hex $B0)))".to_owned(),
+                drift_ir: "(and (eq (len $P0) int(64)) (iter_all (bytes $P0) $B0 (is_ascii_hexdigit $B0)))".to_owned(),
+                canonical_sites: vec![DriftSite {
+                    repo: "r".to_owned(),
+                    path: "src/canon.rs".to_owned(),
+                    symbol: "is_blake3_hex".to_owned(),
+                    line: 1,
+                }],
+                drift_sites: vec![
+                    DriftSite {
+                        repo: "r".to_owned(),
+                        path: "src/weak_m.rs".to_owned(),
+                        symbol: "is_blake3_hex".to_owned(),
+                        line: 1,
+                    },
+                    DriftSite {
+                        repo: "r".to_owned(),
+                        path: "src/weak_p.rs".to_owned(),
+                        symbol: "is_blake3_hex".to_owned(),
+                        line: 1,
+                    },
+                ],
+                counterexample: Some("b = 65 ('A')".to_owned()),
+                full_input_witness: Some("A".repeat(64)),
+                high_confidence: true,
+            },
+            SemanticDriftFinding {
+                canonical_algo_hash: "c".repeat(64),
+                drift_algo_hash: "d".repeat(64),
+                relation: DriftRelation::StrictlyWeaker,
+                signature_key: "(&str) -> Bool".to_owned(),
+                shared_names: vec!["is_stable_id".to_owned()],
+                token_similarity: 0.9,
+                canonical_ir: "(and (not (is_empty $P0)) (iter_all (bytes $P0) $B0 (or (is_ascii_alphanumeric $B0) (eq $B0 byte(45)))))".to_owned(),
+                drift_ir: "(iter_all (bytes $P0) $B0 (or (is_ascii_alphanumeric $B0) (eq $B0 byte(45))))".to_owned(),
+                canonical_sites: vec![DriftSite {
+                    repo: "r".to_owned(),
+                    path: "src/id_canon.rs".to_owned(),
+                    symbol: "is_stable_id".to_owned(),
+                    line: 1,
+                }],
+                drift_sites: vec![DriftSite {
+                    repo: "r".to_owned(),
+                    path: "src/id_weak.rs".to_owned(),
+                    symbol: "is_stable_id".to_owned(),
+                    line: 1,
+                }],
+                counterexample: None,
+                full_input_witness: Some(String::new()),
+                high_confidence: true,
+            },
+        ];
+
+        let plans = plan_semantic_drift_repairs(&findings, &sources);
+        assert_eq!(plans.len(), 3, "expected 3 repair plans, got: {plans:#?}");
+        let m_plan = plans.iter().find(|p| p.path == "src/weak_m.rs").unwrap();
+        assert_eq!(m_plan.repair_kind, "lowercase-hex");
+        assert!(m_plan.repaired_source.contains("!ch.is_ascii_uppercase()"));
+        assert!(synthesize_rust_drift_repair_lean_probe(m_plan, canon_hex_src, 3).is_some());
+
+        let p_plan = plans.iter().find(|p| p.path == "src/weak_p.rs").unwrap();
+        assert_eq!(p_plan.repair_kind, "lowercase-hex");
+        assert!(
+            p_plan
+                .repaired_source
+                .contains("!byte.is_ascii_uppercase()")
+        );
+        assert!(synthesize_rust_drift_repair_lean_probe(p_plan, canon_hex_src, 3).is_some());
+
+        let id_plan = plans.iter().find(|p| p.path == "src/id_weak.rs").unwrap();
+        assert_eq!(id_plan.repair_kind, "non-empty-guard");
+        assert!(id_plan.repaired_source.contains("!value.is_empty() && ("));
+        assert!(synthesize_rust_drift_repair_lean_probe(id_plan, canon_id_src, 3).is_some());
     }
 }
