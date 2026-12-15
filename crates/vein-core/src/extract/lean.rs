@@ -1607,6 +1607,12 @@ fn extract_exact_by_tactics(decl: &TopLevelLeanDecl) -> Result<ExactTacticSlice<
 
     let by_start_byte = assign_byte + 2 + first.start;
     let tactics_raw = &after_assign[first.end..];
+    if contains_template_placeholder(tactics_raw) {
+        return Err(format!(
+            "`{}` proof contains a template placeholder (`{{{{...}}}}`) and cannot be hoisted into a tactic macro",
+            decl.name
+        ));
+    }
     let tactic_toks = &toks[1..];
 
     // Check for `sorry`/`admit`, file-local decl references, and Lean 4 macro hygiene against
@@ -2707,6 +2713,28 @@ fn build_file_lean_call_graph(src: &str) -> BTreeMap<String, BTreeSet<String>> {
     graph
 }
 
+/// Returns `true` when `text` contains a Mustache/Handlebars-style template placeholder
+/// such as `{{PROOF}}` (distinct from Lean's strict-implicit binders like `{{x : α}}`).
+fn contains_template_placeholder(text: &str) -> bool {
+    let mut rest = text;
+    while let Some(open) = rest.find("{{") {
+        let after_open = &rest[open + 2..];
+        if let Some(close) = after_open.find("}}") {
+            let inner = &after_open[..close];
+            if !inner.is_empty()
+                && inner.bytes().all(|b| {
+                    b.is_ascii_uppercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-')
+                })
+                && inner.bytes().any(|b| b.is_ascii_uppercase())
+            {
+                return true;
+            }
+        }
+        rest = after_open;
+    }
+    false
+}
+
 fn check_param_group_pre_safety(members: &[TopLevelLeanDecl]) -> Option<String> {
     let canonical = &members[0];
     if canonical.name.contains('.') {
@@ -2753,6 +2781,12 @@ fn check_param_group_pre_safety(members: &[TopLevelLeanDecl]) -> Option<String> 
                 m.name, m.path
             ));
         }
+        if contains_template_placeholder(&m.raw_text) {
+            return Some(format!(
+                "`{}` in `{}` contains a template placeholder (`{{{{...}}}}`)",
+                m.name, m.path
+            ));
+        }
     }
     None
 }
@@ -2784,45 +2818,17 @@ fn check_group_safety(members: &[TopLevelLeanDecl]) -> Option<String> {
         return Some(reason);
     }
     for m in members {
-        // Reject file-local helper references in the body.
-        let body_text = m
-            .assign_byte
-            .and_then(|b| m.raw_text.get(b.saturating_sub(m.decl_start_byte)..))
-            .unwrap_or("");
-        for local_name in &m.local_decl_names {
-            if local_name != &m.name && contains_word(body_text, local_name) {
-                return Some(format!(
-                    "`{}` in `{}` references file-local declaration `{local_name}`",
-                    m.name, m.path
-                ));
-            }
+        // Reject file-local declaration references in BOTH the signature/header and body.
+        if let Some(local_name) =
+            check_decl_references_local_names(&m.raw_text, &m.local_decl_names, &m.name)
+        {
+            return Some(format!(
+                "`{}` in `{}` references file-local declaration `{local_name}`",
+                m.name, m.path
+            ));
         }
     }
     None
-}
-
-fn contains_word(haystack: &str, word: &str) -> bool {
-    if word.is_empty() {
-        return false;
-    }
-    let bytes = haystack.as_bytes();
-    let wlen = word.len();
-    let mut start = 0usize;
-    while let Some(rel) = haystack[start..].find(word) {
-        let pos = start + rel;
-        let before_ok = pos == 0
-            || !(bytes[pos - 1].is_ascii_alphanumeric()
-                || bytes[pos - 1] == b'_'
-                || bytes[pos - 1] == b'.');
-        let after_pos = pos + wlen;
-        let after_ok = after_pos >= bytes.len()
-            || !(bytes[after_pos].is_ascii_alphanumeric() || bytes[after_pos] == b'_');
-        if before_ok && after_ok {
-            return true;
-        }
-        start = pos + 1;
-    }
-    false
 }
 
 /// Prepare a declaration's raw text for placement inside `namespace VeinShared`:
@@ -4296,5 +4302,62 @@ mod tests {
         // Pass 4: strict 0-action fixpoint.
         let pass4 = plan_lean_extractions(&sources, &cfg);
         assert!(pass4.actions.is_empty(), "{pass4:?}");
+    }
+
+    #[test]
+    fn wave33_fails_closed_when_header_signature_references_local_decl() {
+        let mut sources = BTreeMap::new();
+        let shared_body = concat!(
+            "abbrev MyGraph (V : Type) := V → V → Prop\n\n",
+            "def addEdge {V : Type} (G : MyGraph V) (a b : V) : MyGraph V :=\n",
+            "  fun u v => G u v ∨ (u = a ∧ v = b)\n\n",
+            "theorem addEdge_refl {V : Type} (G : MyGraph V) (a b : V) : addEdge G a b a b := by\n",
+            "  exact Or.inr ⟨rfl, rfl⟩\n\n",
+            "theorem challenge_template (n : Nat) : n + 0 = n := by\n",
+            "  {{PROOF}}\n",
+        );
+        sources.insert(
+            ("demo".to_owned(), "lean/A.lean".to_owned()),
+            shared_body.to_owned(),
+        );
+        sources.insert(
+            ("demo".to_owned(), "lean/B.lean".to_owned()),
+            shared_body.to_owned(),
+        );
+
+        let mut cfg = LeanExtractConfig::new("lean/Shared.lean");
+        cfg.min_tokens = 4;
+        let plan = plan_lean_extractions(&sources, &cfg);
+
+        // `MyGraph` is self-contained (can be extracted), whereas `addEdge` and `addEdge_refl`
+        // reference file-local `MyGraph` / `addEdge` in their type signatures and MUST fail closed!
+        assert!(
+            plan.actions
+                .iter()
+                .any(|a| a.kind == ExtractionActionKind::LeanSharedExtract),
+            "expected LeanSharedExtract action for MyGraph: {plan:?}"
+        );
+        apply_plan_to_sources(&mut sources, &plan);
+        let shared = &sources[&("demo".to_owned(), "lean/Shared.lean".to_owned())];
+        assert!(shared.contains("abbrev MyGraph"), "{shared}");
+        assert!(
+            !shared.contains("def addEdge"),
+            "must NOT extract `addEdge` whose signature references file-local `MyGraph`:\n{shared}"
+        );
+        assert!(
+            !shared.contains("theorem addEdge_refl"),
+            "must NOT extract `addEdge_refl` whose signature references file-local `MyGraph`/`addEdge`:\n{shared}"
+        );
+        assert!(
+            !shared.contains("{{PROOF}}"),
+            "must NOT extract template placeholder `{{PROOF}}`:\n{shared}"
+        );
+        let details = manual_details(&plan);
+        assert!(
+            details
+                .iter()
+                .any(|d| d.contains("addEdge") && d.contains("MyGraph")),
+            "expected fail-closed manual plan naming `MyGraph`: {details:?}"
+        );
     }
 }

@@ -22,7 +22,7 @@ use syn::spanned::Spanned;
 use crate::algo_equiv::{IndexedAlgoFn, index_algo_functions};
 use crate::extract::lean_proof::{
     check_lean_proof_soundness_tokens, emit_bytes_lit, extract_lean_sig_key, sanitize_lean_ident,
-    synthesize_lean_equiv_theorem_with_context,
+    strip_standalone_lean_preamble, synthesize_lean_equiv_theorem_with_context,
 };
 use crate::extract::{
     FileEdit, FileEditKind, apply_file_edits, is_ident_continue, is_ident_start,
@@ -2827,26 +2827,6 @@ pub fn find_rust_nickel_candidates(
 // Persistent Rust <-> Nickel Equivalence Certificate Bundle Renderer
 // ---------------------------------------------------------------------------
 
-fn strip_standalone_rn_preamble(proof_src: &str) -> String {
-    let mut kept = Vec::new();
-    let mut in_body = false;
-    for line in proof_src.lines() {
-        let trimmed = line.trim();
-        if !in_body {
-            if trimmed.is_empty()
-                || trimmed.starts_with("-- Auto-generated")
-                || trimmed.starts_with("import ")
-                || trimmed.starts_with("set_option ")
-            {
-                continue;
-            }
-            in_body = true;
-        }
-        kept.push(line);
-    }
-    kept.join("\n")
-}
-
 /// Render a single self-contained, zero-`sorry`, zero-`axiom` Lean 4 proof certificate bundle
 /// (`RustNickelEquivCerts.lean`) containing every `(Nickel contract, Rust validator)` pair
 /// verified as [`DriftRelation::ProvenEquivalent`], deterministically sorted by
@@ -2893,7 +2873,7 @@ pub fn render_rust_nickel_equiv_certs_bundle(
         if check_lean_proof_soundness_tokens(&cand.equiv_probe_lean).is_err() {
             continue;
         }
-        let body = strip_standalone_rn_preamble(&cand.equiv_probe_lean);
+        let body = strip_standalone_lean_preamble(&cand.equiv_probe_lean);
         let rust_clean = sanitize_lean_ident(&cand.rust_site.symbol);
         let nickel_clean = sanitize_lean_ident(&cand.nickel_site.symbol);
         let renamed_body = body.replacen(

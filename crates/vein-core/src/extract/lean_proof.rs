@@ -8215,7 +8215,7 @@ fn synthesize_lean_equiv_theorem_named_with_context(
 /// Strip standalone file header (`-- ...`, `import ...`, `set_option ...`) from a
 /// synthesized single-theorem Lean proof so it can be nested inside a namespace in a
 /// combined bundle module.
-fn strip_standalone_lean_preamble(src: &str) -> String {
+pub(crate) fn strip_standalone_lean_preamble(src: &str) -> String {
     let mut kept = Vec::new();
     let mut in_body = false;
     for line in src.lines() {

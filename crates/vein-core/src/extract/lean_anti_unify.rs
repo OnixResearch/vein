@@ -2847,19 +2847,33 @@ pub(crate) fn check_decl_references_local_names(
     local_names: &BTreeSet<String>,
     self_name: &str,
 ) -> Option<String> {
+    if let Some((prefix, _)) = self_name.split_once('.')
+        && local_names.contains(prefix)
+    {
+        return Some(prefix.to_owned());
+    }
     let clean = strip_leading_attrs_and_modifiers(raw_decl);
     let toks = lex_lean_spans(clean);
-    let assign_idx = find_top_level_punct_idx(&toks, ":=")?;
+    let assign_idx = find_top_level_punct_idx(&toks, ":=").unwrap_or(toks.len());
+    let header_start = skip_decl_head(&toks, assign_idx);
     let bound = compute_bound_var_positions(&toks, assign_idx);
-    for (i, t) in toks.iter().enumerate().skip(2) {
-        let after_dot = toks[i - 1].kind == SpanTokKind::Punct && toks[i - 1].text == ".";
-        if !after_dot
-            && !bound.contains(&i)
-            && t.kind == SpanTokKind::Ident
-            && t.text != self_name
-            && local_names.contains(t.text)
-        {
+    for (i, t) in toks.iter().enumerate().skip(header_start) {
+        let after_dot = i > 0 && toks[i - 1].kind == SpanTokKind::Punct && toks[i - 1].text == ".";
+        if after_dot || bound.contains(&i) || t.kind != SpanTokKind::Ident {
+            continue;
+        }
+        if t.text != self_name && local_names.contains(t.text) {
             return Some(t.text.to_owned());
+        }
+        if i + 2 < toks.len()
+            && toks[i + 1].kind == SpanTokKind::Punct
+            && toks[i + 1].text == "."
+            && toks[i + 2].kind == SpanTokKind::Ident
+        {
+            let dotted = format!("{}.{}", t.text, toks[i + 2].text);
+            if dotted != self_name && local_names.contains(&dotted) {
+                return Some(dotted);
+            }
         }
     }
     None
