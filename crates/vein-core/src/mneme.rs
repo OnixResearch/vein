@@ -114,6 +114,21 @@ impl RecordContext {
     }
 
     fn record(&self, record_type: &str, rid: &str, rev: &str, payload: Value) -> Value {
+        self.record_with_predecessor(record_type, rid, rev, None, payload)
+    }
+
+    fn record_with_predecessor(
+        &self,
+        record_type: &str,
+        rid: &str,
+        rev: &str,
+        predecessor: Option<&str>,
+        payload: Value,
+    ) -> Value {
+        let pred = match predecessor {
+            Some(prev_rev) => rec("revision-id", vec![st(prev_rev)]),
+            None => sym("none"),
+        };
         rec(
             "mneme-record",
             vec![
@@ -121,7 +136,7 @@ impl RecordContext {
                 sym(record_type),
                 rec("record-id", vec![st(rid)]),
                 rec("revision-id", vec![st(rev)]),
-                sym("none"),
+                pred,
                 self.scope.clone(),
                 self.time.clone(),
                 payload,
@@ -168,11 +183,24 @@ impl RecordContext {
         rev: &str,
         properties: Vec<(&str, Value)>,
     ) -> Value {
+        self.relation_with_predecessor(relation_type, from_rid, to_rid, rev, None, properties)
+    }
+
+    fn relation_with_predecessor(
+        &self,
+        relation_type: &str,
+        from_rid: &str,
+        to_rid: &str,
+        rev: &str,
+        predecessor: Option<&str>,
+        properties: Vec<(&str, Value)>,
+    ) -> Value {
         let rid = relation_record_id(relation_type, from_rid, to_rid);
-        self.record(
+        self.record_with_predecessor(
             "relation",
             &rid,
             rev,
+            predecessor,
             dict(vec![
                 ("from", local_ref(from_rid)),
                 ("properties", dict(properties)),
@@ -548,15 +576,17 @@ pub fn build_workspace_command_v2(input: &MnemeLifecycleInput<'_>) -> MnemeLifec
         let Some((relation_type, from_rid, to_rid)) = parse_relation_lifecycle_id(previous) else {
             continue;
         };
+        let prev_rev = stable_id(&format!("rev:rel:{relation_type}:{from_rid}:{to_rid}:v1"));
         let rev = stable_id(&format!(
             "rev:rel:{previous}:resolved:{}:{}",
             input.base_revision, input.idempotency_key
         ));
-        tombstones.push(ctx.relation(
+        tombstones.push(ctx.relation_with_predecessor(
             relation_type,
             from_rid,
             to_rid,
             &rev,
+            Some(&prev_rev),
             vec![
                 ("resolved-at-revision", st(input.base_revision)),
                 ("status", sym("resolved")),
@@ -780,7 +810,7 @@ fn epistemic_relation_record(
     let rev = stable_id(rev_seed);
     properties.push(("epistemic-kind", sym(epistemic_kind)));
     ctx.record(
-        epistemic_kind,
+        "relation",
         &rid,
         &rev,
         dict(vec![
@@ -1034,23 +1064,28 @@ pub fn build_epistemic_workspace_command(input: &MnemeEpistemicInput<'_>) -> Val
                 entity_records.push(record);
                 let obs_rid = stable_id(&format!("obs:fleet-index:{rid}:{}", entry.ast_hash));
                 let obs_rev = stable_id(&format!("rev:obs:{obs_rid}:v1"));
+                let obs_label = format!(
+                    "observed primitive {}::{}",
+                    entry.crate_name, entry.qualified_path
+                );
                 epistemic_records.push(ctx.record(
-                    "observation",
+                    "entity",
                     &obs_rid,
                     &obs_rev,
                     dict(vec![
-                        ("epistemic-kind", sym("observation")),
-                        ("observation-type", sym("fleet_primitive_indexed")),
+                        ("entity-type", sym("fleet_primitive_observation")),
+                        ("label", st(&obs_label)),
                         (
                             "properties",
                             dict(vec![
                                 ("blake3", st(&entry.ast_hash)),
                                 ("crate-name", st(&entry.crate_name)),
+                                ("epistemic-kind", sym("observation")),
                                 ("external-id", st(&ext)),
                                 ("signature", st(&entry.signature)),
+                                ("subject-record-id", st(&rid)),
                             ]),
                         ),
-                        ("subject", local_ref(&rid)),
                     ]),
                 ));
             }
@@ -1109,12 +1144,12 @@ pub fn build_epistemic_workspace_command(input: &MnemeEpistemicInput<'_>) -> Val
         }
         push_optional_evidence_props(&mut props, kamacite_hash, clab_hash, lean_ver);
         epistemic_records.push(ctx.record(
-            "outcome",
+            "entity",
             &rid,
             &rev,
             dict(vec![
+                ("entity-type", sym(CONSOLIDATION_OUTCOME)),
                 ("label", st(&label)),
-                ("outcome-type", sym(CONSOLIDATION_OUTCOME)),
                 ("properties", dict(props)),
             ]),
         ));
@@ -2227,7 +2262,13 @@ mod tests {
         });
 
         assert_eq!(cmd["format"], "mneme.workspace-command");
-        let algo_assertions = of_type(&cmd, "assertion", ALGORITHMICALLY_EQUIVALENT);
+        let epistemic_rels = |kind: &str, rel_type: &str| -> Vec<&Value> {
+            of_type(&cmd, "relation", rel_type)
+                .into_iter()
+                .filter(|r| property(r, "epistemic-kind").is_some_and(|v| v["v"] == kind))
+                .collect()
+        };
+        let algo_assertions = epistemic_rels("assertion", ALGORITHMICALLY_EQUIVALENT);
         assert_eq!(algo_assertions.len(), 1);
         assert_eq!(
             property(algo_assertions[0], "lean-verified").unwrap()["v"],
@@ -2242,7 +2283,7 @@ mod tests {
             "clab_blake3_cafebabe"
         );
 
-        let weaker_assertions = of_type(&cmd, "assertion", STRICTLY_WEAKER_THAN);
+        let weaker_assertions = epistemic_rels("assertion", STRICTLY_WEAKER_THAN);
         assert_eq!(weaker_assertions.len(), 1);
         assert_eq!(
             property(weaker_assertions[0], "full-input-witness").unwrap()["v"],
@@ -2253,11 +2294,11 @@ mod tests {
             "b = 0x41 ('A')"
         );
 
-        let incomp_hypotheses = of_type(&cmd, "hypothesis", INCOMPARABLE_WITH);
+        let incomp_hypotheses = epistemic_rels("hypothesis", INCOMPARABLE_WITH);
         assert_eq!(incomp_hypotheses.len(), 1);
 
-        assert_eq!(of_type(&cmd, "assertion", NICKEL_WEAKER_THAN).len(), 1);
-        assert_eq!(of_type(&cmd, "assertion", RUST_NICKEL_EQUIVALENT).len(), 1);
+        assert_eq!(epistemic_rels("assertion", NICKEL_WEAKER_THAN).len(), 1);
+        assert_eq!(epistemic_rels("assertion", RUST_NICKEL_EQUIVALENT).len(), 1);
 
         let prims = of_type(&cmd, "entity", CANONICAL_PRIMITIVE);
         assert_eq!(prims.len(), 1);
@@ -2272,17 +2313,19 @@ mod tests {
                 .starts_with("kamacite:fn:content_identity_core:is_blake3_hex:")
         );
 
-        let obs: Vec<&Value> = records(&cmd)
-            .iter()
-            .filter(|r| record_type(r) == "observation")
-            .collect();
+        let obs = of_type(&cmd, "entity", "fleet_primitive_observation");
         assert_eq!(obs.len(), 1);
+        assert_eq!(
+            property(obs[0], "epistemic-kind").unwrap()["v"],
+            "observation"
+        );
 
-        let outcome_recs: Vec<&Value> = records(&cmd)
-            .iter()
-            .filter(|r| record_type(r) == "outcome")
-            .collect();
+        let outcome_recs = of_type(&cmd, "entity", CONSOLIDATION_OUTCOME);
         assert_eq!(outcome_recs.len(), 1);
+        assert_eq!(
+            property(outcome_recs[0], "epistemic-kind").unwrap()["v"],
+            "outcome"
+        );
         assert_eq!(
             property(outcome_recs[0], "kamacite-receipt-blake3").unwrap()["v"],
             "kamacite_blake3_deadbeef"

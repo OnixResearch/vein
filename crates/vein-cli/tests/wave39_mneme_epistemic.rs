@@ -345,7 +345,8 @@ fn semantic_drift_and_fix_all_drift_emit_epistemic_assertions_and_respect_decisi
     let assertions: Vec<&Value> = records(&cmd_sd)
         .iter()
         .filter(|r| {
-            record_type(r) == "assertion"
+            record_type(r) == "relation"
+                && property(r, "epistemic-kind").is_some_and(|v| v["v"] == "assertion")
                 && payload_entry(r, "relation-type")
                     .is_some_and(|v| v["v"] == "strictly_weaker_than")
         })
@@ -407,7 +408,12 @@ fn semantic_drift_and_fix_all_drift_emit_epistemic_assertions_and_respect_decisi
         serde_json::from_str(&fs::read_to_string(&mneme_fix).expect("read fix mneme")).unwrap();
     let outcomes: Vec<&Value> = records(&cmd_fix)
         .iter()
-        .filter(|r| record_type(r) == "outcome")
+        .filter(|r| {
+            record_type(r) == "entity"
+                && payload_entry(r, "entity-type")
+                    .is_some_and(|v| v["v"] == "consolidation_outcome")
+                && property(r, "epistemic-kind").is_some_and(|v| v["v"] == "outcome")
+        })
         .collect();
     assert_eq!(
         outcomes.len(),
@@ -473,4 +479,185 @@ fn mneme_decisions_suppresses_scan_seam_and_fails_closed_on_unsupported_modes() 
         stderr.contains("--mneme-decisions is not supported with"),
         "unexpected stderr: {stderr}"
     );
+}
+
+fn find_real_mneme_binary() -> Option<PathBuf> {
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join("mneme");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let candidate = PathBuf::from(home).join(".local/bin/mneme");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+#[test]
+fn real_mneme_workspace_commit_accepts_v2_lifecycle_and_v3_epistemic_commands() {
+    let Some(mneme_bin) = find_real_mneme_binary() else {
+        return;
+    };
+    let tmp = TempDir::new("real-mneme-commit");
+    let vault = tmp.path().join("vault");
+    let init_out = Command::new(&mneme_bin)
+        .args(["workspace", "init"])
+        .arg(&vault)
+        .output()
+        .expect("run mneme workspace init");
+    assert_ok(&init_out, "mneme workspace init");
+    let mut rev: String =
+        serde_json::from_slice::<Value>(&init_out.stdout).expect("init json")["revision"]
+            .as_str()
+            .expect("revision str")
+            .to_owned();
+
+    let commit_cmd = |vault: &Path, cmd_path: &Path, label: &str| -> String {
+        let out = Command::new(&mneme_bin)
+            .args(["workspace", "commit"])
+            .arg(vault)
+            .arg(cmd_path)
+            .output()
+            .expect("run mneme workspace commit");
+        assert_ok(&out, label);
+        serde_json::from_slice::<Value>(&out.stdout).expect("commit json")["revision"]
+            .as_str()
+            .expect("commit revision")
+            .to_owned()
+    };
+
+    // 1. v2 Pass 1 + Pass 2 resolved tombstone with predecessor revision-id.
+    let repo = create_clone_repo(tmp.path());
+    let state_path = tmp.path().join("state.json");
+    let p1_path = tmp.path().join("v2-p1.json");
+    let out1 = run_vein(&[
+        "--no-cache",
+        "--emit-mneme",
+        p1_path.to_str().unwrap(),
+        "--mneme-prev-state",
+        state_path.to_str().unwrap(),
+        "--base-rev",
+        &rev,
+        "--idempotency-key",
+        "real-v2-p1",
+        repo.to_str().unwrap(),
+    ]);
+    assert_ok(&out1, "v2 pass 1");
+    rev = commit_cmd(&vault, &p1_path, "mneme commit v2 pass 1");
+
+    // Resolve clone -> Pass 2 emits tombstones referencing v1 predecessor revisions.
+    fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn normalize_slug_a(raw: &str) -> String { raw.trim().to_owned() }\n",
+    )
+    .expect("resolve clone");
+    let p2_path = tmp.path().join("v2-p2.json");
+    let out2 = run_vein(&[
+        "--no-cache",
+        "--emit-mneme",
+        p2_path.to_str().unwrap(),
+        "--mneme-prev-state",
+        state_path.to_str().unwrap(),
+        "--base-rev",
+        &rev,
+        "--idempotency-key",
+        "real-v2-p2",
+        repo.to_str().unwrap(),
+    ]);
+    assert_ok(&out2, "v2 pass 2");
+    rev = commit_cmd(&vault, &p2_path, "mneme commit v2 pass 2 tombstones");
+
+    // 2. v3 FleetLeafIndex canonical primitives + observation entity.
+    let leaf = tmp.path().join("tiny-leaf");
+    fs::create_dir_all(leaf.join("src")).expect("mkdir leaf");
+    fs::write(
+        leaf.join("Cargo.toml"),
+        "[package]\nname = \"tiny-leaf\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .expect("leaf cargo");
+    fs::write(
+        leaf.join("src/lib.rs"),
+        "pub fn is_blake3_hex(s: &str) -> bool { s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) }\n",
+    )
+    .expect("leaf lib");
+    let fleet_idx = tmp.path().join("fleet.json");
+    let fleet_cmd = tmp.path().join("v3-fleet.json");
+    let out3 = run_vein(&[
+        "--build-fleet-index",
+        fleet_idx.to_str().unwrap(),
+        "--emit-mneme",
+        fleet_cmd.to_str().unwrap(),
+        "--base-rev",
+        &rev,
+        "--idempotency-key",
+        "real-v3-fleet",
+        leaf.to_str().unwrap(),
+    ]);
+    assert_ok(&out3, "v3 fleet index");
+    rev = commit_cmd(&vault, &fleet_cmd, "mneme commit v3 fleet primitives");
+
+    // 3. v3 semantic drift assertions + fix-all-drift outcome entity.
+    let weak = tmp.path().join("weak-leaf");
+    fs::create_dir_all(weak.join("src")).expect("mkdir weak");
+    fs::write(
+        weak.join("Cargo.toml"),
+        "[package]\nname = \"weak-leaf\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .expect("weak cargo");
+    fs::write(
+        weak.join("src/lib.rs"),
+        "pub fn is_blake3_hex(s: &str) -> bool { s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()) }\n",
+    )
+    .expect("weak lib");
+    let sd_cmd = tmp.path().join("v3-sd.json");
+    let out4 = run_vein(&[
+        "--no-cache",
+        "--find-semantic-drift",
+        "--emit-mneme",
+        sd_cmd.to_str().unwrap(),
+        "--base-rev",
+        &rev,
+        "--idempotency-key",
+        "real-v3-sd",
+        leaf.to_str().unwrap(),
+        weak.to_str().unwrap(),
+    ]);
+    assert_ok(&out4, "v3 semantic drift");
+    let _sd_rev = commit_cmd(&vault, &sd_cmd, "mneme commit v3 semantic drift");
+
+    // 4. v3 fix-all-drift (emits consolidation_outcome + epistemic assertions) into a fresh vault.
+    let vault_fix = tmp.path().join("vault-fix");
+    let init_fix_out = Command::new(&mneme_bin)
+        .args(["workspace", "init"])
+        .arg(&vault_fix)
+        .output()
+        .expect("run mneme workspace init for fix-all-drift");
+    assert_ok(&init_fix_out, "mneme workspace init (fix-all-drift)");
+    let fix_base_rev = serde_json::from_slice::<Value>(&init_fix_out.stdout)
+        .expect("init fix json")["revision"]
+        .as_str()
+        .expect("fix base revision")
+        .to_owned();
+
+    let fix_cmd = tmp.path().join("v3-fix.json");
+    let out5 = run_vein(&[
+        "--no-cache",
+        "--fix-all-drift",
+        "--emit-mneme",
+        fix_cmd.to_str().unwrap(),
+        "--base-rev",
+        &fix_base_rev,
+        "--idempotency-key",
+        "real-v3-fix",
+        leaf.to_str().unwrap(),
+        weak.to_str().unwrap(),
+    ]);
+    assert_ok(&out5, "v3 fix-all-drift");
+    let _final_rev = commit_cmd(&vault_fix, &fix_cmd, "mneme commit v3 fix-all-drift");
 }
