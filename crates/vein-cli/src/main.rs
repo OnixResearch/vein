@@ -65,6 +65,9 @@ use vein_core::extract_dag::{ExtractDagConfig, build_extract_dag};
 use vein_core::fleet_index::{FleetLeafIndex, LeafCrateInput, parse_lib_target};
 use vein_core::index::{AnalysisConfig, AnalysisReport, BlockDetectionPolicy};
 use vein_core::lang::lean_elab::LEAN_ELAB_DUMPER_SCRIPT;
+use vein_core::mneme::{
+    MnemeConsolidationOutcome, MnemeDecisionFilter, parse_mneme_decisions_json,
+};
 use vein_core::nickel_rust_equiv::{
     NickelContractSpec, NickelTighteningPlan, RustNickelDriftCandidate, RustNickelDriftFinding,
     build_rust_nickel_finding_with_counterexample, find_rust_nickel_candidates_from_groups,
@@ -103,7 +106,7 @@ use crate::cli::{
     validate_mode_flags,
 };
 use crate::deps::{DepDepth, DepEcosystem, DepResolveOptions, DepsMode};
-use crate::render::{CratePlacements, LanguageCounts};
+use crate::render::{CratePlacements, EpistemicEmitPayload, LanguageCounts};
 use crate::runner::{
     ActionOutcome, ActionStatus, ApplyCtx, ApplyEditsResult, ApplyEditsStatus, apply_edits_to_repo,
     execute_plan,
@@ -176,6 +179,34 @@ fn load_file_config(cli: &CliArgs) -> Result<VeinFileConfig, String> {
     let text = fs::read_to_string(path)
         .map_err(|e| format!("failed to read config {}: {e}", path.display()))?;
     VeinFileConfig::parse_toml(&text).map_err(|e| format!("invalid config {}: {e}", path.display()))
+}
+
+fn load_mneme_decisions(cli: &CliArgs) -> Result<Option<MnemeDecisionFilter>, String> {
+    let Some(path) = &cli.mneme_decisions else {
+        return Ok(None);
+    };
+    let text = fs::read_to_string(path)
+        .map_err(|e| format!("failed to read Mneme decisions {}: {e}", path.display()))?;
+    parse_mneme_decisions_json(&text)
+        .map(Some)
+        .map_err(|e| format!("invalid Mneme decisions {}: {e}", path.display()))
+}
+
+fn file_blake3_hex(path: &Path) -> Option<String> {
+    let bytes = fs::read(path).ok()?;
+    Some(blake3::hash(&bytes).to_hex().to_string())
+}
+
+fn json_blake3_hex(val: &serde_json::Value) -> Option<String> {
+    let bytes = serde_json::to_vec(val).ok()?;
+    Some(blake3::hash(&bytes).to_hex().to_string())
+}
+
+fn detect_lean_version(lean_bin: &Path) -> Option<String> {
+    let out = Command::new(lean_bin).arg("--version").output().ok()?;
+    let text = String::from_utf8(out.stdout).ok()?;
+    let line = text.lines().next()?.trim();
+    (!line.is_empty()).then(|| line.to_owned())
 }
 
 fn tally_language_counts(counts: &mut LanguageCounts, files: &[(SourceFile, SourceLanguage)]) {
@@ -1427,6 +1458,16 @@ fn run_build_fleet_index(cli: &CliArgs, out_path: &Path) -> Result<(), String> {
     }
     let bytes = index.to_json_bytes()?;
     write_bytes_atomically(out_path, &bytes)?;
+    if let Some(mneme_out) = &cli.emit_mneme {
+        render::emit_mneme_epistemic(
+            cli,
+            &EpistemicEmitPayload {
+                fleet_index: Some(&index),
+                ..Default::default()
+            },
+            mneme_out,
+        )?;
+    }
 
     let mut out = std::io::stdout().lock();
     match cli.format {
@@ -2837,7 +2878,10 @@ fn run_check_rust_nickel_drift(cli: &CliArgs) -> Result<(), String> {
         lean_bin_opt = Some(lean_bin);
         res
     };
-    let findings = outcome.findings;
+    let mut findings = outcome.findings;
+    if let Some(filter) = load_mneme_decisions(cli)? {
+        filter.filter_rust_nickel_drift(&mut findings);
+    }
 
     let apply = cli.fix_rust_nickel_drift && cli.extract_mode == ExtractMode::Apply;
     let mut verified_plans: Vec<NickelTighteningPlan> = Vec::new();
@@ -2975,6 +3019,26 @@ fn run_check_rust_nickel_drift(cli: &CliArgs) -> Result<(), String> {
                 );
             }
         }
+    }
+
+    if let Some(mneme_out) = &cli.emit_mneme {
+        let kamacite_blake3 = kamacite_receipt_path
+            .as_deref()
+            .and_then(|p| file_blake3_hex(Path::new(p)));
+        let clab_blake3 = compiler_lab_audit.as_ref().and_then(json_blake3_hex);
+        let lean_ver = lean_bin_opt.as_deref().and_then(detect_lean_version);
+        render::emit_mneme_epistemic(
+            cli,
+            &EpistemicEmitPayload {
+                rust_nickel_drift: &findings,
+                lean_verified: true,
+                lean_version: lean_ver.as_deref(),
+                kamacite_receipt_blake3: kamacite_blake3.as_deref(),
+                compiler_lab_audit_blake3: clab_blake3.as_deref(),
+                ..Default::default()
+            },
+            mneme_out,
+        )?;
     }
 
     let mut out = std::io::stdout().lock();
@@ -3298,7 +3362,8 @@ fn run_fix_all_drift(cli: &CliArgs) -> Result<(), String> {
                 .any(|s| site_matches_diff_filter(diff_ranges.as_ref(), &s.repo, &s.path, s.line))
         });
     }
-    let sd_findings = if sd_candidates.is_empty() {
+    let mneme_decisions = load_mneme_decisions(cli)?;
+    let mut sd_findings = if sd_candidates.is_empty() {
         Vec::new()
     } else {
         probe_semantic_drift_candidates(
@@ -3309,6 +3374,9 @@ fn run_fix_all_drift(cli: &CliArgs) -> Result<(), String> {
         )?
         .findings
     };
+    if let Some(filter) = mneme_decisions.as_ref() {
+        filter.filter_semantic_drift(&mut sd_findings);
+    }
     let planned_rust = plan_semantic_drift_repairs(&sd_findings, &rust_sources);
     let mut verified_rust =
         verify_rust_drift_repair_plans(&lean_bin, planned_rust, &rust_sources, min_nodes);
@@ -3350,11 +3418,14 @@ fn run_fix_all_drift(cli: &CliArgs) -> Result<(), String> {
             )
         });
     }
-    let rn_findings = if rn_candidates.is_empty() {
+    let mut rn_findings = if rn_candidates.is_empty() {
         Vec::new()
     } else {
         probe_rust_nickel_candidates(&lean_bin, &rn_candidates, &cli.cache)?.findings
     };
+    if let Some(filter) = mneme_decisions.as_ref() {
+        filter.filter_rust_nickel_drift(&mut rn_findings);
+    }
     let planned_rust_from_rn = plan_rust_repairs_from_nickel_drift(&rn_findings, &rust_sources);
     let verified_rust_from_rn = verify_rust_from_nickel_repairs(
         &lean_bin,
@@ -3394,11 +3465,14 @@ fn run_fix_all_drift(cli: &CliArgs) -> Result<(), String> {
         &nickel_sources,
         &kamacite_specs,
     );
-    let final_rn_findings = if final_rn_candidates.is_empty() {
+    let mut final_rn_findings = if final_rn_candidates.is_empty() {
         Vec::new()
     } else {
         probe_rust_nickel_candidates(&lean_bin, &final_rn_candidates, &cli.cache)?.findings
     };
+    if let Some(filter) = mneme_decisions.as_ref() {
+        filter.filter_rust_nickel_drift(&mut final_rn_findings);
+    }
     let final_proven_equiv = final_rn_findings
         .iter()
         .filter(|f| f.relation == DriftRelation::ProvenEquivalent)
@@ -3467,6 +3541,41 @@ fn run_fix_all_drift(cli: &CliArgs) -> Result<(), String> {
 
     let applied = cli.extract_mode == ExtractMode::Apply
         && (!verified_rust.is_empty() || !verified_nickel.is_empty());
+    if let Some(mneme_out) = &cli.emit_mneme {
+        let kamacite_blake3 = kamacite_receipt_path
+            .as_deref()
+            .and_then(|p| file_blake3_hex(Path::new(p)));
+        let clab_blake3 = compiler_lab_audit.as_ref().and_then(json_blake3_hex);
+        let lean_ver = detect_lean_version(&lean_bin);
+        let outcomes = [MnemeConsolidationOutcome {
+            shared_crate_name: "fix-all-drift".to_owned(),
+            applied,
+            consolidated_classes: 0,
+            lean_verified_members: lean_cert_theorem_count
+                + verified_rust.len()
+                + verified_nickel.len(),
+            rewritten_functions: verified_rust.len() + verified_nickel.len(),
+            adopted_drift_functions: verified_rust.len(),
+            proof_cert_path: lean_cert_path.clone(),
+            kamacite_receipt_blake3: kamacite_blake3.clone(),
+            compiler_lab_audit_blake3: clab_blake3.clone(),
+            lean_version: lean_ver.clone(),
+        }];
+        render::emit_mneme_epistemic(
+            cli,
+            &EpistemicEmitPayload {
+                semantic_drift: &sd_findings,
+                rust_nickel_drift: &final_rn_findings,
+                consolidation_outcomes: &outcomes,
+                lean_verified: true,
+                lean_version: lean_ver.as_deref(),
+                kamacite_receipt_blake3: kamacite_blake3.as_deref(),
+                compiler_lab_audit_blake3: clab_blake3.as_deref(),
+                ..Default::default()
+            },
+            mneme_out,
+        )?;
+    }
     let mut out = std::io::stdout().lock();
     match cli.format {
         OutputFormat::Sarif => {
@@ -3566,7 +3675,10 @@ fn run_find_semantic_drift(cli: &CliArgs) -> Result<(), String> {
             cli.drift_include_cross_domain,
         )?
     };
-    let findings = outcome.findings;
+    let mut findings = outcome.findings;
+    if let Some(filter) = load_mneme_decisions(cli)? {
+        filter.filter_semantic_drift(&mut findings);
+    }
 
     let mut verified_repairs: Vec<RustDriftRepairPlan> = Vec::new();
     let mut repairs_applied = false;
@@ -3600,6 +3712,18 @@ fn run_find_semantic_drift(cli: &CliArgs) -> Result<(), String> {
         .iter()
         .filter(|f| f.relation == DriftRelation::Incomparable)
         .count();
+
+    if let Some(mneme_out) = &cli.emit_mneme {
+        render::emit_mneme_epistemic(
+            cli,
+            &EpistemicEmitPayload {
+                semantic_drift: &findings,
+                lean_verified: true,
+                ..Default::default()
+            },
+            mneme_out,
+        )?;
+    }
 
     let mut out = std::io::stdout().lock();
     match cli.format {
@@ -4014,6 +4138,39 @@ fn run_consolidate_algo_equiv(cli: &CliArgs) -> Result<(), String> {
         )?);
     }
 
+    if let Some(mneme_out) = &cli.emit_mneme {
+        let kamacite_blake3 = kamacite_receipt_path
+            .as_deref()
+            .and_then(|p| file_blake3_hex(Path::new(p)));
+        let clab_blake3 = compiler_lab_report.as_ref().and_then(json_blake3_hex);
+        let lean_ver = detect_lean_version(&lean_bin);
+        let outcomes = [MnemeConsolidationOutcome {
+            shared_crate_name: built.shared_crate_name.clone(),
+            applied: apply,
+            consolidated_classes: built.consolidated_classes,
+            lean_verified_members: verified_ids.len(),
+            rewritten_functions: built.rewritten_functions,
+            adopted_drift_functions: built.adopted_drift_functions,
+            proof_cert_path: built.proof_cert_path.clone(),
+            kamacite_receipt_blake3: kamacite_blake3.clone(),
+            compiler_lab_audit_blake3: clab_blake3.clone(),
+            lean_version: lean_ver.clone(),
+        }];
+        render::emit_mneme_epistemic(
+            cli,
+            &EpistemicEmitPayload {
+                semantic_drift: &drift_findings,
+                consolidation_outcomes: &outcomes,
+                lean_verified: !verified_ids.is_empty(),
+                lean_version: lean_ver.as_deref(),
+                kamacite_receipt_blake3: kamacite_blake3.as_deref(),
+                compiler_lab_audit_blake3: clab_blake3.as_deref(),
+                ..Default::default()
+            },
+            mneme_out,
+        )?;
+    }
+
     let mut out = std::io::stdout().lock();
     match cli.format {
         OutputFormat::Sarif => {
@@ -4359,6 +4516,18 @@ fn run_find_algo_equiv(cli: &CliArgs) -> Result<(), String> {
         emitted_proofs = Some(records);
     }
 
+    if let Some(mneme_out) = &cli.emit_mneme {
+        render::emit_mneme_epistemic(
+            cli,
+            &EpistemicEmitPayload {
+                algo_matches: &matches,
+                lean_verified: verified_count > 0 && verify_failures.is_empty(),
+                ..Default::default()
+            },
+            mneme_out,
+        )?;
+    }
+
     let mut out = std::io::stdout().lock();
     match cli.format {
         OutputFormat::Sarif => {
@@ -4567,6 +4736,9 @@ fn run(cli: &CliArgs) -> Result<(), String> {
     } = scan(cli, &file_cfg)?;
     if let Some(diff_ranges) = resolve_diff_ranges_by_repo(cli, &repo_roots)? {
         filter_report_by_diff(&mut report, &diff_ranges);
+    }
+    if let Some(filter) = load_mneme_decisions(cli)? {
+        filter.filter_analysis_report(&mut report);
     }
     let print_languages = |out: &mut std::io::StdoutLock<'_>| {
         if cli.languages.len() == 1 && cli.languages.contains(&SourceLanguage::Rust) {

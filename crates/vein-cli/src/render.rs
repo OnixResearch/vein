@@ -60,7 +60,11 @@ pub fn report_json(
     };
     let mut value = map_json_err(serde_json::to_value(report))?;
     if let Some(obj) = value.as_object_mut() {
-        insert_optional_json(obj, "shared_lib_bundles", Some(serde_json::to_value(bundles)))?;
+        insert_optional_json(
+            obj,
+            "shared_lib_bundles",
+            Some(serde_json::to_value(bundles)),
+        )?;
     }
     write_json(out, serde_json::to_string_pretty(&value))
 }
@@ -79,8 +83,14 @@ pub fn ratchet_json(
     shared_lib_bundles: Option<&[SharedLibBundle]>,
 ) -> Result<(), String> {
     let mut payload = serde_json::Map::new();
-    payload.insert("report".to_owned(), map_json_err(serde_json::to_value(report))?);
-    payload.insert("ratchet".to_owned(), map_json_err(serde_json::to_value(diff))?);
+    payload.insert(
+        "report".to_owned(),
+        map_json_err(serde_json::to_value(report))?,
+    );
+    payload.insert(
+        "ratchet".to_owned(),
+        map_json_err(serde_json::to_value(diff))?,
+    );
     insert_optional_json(
         &mut payload,
         "shared_lib_bundles",
@@ -323,7 +333,10 @@ pub fn extraction_json(
 ) -> Result<(), String> {
     let mut payload = serde_json::Map::new();
     payload.insert("mode".to_owned(), mode.as_str().into());
-    payload.insert("report".to_owned(), map_json_err(serde_json::to_value(report))?);
+    payload.insert(
+        "report".to_owned(),
+        map_json_err(serde_json::to_value(report))?,
+    );
     payload.insert("plan".to_owned(), map_json_err(serde_json::to_value(plan))?);
     payload.insert(
         "outcomes".to_owned(),
@@ -338,8 +351,21 @@ pub fn extraction_json(
     write_json(out, serde_json::to_string_pretty(&payload))
 }
 
-/// Write a Mneme `workspace-command` JSON record for `report` to `out_path`.
-pub fn emit_mneme(cli: &CliArgs, report: &AnalysisReport, out_path: &Path) -> Result<(), String> {
+/// Inputs for writing an epistemic v3 Mneme `workspace-command` JSON document.
+#[derive(Default)]
+pub struct EpistemicEmitPayload<'a> {
+    pub algo_matches: &'a [vein_core::algo_equiv::AlgoEquivalenceMatch],
+    pub semantic_drift: &'a [vein_core::semantic_drift::SemanticDriftFinding],
+    pub rust_nickel_drift: &'a [vein_core::nickel_rust_equiv::RustNickelDriftFinding],
+    pub fleet_index: Option<&'a vein_core::fleet_index::FleetLeafIndex>,
+    pub consolidation_outcomes: &'a [vein_core::mneme::MnemeConsolidationOutcome],
+    pub lean_verified: bool,
+    pub lean_version: Option<&'a str>,
+    pub kamacite_receipt_blake3: Option<&'a str>,
+    pub compiler_lab_audit_blake3: Option<&'a str>,
+}
+
+fn mneme_scope_and_now(cli: &CliArgs) -> (&str, &str, u64) {
     let (scope_class, scope_local) = cli
         .scope
         .split_once(':')
@@ -348,17 +374,91 @@ pub fn emit_mneme(cli: &CliArgs, report: &AnalysisReport, out_path: &Path) -> Re
         .duration_since(UNIX_EPOCH)
         .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
         .unwrap_or(0);
-    let cmd = vein_core::mneme::build_workspace_command(
-        report,
-        &cli.base_rev,
-        scope_class,
-        scope_local,
-        &cli.idempotency_key,
-        now_ns,
-        1,
+    (scope_class, scope_local, now_ns)
+}
+
+/// Write a lifecycle-aware Mneme v2 `workspace-command` JSON record for `report` to
+/// `out_path`. When `--mneme-prev-state <PATH>` is set, loads previous active unit and
+/// relation IDs (emitting `resolved` tombstones for vanished seams) and atomically persists
+/// the updated active state back to that path.
+pub fn emit_mneme(cli: &CliArgs, report: &AnalysisReport, out_path: &Path) -> Result<(), String> {
+    let (scope_class, scope_local, now_ns) = mneme_scope_and_now(cli);
+    let prev_state = if let Some(state_path) = &cli.mneme_prev_state {
+        match fs::read_to_string(state_path) {
+            Ok(raw) => serde_json::from_str::<vein_core::mneme::MnemeLifecycleState>(&raw)
+                .map_err(|e| {
+                    format!("invalid Mneme previous state {}: {e}", state_path.display())
+                })?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                vein_core::mneme::MnemeLifecycleState::default()
+            }
+            Err(e) => {
+                return Err(format!(
+                    "failed to read Mneme previous state {}: {e}",
+                    state_path.display()
+                ));
+            }
+        }
+    } else {
+        vein_core::mneme::MnemeLifecycleState::default()
+    };
+
+    let out =
+        vein_core::mneme::build_workspace_command_v2(&vein_core::mneme::MnemeLifecycleInput {
+            report,
+            previous_unit_ext_ids: &prev_state.unit_ext_ids,
+            previous_relation_ids: &prev_state.relation_ids,
+            base_revision: &cli.base_rev,
+            scope_class,
+            scope_local,
+            idempotency_key: &cli.idempotency_key,
+            recorded_at_ns: now_ns,
+            recorded_order: 1,
+        });
+    let text = serde_json::to_string_pretty(&out.command)
+        .map_err(|e| format!("failed to serialize Mneme command: {e}"))?;
+    write_atomic_no_symlink(out_path, &text)?;
+
+    if let Some(state_path) = &cli.mneme_prev_state {
+        let next_state = vein_core::mneme::MnemeLifecycleState {
+            unit_ext_ids: out.current_unit_ext_ids,
+            relation_ids: out.current_relation_ids,
+        };
+        let state_text = serde_json::to_string_pretty(&next_state)
+            .map_err(|e| format!("failed to serialize Mneme lifecycle state: {e}"))?;
+        write_atomic_no_symlink(state_path, &format!("{state_text}\n"))?;
+    }
+    Ok(())
+}
+
+/// Write an epistemic v3 Mneme `workspace-command` JSON document to `out_path`.
+pub fn emit_mneme_epistemic(
+    cli: &CliArgs,
+    payload: &EpistemicEmitPayload<'_>,
+    out_path: &Path,
+) -> Result<(), String> {
+    let (scope_class, scope_local, now_ns) = mneme_scope_and_now(cli);
+    let cmd = vein_core::mneme::build_epistemic_workspace_command(
+        &vein_core::mneme::MnemeEpistemicInput {
+            algo_matches: payload.algo_matches,
+            semantic_drift: payload.semantic_drift,
+            rust_nickel_drift: payload.rust_nickel_drift,
+            fleet_index: payload.fleet_index,
+            consolidation_outcomes: payload.consolidation_outcomes,
+            lean_verified: payload.lean_verified,
+            lean_version: payload.lean_version,
+            kamacite_receipt_blake3: payload.kamacite_receipt_blake3,
+            compiler_lab_audit_blake3: payload.compiler_lab_audit_blake3,
+            base_revision: &cli.base_rev,
+            scope_class,
+            scope_local,
+            idempotency_key: &cli.idempotency_key,
+            recorded_at_ns: now_ns,
+            recorded_order: 1,
+        },
     );
     let text = serde_json::to_string_pretty(&cmd)
-        .map_err(|e| format!("failed to serialize Mneme command: {e}"))?;
+        .map_err(|e| format!("failed to serialize Mneme epistemic command: {e}"))?;
     write_atomic_no_symlink(out_path, &text)
 }
 

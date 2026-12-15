@@ -397,6 +397,14 @@ struct RawArgs {
     /// Write a Mneme workspace command JSON to PATH.
     #[arg(long, value_name = "PATH")]
     emit_mneme: Option<PathBuf>,
+    /// Persist and load Mneme v2 lifecycle state (previous unit & relation IDs) at PATH
+    /// so resolved seams emit `resolved` tombstones on subsequent scans.
+    #[arg(long, value_name = "PATH")]
+    mneme_prev_state: Option<PathBuf>,
+    /// Load human-rejected Mneme seam/drift decisions JSON from PATH to suppress
+    /// previously rejected seams and drift findings.
+    #[arg(long, value_name = "PATH")]
+    mneme_decisions: Option<PathBuf>,
     #[arg(long, value_name = "HEX", default_value = "")]
     base_rev: String,
     #[arg(
@@ -735,6 +743,8 @@ pub struct CliArgs {
     pub excludes: Vec<String>,
     pub jobs: Option<usize>,
     pub emit_mneme: Option<PathBuf>,
+    pub mneme_prev_state: Option<PathBuf>,
+    pub mneme_decisions: Option<PathBuf>,
     pub base_rev: String,
     pub scope: String,
     pub idempotency_key: String,
@@ -1096,6 +1106,75 @@ pub fn validate_mode_flags(cli: &CliArgs) -> Result<(), String> {
         }
     }
 
+    if cli.mneme_prev_state.is_some() {
+        match mode {
+            CliMode::Scan => {}
+            CliMode::EmitLeanDumper
+            | CliMode::ApplyEdits
+            | CliMode::BuildFleetIndex
+            | CliMode::FleetIndex
+            | CliMode::EmitNickelContracts
+            | CliMode::CheckSchemaDrift
+            | CliMode::AuditArch
+            | CliMode::FixAllDrift
+            | CliMode::CheckRustNickelDrift
+            | CliMode::FindAlgoEquiv
+            | CliMode::FindSemanticDrift
+            | CliMode::ConsolidateAlgoEquiv => {
+                return Err(format!(
+                    "--mneme-prev-state is only supported in default scan mode, not with {}",
+                    mode.flag_name()
+                ));
+            }
+        }
+    }
+
+    if cli.mneme_decisions.is_some() {
+        match mode {
+            CliMode::Scan
+            | CliMode::FindSemanticDrift
+            | CliMode::CheckRustNickelDrift
+            | CliMode::FixAllDrift => {}
+            CliMode::EmitLeanDumper
+            | CliMode::ApplyEdits
+            | CliMode::BuildFleetIndex
+            | CliMode::FleetIndex
+            | CliMode::EmitNickelContracts
+            | CliMode::CheckSchemaDrift
+            | CliMode::AuditArch
+            | CliMode::FindAlgoEquiv
+            | CliMode::ConsolidateAlgoEquiv => {
+                return Err(format!(
+                    "--mneme-decisions is not supported with {}",
+                    mode.flag_name()
+                ));
+            }
+        }
+    }
+
+    if cli.emit_mneme.is_some() {
+        match mode {
+            CliMode::Scan
+            | CliMode::FindAlgoEquiv
+            | CliMode::FindSemanticDrift
+            | CliMode::CheckRustNickelDrift
+            | CliMode::FixAllDrift
+            | CliMode::ConsolidateAlgoEquiv
+            | CliMode::BuildFleetIndex => {}
+            CliMode::EmitLeanDumper
+            | CliMode::ApplyEdits
+            | CliMode::FleetIndex
+            | CliMode::EmitNickelContracts
+            | CliMode::CheckSchemaDrift
+            | CliMode::AuditArch => {
+                return Err(format!(
+                    "--emit-mneme is not supported with {}",
+                    mode.flag_name()
+                ));
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -1187,6 +1266,8 @@ impl From<RawArgs> for CliArgs {
             excludes: raw.exclude,
             jobs: raw.jobs.map(usize::from),
             emit_mneme: raw.emit_mneme,
+            mneme_prev_state: raw.mneme_prev_state,
+            mneme_decisions: raw.mneme_decisions,
             base_rev: raw.base_rev,
             scope: raw.scope,
             idempotency_key: raw.idempotency_key,
@@ -2538,6 +2619,158 @@ mod tests {
             let err = parse_err(args);
             assert!(
                 err.contains("--sarif cannot be combined with"),
+                "unexpected error for {args:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn wave39_mneme_prev_state_decisions_and_emit_mneme_mode_validation() {
+        // Supported `--mneme-prev-state`: default scan only.
+        let scan_prev = parse(&[
+            "--emit-mneme",
+            "/tmp/cmd.json",
+            "--mneme-prev-state",
+            "/tmp/state.json",
+            "/tmp/r",
+        ]);
+        assert_eq!(
+            scan_prev.mneme_prev_state,
+            Some(PathBuf::from("/tmp/state.json"))
+        );
+        for args in [
+            &[
+                "--find-semantic-drift",
+                "--mneme-prev-state",
+                "/tmp/s.json",
+                "/tmp/r",
+            ][..],
+            &[
+                "--audit-arch",
+                "--mneme-prev-state",
+                "/tmp/s.json",
+                "/tmp/r",
+            ][..],
+            &[
+                "--build-fleet-index",
+                "/tmp/i.json",
+                "--mneme-prev-state",
+                "/tmp/s.json",
+                "/tmp/r",
+            ][..],
+        ] {
+            let err = parse_err(args);
+            assert!(
+                err.contains("--mneme-prev-state is only supported in default scan mode"),
+                "unexpected error for {args:?}: {err}"
+            );
+        }
+
+        // Supported `--mneme-decisions`.
+        for args in [
+            &["--mneme-decisions", "/tmp/d.json", "/tmp/r"][..],
+            &[
+                "--find-semantic-drift",
+                "--mneme-decisions",
+                "/tmp/d.json",
+                "/tmp/r",
+            ][..],
+            &[
+                "--check-rust-nickel-drift",
+                "--mneme-decisions",
+                "/tmp/d.json",
+                "/tmp/r",
+            ][..],
+            &[
+                "--fix-all-drift",
+                "--mneme-decisions",
+                "/tmp/d.json",
+                "/tmp/r",
+            ][..],
+        ] {
+            assert_eq!(
+                parse(args).mneme_decisions,
+                Some(PathBuf::from("/tmp/d.json"))
+            );
+        }
+
+        // Rejected `--mneme-decisions`.
+        for args in [
+            &["--audit-arch", "--mneme-decisions", "/tmp/d.json", "/tmp/r"][..],
+            &[
+                "--find-algo-equiv",
+                "--mneme-decisions",
+                "/tmp/d.json",
+                "/tmp/r",
+            ][..],
+            &[
+                "--consolidate-algo-equiv",
+                "--mneme-decisions",
+                "/tmp/d.json",
+                "/tmp/r",
+            ][..],
+            &[
+                "--build-fleet-index",
+                "/tmp/idx.json",
+                "--mneme-decisions",
+                "/tmp/d.json",
+                "/tmp/r",
+            ][..],
+        ] {
+            let err = parse_err(args);
+            assert!(
+                err.contains("--mneme-decisions is not supported with"),
+                "unexpected error for {args:?}: {err}"
+            );
+        }
+
+        // Supported `--emit-mneme` modes.
+        for args in [
+            &["--emit-mneme", "/tmp/m.json", "/tmp/r"][..],
+            &["--find-algo-equiv", "--emit-mneme", "/tmp/m.json", "/tmp/r"][..],
+            &[
+                "--find-semantic-drift",
+                "--emit-mneme",
+                "/tmp/m.json",
+                "/tmp/r",
+            ][..],
+            &[
+                "--check-rust-nickel-drift",
+                "--emit-mneme",
+                "/tmp/m.json",
+                "/tmp/r",
+            ][..],
+            &["--fix-all-drift", "--emit-mneme", "/tmp/m.json", "/tmp/r"][..],
+            &[
+                "--consolidate-algo-equiv",
+                "--emit-mneme",
+                "/tmp/m.json",
+                "/tmp/r",
+            ][..],
+            &[
+                "--build-fleet-index",
+                "/tmp/idx.json",
+                "--emit-mneme",
+                "/tmp/m.json",
+                "/tmp/r",
+            ][..],
+        ] {
+            assert_eq!(parse(args).emit_mneme, Some(PathBuf::from("/tmp/m.json")));
+        }
+
+        // Rejected `--emit-mneme` modes.
+        for args in [
+            &["--audit-arch", "--emit-mneme", "/tmp/m.json", "/tmp/r"][..],
+            &[
+                "--check-schema-drift",
+                "--emit-mneme",
+                "/tmp/m.json",
+                "/tmp/r",
+            ][..],
+        ] {
+            let err = parse_err(args);
+            assert!(
+                err.contains("--emit-mneme is not supported with"),
                 "unexpected error for {args:?}: {err}"
             );
         }
