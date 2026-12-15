@@ -21,8 +21,9 @@ use syn::spanned::Spanned;
 
 use crate::algo_equiv::{IndexedAlgoFn, index_algo_functions};
 use crate::extract::lean_proof::{
-    check_lean_proof_soundness_tokens, emit_bytes_lit, extract_lean_sig_key, sanitize_lean_ident,
-    strip_standalone_lean_preamble, synthesize_lean_equiv_theorem_with_context,
+    LEAN_LEAF_SOLVE_INLINE, check_lean_proof_soundness_tokens, emit_bytes_lit,
+    extract_lean_sig_key, sanitize_lean_ident, strip_standalone_lean_preamble,
+    synthesize_lean_equiv_theorem_with_context, write_lean_solve_block,
 };
 use crate::extract::{
     FileEdit, FileEditKind, apply_file_edits, is_ident_continue, is_ident_start,
@@ -57,6 +58,8 @@ const LEAN_LIST_ALL_IMP_HELPER: &str = concat!(
     "    (hpq : ∀ b, p b = true → q b = true) (h : xs.all p = true) : xs.all q = true := by\n",
     "  rw [List.all_eq_true] at h ⊢; intro b hb; exact hpq b (h b hb)\n\n",
 );
+
+const LEAN_NZ_GRIND_BRANCH: &str = "(have __vein_nz : ∀ (n : UInt64), (n > (0 : UInt64)) = (!(n == (0 : UInt64))) := by (intro n; solve | grind | omega); have __vein_ge1 : ∀ (n : UInt64), (n >= (1 : UInt64)) = (!(n == (0 : UInt64))) := by (intro n; solve | grind | omega); grind)";
 
 // ---------------------------------------------------------------------------
 // Public Types
@@ -2468,41 +2471,19 @@ fn render_cross_equiv_probe(ctx: &CrossProbeContext<'_>) -> Option<String> {
             let _ = writeln!(out, "  all_goals try simp only [Bool.not_not]");
         }
         let _ = writeln!(out, "  all_goals");
-        let _ = writeln!(out, "    solve");
-        let _ = writeln!(out, "    | with_reducible rfl");
-        let _ = writeln!(out, "    | rfl");
-        let _ = writeln!(out, "    | ac_rfl");
-        let _ = writeln!(out, "    | grind");
-        let _ = writeln!(out, "    | decide");
-        let _ = writeln!(out, "    | omega");
-        let _ = writeln!(out, "    | simp");
-        let _ = writeln!(
-            out,
-            "    | (have __vein_nz : ∀ (n : UInt64), (n > (0 : UInt64)) = (!(n == (0 : UInt64))) := by (intro n; solve | grind | omega); have __vein_ge1 : ∀ (n : UInt64), (n >= (1 : UInt64)) = (!(n == (0 : UInt64))) := by (intro n; solve | grind | omega); grind)"
+        let split_branch = format!(
+            "(try dsimp only; repeat split; all_goals solve | {LEAN_LEAF_SOLVE_INLINE} | {LEAN_NZ_GRIND_BRANCH})"
         );
-        let _ = writeln!(out, "    | bv_decide (config := {{ acNf := true }})");
-        let _ = writeln!(out, "    | bv_decide");
-        let _ = writeln!(
-            out,
-            "    | (try dsimp only; repeat split; all_goals solve | with_reducible rfl | rfl | ac_rfl | grind | decide | omega | simp | (have __vein_nz : ∀ (n : UInt64), (n > (0 : UInt64)) = (!(n == (0 : UInt64))) := by (intro n; solve | grind | omega); have __vein_ge1 : ∀ (n : UInt64), (n >= (1 : UInt64)) = (!(n == (0 : UInt64))) := by (intro n; solve | grind | omega); grind) | bv_decide (config := {{ acNf := true }}) | bv_decide)"
+        let strip_prefix_branch = format!(
+            "(have __vein_sp_some : ∀ (xs p rest : List UInt8), __vein_stripPrefix xs p = Option.some rest → xs = p ++ rest := (by intro xs p; induction p generalizing xs with | nil => intro rest h; simp [__vein_stripPrefix] at h; simpa using h | cons y ys ih => intro rest h; cases xs with | nil => simp [__vein_stripPrefix] at h | cons x xs => simp [__vein_stripPrefix] at h; rcases h with ⟨rfl, hrest⟩; simpa using ih xs rest hrest); try dsimp +zetaHave only; split <;> (try (rename_i __vein_hsp; have __vein_hxs := __vein_sp_some _ _ _ __vein_hsp; subst __vein_hxs)); all_goals solve | {LEAN_LEAF_SOLVE_INLINE} | simp +decide)"
         );
+        let mut extra_branches: Vec<&str> = vec![LEAN_NZ_GRIND_BRANCH, split_branch.as_str()];
         if ctx.has_strip_prefix {
-            let _ = writeln!(
-                out,
-                "    | (have __vein_sp_some : ∀ (xs p rest : List UInt8), __vein_stripPrefix xs p = Option.some rest → xs = p ++ rest := (by intro xs p; induction p generalizing xs with | nil => intro rest h; simp [__vein_stripPrefix] at h; simpa using h | cons y ys ih => intro rest h; cases xs with | nil => simp [__vein_stripPrefix] at h | cons x xs => simp [__vein_stripPrefix] at h; rcases h with ⟨rfl, hrest⟩; simpa using ih xs rest hrest); try dsimp +zetaHave only; split <;> (try (rename_i __vein_hsp; have __vein_hxs := __vein_sp_some _ _ _ __vein_hsp; subst __vein_hxs)); all_goals solve | with_reducible rfl | rfl | ac_rfl | grind | decide | omega | simp +decide)"
-            );
+            extra_branches.push(strip_prefix_branch.as_str());
         }
+        write_lean_solve_block(&mut out, "    ", &extra_branches);
     } else {
-        let _ = writeln!(out, "  solve");
-        let _ = writeln!(out, "  | with_reducible rfl");
-        let _ = writeln!(out, "  | rfl");
-        let _ = writeln!(out, "  | ac_rfl");
-        let _ = writeln!(out, "  | grind");
-        let _ = writeln!(out, "  | decide");
-        let _ = writeln!(out, "  | omega");
-        let _ = writeln!(out, "  | simp");
-        let _ = writeln!(out, "  | bv_decide (config := {{ acNf := true }})");
-        let _ = writeln!(out, "  | bv_decide");
+        write_lean_solve_block(&mut out, "  ", &[]);
     }
 
     check_lean_proof_soundness_tokens(&out).ok()?;
@@ -2553,36 +2534,26 @@ fn render_cross_implication_probe(
     let _ = writeln!(out, "  unfold __vein_rust __vein_nickel");
     let _ = writeln!(out, "  intro __vein_h");
     let _ = writeln!(out, "  try simp only [Bool.and_eq_true] at __vein_h ⊢");
-    let _ = writeln!(out, "  solve");
-    let _ = writeln!(out, "  | ac_rfl");
-    let _ = writeln!(out, "  | grind");
-    let _ = writeln!(out, "  | decide");
-    let _ = writeln!(out, "  | omega");
-    let _ = writeln!(out, "  | simp");
+    let mut extra_branches: Vec<String> = Vec::new();
     if ctx.param_kind == MatchedParamKind::Str {
-        let _ = writeln!(
-            out,
-            "  | (have __vein_nz : ∀ (n : UInt64), (n > (0 : UInt64)) = (!(n == (0 : UInt64))) := by (intro n; solve | grind | omega); have __vein_ge1 : ∀ (n : UInt64), (n >= (1 : UInt64)) = (!(n == (0 : UInt64))) := by (intro n; solve | grind | omega); grind)"
-        );
+        extra_branches.push(LEAN_NZ_GRIND_BRANCH.to_owned());
         let mut bridges = 0usize;
         for ap in ant_preds {
             for cp in con_preds {
                 if bridges < 8 {
                     bridges += 1;
-                    let _ = writeln!(
-                        out,
-                        "  | (have __vein_hi : ∀ (xs : List UInt8), xs.all {ap} = true → xs.all {cp} = true := fun xs h => __vein_list_all_imp xs _ _ (fun __vein_x __vein_xh => by solve | (revert __vein_x __vein_xh; decide) | decide | grind | bv_decide) h; grind)"
-                    );
-                    let _ = writeln!(
-                        out,
-                        "  | (have __vein_hi : ∀ (xs : List UInt8), xs.all {ap} = true → xs.all {cp} = true := fun xs h => __vein_list_all_imp xs _ _ (fun __vein_x __vein_xh => by solve | (revert __vein_x __vein_xh; decide) | decide | grind | bv_decide) h; have __vein_nz : ∀ (n : UInt64), (n > (0 : UInt64)) = (!(n == (0 : UInt64))) := by (intro n; solve | grind | omega); have __vein_ge1 : ∀ (n : UInt64), (n >= (1 : UInt64)) = (!(n == (0 : UInt64))) := by (intro n; solve | grind | omega); grind)"
-                    );
+                    extra_branches.push(format!(
+                        "(have __vein_hi : ∀ (xs : List UInt8), xs.all {ap} = true → xs.all {cp} = true := fun xs h => __vein_list_all_imp xs _ _ (fun __vein_x __vein_xh => by solve | (revert __vein_x __vein_xh; decide) | decide | grind | bv_decide) h; grind)"
+                    ));
+                    extra_branches.push(format!(
+                        "(have __vein_hi : ∀ (xs : List UInt8), xs.all {ap} = true → xs.all {cp} = true := fun xs h => __vein_list_all_imp xs _ _ (fun __vein_x __vein_xh => by solve | (revert __vein_x __vein_xh; decide) | decide | grind | bv_decide) h; {LEAN_NZ_GRIND_BRANCH})"
+                    ));
                 }
             }
         }
     }
-    let _ = writeln!(out, "  | bv_decide (config := {{ acNf := true }})");
-    let _ = writeln!(out, "  | bv_decide");
+    let extra_refs: Vec<&str> = extra_branches.iter().map(String::as_str).collect();
+    write_lean_solve_block(&mut out, "  ", &extra_refs);
 
     check_lean_proof_soundness_tokens(&out).ok()?;
     Some(out)
@@ -4513,5 +4484,95 @@ pub fn is_blake3_hex_char_path(s: &str) -> bool {
             "must repair without unused outer parens: {}",
             rust_plans[0].repaired_source
         );
+    }
+
+    #[test]
+    fn wave37_nickel_rust_equiv_and_implication_emit_canonical_solve_order() {
+        let rust_sources = vec![(
+            "mantle".to_owned(),
+            "crates/core/src/lib.rs".to_owned(),
+            r#"
+pub fn is_blake3_hex(v: &str) -> bool {
+    v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+pub fn is_valid_port(port: u64) -> bool {
+    port >= 1 && port <= 65535
+}
+"#
+            .to_owned(),
+        )];
+        let nickel_sources = vec![(
+            "mantle".to_owned(),
+            "schemas/contracts.ncl".to_owned(),
+            r#"
+{
+  Blake3Hex = std.contract.from_predicate (fun s => std.string.is_match "^[0-9a-f]{64}$" s),
+  ValidPort = std.contract.from_predicate (fun x => x >= 1 && x <= 65535),
+}
+"#
+            .to_owned(),
+        )];
+
+        let cands = find_rust_nickel_candidates(&rust_sources, &nickel_sources, 2);
+        assert_eq!(cands.len(), 2, "got: {cands:#?}");
+
+        let mut expected_2 = String::new();
+        write_lean_solve_block(&mut expected_2, "  ", &[]);
+        let mut expected_4 = String::new();
+        write_lean_solve_block(&mut expected_4, "    ", &[]);
+
+        for cand in &cands {
+            let equiv_body = cand
+                .equiv_probe_lean
+                .split_once("theorem vein_rust_nickel_equiv")
+                .map(|(_, b)| b)
+                .expect("equiv theorem");
+            assert!(
+                equiv_body.contains(&expected_2) || equiv_body.contains(&expected_4),
+                "equiv probe missing canonical solve ladder:\n{equiv_body}"
+            );
+            assert!(
+                !equiv_body.contains("| rfl | ac_rfl"),
+                "inline leaf solve must not place rfl/ac_rfl ahead of bv_decide:\n{equiv_body}"
+            );
+
+            for (label, probe) in [
+                ("equiv", equiv_body),
+                (
+                    "rust->nickel",
+                    cand.rust_implies_nickel_lean
+                        .split_once("theorem vein_rust_implies_nickel")
+                        .map(|(_, b)| b)
+                        .expect("rust->nickel theorem"),
+                ),
+                (
+                    "nickel->rust",
+                    cand.nickel_implies_rust_lean
+                        .split_once("theorem vein_nickel_implies_rust")
+                        .map(|(_, b)| b)
+                        .expect("nickel->rust theorem"),
+                ),
+            ] {
+                if label != "equiv" {
+                    assert!(
+                        probe.contains(&expected_2),
+                        "{label} probe missing canonical solve ladder:\n{probe}"
+                    );
+                }
+                let bv_pos = probe
+                    .find("| bv_decide")
+                    .unwrap_or_else(|| panic!("missing `| bv_decide` in {label}:\n{probe}"));
+                let ac_rfl_pos = probe
+                    .find("| ac_rfl")
+                    .unwrap_or_else(|| panic!("missing `| ac_rfl` in {label}:\n{probe}"));
+                let rfl_pos = probe
+                    .find("| rfl")
+                    .unwrap_or_else(|| panic!("missing `| rfl` in {label}:\n{probe}"));
+                assert!(
+                    bv_pos < ac_rfl_pos && ac_rfl_pos < rfl_pos,
+                    "{label} must place `| ac_rfl` and `| rfl` after `| bv_decide`:\n{probe}"
+                );
+            }
+        }
     }
 }

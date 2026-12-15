@@ -7656,42 +7656,20 @@ fn emit_proof_tactic_script(body: &mut String, script_ctx: &ProofScriptContext<'
         if script_ctx.uses_list_any {
             let _ = writeln!(body, "  all_goals try simp only [Bool.not_not]");
         }
-        let leaf_solve = "solve | with_reducible rfl | grind | decide | omega | simp | bv_decide (config := { acNf := true }) | bv_decide | ac_rfl | rfl";
+        let peel_branch =
+            format!("({peel_ctors}; try congr 1; all_goals {LEAN_LEAF_SOLVE_INLINE})");
+        let split_branch = format!(
+            "(try dsimp only; repeat split; all_goals solve | {LEAN_LEAF_SOLVE_INLINE} | (exfalso; solve | grind | omega | bv_decide (config := {{ acNf := true }}) | bv_decide) | ({peel_ctors}; try congr 1; all_goals {LEAN_LEAF_SOLVE_INLINE}))"
+        );
         let _ = writeln!(body, "  all_goals");
-        let _ = writeln!(body, "    solve");
-        let _ = writeln!(body, "    | with_reducible rfl");
-        let _ = writeln!(body, "    | grind");
-        let _ = writeln!(body, "    | decide");
-        let _ = writeln!(body, "    | omega");
-        let _ = writeln!(body, "    | simp");
-        let _ = writeln!(body, "    | bv_decide (config := {{ acNf := true }})");
-        let _ = writeln!(body, "    | bv_decide");
-        let _ = writeln!(body, "    | ac_rfl");
-        let _ = writeln!(body, "    | rfl");
-        let _ = writeln!(
-            body,
-            "    | ({peel_ctors}; try congr 1; all_goals {leaf_solve})"
-        );
-        let _ = writeln!(
-            body,
-            "    | (try dsimp only; repeat split; all_goals solve | {leaf_solve} | (exfalso; solve | grind | omega | bv_decide (config := {{ acNf := true }}) | bv_decide) | ({peel_ctors}; try congr 1; all_goals {leaf_solve}))"
-        );
+        write_lean_solve_block(body, "    ", &[peel_branch.as_str(), split_branch.as_str()]);
         return;
     }
 
     let needs_adt_discharge = !split_commands.is_empty() || script_ctx.ret_ty.is_adt();
 
     if !needs_adt_discharge {
-        let _ = writeln!(body, "  solve");
-        let _ = writeln!(body, "  | with_reducible rfl");
-        let _ = writeln!(body, "  | grind");
-        let _ = writeln!(body, "  | decide");
-        let _ = writeln!(body, "  | omega");
-        let _ = writeln!(body, "  | simp");
-        let _ = writeln!(body, "  | bv_decide (config := {{ acNf := true }})");
-        let _ = writeln!(body, "  | bv_decide");
-        let _ = writeln!(body, "  | ac_rfl");
-        let _ = writeln!(body, "  | rfl");
+        write_lean_solve_block(body, "  ", &[]);
         return;
     }
 
@@ -7701,25 +7679,47 @@ fn emit_proof_tactic_script(body: &mut String, script_ctx: &ProofScriptContext<'
         let _ = writeln!(body, "  all_goals");
         "    "
     };
-    let leaf_solve = "solve | with_reducible rfl | grind | decide | omega | simp | bv_decide (config := { acNf := true }) | bv_decide | ac_rfl | rfl";
-    let _ = writeln!(body, "{indent}solve");
-    let _ = writeln!(body, "{indent}| with_reducible rfl");
-    let _ = writeln!(body, "{indent}| grind");
-    let _ = writeln!(body, "{indent}| decide");
-    let _ = writeln!(body, "{indent}| omega");
-    let _ = writeln!(body, "{indent}| simp");
-    let _ = writeln!(body, "{indent}| bv_decide (config := {{ acNf := true }})");
-    let _ = writeln!(body, "{indent}| bv_decide");
-    let _ = writeln!(body, "{indent}| ac_rfl");
-    let _ = writeln!(body, "{indent}| rfl");
-    let _ = writeln!(
-        body,
-        "{indent}| ({peel_ctors}; try congr 1; all_goals {leaf_solve})"
+    let peel_branch = format!("({peel_ctors}; try congr 1; all_goals {LEAN_LEAF_SOLVE_INLINE})");
+    let split_branch = format!(
+        "(try dsimp only; repeat split; all_goals solve | {LEAN_LEAF_SOLVE_INLINE} | (exfalso; solve | grind | omega | bv_decide (config := {{ acNf := true }}) | bv_decide) | ({peel_ctors}; try congr 1; all_goals {LEAN_LEAF_SOLVE_INLINE}))"
     );
-    let _ = writeln!(
-        body,
-        "{indent}| (try dsimp only; repeat split; all_goals solve | {leaf_solve} | (exfalso; solve | bv_decide (config := {{ acNf := true }}) | bv_decide | grind | omega) | ({peel_ctors}; try congr 1; all_goals {leaf_solve}))"
-    );
+    write_lean_solve_block(body, indent, &[peel_branch.as_str(), split_branch.as_str()]);
+}
+
+/// Canonical Lean 4 `solve` tactic ladder shared by `lean_proof` and `nickel_rust_equiv`.
+///
+/// Ordering invariants:
+/// - Strict 3-axiom tactics (`with_reducible rfl`, `grind`, `decide`, `omega`, `simp`) run before
+///   `bv_decide` so `compiler-lab` 3-axiom audits stay green whenever possible.
+/// - `ac_rfl` and `rfl` run last so large `UInt32`/`UInt64` constants never trigger `maxRecDepth`
+///   during full kernel reduction before `bv_decide` gets a chance.
+/// - Emitted under `solve` (never `first`) so partial `simp` progress cannot short-circuit
+///   subsequent branches such as `bv_decide`.
+pub(crate) const LEAN_STANDARD_SOLVE_TACTICS: &[&str] = &[
+    "with_reducible rfl",
+    "grind",
+    "decide",
+    "omega",
+    "simp",
+    "bv_decide (config := { acNf := true })",
+    "bv_decide",
+    "ac_rfl",
+    "rfl",
+];
+
+/// Inline single-line form of [`LEAN_STANDARD_SOLVE_TACTICS`] for nested `all_goals` leaves.
+pub(crate) const LEAN_LEAF_SOLVE_INLINE: &str = "solve | with_reducible rfl | grind | decide | omega | simp | bv_decide (config := { acNf := true }) | bv_decide | ac_rfl | rfl";
+
+/// Append a canonical Lean 4 `solve` tactic block at `indent`, followed by any caller-specific
+/// `extra_branches`.
+pub(crate) fn write_lean_solve_block(out: &mut String, indent: &str, extra_branches: &[&str]) {
+    let _ = writeln!(out, "{indent}solve");
+    for tactic in LEAN_STANDARD_SOLVE_TACTICS {
+        let _ = writeln!(out, "{indent}| {tactic}");
+    }
+    for branch in extra_branches {
+        let _ = writeln!(out, "{indent}| {branch}");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -7950,26 +7950,21 @@ fn render_implication_probe(input: &ImplicationProbeInput<'_>) -> Option<String>
     let _ = writeln!(out, "  unfold __vein_left __vein_right");
     let _ = writeln!(out, "  intro __vein_h");
     let _ = writeln!(out, "  try simp only [Bool.and_eq_true] at __vein_h ⊢");
-    let _ = writeln!(out, "  first");
-    let _ = writeln!(out, "  | bv_decide (config := {{ acNf := true }})");
-    let _ = writeln!(out, "  | bv_decide");
-    let _ = writeln!(out, "  | grind");
-    let _ = writeln!(out, "  | decide");
-    let mut bridges = 0usize;
+    let mut extra_branches: Vec<String> = Vec::new();
     for (lt, lp) in input.antecedent_preds {
         for (rt, rp) in input.consequent_preds {
             if *lt == LeanTy::Scalar(ScalarTy::U8)
                 && *rt == LeanTy::Scalar(ScalarTy::U8)
-                && bridges < 8
+                && extra_branches.len() < 8
             {
-                bridges += 1;
-                let _ = writeln!(
-                    out,
-                    "  | (have __vein_hi : ∀ (xs : List UInt8), xs.all {lp} = true → xs.all {rp} = true := fun xs h => __vein_list_all_imp xs _ _ (fun __vx __vh => by bv_decide) h; grind)"
-                );
+                extra_branches.push(format!(
+                    "(have __vein_hi : ∀ (xs : List UInt8), xs.all {lp} = true → xs.all {rp} = true := fun xs h => __vein_list_all_imp xs _ _ (fun __vx __vh => by bv_decide) h; grind)"
+                ));
             }
         }
     }
+    let extra_refs: Vec<&str> = extra_branches.iter().map(String::as_str).collect();
+    write_lean_solve_block(&mut out, "  ", &extra_refs);
     check_lean_proof_soundness_tokens(&out).ok()?;
     Some(out)
 }
@@ -8881,5 +8876,119 @@ mod tests {
         assert!(lean.contains("structure Digest where"), "{lean}");
         assert!(lean.contains("f0 : (List UInt8)"), "{lean}");
         assert!(check_lean_proof_soundness_tokens(&lean).is_ok());
+    }
+
+    #[test]
+    fn wave37_shared_solve_tactic_ladder_canonical_order() {
+        assert_eq!(
+            LEAN_STANDARD_SOLVE_TACTICS,
+            &[
+                "with_reducible rfl",
+                "grind",
+                "decide",
+                "omega",
+                "simp",
+                "bv_decide (config := { acNf := true })",
+                "bv_decide",
+                "ac_rfl",
+                "rfl",
+            ]
+        );
+        assert_eq!(
+            LEAN_LEAF_SOLVE_INLINE,
+            format!("solve | {}", LEAN_STANDARD_SOLVE_TACTICS.join(" | "))
+        );
+
+        let mut out = String::new();
+        write_lean_solve_block(&mut out, "  ", &["(exact trivial)"]);
+        assert_eq!(
+            out,
+            concat!(
+                "  solve\n",
+                "  | with_reducible rfl\n",
+                "  | grind\n",
+                "  | decide\n",
+                "  | omega\n",
+                "  | simp\n",
+                "  | bv_decide (config := { acNf := true })\n",
+                "  | bv_decide\n",
+                "  | ac_rfl\n",
+                "  | rfl\n",
+                "  | (exact trivial)\n",
+            )
+        );
+        assert!(
+            !out.contains("first"),
+            "helper must never emit `first`: {out}"
+        );
+    }
+
+    #[test]
+    fn wave37_lean_proof_equiv_and_implication_emit_canonical_solve_order() {
+        let src = r#"
+            pub fn port_a(p: u64) -> bool {
+                p >= 1 && p <= 65535
+            }
+            pub fn port_b(p: u64) -> bool {
+                p > 0 && p < 65536
+            }
+            pub fn hex_a(s: &str) -> bool {
+                s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            }
+            pub fn hex_b(s: &str) -> bool {
+                s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            }
+        "#;
+        let file = syn::parse_file(src).expect("valid Rust");
+        let fns: Vec<&syn::ItemFn> = file
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                syn::Item::Fn(f) => Some(f),
+                _ => None,
+            })
+            .collect();
+        let ctx = LeanSynthesisContext::default();
+
+        let mut expected_2 = String::new();
+        write_lean_solve_block(&mut expected_2, "  ", &[]);
+        let mut expected_4 = String::new();
+        write_lean_solve_block(&mut expected_4, "    ", &[]);
+
+        for (left, right, expected_block) in [
+            (fns[0], fns[1], expected_2.as_str()),
+            (fns[2], fns[3], expected_4.as_str()),
+        ] {
+            let probes = synthesize_lean_drift_probes(left, right, &ctx, &ctx)
+                .expect("drift probes should synthesize");
+            assert!(
+                probes.equiv_lean.contains(expected_block),
+                "equiv probe missing canonical solve ladder:\n{}",
+                probes.equiv_lean
+            );
+            for imp in [
+                probes
+                    .left_implies_right_lean
+                    .as_deref()
+                    .expect("left->right"),
+                probes
+                    .right_implies_left_lean
+                    .as_deref()
+                    .expect("right->left"),
+            ] {
+                assert!(
+                    imp.contains(&expected_2),
+                    "implication probe missing canonical solve ladder:\n{imp}"
+                );
+                assert!(
+                    !imp.contains("\n  first\n"),
+                    "implication probe must use `solve`, not `first`:\n{imp}"
+                );
+                let bv_pos = imp.find("| bv_decide").expect("bv_decide in implication");
+                let rfl_pos = imp.find("| rfl").expect("rfl in implication");
+                let ac_rfl_pos = imp.find("| ac_rfl").expect("ac_rfl in implication");
+                assert!(bv_pos < ac_rfl_pos && ac_rfl_pos < rfl_pos, "{imp}");
+            }
+        }
     }
 }
