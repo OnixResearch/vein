@@ -1,0 +1,12 @@
+{
+  "depends_on": [
+    "adopt-compiler-lab-cargo-mir-and-hot-lean",
+    "adopt-kamacite-pure-preserves-and-nickel-eval",
+    "adopt-mneme-native-miner-datalog-watch"
+  ],
+  "workflow_profile": {
+    "id": "spec-driven",
+    "source": "change_create",
+    "version": 1
+  }
+}
