@@ -2023,6 +2023,7 @@ fn probe_semantic_drift_candidates(
                 &cand.drift_ir,
                 counterexample.as_deref(),
             );
+            let effective_witness = counterexample.as_deref().or(full_input_witness.as_deref());
             let high_confidence = is_high_confidence_drift_with_affinity(&DriftConfidenceInput {
                 relation,
                 canonical_ir: &cand.canonical_ir,
@@ -2030,7 +2031,7 @@ fn probe_semantic_drift_candidates(
                 shared_names: &cand.shared_names,
                 canonical_sites: &cand.canonical_sites,
                 drift_sites: &cand.drift_sites,
-                counterexample: counterexample.as_deref(),
+                counterexample: effective_witness,
                 include_cross_domain,
             });
 
@@ -2114,6 +2115,46 @@ fn site_matches_diff_filter(
     by_repo
         .get(repo)
         .is_some_and(|ranges| git_diff::site_in_diff(ranges, path, line, 40))
+}
+
+fn site_range_matches_diff_filter(
+    diff_ranges: &RepoDiffRanges,
+    repo: &str,
+    path: &str,
+    start_line: usize,
+    end_line: usize,
+) -> bool {
+    diff_ranges
+        .get(repo)
+        .is_some_and(|ranges| git_diff::range_in_diff(ranges, path, start_line, end_line))
+}
+
+fn filter_report_by_diff(report: &mut AnalysisReport, diff_ranges: &RepoDiffRanges) {
+    report.matches.retain(|m| {
+        site_range_matches_diff_filter(
+            diff_ranges,
+            &m.left.repo,
+            &m.left.path,
+            m.left.start_line,
+            m.left.end_line,
+        ) || site_range_matches_diff_filter(
+            diff_ranges,
+            &m.right.repo,
+            &m.right.path,
+            m.right.start_line,
+            m.right.end_line,
+        )
+    });
+    report.clusters.retain(|c| {
+        c.members.iter().any(|m| {
+            site_range_matches_diff_filter(diff_ranges, &m.repo, &m.path, m.start_line, m.end_line)
+        })
+    });
+    report.structural_type_clusters.retain(|tc| {
+        tc.members
+            .iter()
+            .any(|m| site_matches_diff_filter(Some(diff_ranges), &m.repo, &m.path, m.line))
+    });
 }
 
 fn resolve_external_tool(name: &str, fallback_target_rel: &str) -> Option<PathBuf> {
@@ -3569,12 +3610,20 @@ fn run_consolidate_algo_equiv(cli: &CliArgs) -> Result<(), String> {
         exclude_symbols: file_cfg.consolidate.exclude_symbols.into_iter().collect(),
     };
     let auto_rustfmt = cli.auto_rustfmt || file_cfg.consolidate.auto_rustfmt;
-    let plan = if cli.fleet_leaf_repos.is_empty() {
+    let diff_ranges = resolve_diff_ranges_by_repo(cli, &repo_roots)?;
+    let mut plan = if cli.fleet_leaf_repos.is_empty() {
         plan_algo_consolidation(&sources_map, &manifests_map, &config)?
     } else {
         let fleet_leaves = load_fleet_leaf_sources(&cli.fleet_leaf_repos)?;
         plan_algo_consolidation_against_fleet(&sources_map, &manifests_map, &fleet_leaves, &config)?
     };
+    if let Some(ref ranges) = diff_ranges {
+        plan.classes.retain(|cls| {
+            cls.members
+                .iter()
+                .any(|m| site_matches_diff_filter(Some(ranges), &m.repo, &m.path, m.line))
+        });
+    }
     let lean_bin = resolve_lean_binary()?;
 
     // Kernel-verify EVERY candidate member's Lean 4 equivalence proof (`canonical ≡ member`)
@@ -4306,7 +4355,7 @@ fn run(cli: &CliArgs) -> Result<(), String> {
 
     let file_cfg = load_file_config(cli)?;
     let Scan {
-        report,
+        mut report,
         cross_repo,
         excludes,
         repo_roots,
@@ -4318,6 +4367,9 @@ fn run(cli: &CliArgs) -> Result<(), String> {
         unit2nix_plans,
         owned_repo_roots,
     } = scan(cli, &file_cfg)?;
+    if let Some(diff_ranges) = resolve_diff_ranges_by_repo(cli, &repo_roots)? {
+        filter_report_by_diff(&mut report, &diff_ranges);
+    }
     let print_languages = |out: &mut std::io::StdoutLock<'_>| {
         if cli.languages.len() == 1 && cli.languages.contains(&SourceLanguage::Rust) {
             return Ok(());

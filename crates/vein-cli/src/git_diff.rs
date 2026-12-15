@@ -97,6 +97,25 @@ pub(crate) fn site_in_diff(
     })
 }
 
+/// Return `true` when `[start_line, end_line]` (1-based, inclusive) in `rel_path` overlaps
+/// any changed hunk in `changed`.
+pub(crate) fn range_in_diff(
+    changed: &BTreeMap<String, Vec<(usize, usize)>>,
+    rel_path: &str,
+    start_line: usize,
+    end_line: usize,
+) -> bool {
+    let normalized = normalize_rel_path(rel_path);
+    let Some(ranges) = changed.get(normalized.as_ref()) else {
+        return false;
+    };
+    let start = start_line.max(1);
+    let end = end_line.max(start);
+    ranges
+        .iter()
+        .any(|&(h_start, h_end)| start <= h_end && h_start <= end)
+}
+
 /// Resolve changed line ranges in `repo_dir` relative to `diff_base` by merging:
 /// 1. Committed branch changes: `git -C <repo_dir> diff --unified=0 --no-color <diff_base>...HEAD`
 /// 2. Working-tree (staged + unstaged) edits: `git -C <repo_dir> diff --unified=0 --no-color HEAD`

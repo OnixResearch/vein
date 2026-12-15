@@ -453,6 +453,15 @@ pub fn synthesize_full_input_witness(
         }
     }
 
+    // Missing non-empty guard (`!s.is_empty()` / `s.len() >= 1` vs unconstrained `bytes().all(...)`):
+    if (ir_has_non_empty_guard(canonical_ir) ^ ir_has_non_empty_guard(drift_ir))
+        && !canonical_ir.contains("(eq (len $P0)")
+        && !drift_ir.contains("(eq (len $P0)")
+        && !is_blocked(&prefix)
+    {
+        return Some(prefix);
+    }
+
     None
 }
 
@@ -1376,5 +1385,55 @@ mod tests {
             id_plan.repaired_source
         );
         assert!(synthesize_rust_drift_repair_lean_probe(id_plan, canon_id_src, 3).is_some());
+    }
+
+    #[test]
+    fn wave36_non_empty_guard_synthesizes_empty_witness_and_enables_high_confidence() {
+        let ir_non_empty = "(and (ge (len $P0) int(1)) (iter_all (bytes $P0) $B0 (or (byte_set_contains $B0 [45]) (is_ascii_alphanumeric $B0))))";
+        let ir_allow_empty = "(iter_all (bytes $P0) $B0 (or (byte_set_contains $B0 [45]) (is_ascii_alphanumeric $B0)))";
+        let witness = synthesize_full_input_witness(ir_non_empty, ir_allow_empty, None);
+        assert_eq!(witness.as_deref(), Some(""));
+
+        // Exact length predicate is already non-empty; do not synthesize `""`.
+        let ir_fixed_len =
+            "(and (eq (len $P0) int(64)) (iter_all (bytes $P0) $B0 (is_ascii_lower_hex $B0)))";
+        assert_eq!(
+            synthesize_full_input_witness(ir_non_empty, ir_fixed_len, None),
+            None
+        );
+
+        let site = |sym: &str| DriftSite {
+            repo: "r".to_owned(),
+            path: "src/lib.rs".to_owned(),
+            symbol: sym.to_owned(),
+            line: 1,
+        };
+        let canon = vec![site("is_stable_id_1"), site("is_stable_id_2")];
+        let drift_same_domain = vec![site("is_stable_id_weak")];
+        let drift_other_domain = vec![site("is_driver_mode")];
+        assert!(is_high_confidence_drift_with_affinity(
+            &DriftConfidenceInput {
+                relation: DriftRelation::StrictlyWeaker,
+                canonical_ir: ir_non_empty,
+                drift_ir: ir_allow_empty,
+                shared_names: &[],
+                canonical_sites: &canon,
+                drift_sites: &drift_same_domain,
+                counterexample: witness.as_deref(),
+                include_cross_domain: false,
+            }
+        ));
+        assert!(!is_high_confidence_drift_with_affinity(
+            &DriftConfidenceInput {
+                relation: DriftRelation::StrictlyWeaker,
+                canonical_ir: ir_non_empty,
+                drift_ir: ir_allow_empty,
+                shared_names: &[],
+                canonical_sites: &canon,
+                drift_sites: &drift_other_domain,
+                counterexample: witness.as_deref(),
+                include_cross_domain: false,
+            }
+        ));
     }
 }

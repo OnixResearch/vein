@@ -1523,3 +1523,180 @@ fn cli_wave34_survives_deep_ast_nesting_empty_files_and_bom_crlf() {
         "BOM+CRLF repair must land at exact byte offset:\n{repaired}"
     );
 }
+
+#[test]
+fn cli_wave36_fix_all_drift_repairs_non_empty_guard_rust_and_nickel_in_one_shot() {
+    let _lean_bin = find_real_lean_binary()
+        .expect("expected Lean 4 binary in $HOME/.elan/bin/lean or PATH for Wave 36 test");
+    let scratch = ScratchDir::new("cli-w36-non-empty-fixpoint");
+    let repo = scratch.0.join("id_repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::create_dir_all(repo.join("ncl")).unwrap();
+
+    fs::write(
+        repo.join("src/strict.rs"),
+        r#"pub fn is_stable_id_1(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+pub fn is_stable_id_2(v: &str) -> bool {
+    v.len() >= 1 && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+"#,
+    )
+    .unwrap();
+    let weak_rs = repo.join("src/weak.rs");
+    fs::write(
+        &weak_rs,
+        r#"pub fn is_stable_id_weak(s: &str) -> bool {
+    s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+"#,
+    )
+    .unwrap();
+    let schema_ncl = repo.join("ncl/schema.ncl");
+    fs::write(
+        &schema_ncl,
+        "{\n  StableId = std.contract.from_predicate (fun s => std.string.is_match \"^[a-zA-Z0-9-]*$\" s),\n}\n",
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_vein");
+    let out = Command::new(bin)
+        .args(["--no-cache", "--fix-all-drift", "--apply", "--json"])
+        .arg(&repo)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "Wave 36 --fix-all-drift failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
+    assert_eq!(json["rust_repair_count"], 1, "{json:#}");
+    assert_eq!(json["nickel_repair_count"], 1, "{json:#}");
+    assert_eq!(
+        json["post_fix_high_confidence_weaker_rust_nickel_count"], 0,
+        "expected zero remaining high-confidence weaker drift:\n{json:#}"
+    );
+    assert_eq!(json["post_fix_proven_equivalent_count"], 3, "{json:#}");
+
+    let repaired_rs = fs::read_to_string(&weak_rs).unwrap();
+    assert!(
+        repaired_rs.contains("!s.is_empty() && s.bytes().all("),
+        "expected non-empty guard in weak.rs:\n{repaired_rs}"
+    );
+    let repaired_ncl = fs::read_to_string(&schema_ncl).unwrap();
+    assert!(
+        repaired_ncl.contains("^[a-zA-Z0-9-]+$"),
+        "expected tightened Nickel regex in schema.ncl:\n{repaired_ncl}"
+    );
+}
+
+#[test]
+fn cli_wave36_diff_base_enforced_in_default_scan_mode() {
+    let scratch = ScratchDir::new("cli-w36-diff-base-scan");
+    let non_git = scratch.0.join("not_a_repo");
+    fs::create_dir_all(non_git.join("src")).unwrap();
+    fs::write(
+        non_git.join("src/lib.rs"),
+        "pub fn f(x: u32) -> u32 { x + 1 }\n",
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_vein");
+    let bad = Command::new(bin)
+        .args(["--no-cache", "--diff-base", "HEAD", "--json"])
+        .arg(&non_git)
+        .output()
+        .unwrap();
+    assert!(
+        !bad.status.success(),
+        "default scan with --diff-base on non-git dir must fail, got stdout={}",
+        String::from_utf8_lossy(&bad.stdout)
+    );
+
+    // Real git repo: untouched clone pair is filtered out, touched clone pair is reported.
+    let git_repo = scratch.0.join("git_repo");
+    fs::create_dir_all(git_repo.join("src")).unwrap();
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&git_repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init", "-q"]);
+    run_git(&["config", "user.email", "vein-test@example.com"]);
+    run_git(&["config", "user.name", "Vein Test"]);
+    let old_body = "pub fn old_a(x: u32, y: u32) -> u32 { let a = x.wrapping_add(y); let b = a.wrapping_mul(3); b ^ 0x55 }\n";
+    let old_b = "pub fn old_b(x: u32, y: u32) -> u32 { let a = x.wrapping_add(y); let b = a.wrapping_mul(3); b ^ 0x55 }\n";
+    fs::write(git_repo.join("src/old_a.rs"), old_body).unwrap();
+    fs::write(git_repo.join("src/old_b.rs"), old_b).unwrap();
+    run_git(&["add", "."]);
+    run_git(&["commit", "-q", "-m", "base"]);
+
+    // With no working-tree or branch diff against HEAD, --diff-base HEAD yields 0 matches.
+    let clean = Command::new(bin)
+        .args([
+            "--no-cache",
+            "--include-same-repo",
+            "--min-tokens",
+            "5",
+            "--diff-base",
+            "HEAD",
+            "--json",
+        ])
+        .arg(&git_repo)
+        .output()
+        .unwrap();
+    assert!(
+        clean.status.success(),
+        "clean git diff-base failed: {}",
+        String::from_utf8_lossy(&clean.stderr)
+    );
+    let clean_json: serde_json::Value = serde_json::from_slice(&clean.stdout).unwrap();
+    assert_eq!(
+        clean_json["matches"].as_array().unwrap().len(),
+        0,
+        "untouched clones should be filtered out under --diff-base HEAD: {clean_json:#}"
+    );
+
+    // Edit old_b body in working tree (alpha-equivalent rename): now the seam touching old_b appears.
+    fs::write(
+        git_repo.join("src/old_b.rs"),
+        "pub fn old_b(p: u32, q: u32) -> u32 { let a = p.wrapping_add(q); let b = a.wrapping_mul(3); b ^ 0x55 }\n",
+    )
+    .unwrap();
+    let dirty = Command::new(bin)
+        .args([
+            "--no-cache",
+            "--include-same-repo",
+            "--min-tokens",
+            "5",
+            "--diff-base",
+            "HEAD",
+            "--json",
+        ])
+        .arg(&git_repo)
+        .output()
+        .unwrap();
+    assert!(
+        dirty.status.success(),
+        "dirty git diff-base failed: {}",
+        String::from_utf8_lossy(&dirty.stderr)
+    );
+    let dirty_json: serde_json::Value = serde_json::from_slice(&dirty.stdout).unwrap();
+    assert_eq!(
+        dirty_json["matches"].as_array().unwrap().len(),
+        1,
+        "touched clone must appear under --diff-base HEAD: {dirty_json:#}"
+    );
+}

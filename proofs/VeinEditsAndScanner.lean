@@ -736,6 +736,7 @@ theorem bisect_keeps_valid {A : Type u} (verify : List A → Bool) :
             · exact hAcc
         | cons b rest =>
             rw [bisectBatch]
+            dsimp only
             split
             · rename_i hOk; exact hOk
             · dsimp only
@@ -775,6 +776,7 @@ theorem bisect_extends_from_group {A : Type u} (verify : List A → Bool) :
             · exact ⟨[], by simp, fun _ h => nomatch h⟩
         | cons b rest =>
             rw [bisectBatch]
+            dsimp only
             split
             · exact ⟨a :: b :: rest, rfl, fun _ hx => hx⟩
             · dsimp only
@@ -836,6 +838,7 @@ theorem bisect_calls_le_two_sub_one {A : Type u} (verify : List A → Bool) :
             split <;> simp
         | cons b rest =>
             rw [bisectBatch]
+            dsimp only
             split
             · simp only [List.length_cons] at hLen
               omega

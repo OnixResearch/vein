@@ -552,7 +552,8 @@ struct RawArgs {
     /// (dry-run by default; combine with `--apply` to write verified edits).
     #[arg(long)]
     fix_all_drift: bool,
-    /// Restrict `--find-semantic-drift` or `--find-algo-equiv` to functions touched relative
+    /// Restrict scan, `--find-semantic-drift`, `--find-algo-equiv`, `--consolidate-algo-equiv`,
+    /// `--check-rust-nickel-drift`, or `--fix-all-drift` findings to items touched relative
     /// to git revision `REV` (plus working-tree edits) for sub-second PR gating.
     #[arg(long, value_name = "REV")]
     diff_base: Option<String>,
