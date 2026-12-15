@@ -32,10 +32,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rayon::prelude::*;
 use serde_json::{Map, Value, json};
-use vein_core::algo_equiv::{
-    IndexedAlgoEntry, IndexedAlgoFn, find_algorithmic_equivalences_from_groups,
-    group_indexed_algo_functions, index_algo_functions_in_file,
-};
+use vein_core::algo_equiv::find_algorithmic_equivalences_from_groups;
 use vein_core::extract::check_lean_proof_soundness_tokens;
 use vein_core::fleet_index::{DEFAULT_MIN_LEAF_FN_TOKENS, FleetExtractionMatch, FleetLeafIndex};
 use vein_core::index::AnalysisConfig;
@@ -1020,7 +1017,7 @@ impl McpServer {
         )?;
 
         let sources = walk_rust_sources_for_mcp(&repos, include_tests, excludes)?;
-        let groups = parallel_index_algo_groups(&sources, min_nodes);
+        let groups = crate::parallel_index_algo_groups(&sources, min_nodes);
         let matches = find_algorithmic_equivalences_from_groups(groups);
         let non_syntactic_count = matches.iter().filter(|m| !m.syntactic_match).count();
         let lean_proof_synthesized_count =
@@ -1090,7 +1087,7 @@ impl McpServer {
             min_nodes,
             min_similarity,
         };
-        let groups = parallel_index_algo_groups(&sources, cfg.min_nodes);
+        let groups = crate::parallel_index_algo_groups(&sources, cfg.min_nodes);
         let candidates = find_semantic_drift_candidates_from_groups(&groups, &cfg);
 
         if verify_lean && let Some(lean_bin) = find_lean_binary() {
@@ -1197,7 +1194,7 @@ impl McpServer {
         let candidates = if nickel_sources.is_empty() {
             Vec::new()
         } else {
-            let rust_groups = parallel_index_algo_groups(&rust_sources, min_nodes);
+            let rust_groups = crate::parallel_index_algo_groups(&rust_sources, min_nodes);
             find_rust_nickel_candidates_from_groups(rust_groups, &nickel_sources)
         };
 
@@ -1265,17 +1262,6 @@ impl McpServer {
             "elapsed_ms": elapsed_ms(started),
         }))
     }
-}
-
-fn parallel_index_algo_groups(
-    rust_sources: &[(String, String, String)],
-    min_nodes: usize,
-) -> BTreeMap<(usize, String), Vec<IndexedAlgoFn>> {
-    let entries: Vec<IndexedAlgoEntry> = rust_sources
-        .par_iter()
-        .flat_map_iter(|(repo, path, src)| index_algo_functions_in_file(repo, path, src, min_nodes))
-        .collect();
-    group_indexed_algo_functions(entries)
 }
 
 fn walk_rust_sources_for_mcp(

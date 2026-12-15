@@ -17,15 +17,23 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
+use syn::spanned::Spanned;
+
 use crate::algo_equiv::{IndexedAlgoFn, index_algo_functions};
 use crate::extract::lean_proof::{
-    check_lean_proof_soundness_tokens, extract_lean_sig_key, sanitize_lean_ident,
+    check_lean_proof_soundness_tokens, emit_bytes_lit, extract_lean_sig_key, sanitize_lean_ident,
     synthesize_lean_equiv_theorem_with_context,
+};
+use crate::extract::{
+    FileEdit, FileEditKind, apply_file_edits, is_ident_continue, is_ident_start,
+    line_col_to_byte_offset,
 };
 use crate::schema_drift::canonical_schema_name;
 use crate::semantic_drift::{
-    DriftRelation, DriftSite, classify_drift_probes, has_domain_name_affinity,
-    parse_bv_decide_counterexample, synthesize_full_input_witness,
+    DriftRelation, DriftSite, RustDriftRepairPlan, build_lowercase_hex_repair,
+    build_non_empty_guard_repair, classify_drift_probes, find_item_fn_at_site,
+    has_domain_name_affinity, parse_bv_decide_counterexample, single_str_param_name,
+    synthesize_full_input_witness,
 };
 
 /// Header comment for standalone Lean 4 Rust <-> Nickel probes.
@@ -176,14 +184,20 @@ fn synthesize_empty_string_witness(
     relation: DriftRelation,
     counterexample: Option<&str>,
 ) -> Option<String> {
-    if relation != DriftRelation::StrictlyWeaker
-        || counterexample.is_some()
+    if counterexample.is_some()
         || candidate.nickel_predicate.domain_kind != NickelDomainKind::String
     {
         return None;
     }
-    if candidate.nickel_ir.starts_with("(iter_all (bytes $P0)")
+    if relation == DriftRelation::StrictlyWeaker
+        && candidate.nickel_ir.starts_with("(iter_all (bytes $P0)")
         && ir_requires_nonempty_str(&candidate.rust_ir)
+    {
+        return Some(String::new());
+    }
+    if relation == DriftRelation::StrictlyStronger
+        && candidate.rust_ir.starts_with("(iter_all (bytes $P0)")
+        && ir_requires_nonempty_str(&candidate.nickel_ir)
     {
         return Some(String::new());
     }
@@ -319,14 +333,6 @@ const NICKEL_KEYWORDS: &[&str] = &[
 const TWO_CHAR_PUNCTS: &[&str] = &[
     "=>", "==", "!=", "<=", ">=", "&&", "||", "|>", "->", "++", "..",
 ];
-
-fn is_ident_start(c: char) -> bool {
-    c == '_' || c.is_ascii_alphabetic()
-}
-
-fn is_ident_continue(c: char) -> bool {
-    c == '_' || c == '-' || c == '\'' || c.is_ascii_alphanumeric()
-}
 
 fn unescape_plain_nickel_string(raw_body: &str) -> Option<String> {
     if raw_body.contains("%{") {
@@ -946,14 +952,6 @@ fn parse_anchored_ascii_regex(pattern: &str) -> Option<AnchoredRegex> {
         body,
         suffix,
     })
-}
-
-fn emit_bytes_lit(bytes: &[u8]) -> String {
-    if bytes.is_empty() {
-        return "([] : List UInt8)".to_owned();
-    }
-    let parts: Vec<String> = bytes.iter().map(|b| format!("({b} : UInt8)")).collect();
-    format!("[{}]", parts.join(", "))
 }
 
 fn fold_left_binop(parts: &[String], op: &str) -> String {
@@ -2430,6 +2428,7 @@ struct CrossProbeContext<'a> {
     rust_def: &'a str,
     nickel_def: &'a str,
     uses_list_any: bool,
+    has_strip_prefix: bool,
     rust_u8_preds: &'a BTreeSet<String>,
     nickel_u8_preds: &'a BTreeSet<String>,
 }
@@ -2469,7 +2468,7 @@ fn render_cross_equiv_probe(ctx: &CrossProbeContext<'_>) -> Option<String> {
             let _ = writeln!(out, "  all_goals try simp only [Bool.not_not]");
         }
         let _ = writeln!(out, "  all_goals");
-        let _ = writeln!(out, "    first");
+        let _ = writeln!(out, "    solve");
         let _ = writeln!(out, "    | with_reducible rfl");
         let _ = writeln!(out, "    | rfl");
         let _ = writeln!(out, "    | ac_rfl");
@@ -2479,16 +2478,22 @@ fn render_cross_equiv_probe(ctx: &CrossProbeContext<'_>) -> Option<String> {
         let _ = writeln!(out, "    | simp");
         let _ = writeln!(
             out,
-            "    | (have __vein_nz : ∀ (n : UInt64), (n > (0 : UInt64)) = (!(n == (0 : UInt64))) := by (intro n; first | grind | omega); have __vein_ge1 : ∀ (n : UInt64), (n >= (1 : UInt64)) = (!(n == (0 : UInt64))) := by (intro n; first | grind | omega); grind)"
+            "    | (have __vein_nz : ∀ (n : UInt64), (n > (0 : UInt64)) = (!(n == (0 : UInt64))) := by (intro n; solve | grind | omega); have __vein_ge1 : ∀ (n : UInt64), (n >= (1 : UInt64)) = (!(n == (0 : UInt64))) := by (intro n; solve | grind | omega); grind)"
         );
         let _ = writeln!(out, "    | bv_decide (config := {{ acNf := true }})");
         let _ = writeln!(out, "    | bv_decide");
         let _ = writeln!(
             out,
-            "    | (try dsimp only; repeat split; all_goals first | with_reducible rfl | rfl | ac_rfl | grind | decide | omega | simp | (have __vein_nz : ∀ (n : UInt64), (n > (0 : UInt64)) = (!(n == (0 : UInt64))) := by (intro n; first | grind | omega); have __vein_ge1 : ∀ (n : UInt64), (n >= (1 : UInt64)) = (!(n == (0 : UInt64))) := by (intro n; first | grind | omega); grind) | bv_decide (config := {{ acNf := true }}) | bv_decide)"
+            "    | (try dsimp only; repeat split; all_goals solve | with_reducible rfl | rfl | ac_rfl | grind | decide | omega | simp | (have __vein_nz : ∀ (n : UInt64), (n > (0 : UInt64)) = (!(n == (0 : UInt64))) := by (intro n; solve | grind | omega); have __vein_ge1 : ∀ (n : UInt64), (n >= (1 : UInt64)) = (!(n == (0 : UInt64))) := by (intro n; solve | grind | omega); grind) | bv_decide (config := {{ acNf := true }}) | bv_decide)"
         );
+        if ctx.has_strip_prefix {
+            let _ = writeln!(
+                out,
+                "    | (have __vein_sp_some : ∀ (xs p rest : List UInt8), __vein_stripPrefix xs p = Option.some rest → xs = p ++ rest := (by intro xs p; induction p generalizing xs with | nil => intro rest h; simp [__vein_stripPrefix] at h; simpa using h | cons y ys ih => intro rest h; cases xs with | nil => simp [__vein_stripPrefix] at h | cons x xs => simp [__vein_stripPrefix] at h; rcases h with ⟨rfl, hrest⟩; simpa using ih xs rest hrest); try dsimp +zetaHave only; split <;> (try (rename_i __vein_hsp; have __vein_hxs := __vein_sp_some _ _ _ __vein_hsp; subst __vein_hxs)); all_goals solve | with_reducible rfl | rfl | ac_rfl | grind | decide | omega | simp +decide)"
+            );
+        }
     } else {
-        let _ = writeln!(out, "  first");
+        let _ = writeln!(out, "  solve");
         let _ = writeln!(out, "  | with_reducible rfl");
         let _ = writeln!(out, "  | rfl");
         let _ = writeln!(out, "  | ac_rfl");
@@ -2548,7 +2553,7 @@ fn render_cross_implication_probe(
     let _ = writeln!(out, "  unfold __vein_rust __vein_nickel");
     let _ = writeln!(out, "  intro __vein_h");
     let _ = writeln!(out, "  try simp only [Bool.and_eq_true] at __vein_h ⊢");
-    let _ = writeln!(out, "  first");
+    let _ = writeln!(out, "  solve");
     let _ = writeln!(out, "  | ac_rfl");
     let _ = writeln!(out, "  | grind");
     let _ = writeln!(out, "  | decide");
@@ -2557,7 +2562,7 @@ fn render_cross_implication_probe(
     if ctx.param_kind == MatchedParamKind::Str {
         let _ = writeln!(
             out,
-            "  | (have __vein_nz : ∀ (n : UInt64), (n > (0 : UInt64)) = (!(n == (0 : UInt64))) := by (intro n; first | grind | omega); have __vein_ge1 : ∀ (n : UInt64), (n >= (1 : UInt64)) = (!(n == (0 : UInt64))) := by (intro n; first | grind | omega); grind)"
+            "  | (have __vein_nz : ∀ (n : UInt64), (n > (0 : UInt64)) = (!(n == (0 : UInt64))) := by (intro n; solve | grind | omega); have __vein_ge1 : ∀ (n : UInt64), (n >= (1 : UInt64)) = (!(n == (0 : UInt64))) := by (intro n; solve | grind | omega); grind)"
         );
         let mut bridges = 0usize;
         for ap in ant_preds {
@@ -2566,11 +2571,11 @@ fn render_cross_implication_probe(
                     bridges += 1;
                     let _ = writeln!(
                         out,
-                        "  | (have __vein_hi : ∀ (xs : List UInt8), xs.all {ap} = true → xs.all {cp} = true := fun xs h => __vein_list_all_imp xs _ _ (fun __vein_x __vein_xh => by first | (revert __vein_x __vein_xh; decide) | decide | grind | bv_decide) h; grind)"
+                        "  | (have __vein_hi : ∀ (xs : List UInt8), xs.all {ap} = true → xs.all {cp} = true := fun xs h => __vein_list_all_imp xs _ _ (fun __vein_x __vein_xh => by solve | (revert __vein_x __vein_xh; decide) | decide | grind | bv_decide) h; grind)"
                     );
                     let _ = writeln!(
                         out,
-                        "  | (have __vein_hi : ∀ (xs : List UInt8), xs.all {ap} = true → xs.all {cp} = true := fun xs h => __vein_list_all_imp xs _ _ (fun __vein_x __vein_xh => by first | (revert __vein_x __vein_xh; decide) | decide | grind | bv_decide) h; have __vein_nz : ∀ (n : UInt64), (n > (0 : UInt64)) = (!(n == (0 : UInt64))) := by (intro n; first | grind | omega); have __vein_ge1 : ∀ (n : UInt64), (n >= (1 : UInt64)) = (!(n == (0 : UInt64))) := by (intro n; first | grind | omega); grind)"
+                        "  | (have __vein_hi : ∀ (xs : List UInt8), xs.all {ap} = true → xs.all {cp} = true := fun xs h => __vein_list_all_imp xs _ _ (fun __vein_x __vein_xh => by solve | (revert __vein_x __vein_xh; decide) | decide | grind | bv_decide) h; have __vein_nz : ∀ (n : UInt64), (n > (0 : UInt64)) = (!(n == (0 : UInt64))) := by (intro n; solve | grind | omega); have __vein_ge1 : ∀ (n : UInt64), (n >= (1 : UInt64)) = (!(n == (0 : UInt64))) := by (intro n; solve | grind | omega); grind)"
                     );
                 }
             }
@@ -2750,6 +2755,7 @@ pub fn find_rust_nickel_candidates_from_groups(
                 param_kind.lean_param_ty()
             );
 
+            let has_strip_prefix = nickel_flags.needs_strip_prefix || rust_lean.has_strip_prefix;
             let mut preamble = rust_lean.preamble.clone();
             if nickel_flags.needs_strip_prefix && !rust_lean.has_strip_prefix {
                 preamble.push_str(LEAN_STRIP_PREFIX_HELPER);
@@ -2764,6 +2770,7 @@ pub fn find_rust_nickel_candidates_from_groups(
                 rust_def: &rust_lean.rust_def,
                 nickel_def: &nickel_def,
                 uses_list_any: rust_lean.uses_list_any,
+                has_strip_prefix,
                 rust_u8_preds: &rust_lean.u8_preds,
                 nickel_u8_preds: &nickel_flags.u8_preds,
             };
@@ -3111,45 +3118,69 @@ fn build_regex_tightening_plan(spec: RegexTightenSpec<'_>) -> Option<NickelTight
         .source
         .get(spec.matched.rhs_byte_start..spec.matched.rhs_byte_end)?;
     let raw_matches: Vec<(usize, &str)> = rhs_slice.match_indices(spec.old_needle).collect();
-    if raw_matches.len() != 1 {
+    if raw_matches.is_empty() {
         return None;
     }
-    let start_byte = spec.matched.rhs_byte_start + raw_matches[0].0;
-    let end_byte = start_byte + spec.old_needle.len();
+    let allow_multi = spec.old_needle == HEX_MIXED_CLASS;
+    if !allow_multi && raw_matches.len() != 1 {
+        return None;
+    }
 
-    let enclosing_strs: Vec<&(usize, usize, String)> = spec
-        .matched
-        .rhs_str_tokens
-        .iter()
-        .filter(|(tok_start, tok_end, _)| *tok_start < start_byte && end_byte < *tok_end)
-        .collect();
-    if enclosing_strs.len() != 1 {
-        return None;
-    }
-    let old_regex = enclosing_strs[0].2.clone();
-    if old_regex.matches(spec.old_needle).count() != 1 {
-        return None;
-    }
-    if spec.require_suffix && !old_regex.ends_with(spec.old_needle) {
-        return None;
-    }
-    parse_anchored_ascii_regex(&old_regex)?;
-    let new_regex = old_regex.replacen(spec.old_needle, spec.new_needle, 1);
-    parse_anchored_ascii_regex(&new_regex)?;
+    let mut seen_tok_starts: BTreeSet<usize> = BTreeSet::new();
+    let mut old_regexes: Vec<String> = Vec::new();
+    let mut new_regexes: Vec<String> = Vec::new();
 
-    let edit = crate::extract::FileEdit {
+    for &(rel_start, _) in &raw_matches {
+        let m_start = spec.matched.rhs_byte_start + rel_start;
+        let m_end = m_start + spec.old_needle.len();
+        let enclosing_strs: Vec<&(usize, usize, String)> = spec
+            .matched
+            .rhs_str_tokens
+            .iter()
+            .filter(|(tok_start, tok_end, _)| *tok_start < m_start && m_end < *tok_end)
+            .collect();
+        if enclosing_strs.len() != 1 {
+            return None;
+        }
+        let (tok_start, _, tok_regex) = enclosing_strs[0];
+        if !allow_multi && tok_regex.matches(spec.old_needle).count() != 1 {
+            return None;
+        }
+        if spec.require_suffix && !tok_regex.ends_with(spec.old_needle) {
+            return None;
+        }
+        if seen_tok_starts.insert(*tok_start) {
+            parse_anchored_ascii_regex(tok_regex)?;
+            let updated = tok_regex.replace(spec.old_needle, spec.new_needle);
+            parse_anchored_ascii_regex(&updated)?;
+            old_regexes.push(tok_regex.clone());
+            new_regexes.push(updated);
+        }
+    }
+
+    let first_start = spec.matched.rhs_byte_start + raw_matches[0].0;
+    let last_end = spec.matched.rhs_byte_start + raw_matches.last()?.0 + spec.old_needle.len();
+    let span_slice = spec.source.get(first_start..last_end)?;
+    if span_slice.matches(spec.old_needle).count() != raw_matches.len() {
+        return None;
+    }
+    let replacement = span_slice.replace(spec.old_needle, spec.new_needle);
+    let old_regex = old_regexes.join(" || ");
+    let new_regex = new_regexes.join(" || ");
+
+    let edit = FileEdit {
         repo: spec.repo.to_owned(),
         path: spec.path.to_owned(),
-        kind: crate::extract::FileEditKind::ReplaceSpan,
-        start_byte,
-        end_byte,
-        replacement: spec.new_needle.to_owned(),
+        kind: FileEditKind::ReplaceSpan,
+        start_byte: first_start,
+        end_byte: last_end,
+        replacement,
         description: format!(
             "tighten Nickel contract `{}` regex `{old_regex}` -> `{new_regex}`",
             spec.symbol
         ),
     };
-    let tightened_source = crate::extract::apply_file_edits(Some(spec.source), &[&edit]).ok()?;
+    let tightened_source = apply_file_edits(Some(spec.source), &[&edit]).ok()?;
     let summary = format!(
         "tighten {}/{}:{} `{}` regex `{old_regex}` -> `{new_regex}` ({} paired Rust validator(s))",
         spec.repo,
@@ -3365,6 +3396,145 @@ pub fn plan_rust_nickel_tightening(
         if let Some(p) = plan {
             plans.push(p);
         }
+    }
+
+    plans
+}
+
+/// Synthesize deterministic, fail-closed in-place Rust repair plans for standalone Rust
+/// validators that Lean 4 proved strictly weaker than a paired Nickel contract
+/// (`DriftRelation::StrictlyStronger`, i.e., Nickel strictly implies Rust):
+///
+/// 1. `lowercase-hex`: tightens `.is_ascii_hexdigit()` / `u8::is_ascii_hexdigit` /
+///    `char::is_ascii_hexdigit` when the Nickel contract rejects uppercase `'A'..='F'`.
+/// 2. `non-empty-guard`: prepends `!<param>.is_empty() && ...` when the Nickel contract
+///    rejects the empty string `""` and the Rust validator omits a length/non-empty guard.
+///
+/// Strictly fail-closed:
+/// - Skips any Rust validator that already has ANY `ProvenEquivalent` finding.
+/// - Requires `high_confidence && relation == DriftRelation::StrictlyStronger`.
+/// - Every plan is syntax-checked via `syn::parse_file` and should be Lean-4-verified
+///   against `plan.canonical_site` (the paired Nickel contract) before writing to disk.
+pub fn plan_rust_repairs_from_nickel_drift(
+    findings: &[RustNickelDriftFinding],
+    rust_sources: &[(String, String, String)],
+) -> Vec<RustDriftRepairPlan> {
+    let mut source_map: BTreeMap<(&str, &str), &str> = BTreeMap::new();
+    for (repo, path, source) in rust_sources {
+        source_map.insert((repo.as_str(), path.as_str()), source.as_str());
+    }
+
+    let mut by_rust_site: BTreeMap<DriftSite, Vec<&RustNickelDriftFinding>> = BTreeMap::new();
+    for finding in findings {
+        by_rust_site
+            .entry(finding.rust_site.clone())
+            .or_default()
+            .push(finding);
+    }
+
+    let mut plans: Vec<RustDriftRepairPlan> = Vec::new();
+    for (rust_site, group_findings) in by_rust_site {
+        // Never mutate a Rust validator that already proves equivalent to any Nickel contract.
+        if group_findings
+            .iter()
+            .any(|f| f.relation == DriftRelation::ProvenEquivalent)
+        {
+            continue;
+        }
+
+        let mut hex_nickel_site: Option<DriftSite> = None;
+        let mut nonempty_nickel_site: Option<DriftSite> = None;
+        for f in &group_findings {
+            if !(f.high_confidence && f.relation == DriftRelation::StrictlyStronger) {
+                continue;
+            }
+            if has_uppercase_hex_witness(f) && hex_nickel_site.is_none() {
+                hex_nickel_site = Some(f.nickel_site.clone());
+            } else if has_empty_string_witness(f)
+                && !f.rust_ir.contains("(eq (len $P0)")
+                && nonempty_nickel_site.is_none()
+            {
+                nonempty_nickel_site = Some(f.nickel_site.clone());
+            }
+        }
+        let (want_lower_hex, canonical_site) = if let Some(ns) = hex_nickel_site {
+            (true, ns)
+        } else if let Some(ns) = nonempty_nickel_site {
+            (false, ns)
+        } else {
+            continue;
+        };
+
+        let Some(&source) = source_map.get(&(rust_site.repo.as_str(), rust_site.path.as_str()))
+        else {
+            continue;
+        };
+        let Ok(parsed) = syn::parse_file(source) else {
+            continue;
+        };
+        let Some(func) = find_item_fn_at_site(&parsed.items, &rust_site.symbol, rust_site.line)
+        else {
+            continue;
+        };
+        let Some(body_start) = line_col_to_byte_offset(source, func.block.span().start()) else {
+            continue;
+        };
+        let Some(body_end) = line_col_to_byte_offset(source, func.block.span().end()) else {
+            continue;
+        };
+
+        let repair_spec = if want_lower_hex {
+            build_lowercase_hex_repair(source, body_start, body_end)
+                .map(|(s, e, r)| ("lowercase-hex", s, e, r))
+        } else {
+            single_str_param_name(func)
+                .and_then(|param| build_non_empty_guard_repair(source, func, &param))
+                .map(|(s, e, r)| ("non-empty-guard", s, e, r))
+        };
+        let Some((kind, start_byte, end_byte, replacement)) = repair_spec else {
+            continue;
+        };
+
+        let edit = FileEdit {
+            repo: rust_site.repo.clone(),
+            path: rust_site.path.clone(),
+            kind: FileEditKind::ReplaceSpan,
+            start_byte,
+            end_byte,
+            replacement,
+            description: format!(
+                "tighten `{}` ({kind}) to match Nickel contract `{}`",
+                rust_site.symbol, canonical_site.symbol
+            ),
+        };
+        let Ok(repaired_source) = apply_file_edits(Some(source), &[&edit]) else {
+            continue;
+        };
+        if syn::parse_file(&repaired_source).is_err() {
+            continue;
+        }
+        let summary = format!(
+            "repair {}/{}:{} `{}` ({kind}) to match Nickel contract {}/{}:{} `{}`",
+            rust_site.repo,
+            rust_site.path,
+            rust_site.line,
+            rust_site.symbol,
+            canonical_site.repo,
+            canonical_site.path,
+            canonical_site.line,
+            canonical_site.symbol
+        );
+        plans.push(RustDriftRepairPlan {
+            repo: rust_site.repo,
+            path: rust_site.path,
+            symbol: rust_site.symbol,
+            line: rust_site.line,
+            repair_kind: kind.to_owned(),
+            edit,
+            repaired_source,
+            canonical_site,
+            summary,
+        });
     }
 
     plans
@@ -3834,7 +4004,7 @@ pub fn is_valid_port(port: u64) -> bool {
             "  IntentionallyMixed = std.contract.from_predicate (fun s => std.string.is_match \"^[0-9a-fA-F]{64}$\" s),\n",
             "  NonHexWitness = std.contract.from_predicate (fun s => std.string.is_match \"^[0-9a-fA-F]{64}$\" s),\n",
             "  LowConfidence = std.contract.from_predicate (fun s => std.string.is_match \"^[0-9a-fA-F]{64}$\" s),\n",
-            "  AmbiguousTwice = std.contract.from_predicate (fun s => std.string.is_match \"^[0-9a-fA-F]{8}$\" s || std.string.is_match \"^[0-9a-fA-F]{64}$\" s),\n",
+            "  AmbiguousNonRegex = std.contract.from_predicate (fun s => s != \"[0-9a-fA-F]\" && std.string.is_match \"^[0-9a-fA-F]{64}$\" s),\n",
             "}\n",
         );
         let nickel_sources = vec![(
@@ -3882,10 +4052,10 @@ pub fn is_valid_port(port: u64) -> bool {
                 Some("b = 67 ('C')"),
                 Some(&"C".repeat(64)),
             ),
-            // AmbiguousTwice has two `[0-9a-fA-F]` occurrences in its RHS -> must NOT tighten!
+            // AmbiguousNonRegex has `[0-9a-fA-F]` outside an anchored regex string -> must NOT tighten!
             mk_finding(
                 "is_lower_hex",
-                "AmbiguousTwice",
+                "AmbiguousNonRegex",
                 5,
                 DriftRelation::StrictlyWeaker,
                 true,
@@ -4244,5 +4414,124 @@ pub fn is_blake3_hex_char_path(s: &str) -> bool {
             assert!(check_lean_proof_soundness_tokens(&cand.nickel_implies_rust_lean).is_ok());
             assert!(cand.pointwise_cex_lean.is_some());
         }
+    }
+
+    #[test]
+    fn wave32_multi_branch_hex_tightening_and_strictly_stronger_rust_repair() {
+        let nickel_sources = vec![(
+            "trellis".to_owned(),
+            "policy-contracts/common.ncl".to_owned(),
+            r#"{
+  blake3_digest_text_contract = std.contract.from_predicate (fun value =>
+    std.is_string value
+      && (std.string.is_match "^[0-9a-fA-F]{64}$" value
+        || std.string.is_match "^b3:[0-9a-fA-F]{64}$" value)
+  ),
+  GitRevision = std.contract.from_predicate (fun value =>
+    std.is_string value && std.string.is_match "^[0-9a-f]{40}$" value
+  ),
+}"#
+            .to_owned(),
+        )];
+        let rust_sources = vec![
+            (
+                "trellis".to_owned(),
+                "src/digest.rs".to_owned(),
+                r#"pub fn is_blake3_digest_text(s: &str) -> bool {
+    let hex = s.strip_prefix("b3:").unwrap_or(s);
+    hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}"#
+                .to_owned(),
+            ),
+            (
+                "trellis".to_owned(),
+                "scripts/check.rs".to_owned(),
+                r#"fn is_git_revision(value: &str) -> bool {
+    value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}"#
+                .to_owned(),
+            ),
+        ];
+
+        let multi_finding = RustNickelDriftFinding {
+            rust_site: DriftSite {
+                repo: "trellis".to_owned(),
+                path: "src/digest.rs".to_owned(),
+                symbol: "is_blake3_digest_text".to_owned(),
+                line: 1,
+            },
+            nickel_site: DriftSite {
+                repo: "trellis".to_owned(),
+                path: "policy-contracts/common.ncl".to_owned(),
+                symbol: "blake3_digest_text_contract".to_owned(),
+                line: 2,
+            },
+            relation: DriftRelation::StrictlyWeaker,
+            signature_key: "(&str) -> Bool".to_owned(),
+            shared_stems: vec!["blake3".to_owned(), "digest".to_owned()],
+            rust_ir: "(and (eq (len $P0) int(64)) (iter_all (bytes $P0) $B0 (is_ascii_lower_hex $B0)))".to_owned(),
+            nickel_ir: "(or (and (eq (len $P0) int(64)) (iter_all (bytes $P0) $B0 (is_ascii_hexdigit $B0))) (strip_prefix $P0))".to_owned(),
+            counterexample: Some("b = 65 ('A')".to_owned()),
+            full_input_witness: Some("A".repeat(64)),
+            high_confidence: true,
+        };
+        let nickel_plans = plan_rust_nickel_tightening(&[multi_finding], &nickel_sources);
+        assert_eq!(
+            nickel_plans.len(),
+            1,
+            "expected multi-branch tightening plan: {nickel_plans:#?}"
+        );
+        assert!(
+            !nickel_plans[0].tightened_source.contains("[0-9a-fA-F]"),
+            "all mixed-case hex classes in the multi-branch binding must be tightened: {}",
+            nickel_plans[0].tightened_source
+        );
+        assert!(nickel_plans[0].tightened_source.contains("^[0-9a-f]{64}$"));
+        assert!(
+            nickel_plans[0]
+                .tightened_source
+                .contains("^b3:[0-9a-f]{64}$")
+        );
+
+        let stronger_finding = RustNickelDriftFinding {
+            rust_site: DriftSite {
+                repo: "trellis".to_owned(),
+                path: "scripts/check.rs".to_owned(),
+                symbol: "is_git_revision".to_owned(),
+                line: 1,
+            },
+            nickel_site: DriftSite {
+                repo: "trellis".to_owned(),
+                path: "policy-contracts/common.ncl".to_owned(),
+                symbol: "GitRevision".to_owned(),
+                line: 7,
+            },
+            relation: DriftRelation::StrictlyStronger,
+            signature_key: "(&str) -> Bool".to_owned(),
+            shared_stems: vec!["git".to_owned(), "revision".to_owned()],
+            rust_ir:
+                "(and (eq (len $P0) int(40)) (iter_all (bytes $P0) $B0 (is_ascii_hexdigit $B0)))"
+                    .to_owned(),
+            nickel_ir:
+                "(and (eq (len $P0) int(40)) (iter_all (bytes $P0) $B0 (is_ascii_lower_hex $B0)))"
+                    .to_owned(),
+            counterexample: Some("b = 65 ('A')".to_owned()),
+            full_input_witness: Some("A".repeat(40)),
+            high_confidence: true,
+        };
+        let rust_plans = plan_rust_repairs_from_nickel_drift(&[stronger_finding], &rust_sources);
+        assert_eq!(
+            rust_plans.len(),
+            1,
+            "expected Rust repair plan from stricter Nickel: {rust_plans:#?}"
+        );
+        assert_eq!(rust_plans[0].repair_kind, "lowercase-hex");
+        assert!(
+            rust_plans[0]
+                .repaired_source
+                .contains("|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()"),
+            "must repair without unused outer parens: {}",
+            rust_plans[0].repaired_source
+        );
     }
 }

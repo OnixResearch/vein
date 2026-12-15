@@ -139,6 +139,7 @@ pub use nickel::{
     CrossRepoNickelPlan, DEFAULT_NICKEL_MIN_TOKENS, NICKEL_MODULE_HEADER, NickelExtractConfig,
     plan_cross_repo_nickel_extraction, plan_nickel_extractions, validate_nickel_target,
 };
+pub(crate) use nickel::{is_ident_continue, is_ident_start};
 pub use planner::{
     plan_extractions, plan_extractions_with_unit_graph, plan_extractions_with_workspace,
 };

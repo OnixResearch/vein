@@ -1642,7 +1642,7 @@ impl LeanTy {
     }
 }
 
-fn emit_bytes_lit(bytes: &[u8]) -> String {
+pub(crate) fn emit_bytes_lit(bytes: &[u8]) -> String {
     if bytes.is_empty() {
         return "([] : List UInt8)".to_owned();
     }

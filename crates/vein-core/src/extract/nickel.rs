@@ -176,11 +176,11 @@ const TWO_CHAR_PUNCT: &[&str] = &[
     "=>", "==", "!=", "<=", ">=", "&&", "||", "|>", "->", "++", "..",
 ];
 
-fn is_ident_start(c: char) -> bool {
+pub(crate) fn is_ident_start(c: char) -> bool {
     c == '_' || c.is_ascii_alphabetic()
 }
 
-fn is_ident_continue(c: char) -> bool {
+pub(crate) fn is_ident_continue(c: char) -> bool {
     c == '_' || c == '-' || c == '\'' || c.is_ascii_alphanumeric()
 }
 
@@ -787,14 +787,7 @@ fn relative_import(from_file: &str, target: &str) -> String {
     }
 }
 
-fn line_of(src: &str, byte: usize) -> usize {
-    src.as_bytes()
-        .iter()
-        .take(byte)
-        .filter(|b| **b == b'\n')
-        .count()
-        + 1
-}
+use super::lean::line_number_at_byte as line_of;
 
 fn tokens_hash(tokens: &[String]) -> String {
     let mut hasher = blake3::Hasher::new();

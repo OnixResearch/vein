@@ -11,7 +11,7 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-use proc_macro2::{Ident, Span, TokenStream, TokenTree};
+use proc_macro2::{Ident, Span};
 use quote::ToTokens;
 use syn::ext::IdentExt;
 
@@ -184,42 +184,9 @@ impl KaniReturnType {
     }
 }
 
-fn single_type_arg(args: &syn::PathArguments) -> Option<&syn::Type> {
-    let syn::PathArguments::AngleBracketed(ab) = args else {
-        return None;
-    };
-    if ab.args.len() != 1 {
-        return None;
-    }
-    match ab.args.first()? {
-        syn::GenericArgument::Type(t) => Some(t),
-        _ => None,
-    }
-}
-
-fn two_type_args(args: &syn::PathArguments) -> Option<(&syn::Type, &syn::Type)> {
-    let syn::PathArguments::AngleBracketed(ab) = args else {
-        return None;
-    };
-    if ab.args.len() != 2 {
-        return None;
-    }
-    match (ab.args.first()?, ab.args.get(1)?) {
-        (syn::GenericArgument::Type(a), syn::GenericArgument::Type(b)) => Some((a, b)),
-        _ => None,
-    }
-}
-
-fn stream_mentions_ident(stream: TokenStream, target: &str) -> bool {
-    for tree in stream {
-        match tree {
-            TokenTree::Ident(id) if id == target => return true,
-            TokenTree::Group(g) if stream_mentions_ident(g.stream(), target) => return true,
-            _ => {}
-        }
-    }
-    false
-}
+use super::diff_proof::{
+    block_mentions_ident as stream_mentions_ident, single_type_arg, two_type_args,
+};
 
 fn extract_kani_sig(func: &syn::ItemFn) -> Option<(Vec<KaniParamType>, KaniReturnType)> {
     if has_disallowed_cfg_or_unsafe(func, true) {

@@ -2479,7 +2479,7 @@ fn compute_scoped_opens_by_line(src: &str) -> BTreeMap<usize, Vec<String>> {
     by_line
 }
 
-fn line_number_at_byte(src: &str, byte_off: usize) -> usize {
+pub(super) fn line_number_at_byte(src: &str, byte_off: usize) -> usize {
     src.as_bytes()
         .iter()
         .take(byte_off)

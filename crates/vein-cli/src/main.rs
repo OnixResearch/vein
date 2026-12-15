@@ -68,8 +68,8 @@ use vein_core::lang::lean_elab::LEAN_ELAB_DUMPER_SCRIPT;
 use vein_core::nickel_rust_equiv::{
     NickelTighteningPlan, RustNickelDriftCandidate, RustNickelDriftFinding,
     build_rust_nickel_finding_with_counterexample, find_rust_nickel_candidates_from_groups,
-    plan_rust_nickel_tightening, render_rust_nickel_equiv_certs_bundle,
-    rust_nickel_probe_fingerprint,
+    plan_rust_nickel_tightening, plan_rust_repairs_from_nickel_drift,
+    render_rust_nickel_equiv_certs_bundle, rust_nickel_probe_fingerprint,
 };
 use vein_core::octet_api::{
     OctetSeamCheckConfig, OctetSeamDiagnostic, check_sources_against_fleet_index,
@@ -127,6 +127,7 @@ fn main() -> ExitCode {
     let cli = cli::parse_env();
     match run(&cli) {
         Ok(()) => ExitCode::SUCCESS,
+        Err(msg) if msg.contains("Broken pipe") => ExitCode::SUCCESS,
         Err(msg) => {
             eprintln!("vein: {msg}");
             ExitCode::FAILURE
@@ -2397,7 +2398,7 @@ fn probe_rust_nickel_candidates(
     })
 }
 
-fn parallel_index_algo_groups(
+pub(crate) fn parallel_index_algo_groups(
     rust_sources: &[(String, String, String)],
     min_nodes: usize,
 ) -> BTreeMap<(usize, String), Vec<IndexedAlgoFn>> {
@@ -2406,6 +2407,59 @@ fn parallel_index_algo_groups(
         .flat_map_iter(|(repo, path, src)| index_algo_functions_in_file(repo, path, src, min_nodes))
         .collect();
     group_indexed_algo_functions(entries)
+}
+
+fn verify_rust_from_nickel_repairs(
+    lean_bin: &Path,
+    plans: Vec<RustDriftRepairPlan>,
+    nickel_sources: &[(String, String, String)],
+    min_nodes: usize,
+) -> Vec<RustDriftRepairPlan> {
+    if plans.is_empty() {
+        return Vec::new();
+    }
+    let nickel_by_key: BTreeMap<(&str, &str), &(String, String, String)> = nickel_sources
+        .iter()
+        .map(|entry| ((entry.0.as_str(), entry.1.as_str()), entry))
+        .collect();
+
+    let mut verified = Vec::new();
+    for (plan_idx, plan) in plans.into_iter().enumerate() {
+        let Some(&paired_nickel) = nickel_by_key.get(&(
+            plan.canonical_site.repo.as_str(),
+            plan.canonical_site.path.as_str(),
+        )) else {
+            continue;
+        };
+        let repaired_rust = vec![(
+            plan.repo.clone(),
+            plan.path.clone(),
+            plan.repaired_source.clone(),
+        )];
+        let rust_groups = parallel_index_algo_groups(&repaired_rust, min_nodes.min(1));
+        let candidates = find_rust_nickel_candidates_from_groups(
+            rust_groups,
+            std::slice::from_ref(paired_nickel),
+        );
+        let Some(cand) = candidates.iter().find(|c| {
+            c.rust_site.repo == plan.repo
+                && c.rust_site.path == plan.path
+                && c.rust_site.symbol == plan.symbol
+                && c.rust_site.line == plan.line
+                && c.nickel_site == plan.canonical_site
+        }) else {
+            continue;
+        };
+        let (ok, _) = run_lean_probe_source(
+            lean_bin,
+            &cand.equiv_probe_lean,
+            &format!("rn-rust-fix-{plan_idx}"),
+        );
+        if ok {
+            verified.push(plan);
+        }
+    }
+    verified
 }
 
 fn verify_nickel_tightening_plans(
@@ -3036,7 +3090,7 @@ fn run_fix_all_drift(cli: &CliArgs) -> Result<(), String> {
         .findings
     };
     let planned_rust = plan_semantic_drift_repairs(&sd_findings, &rust_sources);
-    let verified_rust =
+    let mut verified_rust =
         verify_rust_drift_repair_plans(&lean_bin, planned_rust, &rust_sources, min_nodes);
     let rust_edits: Vec<FileEdit> = verified_rust.iter().map(|p| p.edit.clone()).collect();
     let mut unified_diff = render_edits_unified_diff(&rust_edits, &rust_sources);
@@ -3047,7 +3101,9 @@ fn run_fix_all_drift(cli: &CliArgs) -> Result<(), String> {
         }
     }
 
-    // Stage 2: Rust <-> Nickel contract tightening on post-Stage-1 Rust sources!
+    // Stage 2: Rust <-> Nickel bidirectional repair on post-Stage-1 Rust sources:
+    //   2a) Repair standalone Rust validators strictly weaker than paired Nickel contracts.
+    //   2b) Tighten Nickel contracts strictly weaker than paired Rust validators.
     let rust_groups_after = parallel_index_algo_groups(&rust_sources, min_nodes);
     let mut rn_candidates =
         find_rust_nickel_candidates_from_groups(rust_groups_after, &nickel_sources);
@@ -3071,6 +3127,25 @@ fn run_fix_all_drift(cli: &CliArgs) -> Result<(), String> {
     } else {
         probe_rust_nickel_candidates(&lean_bin, &rn_candidates, &cli.cache)?.findings
     };
+    let planned_rust_from_rn = plan_rust_repairs_from_nickel_drift(&rn_findings, &rust_sources);
+    let verified_rust_from_rn = verify_rust_from_nickel_repairs(
+        &lean_bin,
+        planned_rust_from_rn,
+        &nickel_sources,
+        min_nodes,
+    );
+    let rn_rust_edits: Vec<FileEdit> = verified_rust_from_rn
+        .iter()
+        .map(|p| p.edit.clone())
+        .collect();
+    if !rn_rust_edits.is_empty() {
+        unified_diff.push_str(&render_edits_unified_diff(&rn_rust_edits, &rust_sources));
+        apply_edits_in_memory(&mut rust_sources, &rn_rust_edits)?;
+        if cli.extract_mode == ExtractMode::Apply {
+            apply_edits_by_repo(&rn_rust_edits, &walked.repo_roots, &cli.verify_mode)?;
+        }
+        verified_rust.extend(verified_rust_from_rn);
+    }
     let planned_nickel = plan_rust_nickel_tightening(&rn_findings, &nickel_sources);
     let verified_nickel =
         verify_nickel_tightening_plans(&lean_bin, planned_nickel, &rust_sources, min_nodes);

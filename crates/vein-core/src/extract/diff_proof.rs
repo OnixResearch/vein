@@ -130,7 +130,7 @@ fn is_supported_return_type(ty: &syn::Type) -> bool {
     }
 }
 
-fn single_type_arg(args: &syn::PathArguments) -> Option<&syn::Type> {
+pub(super) fn single_type_arg(args: &syn::PathArguments) -> Option<&syn::Type> {
     let syn::PathArguments::AngleBracketed(ab) = args else {
         return None;
     };
@@ -143,7 +143,7 @@ fn single_type_arg(args: &syn::PathArguments) -> Option<&syn::Type> {
     }
 }
 
-fn two_type_args(args: &syn::PathArguments) -> Option<(&syn::Type, &syn::Type)> {
+pub(super) fn two_type_args(args: &syn::PathArguments) -> Option<(&syn::Type, &syn::Type)> {
     let syn::PathArguments::AngleBracketed(ab) = args else {
         return None;
     };
@@ -165,7 +165,7 @@ fn is_supported_return(output: &syn::ReturnType) -> bool {
 
 /// Conservative check: fail closed if `block` references `fn_name` as an identifier
 /// (preventing broken or delegating recursive calls inside `__vein_orig`).
-fn block_mentions_ident(stream: TokenStream, target: &str) -> bool {
+pub(super) fn block_mentions_ident(stream: TokenStream, target: &str) -> bool {
     for tree in stream {
         match tree {
             TokenTree::Ident(id) if id == target => return true,

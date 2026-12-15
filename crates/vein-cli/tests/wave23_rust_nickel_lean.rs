@@ -1341,3 +1341,133 @@ let Blake3Hex = std.contract.from_predicate (fun value =>
         String::from_utf8_lossy(&rn_gate.stderr)
     );
 }
+
+#[test]
+fn cli_wave32_fix_all_drift_repairs_standalone_rust_from_nickel_multi_branch_and_broken_pipe() {
+    let _lean_bin = find_real_lean_binary()
+        .expect("expected Lean 4 binary in $HOME/.elan/bin/lean or PATH for Wave 32 test");
+    let scratch = ScratchDir::new("cli-w32-bidirectional-and-broken-pipe");
+    let repo = scratch.0.join("trellis_mini");
+    fs::create_dir_all(&repo).unwrap();
+
+    // Standalone Rust `is_git_revision` has NO stricter Rust sibling, only a stricter Nickel
+    // `GitRevision` contract; `is_blake3_digest_text` is strict Rust paired with a 2-branch `||`
+    // mixed-case Nickel contract.
+    let rust_git = scratch.put(
+        "trellis_mini/src/git.rs",
+        r#"pub fn is_git_revision(value: &str) -> bool {
+    value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+"#,
+    );
+    scratch.put(
+        "trellis_mini/src/digest.rs",
+        r#"pub fn is_blake3_digest_text(value: &str) -> bool {
+    let hex = value.strip_prefix("b3:").unwrap_or(value);
+    hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+"#,
+    );
+    let ncl_path = scratch.put(
+        "trellis_mini/contracts.ncl",
+        r#"{
+  GitRevision = std.contract.from_predicate (fun value =>
+    std.is_string value && std.string.is_match "^[0-9a-f]{40}$" value
+  ),
+  blake3_digest_text_contract = std.contract.from_predicate (fun value =>
+    std.is_string value
+      && (std.string.is_match "^[0-9a-fA-F]{64}$" value
+        || std.string.is_match "^b3:[0-9a-fA-F]{64}$" value)
+  ),
+}
+"#,
+    );
+
+    let bin = env!("CARGO_BIN_EXE_vein");
+    let direct_cands = vein_core::nickel_rust_equiv::find_rust_nickel_candidates(
+        &[(
+            "trellis_mini".to_owned(),
+            "src/digest.rs".to_owned(),
+            fs::read_to_string(repo.join("src/digest.rs")).unwrap(),
+        )],
+        &[(
+            "trellis_mini".to_owned(),
+            "contracts.ncl".to_owned(),
+            fs::read_to_string(&ncl_path)
+                .unwrap()
+                .replace("[0-9a-fA-F]", "[0-9a-f]"),
+        )],
+        3,
+    );
+    assert_eq!(direct_cands.len(), 1);
+    let probe_file = scratch.0.join("direct_dual_equiv.lean");
+    fs::write(&probe_file, &direct_cands[0].equiv_probe_lean).unwrap();
+    let direct_lean = Command::new(&_lean_bin).arg(&probe_file).output().unwrap();
+    assert!(
+        direct_lean.status.success(),
+        "direct dual-form equiv failed:\nprobe:\n{}\nstdout={}\nstderr={}",
+        direct_cands[0].equiv_probe_lean,
+        String::from_utf8_lossy(&direct_lean.stdout),
+        String::from_utf8_lossy(&direct_lean.stderr)
+    );
+    let out = Command::new(bin)
+        .args(["--no-cache", "--fix-all-drift", "--apply", "--json"])
+        .arg(&repo)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "Wave 32 --fix-all-drift --apply failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
+    assert_eq!(json["applied"], true, "{json:#}");
+    assert_eq!(json["rust_repair_count"], 1, "{json:#}");
+    assert_eq!(json["nickel_repair_count"], 1, "{json:#}");
+    assert_eq!(json["post_fix_proven_equivalent_count"], 2, "{json:#}");
+    assert_eq!(json["post_fix_drifted_count"], 0, "{json:#}");
+    assert_eq!(
+        json["post_fix_high_confidence_weaker_rust_nickel_count"], 0,
+        "{json:#}"
+    );
+
+    let updated_git = fs::read_to_string(&rust_git).unwrap();
+    assert!(
+        updated_git.contains("|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()"),
+        "standalone Rust repair must have zero unused outer parens:\n{updated_git}"
+    );
+    assert!(
+        !updated_git.contains("(byte.is_ascii_hexdigit()"),
+        "must not emit unused outer parens:\n{updated_git}"
+    );
+    let updated_ncl = fs::read_to_string(&ncl_path).unwrap();
+    assert!(
+        !updated_ncl.contains("[0-9a-fA-F]"),
+        "both branches of blake3_digest_text_contract must be tightened:\n{updated_ncl}"
+    );
+    assert!(updated_ncl.contains("^[0-9a-f]{64}$"));
+    assert!(updated_ncl.contains("^b3:[0-9a-f]{64}$"));
+
+    // Bug 4 regression: closing stdout early (BrokenPipe) must exit 0 with empty stderr.
+    let mut child = Command::new(bin)
+        .args(["--no-cache", "--json"])
+        .arg(&repo)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    let pipe_out = child.wait_with_output().unwrap();
+    assert!(
+        pipe_out.status.success(),
+        "BrokenPipe must exit 0 silently; status={:?} stderr={}",
+        pipe_out.status,
+        String::from_utf8_lossy(&pipe_out.stderr)
+    );
+    assert!(
+        pipe_out.stderr.is_empty(),
+        "BrokenPipe must not print stderr noise: {}",
+        String::from_utf8_lossy(&pipe_out.stderr)
+    );
+}
