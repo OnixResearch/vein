@@ -637,6 +637,10 @@ struct RawArgs {
     /// Emit a canonical Kamacite Preserves/Valence proof-certificate receipt at PATH via `kamacite-validate validate-vein-proof-cert`.
     #[arg(long, value_name = "PATH", requires = "cert_producer")]
     emit_kamacite_receipt: Option<PathBuf>,
+    /// Evaluate walked `.ncl` files via Kamacite's sandboxed `export-nickel-contracts` and merge
+    /// resolved regex/predicate contracts into `--check-rust-nickel-drift` or `--fix-all-drift`.
+    #[arg(long)]
+    use_kamacite_nickel: bool,
     /// Name of the `#![no_std]` shared crate synthesized by `--consolidate-algo-equiv`
     /// (default `vein-shared-core`).
     #[arg(
@@ -812,6 +816,8 @@ pub struct CliArgs {
     pub verify_compiler_lab: bool,
     /// Emit Kamacite Preserves/Valence proof-cert receipt at PATH (`--emit-kamacite-receipt`).
     pub emit_kamacite_receipt: Option<PathBuf>,
+    /// Evaluate walked `.ncl` files via Kamacite's sandboxed `export-nickel-contracts` (`--use-kamacite-nickel`).
+    pub use_kamacite_nickel: bool,
     /// Shared crate name for `--consolidate-algo-equiv` (`--shared-crate-name` or `--into-crate`).
     pub shared_crate_name: Option<String>,
     /// Incrementally consolidate into an already-existing shared crate (`--into-crate`).
@@ -1068,6 +1074,28 @@ pub fn validate_mode_flags(cli: &CliArgs) -> Result<(), String> {
         }
     }
 
+    if cli.use_kamacite_nickel {
+        match mode {
+            CliMode::CheckRustNickelDrift | CliMode::FixAllDrift => {}
+            CliMode::Scan
+            | CliMode::EmitLeanDumper
+            | CliMode::ApplyEdits
+            | CliMode::BuildFleetIndex
+            | CliMode::FleetIndex
+            | CliMode::EmitNickelContracts
+            | CliMode::CheckSchemaDrift
+            | CliMode::AuditArch
+            | CliMode::FindAlgoEquiv
+            | CliMode::FindSemanticDrift
+            | CliMode::ConsolidateAlgoEquiv => {
+                return Err(format!(
+                    "--use-kamacite-nickel is only supported with --check-rust-nickel-drift or --fix-all-drift, not {}",
+                    mode.flag_name()
+                ));
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -1273,6 +1301,7 @@ impl From<RawArgs> for CliArgs {
             auto_rustfmt: raw.auto_rustfmt,
             verify_compiler_lab: raw.verify_compiler_lab,
             emit_kamacite_receipt: raw.emit_kamacite_receipt,
+            use_kamacite_nickel: raw.use_kamacite_nickel,
             into_existing_crate: raw.into_crate.is_some(),
             shared_crate_name: raw.into_crate.or(raw.shared_crate_name),
             factor_shared_crate: !raw.no_factor_shared,

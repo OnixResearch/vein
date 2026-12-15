@@ -65,6 +65,22 @@ const LEAN_NZ_GRIND_BRANCH: &str = "(have __vein_nz : ∀ (n : UInt64), (n > (0 
 // Public Types
 // ---------------------------------------------------------------------------
 
+/// Expected `schema_version` of Kamacite's sandboxed Nickel contract export manifest.
+pub const KAMACITE_NICKEL_CONTRACTS_SCHEMA_VERSION: &str = "kamacite.vein-nickel-contracts.v1";
+
+/// One evaluated Nickel contract specification imported from Kamacite's
+/// `kamacite.vein-nickel-contracts.v1` manifest (e.g. a resolved regex pattern from
+/// `let`-bound regexes, record merges `&`, or relative `import` modules).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct NickelContractSpec {
+    pub repo: String,
+    pub path: String,
+    pub symbol: String,
+    pub line: usize,
+    pub regex_pattern: String,
+    pub source_snippet: String,
+}
+
 /// Input domain of a lowered Nickel contract predicate.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
@@ -2113,6 +2129,213 @@ pub fn extract_nickel_predicates(
         .collect()
 }
 
+#[derive(Debug, serde::Deserialize)]
+struct KamaciteContractsManifestWire {
+    schema_version: String,
+    #[serde(default)]
+    files: Vec<KamaciteEvaluatedFileWire>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct KamaciteEvaluatedFileWire {
+    source_envelope: KamaciteSourceEnvelopeWire,
+    #[serde(default)]
+    bindings: Vec<KamaciteBindingWire>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct KamaciteSourceEnvelopeWire {
+    path: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct KamaciteBindingWire {
+    name: String,
+    #[serde(default)]
+    value_json: String,
+    #[serde(default)]
+    regex_patterns: Vec<String>,
+}
+
+fn extract_single_regex_from_json_value(key: &str, value: &serde_json::Value) -> Option<String> {
+    let mut found = BTreeSet::new();
+    collect_json_regex_strings(key, value, &mut found);
+    if found.len() == 1 {
+        found.into_iter().next()
+    } else {
+        None
+    }
+}
+
+fn collect_json_regex_strings(key: &str, value: &serde_json::Value, out: &mut BTreeSet<String>) {
+    match value {
+        serde_json::Value::String(text) => {
+            let key_lower = key.to_ascii_lowercase();
+            let looks_like_regex_key = matches!(
+                key_lower.as_str(),
+                "regex" | "pattern" | "match" | "re" | "expr"
+            ) || key_lower.ends_with("_regex")
+                || key_lower.ends_with("_pattern")
+                || key_lower.ends_with("_re");
+            let looks_like_anchored =
+                text.len() >= 2 && (text.starts_with('^') || text.ends_with('$'));
+            if looks_like_regex_key || looks_like_anchored {
+                out.insert(text.clone());
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_json_regex_strings(key, item, out);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (nested_key, nested_val) in map {
+                collect_json_regex_strings(nested_key, nested_val, out);
+            }
+        }
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
+    }
+}
+
+fn collect_kamacite_specs_from_binding(
+    repo: &str,
+    path: &str,
+    binding: &KamaciteBindingWire,
+    out: &mut Vec<NickelContractSpec>,
+) {
+    if binding.regex_patterns.len() == 1 {
+        let pat = &binding.regex_patterns[0];
+        if parse_anchored_ascii_regex(pat).is_some() {
+            let source_snippet = if binding.value_json.trim().is_empty() {
+                format!("{} = \"{pat}\"", binding.name)
+            } else {
+                format!("{} = {}", binding.name, binding.value_json)
+            };
+            out.push(NickelContractSpec {
+                repo: repo.to_owned(),
+                path: path.to_owned(),
+                symbol: binding.name.clone(),
+                line: 1,
+                regex_pattern: pat.clone(),
+                source_snippet,
+            });
+        }
+        return;
+    }
+    if binding.regex_patterns.len() > 1
+        && let Ok(serde_json::Value::Object(map)) =
+            serde_json::from_str::<serde_json::Value>(&binding.value_json)
+    {
+        for (sub_key, sub_val) in &map {
+            if let Some(pat) = extract_single_regex_from_json_value(sub_key, sub_val)
+                && parse_anchored_ascii_regex(&pat).is_some()
+            {
+                let source_snippet = serde_json::to_string(sub_val)
+                    .map(|v| format!("{sub_key} = {v}"))
+                    .unwrap_or_else(|_| format!("{sub_key} = \"{pat}\""));
+                out.push(NickelContractSpec {
+                    repo: repo.to_owned(),
+                    path: path.to_owned(),
+                    symbol: sub_key.clone(),
+                    line: 1,
+                    regex_pattern: pat,
+                    source_snippet,
+                });
+            }
+        }
+    }
+}
+
+/// Pure, zero-I/O parser for Kamacite's `kamacite.vein-nickel-contracts.v1` JSON manifest
+/// exported by `kamacite-validate export-nickel-contracts`.
+///
+/// Extracts evaluated regex/predicate bindings (resolving `let`-bound regexes, record
+/// merges `&`, and imported Nickel base modules) into [`NickelContractSpec`] entries ready
+/// for Lean 4 equivalence/drift lowering via
+/// [`find_rust_nickel_candidates_from_groups_with_specs`].
+///
+/// Strictly fail-closed: rejects unknown schema versions and skips files with evaluation
+/// errors or unsupported regex patterns without panicking.
+pub fn parse_kamacite_nickel_contracts_json(
+    repo: &str,
+    json: &str,
+) -> Result<Vec<NickelContractSpec>, String> {
+    let manifest: KamaciteContractsManifestWire = serde_json::from_str(json)
+        .map_err(|e| format!("failed to parse Kamacite Nickel contracts JSON: {e}"))?;
+    if manifest.schema_version != KAMACITE_NICKEL_CONTRACTS_SCHEMA_VERSION {
+        return Err(format!(
+            "unsupported Kamacite Nickel contracts schema_version `{}` (expected `{}`)",
+            manifest.schema_version, KAMACITE_NICKEL_CONTRACTS_SCHEMA_VERSION
+        ));
+    }
+
+    let mut specs = Vec::new();
+    for file in &manifest.files {
+        if file.error.is_some() {
+            continue;
+        }
+        let path = file.source_envelope.path.as_str();
+        if path.trim().is_empty() {
+            continue;
+        }
+        for binding in &file.bindings {
+            if binding.name.trim().is_empty() {
+                continue;
+            }
+            collect_kamacite_specs_from_binding(repo, path, binding, &mut specs);
+        }
+    }
+
+    specs.sort_by(|a, b| {
+        (
+            a.repo.as_str(),
+            a.path.as_str(),
+            a.symbol.as_str(),
+            a.regex_pattern.as_str(),
+        )
+            .cmp(&(
+                b.repo.as_str(),
+                b.path.as_str(),
+                b.symbol.as_str(),
+                b.regex_pattern.as_str(),
+            ))
+    });
+    let mut seen: BTreeSet<(String, String, String)> = BTreeSet::new();
+    specs.retain(|spec| seen.insert((spec.repo.clone(), spec.path.clone(), spec.symbol.clone())));
+    Ok(specs)
+}
+
+fn lower_nickel_contract_spec(spec: &NickelContractSpec) -> Option<ExtractedNickelPredicate> {
+    let rx = parse_anchored_ascii_regex(&spec.regex_pattern)?;
+    let raw_expr = NickelPredExpr::RegexMatch(rx);
+    let domain_kind = raw_expr.infer_domain()?;
+    let expr = raw_expr.simplify_domain_guards();
+    let mut flags = LeanEmitFlags::new();
+    let body = expr.render_lean("s", "UInt64", u64::MAX, &mut flags)?;
+    let lean_expr = format!("(fun (s : List UInt8) => {body})");
+    let ir_summary = expr.ir_summary();
+    Some(ExtractedNickelPredicate {
+        predicate: NickelContractPredicate {
+            repo: spec.repo.clone(),
+            path: spec.path.clone(),
+            symbol: spec.symbol.clone(),
+            line: spec.line.max(1),
+            domain_kind,
+            param_ty_key: "(&str) -> Bool".to_owned(),
+            lean_expr,
+            ir_summary,
+            source_snippet: spec.source_snippet.clone(),
+        },
+        expr,
+        rhs_byte_start: 0,
+        rhs_byte_end: 0,
+        rhs_str_tokens: Vec::new(),
+        rhs_zero_lower_bounds: Vec::new(),
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Domain-Name Affinity & Signature Matching
 // ---------------------------------------------------------------------------
@@ -2609,10 +2832,42 @@ pub fn find_rust_nickel_candidates_from_groups(
     groups: BTreeMap<(usize, String), Vec<IndexedAlgoFn>>,
     nickel_sources: &[(String, String, String)],
 ) -> Vec<RustNickelDriftCandidate> {
+    find_rust_nickel_candidates_from_groups_with_specs(groups, nickel_sources, &[])
+}
+
+/// Like [`find_rust_nickel_candidates_from_groups`], additionally merging evaluated
+/// [`NickelContractSpec`] entries (e.g. from [`parse_kamacite_nickel_contracts_json`]) by
+/// `(repo, path, symbol)` so `let`-bound regexes, record merges `&`, and relative `import`
+/// modules are lowered cleanly into Lean 4 alongside statically extracted predicates.
+pub fn find_rust_nickel_candidates_from_groups_with_specs(
+    groups: BTreeMap<(usize, String), Vec<IndexedAlgoFn>>,
+    nickel_sources: &[(String, String, String)],
+    extra_specs: &[NickelContractSpec],
+) -> Vec<RustNickelDriftCandidate> {
     // 1. Extract all supported Nickel contract predicates deterministically.
     let mut nickel_preds: Vec<ExtractedNickelPredicate> = Vec::new();
     for (repo, path, source) in nickel_sources {
         nickel_preds.extend(extract_nickel_predicates_internal(repo, path, source));
+    }
+    if !extra_specs.is_empty() {
+        let mut seen_keys: BTreeSet<(String, String, String)> = nickel_preds
+            .iter()
+            .map(|p| {
+                (
+                    p.predicate.repo.clone(),
+                    p.predicate.path.clone(),
+                    p.predicate.symbol.clone(),
+                )
+            })
+            .collect();
+        for spec in extra_specs {
+            let key = (spec.repo.clone(), spec.path.clone(), spec.symbol.clone());
+            if seen_keys.insert(key)
+                && let Some(extracted) = lower_nickel_contract_spec(spec)
+            {
+                nickel_preds.push(extracted);
+            }
+        }
     }
     nickel_preds.sort_by(|a, b| {
         (
@@ -4574,5 +4829,65 @@ pub fn is_valid_port(port: u64) -> bool {
                 );
             }
         }
+    }
+
+    #[test]
+    fn parse_kamacite_nickel_contracts_json_extracts_and_lowers_evaluated_regexes() {
+        let json = r#"{
+            "schema_version": "kamacite.vein-nickel-contracts.v1",
+            "passed": false,
+            "files": [
+                {
+                    "source_envelope": { "path": "contracts/digest.ncl", "language": "nickel" },
+                    "bindings": [
+                        {
+                            "name": "Blake3Hex",
+                            "value_json": "{\"regex\":\"^[0-9a-f]{64}$\"}",
+                            "regex_patterns": ["^[0-9a-f]{64}$"]
+                        },
+                        {
+                            "name": "UnsupportedWildcard",
+                            "value_json": "{\"regex\":\"^.+$\"}",
+                            "regex_patterns": ["^.+$"]
+                        }
+                    ]
+                },
+                {
+                    "source_envelope": { "path": "contracts/broken.ncl", "language": "nickel" },
+                    "bindings": [],
+                    "error": "sandboxed Nickel export failed"
+                }
+            ]
+        }"#;
+        let specs =
+            parse_kamacite_nickel_contracts_json("demo", json).expect("parse kamacite json");
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].repo, "demo");
+        assert_eq!(specs[0].path, "contracts/digest.ncl");
+        assert_eq!(specs[0].symbol, "Blake3Hex");
+        assert_eq!(specs[0].regex_pattern, "^[0-9a-f]{64}$");
+
+        let rust_sources = vec![(
+            "demo".to_owned(),
+            "src/lib.rs".to_owned(),
+            "pub fn is_blake3_hex(v: &str) -> bool { v.len() == 64 && v.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) }\n".to_owned(),
+        )];
+        let groups = index_algo_functions(&rust_sources, 2);
+        let cands = find_rust_nickel_candidates_from_groups_with_specs(groups, &[], &specs);
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].nickel_site.symbol, "Blake3Hex");
+        assert_eq!(cands[0].rust_site.symbol, "is_blake3_hex");
+        assert!(
+            cands[0]
+                .equiv_probe_lean
+                .contains("theorem vein_rust_nickel_equiv")
+        );
+    }
+
+    #[test]
+    fn parse_kamacite_nickel_contracts_json_rejects_wrong_schema_version() {
+        let bad = r#"{"schema_version":"kamacite.vein-nickel-contracts.v99","files":[]}"#;
+        let err = parse_kamacite_nickel_contracts_json("demo", bad).unwrap_err();
+        assert!(err.contains("unsupported Kamacite Nickel contracts schema_version"));
     }
 }

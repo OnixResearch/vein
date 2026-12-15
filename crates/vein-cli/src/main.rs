@@ -66,8 +66,9 @@ use vein_core::fleet_index::{FleetLeafIndex, LeafCrateInput, parse_lib_target};
 use vein_core::index::{AnalysisConfig, AnalysisReport, BlockDetectionPolicy};
 use vein_core::lang::lean_elab::LEAN_ELAB_DUMPER_SCRIPT;
 use vein_core::nickel_rust_equiv::{
-    NickelTighteningPlan, RustNickelDriftCandidate, RustNickelDriftFinding,
+    NickelContractSpec, NickelTighteningPlan, RustNickelDriftCandidate, RustNickelDriftFinding,
     build_rust_nickel_finding_with_counterexample, find_rust_nickel_candidates_from_groups,
+    find_rust_nickel_candidates_from_groups_with_specs, parse_kamacite_nickel_contracts_json,
     plan_rust_nickel_tightening, plan_rust_repairs_from_nickel_drift,
     render_rust_nickel_equiv_certs_bundle, rust_nickel_probe_fingerprint,
 };
@@ -2158,7 +2159,7 @@ fn filter_report_by_diff(report: &mut AnalysisReport, diff_ranges: &RepoDiffRang
     });
 }
 
-fn resolve_external_tool(name: &str, fallback_target_rel: &str) -> Option<PathBuf> {
+fn resolve_external_tool(name: &str, fallback_target_rels: &[&str]) -> Option<PathBuf> {
     if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
             let candidate = dir.join(name);
@@ -2169,11 +2170,13 @@ fn resolve_external_tool(name: &str, fallback_target_rel: &str) -> Option<PathBu
     }
     if let Some(home) = std::env::var_os("HOME") {
         let home_dir = PathBuf::from(home);
-        for rel in [
-            format!(".local/bin/{name}"),
-            format!(".cargo/bin/{name}"),
-            fallback_target_rel.to_owned(),
-        ] {
+        for rel in [format!(".local/bin/{name}"), format!(".cargo/bin/{name}")] {
+            let candidate = home_dir.join(rel);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        for rel in fallback_target_rels {
             let candidate = home_dir.join(rel);
             if candidate.is_file() {
                 return Some(candidate);
@@ -2183,12 +2186,57 @@ fn resolve_external_tool(name: &str, fallback_target_rel: &str) -> Option<PathBu
     None
 }
 
-fn run_compiler_lab_audit(cert_abs: &Path) -> Result<Option<serde_json::Value>, String> {
-    let clab = resolve_external_tool(
+fn resolve_compiler_lab() -> Option<PathBuf> {
+    resolve_external_tool(
         "compiler-lab",
-        ".cache/compiler-lab-target-w23/debug/compiler-lab",
+        &[
+            ".cache/compiler-lab-target-w38/debug/compiler-lab",
+            ".cache/compiler-lab-target-w23/debug/compiler-lab",
+        ],
     )
-    .ok_or_else(|| {
+}
+
+fn resolve_kamacite_validate() -> Option<PathBuf> {
+    resolve_external_tool(
+        "kamacite-validate",
+        &[
+            ".cache/kamacite-target-w38/debug/kamacite-validate",
+            ".cache/kamacite-target-w23/debug/kamacite-validate",
+        ],
+    )
+    .or_else(|| {
+        resolve_external_tool(
+            "kamacite",
+            &[
+                ".cache/kamacite-target-w38/debug/kamacite",
+                ".cache/kamacite-target-w23/debug/kamacite",
+            ],
+        )
+    })
+}
+
+fn resolve_nickel_binary() -> Option<PathBuf> {
+    if let Some(found) = resolve_external_tool("nickel", &[]) {
+        return Some(found);
+    }
+    let entries = fs::read_dir("/nix/store").ok()?;
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.contains("-nickel-") && !name_str.ends_with(".drv") {
+            let bin = entry.path().join("bin/nickel");
+            if bin.is_file() {
+                candidates.push(bin);
+            }
+        }
+    }
+    candidates.sort();
+    candidates.pop()
+}
+
+fn run_compiler_lab_audit(cert_abs: &Path) -> Result<Option<serde_json::Value>, String> {
+    let clab = resolve_compiler_lab().ok_or_else(|| {
         "`compiler-lab` binary not found in PATH or ~/.local/bin for --verify-compiler-lab"
             .to_owned()
     })?;
@@ -2264,14 +2312,10 @@ fn run_kamacite_proof_cert_receipt(
     cert_logical_path: Option<&str>,
     lean_bin: &Path,
     summary_json: &serde_json::Value,
+    compiler_lab_audit: Option<&serde_json::Value>,
     receipt_out: &Path,
 ) -> Result<String, String> {
-    let kamacite = resolve_external_tool(
-        "kamacite-validate",
-        ".cache/kamacite-target-w23/debug/kamacite-validate",
-    )
-    .or_else(|| resolve_external_tool("kamacite", ".cache/kamacite-target-w23/debug/kamacite"))
-    .ok_or_else(|| {
+    let kamacite = resolve_kamacite_validate().ok_or_else(|| {
         "`kamacite-validate` binary not found in PATH or ~/.local/bin for --emit-kamacite-receipt"
             .to_owned()
     })?;
@@ -2304,20 +2348,66 @@ fn run_kamacite_proof_cert_receipt(
             .map_err(|e| format!("failed to serialize kamacite summary: {e}"))?,
     )
     .map_err(|e| format!("failed to write temp kamacite summary: {e}"))?;
+    let audit_tmp = if let Some(audit_val) = compiler_lab_audit {
+        let path = std::env::temp_dir().join(format!(
+            "vein-kamacite-clab-audit-{}-{seq}.json",
+            std::process::id()
+        ));
+        let bytes = serde_json::to_vec_pretty(audit_val).map_err(|e| {
+            let _ = fs::remove_file(&summary_tmp);
+            format!("failed to serialize compiler-lab audit: {e}")
+        })?;
+        fs::write(&path, bytes).map_err(|e| {
+            let _ = fs::remove_file(&summary_tmp);
+            format!("failed to write temp compiler-lab audit: {e}")
+        })?;
+        Some(path)
+    } else {
+        None
+    };
     let mut cmd = Command::new(&kamacite);
     cmd.args(["validate-vein-proof-cert", "--cert"])
         .arg(cert_abs);
     if let Some(logical) = cert_logical_path {
         cmd.args(["--cert-logical-path", logical]);
     }
-    let k_out = cmd
-        .arg("--summary")
+    cmd.arg("--summary")
         .arg(&summary_tmp)
-        .args(["--lean-version", &lean_ver, "--out"])
+        .args(["--lean-version", &lean_ver]);
+    if let Some(audit_path) = &audit_tmp {
+        cmd.arg("--compiler-lab-audit").arg(audit_path);
+    }
+    let mut k_out = cmd
+        .arg("--out")
         .arg(receipt_out)
         .output()
-        .map_err(|e| format!("failed to run {}: {e}", kamacite.display()))?;
+        .map_err(|e| format!("failed to run {}: {e}", kamacite.display()));
+    if let Ok(ref out) = k_out
+        && !out.status.success()
+        && audit_tmp.is_some()
+        && String::from_utf8_lossy(&out.stderr)
+            .contains("unknown validate-vein-proof-cert argument: --compiler-lab-audit")
+    {
+        let mut fallback = Command::new(&kamacite);
+        fallback
+            .args(["validate-vein-proof-cert", "--cert"])
+            .arg(cert_abs);
+        if let Some(logical) = cert_logical_path {
+            fallback.args(["--cert-logical-path", logical]);
+        }
+        k_out = fallback
+            .arg("--summary")
+            .arg(&summary_tmp)
+            .args(["--lean-version", &lean_ver, "--out"])
+            .arg(receipt_out)
+            .output()
+            .map_err(|e| format!("failed to run {}: {e}", kamacite.display()));
+    }
     let _ = fs::remove_file(&summary_tmp);
+    if let Some(audit_path) = &audit_tmp {
+        let _ = fs::remove_file(audit_path);
+    }
+    let k_out = k_out?;
     if !k_out.status.success() {
         let stderr = String::from_utf8_lossy(&k_out.stderr);
         let stdout = String::from_utf8_lossy(&k_out.stdout);
@@ -2329,6 +2419,82 @@ fn run_kamacite_proof_cert_receipt(
         ));
     }
     Ok(receipt_out.to_string_lossy().into_owned())
+}
+
+fn run_kamacite_export_nickel_contracts(
+    repo_roots: &BTreeMap<String, PathBuf>,
+    nickel_sources: &[(String, String, String)],
+) -> Result<Vec<NickelContractSpec>, String> {
+    if nickel_sources.is_empty() {
+        return Ok(Vec::new());
+    }
+    let kamacite = resolve_kamacite_validate().ok_or_else(|| {
+        "`kamacite-validate` binary not found in PATH or ~/.local/bin for --use-kamacite-nickel"
+            .to_owned()
+    })?;
+    let nickel_eval = resolve_nickel_binary();
+
+    let mut files_by_repo: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (repo, path, _) in nickel_sources {
+        files_by_repo
+            .entry(repo.as_str())
+            .or_default()
+            .push(path.as_str());
+    }
+
+    let mut all_specs = Vec::new();
+    for (repo, mut rel_paths) in files_by_repo {
+        let Some(repo_root) = repo_roots.get(repo) else {
+            continue;
+        };
+        rel_paths.sort_unstable();
+        rel_paths.dedup();
+        let mut cmd = Command::new(&kamacite);
+        cmd.current_dir(repo_root).arg("export-nickel-contracts");
+        for rel in &rel_paths {
+            cmd.arg("--file").arg(rel);
+        }
+        if let Some(eval_bin) = &nickel_eval {
+            cmd.arg("--evaluator-command").arg(eval_bin);
+        }
+        let out = cmd
+            .output()
+            .map_err(|e| format!("failed to run {}: {e}", kamacite.display()))?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if stdout.trim().is_empty() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(format!(
+                "kamacite export-nickel-contracts failed for `{repo}` ({}): {}",
+                out.status,
+                stderr.trim()
+            ));
+        }
+        let specs = parse_kamacite_nickel_contracts_json(repo, &stdout).map_err(|parse_err| {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if stderr.trim().is_empty() {
+                parse_err
+            } else {
+                format!("{parse_err} (stderr: {})", stderr.trim())
+            }
+        })?;
+        all_specs.extend(specs);
+    }
+
+    all_specs.sort_by(|a, b| {
+        (
+            a.repo.as_str(),
+            a.path.as_str(),
+            a.symbol.as_str(),
+            a.regex_pattern.as_str(),
+        )
+            .cmp(&(
+                b.repo.as_str(),
+                b.path.as_str(),
+                b.symbol.as_str(),
+                b.regex_pattern.as_str(),
+            ))
+    });
+    Ok(all_specs)
 }
 
 struct RustNickelProbeOutcome {
@@ -2455,6 +2621,7 @@ fn verify_rust_from_nickel_repairs(
     lean_bin: &Path,
     plans: Vec<RustDriftRepairPlan>,
     nickel_sources: &[(String, String, String)],
+    kamacite_specs: &[NickelContractSpec],
     min_nodes: usize,
 ) -> Vec<RustDriftRepairPlan> {
     if plans.is_empty() {
@@ -2479,9 +2646,10 @@ fn verify_rust_from_nickel_repairs(
             plan.repaired_source.clone(),
         )];
         let rust_groups = parallel_index_algo_groups(&repaired_rust, min_nodes.min(1));
-        let candidates = find_rust_nickel_candidates_from_groups(
+        let candidates = find_rust_nickel_candidates_from_groups_with_specs(
             rust_groups,
             std::slice::from_ref(paired_nickel),
+            kamacite_specs,
         );
         let Some(cand) = candidates.iter().find(|c| {
             c.rust_site.repo == plan.repo
@@ -2625,11 +2793,20 @@ fn run_check_rust_nickel_drift(cli: &CliArgs) -> Result<(), String> {
         }
     }
     let min_nodes = cli.min_tokens.unwrap_or(3);
+    let kamacite_specs = if cli.use_kamacite_nickel && !nickel_sources.is_empty() {
+        run_kamacite_export_nickel_contracts(&walked.repo_roots, &nickel_sources)?
+    } else {
+        Vec::new()
+    };
     let mut candidates = if nickel_sources.is_empty() {
         Vec::new()
     } else {
         let rust_groups = parallel_index_algo_groups(&rust_sources, min_nodes);
-        find_rust_nickel_candidates_from_groups(rust_groups, &nickel_sources)
+        find_rust_nickel_candidates_from_groups_with_specs(
+            rust_groups,
+            &nickel_sources,
+            &kamacite_specs,
+        )
     };
     if diff_ranges.is_some() {
         candidates.retain(|c| {
@@ -2780,6 +2957,7 @@ fn run_check_rust_nickel_drift(cli: &CliArgs) -> Result<(), String> {
                     logical_cert.as_deref(),
                     &lean_bin,
                     &summary_json,
+                    compiler_lab_audit.as_ref(),
                     receipt_out,
                 )?);
             }
@@ -3146,9 +3324,17 @@ fn run_fix_all_drift(cli: &CliArgs) -> Result<(), String> {
     // Stage 2: Rust <-> Nickel bidirectional repair on post-Stage-1 Rust sources:
     //   2a) Repair standalone Rust validators strictly weaker than paired Nickel contracts.
     //   2b) Tighten Nickel contracts strictly weaker than paired Rust validators.
+    let kamacite_specs = if cli.use_kamacite_nickel && !nickel_sources.is_empty() {
+        run_kamacite_export_nickel_contracts(&walked.repo_roots, &nickel_sources)?
+    } else {
+        Vec::new()
+    };
     let rust_groups_after = parallel_index_algo_groups(&rust_sources, min_nodes);
-    let mut rn_candidates =
-        find_rust_nickel_candidates_from_groups(rust_groups_after, &nickel_sources);
+    let mut rn_candidates = find_rust_nickel_candidates_from_groups_with_specs(
+        rust_groups_after,
+        &nickel_sources,
+        &kamacite_specs,
+    );
     if diff_ranges.is_some() {
         rn_candidates.retain(|c| {
             site_matches_diff_filter(
@@ -3174,6 +3360,7 @@ fn run_fix_all_drift(cli: &CliArgs) -> Result<(), String> {
         &lean_bin,
         planned_rust_from_rn,
         &nickel_sources,
+        &kamacite_specs,
         min_nodes,
     );
     let rn_rust_edits: Vec<FileEdit> = verified_rust_from_rn
@@ -3202,8 +3389,11 @@ fn run_fix_all_drift(cli: &CliArgs) -> Result<(), String> {
 
     // Stage 3: Post-fix Rust <-> Nickel convergence check + optional cert & Kamacite receipt.
     let final_rust_groups = parallel_index_algo_groups(&rust_sources, min_nodes);
-    let final_rn_candidates =
-        find_rust_nickel_candidates_from_groups(final_rust_groups, &nickel_sources);
+    let final_rn_candidates = find_rust_nickel_candidates_from_groups_with_specs(
+        final_rust_groups,
+        &nickel_sources,
+        &kamacite_specs,
+    );
     let final_rn_findings = if final_rn_candidates.is_empty() {
         Vec::new()
     } else {
@@ -3263,6 +3453,7 @@ fn run_fix_all_drift(cli: &CliArgs) -> Result<(), String> {
                     logical_cert.as_deref(),
                     &lean_bin,
                     &summary_json,
+                    compiler_lab_audit.as_ref(),
                     receipt_out,
                 )?);
             }
@@ -3818,6 +4009,7 @@ fn run_consolidate_algo_equiv(cli: &CliArgs) -> Result<(), String> {
             Some(cert_rel),
             &lean_bin,
             &summary_json,
+            compiler_lab_report.as_ref(),
             receipt_out,
         )?);
     }
