@@ -15,6 +15,45 @@ pub enum OutputFormat {
     Sarif,
 }
 
+/// Top-level execution mode dispatched by `vein`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CliMode {
+    Scan,
+    EmitLeanDumper,
+    ApplyEdits,
+    BuildFleetIndex,
+    FleetIndex,
+    EmitNickelContracts,
+    CheckSchemaDrift,
+    AuditArch,
+    FixAllDrift,
+    CheckRustNickelDrift,
+    FindAlgoEquiv,
+    FindSemanticDrift,
+    ConsolidateAlgoEquiv,
+}
+
+impl CliMode {
+    /// Canonical CLI flag spelling for this execution mode.
+    pub fn flag_name(self) -> &'static str {
+        match self {
+            CliMode::Scan => "default scan",
+            CliMode::EmitLeanDumper => "--emit-lean-dumper",
+            CliMode::ApplyEdits => "--apply-edits",
+            CliMode::BuildFleetIndex => "--build-fleet-index",
+            CliMode::FleetIndex => "--fleet-index",
+            CliMode::EmitNickelContracts => "--emit-nickel-contracts",
+            CliMode::CheckSchemaDrift => "--check-schema-drift",
+            CliMode::AuditArch => "--audit-arch",
+            CliMode::FixAllDrift => "--fix-all-drift",
+            CliMode::CheckRustNickelDrift => "--check-rust-nickel-drift",
+            CliMode::FindAlgoEquiv => "--find-algo-equiv",
+            CliMode::FindSemanticDrift => "--find-semantic-drift",
+            CliMode::ConsolidateAlgoEquiv => "--consolidate-algo-equiv",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExtractMode {
     Off,
@@ -666,6 +705,8 @@ pub struct CliArgs {
     pub format: OutputFormat,
     pub cross_repo: Option<CrossRepoPolicy>,
     pub extract_mode: ExtractMode,
+    /// Whether `--extract` / `--fix` was explicitly passed on the command line.
+    pub extract_requested: bool,
     /// Serialized `Vec<FileEdit>` JSON file to apply directly (`--apply-edits`).
     pub apply_edits: Option<PathBuf>,
     pub verify_mode: VerifyMode,
@@ -809,6 +850,225 @@ impl CliArgs {
     pub fn dep_public_only(&self) -> bool {
         self.deps != DepsMode::None && !self.include_private_deps
     }
+
+    /// Resolve the single top-level execution mode, failing closed when two or more
+    /// mutually exclusive specialized modes are specified simultaneously.
+    pub fn resolve_mode(&self) -> Result<CliMode, String> {
+        let mut active = Vec::new();
+        if self.emit_lean_dumper.is_some() {
+            active.push(CliMode::EmitLeanDumper);
+        }
+        if self.apply_edits.is_some() {
+            active.push(CliMode::ApplyEdits);
+        }
+        if self.build_fleet_index.is_some() {
+            active.push(CliMode::BuildFleetIndex);
+        }
+        if self.fleet_index.is_some() {
+            active.push(CliMode::FleetIndex);
+        }
+        if self.emit_nickel_contracts.is_some() {
+            active.push(CliMode::EmitNickelContracts);
+        }
+        if self.check_schema_drift {
+            active.push(CliMode::CheckSchemaDrift);
+        }
+        if self.audit_arch {
+            active.push(CliMode::AuditArch);
+        }
+        if self.fix_all_drift {
+            active.push(CliMode::FixAllDrift);
+        }
+        if self.check_rust_nickel_drift {
+            active.push(CliMode::CheckRustNickelDrift);
+        }
+        if self.find_algo_equiv {
+            active.push(CliMode::FindAlgoEquiv);
+        }
+        if self.find_semantic_drift {
+            active.push(CliMode::FindSemanticDrift);
+        }
+        if self.consolidate_algo_equiv {
+            active.push(CliMode::ConsolidateAlgoEquiv);
+        }
+
+        match active.as_slice() {
+            [] => Ok(CliMode::Scan),
+            [only] => Ok(*only),
+            many => {
+                let names: Vec<&'static str> = many.iter().map(|m| m.flag_name()).collect();
+                Err(format!(
+                    "mutually exclusive execution modes cannot be combined: {}",
+                    names.join(", ")
+                ))
+            }
+        }
+    }
+}
+
+/// Exhaustively validate that the resolved [`CliMode`] and all mode-sensitive action,
+/// filter, ratchet, and output flags are mutually compatible.
+pub fn validate_mode_flags(cli: &CliArgs) -> Result<(), String> {
+    let mode = cli.resolve_mode()?;
+
+    if mode != CliMode::Scan {
+        if cli.extract_requested {
+            return Err(format!(
+                "--extract cannot be combined with {}",
+                mode.flag_name()
+            ));
+        }
+        if cli.extract_to.is_some() {
+            return Err(format!(
+                "--extract-to cannot be combined with {}",
+                mode.flag_name()
+            ));
+        }
+        if cli.extract_nickel.is_some() {
+            return Err(format!(
+                "--extract-nickel cannot be combined with {}",
+                mode.flag_name()
+            ));
+        }
+        if cli.extract_lean.is_some() {
+            return Err(format!(
+                "--extract-lean cannot be combined with {}",
+                mode.flag_name()
+            ));
+        }
+    }
+
+    if cli.diff_base.is_some() {
+        match mode {
+            CliMode::Scan
+            | CliMode::FindSemanticDrift
+            | CliMode::FindAlgoEquiv
+            | CliMode::ConsolidateAlgoEquiv
+            | CliMode::CheckRustNickelDrift
+            | CliMode::FixAllDrift => {}
+            CliMode::EmitLeanDumper
+            | CliMode::ApplyEdits
+            | CliMode::BuildFleetIndex
+            | CliMode::FleetIndex
+            | CliMode::EmitNickelContracts
+            | CliMode::CheckSchemaDrift
+            | CliMode::AuditArch => {
+                return Err(format!(
+                    "--diff-base is not supported with {}",
+                    mode.flag_name()
+                ));
+            }
+        }
+    }
+
+    if cli.extract_mode == ExtractMode::Apply {
+        match mode {
+            CliMode::Scan | CliMode::FixAllDrift | CliMode::ConsolidateAlgoEquiv => {}
+            CliMode::FindSemanticDrift => {
+                if !cli.fix_semantic_drift {
+                    return Err(
+                        "--apply with --find-semantic-drift requires --fix-semantic-drift"
+                            .to_owned(),
+                    );
+                }
+            }
+            CliMode::CheckRustNickelDrift => {
+                if !cli.fix_rust_nickel_drift {
+                    return Err(
+                        "--apply with --check-rust-nickel-drift requires --fix-rust-nickel-drift"
+                            .to_owned(),
+                    );
+                }
+            }
+            CliMode::EmitLeanDumper
+            | CliMode::ApplyEdits
+            | CliMode::BuildFleetIndex
+            | CliMode::FleetIndex
+            | CliMode::EmitNickelContracts
+            | CliMode::CheckSchemaDrift
+            | CliMode::AuditArch
+            | CliMode::FindAlgoEquiv => {
+                return Err(format!(
+                    "--apply is not supported with {}",
+                    mode.flag_name()
+                ));
+            }
+        }
+    }
+
+    if cli.baseline.is_some() {
+        match mode {
+            CliMode::Scan => {}
+            CliMode::EmitLeanDumper
+            | CliMode::ApplyEdits
+            | CliMode::BuildFleetIndex
+            | CliMode::FleetIndex
+            | CliMode::EmitNickelContracts
+            | CliMode::CheckSchemaDrift
+            | CliMode::AuditArch
+            | CliMode::FixAllDrift
+            | CliMode::CheckRustNickelDrift
+            | CliMode::FindAlgoEquiv
+            | CliMode::FindSemanticDrift
+            | CliMode::ConsolidateAlgoEquiv => {
+                return Err(format!(
+                    "--baseline is only supported in default scan mode, not with {}",
+                    mode.flag_name()
+                ));
+            }
+        }
+    }
+
+    if cli.save_baseline.is_some() {
+        match mode {
+            CliMode::Scan => {}
+            CliMode::EmitLeanDumper
+            | CliMode::ApplyEdits
+            | CliMode::BuildFleetIndex
+            | CliMode::FleetIndex
+            | CliMode::EmitNickelContracts
+            | CliMode::CheckSchemaDrift
+            | CliMode::AuditArch
+            | CliMode::FixAllDrift
+            | CliMode::CheckRustNickelDrift
+            | CliMode::FindAlgoEquiv
+            | CliMode::FindSemanticDrift
+            | CliMode::ConsolidateAlgoEquiv => {
+                return Err(format!(
+                    "--save-baseline is only supported in default scan mode, not with {}",
+                    mode.flag_name()
+                ));
+            }
+        }
+    }
+
+    if cli.format == OutputFormat::Sarif {
+        match mode {
+            CliMode::Scan => {
+                if cli.extract_mode != ExtractMode::Off {
+                    return Err("--sarif cannot be combined with --extract/--apply".to_owned());
+                }
+            }
+            CliMode::CheckRustNickelDrift | CliMode::FindAlgoEquiv | CliMode::FindSemanticDrift => {
+            }
+            CliMode::EmitLeanDumper
+            | CliMode::ApplyEdits
+            | CliMode::BuildFleetIndex
+            | CliMode::FleetIndex
+            | CliMode::EmitNickelContracts
+            | CliMode::CheckSchemaDrift
+            | CliMode::AuditArch
+            | CliMode::FixAllDrift
+            | CliMode::ConsolidateAlgoEquiv => {
+                return Err(format!(
+                    "--sarif cannot be combined with {}",
+                    mode.flag_name()
+                ));
+            }
+        }
+    }
+
+    Ok(())
 }
 
 impl From<RawArgs> for CliArgs {
@@ -879,6 +1139,7 @@ impl From<RawArgs> for CliArgs {
             },
             cross_repo,
             extract_mode,
+            extract_requested: raw.extract,
             apply_edits: raw.apply_edits,
             verify_mode,
             extract_to: raw.extract_to,
@@ -1042,19 +1303,27 @@ fn resolve_languages(choices: &[LanguageChoice]) -> BTreeSet<SourceLanguage> {
 
 /// Parse process arguments, exiting with `clap`'s usage error (code 2) on failure.
 pub fn parse_env() -> CliArgs {
-    RawArgs::parse().into()
+    let cli: CliArgs = RawArgs::parse().into();
+    if let Err(msg) = validate_mode_flags(&cli) {
+        eprintln!("vein: {msg}");
+        std::process::exit(2);
+    }
+    cli
 }
 
-/// Parse an explicit argument list (excluding the binary name).
+/// Parse an explicit argument list (excluding the binary name) and validate mode/flag
+/// compatibility.
 #[cfg(test)]
 fn parse_args_from<I>(args: I) -> Result<CliArgs, String>
 where
     I: IntoIterator<Item = String>,
 {
     let argv = std::iter::once("vein".to_owned()).chain(args);
-    RawArgs::try_parse_from(argv)
+    let cli: CliArgs = RawArgs::try_parse_from(argv)
         .map(CliArgs::from)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    validate_mode_flags(&cli)?;
+    Ok(cli)
 }
 
 #[cfg(test)]
@@ -1880,5 +2149,368 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    fn parse_err(args: &[&str]) -> String {
+        parse_args_from(args.iter().map(|s| (*s).to_owned()))
+            .expect_err(&format!("expected CLI error for {args:?}"))
+    }
+
+    #[test]
+    fn wave37_resolve_mode_covers_all_13_modes() {
+        assert_eq!(parse(&["/tmp/r"]).resolve_mode(), Ok(CliMode::Scan));
+        assert_eq!(
+            parse(&["--emit-lean-dumper", "/tmp/d.lean"]).resolve_mode(),
+            Ok(CliMode::EmitLeanDumper)
+        );
+        assert_eq!(
+            parse(&["--apply-edits", "/tmp/e.json"]).resolve_mode(),
+            Ok(CliMode::ApplyEdits)
+        );
+        assert_eq!(
+            parse(&["--build-fleet-index", "/tmp/idx.json", "/tmp/r"]).resolve_mode(),
+            Ok(CliMode::BuildFleetIndex)
+        );
+        assert_eq!(
+            parse(&["--fleet-index", "/tmp/idx.json", "/tmp/r"]).resolve_mode(),
+            Ok(CliMode::FleetIndex)
+        );
+        assert_eq!(
+            parse(&["--emit-nickel-contracts", "/tmp/out", "/tmp/r"]).resolve_mode(),
+            Ok(CliMode::EmitNickelContracts)
+        );
+        assert_eq!(
+            parse(&["--check-schema-drift", "/tmp/r"]).resolve_mode(),
+            Ok(CliMode::CheckSchemaDrift)
+        );
+        assert_eq!(
+            parse(&["--audit-arch", "/tmp/r"]).resolve_mode(),
+            Ok(CliMode::AuditArch)
+        );
+        assert_eq!(
+            parse(&["--fix-all-drift", "/tmp/r"]).resolve_mode(),
+            Ok(CliMode::FixAllDrift)
+        );
+        assert_eq!(
+            parse(&["--check-rust-nickel-drift", "/tmp/r"]).resolve_mode(),
+            Ok(CliMode::CheckRustNickelDrift)
+        );
+        assert_eq!(
+            parse(&["--find-algo-equiv", "/tmp/r"]).resolve_mode(),
+            Ok(CliMode::FindAlgoEquiv)
+        );
+        assert_eq!(
+            parse(&["--find-semantic-drift", "/tmp/r"]).resolve_mode(),
+            Ok(CliMode::FindSemanticDrift)
+        );
+        assert_eq!(
+            parse(&["--consolidate-algo-equiv", "/tmp/r"]).resolve_mode(),
+            Ok(CliMode::ConsolidateAlgoEquiv)
+        );
+    }
+
+    #[test]
+    fn wave37_mutually_exclusive_modes_fail_closed() {
+        let pairs: &[(&[&str], &str, &str)] = &[
+            (
+                &["--fix-all-drift", "--consolidate-algo-equiv", "/tmp/r"],
+                "--fix-all-drift",
+                "--consolidate-algo-equiv",
+            ),
+            (
+                &["--find-semantic-drift", "--find-algo-equiv", "/tmp/r"],
+                "--find-algo-equiv",
+                "--find-semantic-drift",
+            ),
+            (
+                &["--audit-arch", "--check-schema-drift", "/tmp/r"],
+                "--check-schema-drift",
+                "--audit-arch",
+            ),
+            (
+                &[
+                    "--emit-lean-dumper",
+                    "/tmp/d.lean",
+                    "--audit-arch",
+                    "/tmp/r",
+                ],
+                "--emit-lean-dumper",
+                "--audit-arch",
+            ),
+            (
+                &[
+                    "--apply-edits",
+                    "/tmp/e.json",
+                    "--check-rust-nickel-drift",
+                    "/tmp/r",
+                ],
+                "--apply-edits",
+                "--check-rust-nickel-drift",
+            ),
+            (
+                &[
+                    "--emit-nickel-contracts",
+                    "/tmp/out",
+                    "--check-schema-drift",
+                    "/tmp/r",
+                ],
+                "--emit-nickel-contracts",
+                "--check-schema-drift",
+            ),
+            (
+                &[
+                    "--fleet-index",
+                    "/tmp/idx.json",
+                    "--find-semantic-drift",
+                    "/tmp/r",
+                ],
+                "--fleet-index",
+                "--find-semantic-drift",
+            ),
+            (
+                &["--fix-all-drift", "--check-rust-nickel-drift", "/tmp/r"],
+                "--fix-all-drift",
+                "--check-rust-nickel-drift",
+            ),
+        ];
+        for (args, flag_a, flag_b) in pairs {
+            let err = parse_err(args);
+            assert!(
+                err.contains("mutually exclusive") && err.contains(flag_a) && err.contains(flag_b),
+                "unexpected error for {args:?}: {err}"
+            );
+        }
+
+        // `--build-fleet-index` + `--fleet-index` is rejected by clap directly.
+        assert!(
+            parse_args_from(
+                [
+                    "--build-fleet-index",
+                    "/tmp/a.json",
+                    "--fleet-index",
+                    "/tmp/b.json",
+                    "/tmp/r",
+                ]
+                .map(str::to_owned)
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn wave37_extract_flags_rejected_on_specialized_modes() {
+        for args in [
+            &["--extract", "--audit-arch", "/tmp/r"][..],
+            &["--extract", "--apply", "--consolidate-algo-equiv", "/tmp/r"][..],
+            &[
+                "--extract-to",
+                "src/shared.rs",
+                "--find-algo-equiv",
+                "/tmp/r",
+            ][..],
+            &[
+                "--extract-nickel",
+                "w/shared.ncl",
+                "--check-schema-drift",
+                "/tmp/r",
+            ][..],
+            &[
+                "--extract-lean",
+                "lean/Shared.lean",
+                "--fix-all-drift",
+                "/tmp/r",
+            ][..],
+        ] {
+            let err = parse_err(args);
+            assert!(
+                err.contains("cannot be combined with"),
+                "unexpected error for {args:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn wave37_diff_base_mode_validation() {
+        // Supported modes.
+        for args in [
+            &["--diff-base", "HEAD", "/tmp/r"][..],
+            &["--extract", "--diff-base", "HEAD", "/tmp/r"][..],
+            &["--find-semantic-drift", "--diff-base", "HEAD", "/tmp/r"][..],
+            &["--find-algo-equiv", "--diff-base", "HEAD", "/tmp/r"][..],
+            &["--consolidate-algo-equiv", "--diff-base", "HEAD", "/tmp/r"][..],
+            &["--check-rust-nickel-drift", "--diff-base", "HEAD", "/tmp/r"][..],
+            &["--fix-all-drift", "--diff-base", "HEAD", "/tmp/r"][..],
+        ] {
+            assert_eq!(parse(args).diff_base.as_deref(), Some("HEAD"));
+        }
+
+        // Unsupported modes.
+        for args in [
+            &["--audit-arch", "--diff-base", "HEAD", "/tmp/r"][..],
+            &["--check-schema-drift", "--diff-base", "HEAD", "/tmp/r"][..],
+            &[
+                "--build-fleet-index",
+                "/tmp/idx.json",
+                "--diff-base",
+                "HEAD",
+                "/tmp/r",
+            ][..],
+            &[
+                "--fleet-index",
+                "/tmp/idx.json",
+                "--diff-base",
+                "HEAD",
+                "/tmp/r",
+            ][..],
+            &["--apply-edits", "/tmp/e.json", "--diff-base", "HEAD"][..],
+            &[
+                "--emit-nickel-contracts",
+                "/tmp/out",
+                "--diff-base",
+                "HEAD",
+                "/tmp/r",
+            ][..],
+            &["--emit-lean-dumper", "/tmp/d.lean", "--diff-base", "HEAD"][..],
+        ] {
+            let err = parse_err(args);
+            assert!(
+                err.contains("--diff-base is not supported with"),
+                "unexpected error for {args:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn wave37_apply_mode_validation() {
+        // Supported apply-capable invocations.
+        for args in [
+            &["--apply", "/tmp/r"][..],
+            &["--extract", "--apply", "/tmp/r"][..],
+            &["--extract-to", "src/s.rs", "--apply", "/tmp/r"][..],
+            &["--extract-nickel", "w/s.ncl", "--apply", "/tmp/r"][..],
+            &["--extract-lean", "lean/S.lean", "--apply", "/tmp/r"][..],
+            &["--fix-all-drift", "--apply", "/tmp/r"][..],
+            &["--consolidate-algo-equiv", "--apply", "/tmp/r"][..],
+            &[
+                "--find-semantic-drift",
+                "--fix-semantic-drift",
+                "--apply",
+                "/tmp/r",
+            ][..],
+            &[
+                "--check-rust-nickel-drift",
+                "--fix-rust-nickel-drift",
+                "--apply",
+                "/tmp/r",
+            ][..],
+        ] {
+            assert_eq!(parse(args).extract_mode, ExtractMode::Apply);
+        }
+
+        // Unsupported `--apply` combinations.
+        let sem_err = parse_err(&["--find-semantic-drift", "--apply", "/tmp/r"]);
+        assert!(sem_err.contains("--fix-semantic-drift"), "{sem_err}");
+
+        let rn_err = parse_err(&["--check-rust-nickel-drift", "--apply", "/tmp/r"]);
+        assert!(rn_err.contains("--fix-rust-nickel-drift"), "{rn_err}");
+
+        for args in [
+            &["--audit-arch", "--apply", "/tmp/r"][..],
+            &["--check-schema-drift", "--apply", "/tmp/r"][..],
+            &["--find-algo-equiv", "--apply", "/tmp/r"][..],
+            &["--build-fleet-index", "/tmp/idx.json", "--apply", "/tmp/r"][..],
+            &["--fleet-index", "/tmp/idx.json", "--apply", "/tmp/r"][..],
+            &["--apply-edits", "/tmp/e.json", "--apply"][..],
+            &["--emit-nickel-contracts", "/tmp/out", "--apply", "/tmp/r"][..],
+            &["--emit-lean-dumper", "/tmp/d.lean", "--apply"][..],
+        ] {
+            let err = parse_err(args);
+            assert!(
+                err.contains("--apply is not supported with"),
+                "unexpected error for {args:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn wave37_baseline_and_save_baseline_only_allowed_in_scan_mode() {
+        // Supported in default scan (and scan + extract).
+        assert!(
+            parse(&["--baseline", "/tmp/b.json", "/tmp/r"])
+                .baseline
+                .is_some()
+        );
+        assert!(
+            parse(&["--save-baseline", "/tmp/b.json", "/tmp/r"])
+                .save_baseline
+                .is_some()
+        );
+        assert!(
+            parse(&["--extract", "--baseline", "/tmp/b.json", "/tmp/r"])
+                .baseline
+                .is_some()
+        );
+
+        let specialized: &[&[&str]] = &[
+            &["--emit-lean-dumper", "/tmp/d.lean"],
+            &["--apply-edits", "/tmp/e.json"],
+            &["--build-fleet-index", "/tmp/idx.json", "/tmp/r"],
+            &["--fleet-index", "/tmp/idx.json", "/tmp/r"],
+            &["--emit-nickel-contracts", "/tmp/out", "/tmp/r"],
+            &["--check-schema-drift", "/tmp/r"],
+            &["--audit-arch", "/tmp/r"],
+            &["--fix-all-drift", "/tmp/r"],
+            &["--check-rust-nickel-drift", "/tmp/r"],
+            &["--find-algo-equiv", "/tmp/r"],
+            &["--find-semantic-drift", "/tmp/r"],
+            &["--consolidate-algo-equiv", "/tmp/r"],
+        ];
+        for base_args in specialized {
+            for flag in ["--baseline", "--save-baseline"] {
+                let mut args = vec![flag, "/tmp/b.json"];
+                args.extend_from_slice(base_args);
+                let err = parse_err(&args);
+                assert!(
+                    err.contains(flag) && err.contains("default scan mode"),
+                    "unexpected error for {args:?}: {err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wave37_sarif_central_validation() {
+        // Supported SARIF modes.
+        for args in [
+            &["--sarif", "/tmp/r"][..],
+            &["--find-semantic-drift", "--sarif", "/tmp/r"][..],
+            &["--find-algo-equiv", "--sarif", "/tmp/r"][..],
+            &["--check-rust-nickel-drift", "--sarif", "/tmp/r"][..],
+        ] {
+            assert_eq!(parse(args).format, OutputFormat::Sarif);
+        }
+
+        // Rejected SARIF combinations.
+        for args in [
+            &["--sarif", "--extract", "/tmp/r"][..],
+            &["--sarif", "--apply", "/tmp/r"][..],
+            &["--sarif", "--extract-nickel", "w/s.ncl", "/tmp/r"][..],
+            &["--sarif", "--extract-lean", "lean/S.lean", "/tmp/r"][..],
+            &["--sarif", "--emit-lean-dumper", "/tmp/d.lean"][..],
+            &["--sarif", "--apply-edits", "/tmp/e.json"][..],
+            &["--sarif", "--build-fleet-index", "/tmp/idx.json", "/tmp/r"][..],
+            &["--sarif", "--fleet-index", "/tmp/idx.json", "/tmp/r"][..],
+            &["--sarif", "--emit-nickel-contracts", "/tmp/out", "/tmp/r"][..],
+            &["--sarif", "--check-schema-drift", "/tmp/r"][..],
+            &["--sarif", "--audit-arch", "/tmp/r"][..],
+            &["--sarif", "--fix-all-drift", "/tmp/r"][..],
+            &["--sarif", "--consolidate-algo-equiv", "/tmp/r"][..],
+        ] {
+            let err = parse_err(args);
+            assert!(
+                err.contains("--sarif cannot be combined with"),
+                "unexpected error for {args:?}: {err}"
+            );
+        }
     }
 }

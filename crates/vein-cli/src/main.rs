@@ -96,9 +96,10 @@ use crate::cache::{
     CacheKey, CacheStats, CachedDriftVerdict, DepCache, DriftProbeCache, ScanCache,
 };
 use crate::cli::{
-    BlockDetection, BlockExtractionMode, CacheOptions, CliArgs, CreateSharedCrateMode,
+    BlockDetection, BlockExtractionMode, CacheOptions, CliArgs, CliMode, CreateSharedCrateMode,
     CrossCrateMode, DepDelegationMode, DiffExplanation, ExtractMode, MethodExtractionMode,
     OutputFormat, ParameterizeMode, PrivateInlineMode, RustExtraction, SemanticMode, VerifyMode,
+    validate_mode_flags,
 };
 use crate::deps::{DepDepth, DepEcosystem, DepResolveOptions, DepsMode};
 use crate::render::{CratePlacements, LanguageCounts};
@@ -4306,45 +4307,50 @@ pub(crate) fn configure_rayon_pool(jobs: Option<usize>) -> Result<(), String> {
 }
 
 fn run(cli: &CliArgs) -> Result<(), String> {
-    if let Some(out_path) = &cli.emit_lean_dumper {
-        return run_emit_lean_dumper(out_path);
+    validate_mode_flags(cli)?;
+    let mode = cli.resolve_mode()?;
+    if mode != CliMode::EmitLeanDumper {
+        configure_rayon_pool(cli.jobs)?;
     }
-    configure_rayon_pool(cli.jobs)?;
-    if let Some(edits_path) = &cli.apply_edits {
-        return run_apply_edits(cli, edits_path);
-    }
-    if let Some(out_path) = &cli.build_fleet_index {
-        return run_build_fleet_index(cli, out_path);
-    }
-    if let Some(index_path) = &cli.fleet_index {
-        return run_check_fleet_index(cli, index_path);
-    }
-    if let Some(out_dir) = &cli.emit_nickel_contracts {
-        return run_emit_nickel_contracts(cli, out_dir);
-    }
-    if cli.check_schema_drift {
-        return run_check_schema_drift(cli);
-    }
-    if cli.audit_arch {
-        return run_audit_arch(cli);
-    }
-    if cli.fix_all_drift {
-        return run_fix_all_drift(cli);
-    }
-    if cli.check_rust_nickel_drift {
-        return run_check_rust_nickel_drift(cli);
-    }
-    if cli.find_algo_equiv {
-        return run_find_algo_equiv(cli);
-    }
-    if cli.find_semantic_drift {
-        return run_find_semantic_drift(cli);
-    }
-    if cli.consolidate_algo_equiv {
-        return run_consolidate_algo_equiv(cli);
-    }
-    if cli.format == OutputFormat::Sarif && cli.extract_mode != ExtractMode::Off {
-        return Err("--sarif cannot be combined with --extract/--apply".to_owned());
+    match mode {
+        CliMode::EmitLeanDumper => {
+            let Some(out_path) = &cli.emit_lean_dumper else {
+                return Err("--emit-lean-dumper requires an output path".to_owned());
+            };
+            return run_emit_lean_dumper(out_path);
+        }
+        CliMode::ApplyEdits => {
+            let Some(edits_path) = &cli.apply_edits else {
+                return Err("--apply-edits requires an edits JSON path".to_owned());
+            };
+            return run_apply_edits(cli, edits_path);
+        }
+        CliMode::BuildFleetIndex => {
+            let Some(out_path) = &cli.build_fleet_index else {
+                return Err("--build-fleet-index requires an output path".to_owned());
+            };
+            return run_build_fleet_index(cli, out_path);
+        }
+        CliMode::FleetIndex => {
+            let Some(index_path) = &cli.fleet_index else {
+                return Err("--fleet-index requires an index path".to_owned());
+            };
+            return run_check_fleet_index(cli, index_path);
+        }
+        CliMode::EmitNickelContracts => {
+            let Some(out_dir) = &cli.emit_nickel_contracts else {
+                return Err("--emit-nickel-contracts requires an output directory".to_owned());
+            };
+            return run_emit_nickel_contracts(cli, out_dir);
+        }
+        CliMode::CheckSchemaDrift => return run_check_schema_drift(cli),
+        CliMode::AuditArch => return run_audit_arch(cli),
+        CliMode::FixAllDrift => return run_fix_all_drift(cli),
+        CliMode::CheckRustNickelDrift => return run_check_rust_nickel_drift(cli),
+        CliMode::FindAlgoEquiv => return run_find_algo_equiv(cli),
+        CliMode::FindSemanticDrift => return run_find_semantic_drift(cli),
+        CliMode::ConsolidateAlgoEquiv => return run_consolidate_algo_equiv(cli),
+        CliMode::Scan => {}
     }
     if let Some(target) = &cli.extract_nickel {
         validate_nickel_target(target).map_err(|e| format!("--extract-nickel: {e}"))?;
