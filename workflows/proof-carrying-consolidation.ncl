@@ -188,13 +188,17 @@ let octet_seams_check = 6 in
           printf 'compiler_lab_audit=skipped\n'
         fi
       "%,
-      # 5. Kamacite Preserves/Valence proof-certificate receipt emission.
+      # 5. Kamacite Preserves/Valence proof-certificate receipt emission (chaining compiler-lab audit).
       shell_config kamacite_receipt 1800 m%"
         set -eu
         set -f
         mkdir -p "$VEIN_OUT"
         if [ -n "${VEIN_CERT_PATH:-}" ] && [ -f "$VEIN_CERT_PATH" ] && { command -v "$KAMACITE_BIN" >/dev/null 2>&1 || [ -x "$KAMACITE_BIN" ]; }; then
-          "$KAMACITE_BIN" validate-vein-proof-cert --cert "$VEIN_CERT_PATH" --summary "$VEIN_OUT/consolidate.json" --out "$VEIN_OUT/kamacite-receipt.json"
+          set -- validate-vein-proof-cert --cert "$VEIN_CERT_PATH" --summary "$VEIN_OUT/consolidate.json" --out "$VEIN_OUT/kamacite-receipt.json"
+          if [ -f "$VEIN_OUT/compiler-lab-audit.json" ]; then
+            set -- "$@" --compiler-lab-audit "$VEIN_OUT/compiler-lab-audit.json"
+          fi
+          "$KAMACITE_BIN" "$@"
           printf 'kamacite_receipt=%s\n' "$VEIN_OUT/kamacite-receipt.json"
         elif [ "${VEIN_REQUIRE_CERT:-0}" = "1" ]; then
           printf 'kamacite-receipt: VEIN_CERT_PATH or %s unavailable (VEIN_REQUIRE_CERT=1)\n' "$KAMACITE_BIN" >&2
