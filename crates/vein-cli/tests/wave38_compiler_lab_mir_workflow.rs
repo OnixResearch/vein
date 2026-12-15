@@ -375,7 +375,7 @@ fn fleet_convergence_and_pcc_workflows_pass_lattice_check_and_wire_compiler_lab_
             "nodes: 6",
             "edges: 5",
         ),
-        (&fc_path, "name: fleet-convergence", "nodes: 5", "edges: 4"),
+        (&fc_path, "name: fleet-convergence", "nodes: 6", "edges: 5"),
     ] {
         let out = Command::new(&lattice)
             .args(["import", "--check"])

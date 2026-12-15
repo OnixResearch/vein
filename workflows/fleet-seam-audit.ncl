@@ -48,6 +48,7 @@ let audit_env = [
   { key = "VEIN_CLAIM_OWNER", value = "OnixResearch" },
   { key = "VEIN_BASE_REV", value = "" },
   { key = "VEIN_IDEMPOTENCY_KEY", value = "vein-fleet-seam-audit" },
+  { key = "VEIN_MNEME_PREV_STATE", value = "" },
 ] in
 let scan_flags = "--blocks --lang all" in
 
@@ -411,6 +412,10 @@ let emit_mneme = 11 in
         if [ "$#" -eq 0 ]; then
           printf 'emit-mneme: VEIN_REPOS is empty\n' >&2
           exit 1
+        fi
+        mkdir -p "$VEIN_OUT"
+        if [ -n "${VEIN_MNEME_PREV_STATE:-}" ]; then
+          set -- --mneme-prev-state "$VEIN_MNEME_PREV_STATE" "$@"
         fi
         "$VEIN_BIN" --emit-mneme "$VEIN_OUT/mneme-command.json" --base-rev "$VEIN_BASE_REV" --idempotency-key "$VEIN_IDEMPOTENCY_KEY" %{scan_flags} "$@" > /dev/null
         printf 'mneme=%s\n' "$VEIN_OUT/mneme-command.json"

@@ -1,6 +1,6 @@
-# Fleet Convergence Kamacite-Backbone Pipeline DAG (5-Stage Closed Loop):
+# Fleet Convergence Kamacite-Backbone Pipeline DAG (6-Stage Closed Loop):
 #   vein-drift-fix -> vein-consolidate -> compiler-lab-batch-audit
-#     -> kamacite-evidence-chain -> octet-pr-gate
+#     -> kamacite-evidence-chain -> octet-pr-gate -> mneme-publish
 #
 # Validate:  lattice import --check workflows/fleet-convergence.ncl
 # Import:    lattice import workflows/fleet-convergence.ncl
@@ -29,11 +29,22 @@ let chain = (import "./shared.ncl").chain in
 # - VEIN_REQUIRE_CERT: set to "1" to fail closed when certs or verifier binaries are missing.
 # - OCTET_BIN: binary (or `"cargo octet"`) for PR seam gating (default `"cargo octet"`).
 # - VEIN_REQUIRE_OCTET: set to "1" to fail closed when `$OCTET_BIN` is unavailable.
+# - MNEME_BIN: binary for committing epistemic workspace commands (default `"mneme"`).
+# - MNEME_VAULT: optional Mneme workspace root; when non-empty and `$MNEME_BIN` is executable,
+#   `mneme-publish` commits `$VEIN_OUT/mneme-epistemic.json` via `mneme workspace commit`.
+# - MNEME_SCOPE: Mneme scope (`CLASS:LOCAL`, default `"project:onix-engineering"`).
+# - MNEME_BASE_REV: optional base revision hex for `--base-rev`.
+# - MNEME_IDEMPOTENCY_KEY: idempotency key for `--idempotency-key`.
 let convergence_env = [
   { key = "VEIN_BIN", value = "vein" },
   { key = "COMPILER_LAB_BIN", value = "compiler-lab" },
   { key = "KAMACITE_BIN", value = "kamacite-validate" },
   { key = "OCTET_BIN", value = "cargo octet" },
+  { key = "MNEME_BIN", value = "mneme" },
+  { key = "MNEME_VAULT", value = "" },
+  { key = "MNEME_SCOPE", value = "project:onix-engineering" },
+  { key = "MNEME_BASE_REV", value = "" },
+  { key = "MNEME_IDEMPOTENCY_KEY", value = "vein-fleet-convergence" },
   { key = "VEIN_REPOS", value = "." },
   { key = "VEIN_OUT", value = "target/vein-fleet-convergence" },
   { key = "VEIN_BASE_REV", value = "" },
@@ -52,11 +63,12 @@ let vein_consolidate = 2 in
 let compiler_lab_batch_audit = 3 in
 let kamacite_evidence_chain = 4 in
 let octet_pr_gate = 5 in
+let mneme_publish = 6 in
 (
   {
     meta = {
       name = "fleet-convergence",
-      description = "End-to-end Kamacite-backbone fleet convergence DAG: unified Lean 4 drift repair (`vein --fix-all-drift`), proof-carrying algorithmic consolidation (`vein --consolidate-algo-equiv`), single-process multi-cert `compiler-lab` 3-axiom pure-kernel batch audit, cryptographically chained Kamacite Preserves/Valence receipt emission (`--compiler-lab-audit`), and `cargo octet seams` PR gate.",
+      description = "End-to-end Kamacite-backbone fleet convergence DAG: unified Lean 4 drift repair (`vein --fix-all-drift`), proof-carrying algorithmic consolidation (`vein --consolidate-algo-equiv`), single-process multi-cert `compiler-lab` 3-axiom pure-kernel batch audit, cryptographically chained Kamacite Preserves/Valence receipt emission (`--compiler-lab-audit`), `cargo octet seams` PR gate, and epistemic Mneme workspace-command publication (`mneme workspace commit`).",
       created = "2026-12-15T00:00:00Z",
       modified = "2026-12-15T00:00:00Z",
     },
@@ -66,12 +78,14 @@ let octet_pr_gate = 5 in
       shell_node compiler_lab_batch_audit "compiler-lab-batch-audit",
       shell_node kamacite_evidence_chain "kamacite-evidence-chain",
       shell_node octet_pr_gate "octet-pr-gate",
+      shell_node mneme_publish "mneme-publish",
     ],
     edges = [
       chain vein_drift_fix vein_consolidate,
       chain vein_consolidate compiler_lab_batch_audit,
       chain compiler_lab_batch_audit kamacite_evidence_chain,
       chain kamacite_evidence_chain octet_pr_gate,
+      chain octet_pr_gate mneme_publish,
     ],
     configs = [
       # 1. Unified one-shot proof-carrying drift fixpoint (Rust semantic drift + Nickel contracts).
@@ -203,6 +217,73 @@ let octet_pr_gate = 5 in
           exit 1
         else
           printf 'octet_pr_gate=skipped\n'
+        fi
+      "%,
+      # 6. Emit epistemic Mneme workspace-command JSON with Kamacite & compiler-lab provenance
+      #    and commit it into $MNEME_VAULT when configured.
+      shell_config mneme_publish 1800 m%"
+        set -eu
+        set -f
+        mkdir -p "$VEIN_OUT"
+        if [ ! -f "$VEIN_OUT/consolidate.json" ] && [ ! -f "$VEIN_OUT/drift-fix.json" ] && [ ! -f "$VEIN_OUT/kamacite-evidence.json" ] && [ ! -f "$VEIN_OUT/compiler-lab-audit.json" ]; then
+          printf 'mneme_publish=skipped\n'
+          exit 0
+        fi
+        hash_file() {
+          if [ ! -f "$1" ]; then
+            printf ''
+          elif command -v b3sum >/dev/null 2>&1; then
+            b3sum --no-names "$1"
+          elif command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "$1" | awk '{print $1}'
+          else
+            printf ''
+          fi
+        }
+        KAMACITE_RECEIPT_PATH=""
+        KAMACITE_RECEIPT_BLAKE3=""
+        if [ -f "$VEIN_OUT/kamacite-evidence.json" ]; then
+          KAMACITE_RECEIPT_PATH="$VEIN_OUT/kamacite-evidence.json"
+          KAMACITE_RECEIPT_BLAKE3="$(hash_file "$KAMACITE_RECEIPT_PATH")"
+        fi
+        COMPILER_LAB_AUDIT_PATH=""
+        COMPILER_LAB_AUDIT_BLAKE3=""
+        if [ -f "$VEIN_OUT/compiler-lab-audit.json" ]; then
+          COMPILER_LAB_AUDIT_PATH="$VEIN_OUT/compiler-lab-audit.json"
+          COMPILER_LAB_AUDIT_BLAKE3="$(hash_file "$COMPILER_LAB_AUDIT_PATH")"
+        fi
+        export VEIN_KAMACITE_RECEIPT_PATH="$KAMACITE_RECEIPT_PATH"
+        export VEIN_KAMACITE_RECEIPT_BLAKE3="$KAMACITE_RECEIPT_BLAKE3"
+        export VEIN_COMPILER_LAB_AUDIT_PATH="$COMPILER_LAB_AUDIT_PATH"
+        export VEIN_COMPILER_LAB_AUDIT_BLAKE3="$COMPILER_LAB_AUDIT_BLAKE3"
+        printf '{"kamacite_receipt_path":%s,"kamacite_receipt_blake3":%s,"compiler_lab_audit_path":%s,"compiler_lab_audit_blake3":%s}\n' \
+          "\"$KAMACITE_RECEIPT_PATH\"" "\"$KAMACITE_RECEIPT_BLAKE3\"" \
+          "\"$COMPILER_LAB_AUDIT_PATH\"" "\"$COMPILER_LAB_AUDIT_BLAKE3\"" \
+          > "$VEIN_OUT/mneme-provenance.json"
+        set -- ${VEIN_REPOS:-}
+        if [ "$#" -gt 0 ] && { command -v "$VEIN_BIN" >/dev/null 2>&1 || [ -x "$VEIN_BIN" ]; }; then
+          if [ -n "${VEIN_BASE_REV:-}" ]; then
+            set -- --diff-base "$VEIN_BASE_REV" "$@"
+          fi
+          if [ "${VEIN_RESPECT_KILN_CLAIMS:-1}" = "1" ]; then
+            set -- --respect-kiln-claims "$@"
+          fi
+          "$VEIN_BIN" --consolidate-algo-equiv \
+            --emit-mneme "$VEIN_OUT/mneme-epistemic.json" \
+            --scope "${MNEME_SCOPE:-project:onix-engineering}" \
+            --base-rev "${MNEME_BASE_REV:-}" \
+            --idempotency-key "${MNEME_IDEMPOTENCY_KEY:-vein-fleet-convergence}" \
+            "$@" > /dev/null
+        fi
+        if [ ! -f "$VEIN_OUT/mneme-epistemic.json" ]; then
+          printf 'mneme_publish=skipped\n'
+          exit 0
+        fi
+        if [ -n "${MNEME_VAULT:-}" ] && { command -v "$MNEME_BIN" >/dev/null 2>&1 || [ -x "$MNEME_BIN" ]; }; then
+          "$MNEME_BIN" workspace commit "$MNEME_VAULT" "$VEIN_OUT/mneme-epistemic.json" > "$VEIN_OUT/mneme-commit.json"
+          printf 'mneme_publish=committed:%s\n' "$VEIN_OUT/mneme-commit.json"
+        else
+          printf 'mneme_publish=emitted:%s\n' "$VEIN_OUT/mneme-epistemic.json"
         fi
       "%,
     ],
