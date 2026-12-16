@@ -175,11 +175,20 @@ fn wave23_pr_diff_base_and_sarif_for_drift_and_algo_equiv_with_kani_and_mir() {
         "only PR-touched drift site reported: {sarif:#}"
     );
     assert_eq!(results[0]["level"], "error");
+    let witness = results[0]["properties"]["full_input_witness"]
+        .as_str()
+        .expect("SARIF properties.full_input_witness must be a string");
+    assert_eq!(witness.len(), 64, "witness must be 64 chars: {sarif:#}");
+    assert!(
+        witness.bytes().all(|b| b.is_ascii_hexdigit())
+            && witness.bytes().any(|b| b.is_ascii_uppercase()),
+        "witness must be an uppercase-containing 64-hex string: {sarif:#}"
+    );
     assert!(
         results[0]["message"]["text"]
             .as_str()
             .unwrap()
-            .contains("CCCC"),
+            .contains(witness),
         "SARIF message must include concrete witness: {sarif:#}"
     );
 
