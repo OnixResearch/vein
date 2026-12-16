@@ -136,35 +136,59 @@ fn all_mneme_lattice_workflows_pass_import_check_and_wire_mneme_publish() {
         return;
     };
 
-    for (path, expected_name, expected_nodes, expected_edges) in [
-        (&fc_path, "name: fleet-convergence", "nodes: 6", "edges: 5"),
+    let scratch = ScratchDir::new("lattice-import-check");
+    for (path, workflow_name, expected_name, expected_nodes, expected_edges) in [
+        (
+            &fc_path,
+            "fleet-convergence",
+            "name: fleet-convergence",
+            "nodes: 6",
+            "edges: 5",
+        ),
         (
             &fsa_path,
+            "fleet-seam-audit",
             "name: fleet-seam-audit",
             "nodes: 11",
             "edges: 10",
         ),
         (
             &spa_path,
+            "semantic-platonic-audit",
             "name: semantic-platonic-audit",
             "nodes: 4",
             "edges: 3",
         ),
     ] {
-        let out = Command::new(&lattice)
-            .args(["import", "--check"])
+        let import_out = Command::new(&lattice)
+            .arg("--data-dir")
+            .arg(&scratch.0)
+            .arg("import")
             .arg(path)
             .output()
-            .expect("run lattice import --check");
+            .expect("run lattice import");
         assert!(
-            out.status.success(),
-            "lattice import --check failed for {}:\nstdout: {}\nstderr: {}",
+            import_out.status.success(),
+            "lattice import failed for {}:\nstdout: {}\nstderr: {}",
             path.display(),
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
+            String::from_utf8_lossy(&import_out.stdout),
+            String::from_utf8_lossy(&import_out.stderr)
         );
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(stdout.contains("valid: true"), "{stdout}");
+        let show_out = Command::new(&lattice)
+            .arg("--data-dir")
+            .arg(&scratch.0)
+            .args(["workflow", "show", workflow_name])
+            .output()
+            .expect("run lattice workflow show");
+        assert!(
+            show_out.status.success(),
+            "lattice workflow show failed for {}:\nstdout: {}\nstderr: {}",
+            workflow_name,
+            String::from_utf8_lossy(&show_out.stdout),
+            String::from_utf8_lossy(&show_out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&show_out.stdout);
+        assert!(stdout.contains("workflow_revision: blake3:"), "{stdout}");
         assert!(stdout.contains(expected_name), "{stdout}");
         assert!(stdout.contains(expected_nodes), "{stdout}");
         assert!(stdout.contains(expected_edges), "{stdout}");
