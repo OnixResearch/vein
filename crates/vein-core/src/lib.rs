@@ -13,6 +13,7 @@ pub mod blocks;
 pub mod cairn;
 pub mod cluster;
 pub mod config;
+pub mod derive_convergence;
 pub mod diff_explain;
 pub mod extract;
 pub mod extract_dag;
@@ -43,6 +44,17 @@ use crate::intern::compute_shingles_tokens;
 use crate::normalize::{FileExtraction, extract_syn_file};
 
 pub use crate::cluster::{SeamCategory, SeamCluster, StructuralTypeCluster, TypeMemberRef};
+pub use crate::derive_convergence::{
+    AntiUnifyMode, AntiUnifyParameterizeRecipeV1, BisectHunksResult, CairnEvidenceTransferWitness,
+    CampaignFrontierDedupKey, CertLogicalArtifact, EquivCertWitnessRecord, FleetConvergenceCandidate,
+    FleetConvergencePlan, KamaciteAuditChainRecord, KilnClaimScope, MnemeTombstoneChainReceipt,
+    RATCHET_STATUS_MONOTONIC, RATCHET_STATUS_REGRESSED, RatchetVerdict, RustNickelZeroDriftVerdict,
+    SkippedClaimedScope, ThreeTierFingerprint, TransferQualification, VeinFloatingTipDerivationV1,
+    VeinFloatingTipInput, VeinFloatingTipMode, WeakerRustNickelViolation, bisect_failing_hunks,
+    build_atomic_mneme_tombstone_chain, distill_anti_unify_parameterize_recipe,
+    evaluate_lyapunov_ratchet, plan_fleet_convergence_respecting_claims,
+    verify_rust_nickel_zero_drift,
+};
 pub use crate::fleet_index::{
     FLEET_INDEX_SCHEMA_VERSION, FleetCrateSummary, FleetExtractionMatch, FleetLeafEntry,
     FleetLeafIndex, FleetLeafMatch, FleetTypeEntry, FleetTypeMatch, LeafCrateInput,
