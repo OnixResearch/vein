@@ -625,24 +625,40 @@ fn lattice_workflows_pass_import_check_and_include_fixpoint_circuit_breakers() {
         return;
     };
 
+    let scratch = ScratchDir::new("wave16-lattice-import");
     for (path, expected_name, expected_nodes, expected_edges) in [
         (&gen_proofs, "generate-lean-proofs", "nodes: 5", "edges: 4"),
         (&fleet_audit, "fleet-seam-audit", "nodes: 11", "edges: 10"),
     ] {
         let out = Command::new(&lattice)
-            .args(["import", "--check"])
+            .arg("--data-dir")
+            .arg(&scratch.0)
+            .arg("import")
             .arg(path)
             .output()
             .unwrap();
         assert!(
             out.status.success(),
-            "lattice import --check failed for {}:\nstdout: {}\nstderr: {}",
+            "lattice import failed for {}:\nstdout: {}\nstderr: {}",
             path.display(),
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(stdout.contains("valid: true"), "{stdout}");
+        let show = Command::new(&lattice)
+            .arg("--data-dir")
+            .arg(&scratch.0)
+            .args(["workflow", "show", expected_name])
+            .output()
+            .unwrap();
+        assert!(
+            show.status.success(),
+            "lattice workflow show failed for {}:\nstdout: {}\nstderr: {}",
+            expected_name,
+            String::from_utf8_lossy(&show.stdout),
+            String::from_utf8_lossy(&show.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&show.stdout);
+        assert!(stdout.contains("workflow_revision: blake3:"), "{stdout}");
         assert!(
             stdout.contains(&format!("name: {expected_name}")),
             "{stdout}"
@@ -737,20 +753,35 @@ fn proof_carrying_consolidation_workflow_passes_lattice_check_and_wires_all_six_
     let Some(lattice) = find_lattice_bin() else {
         return;
     };
+    let scratch = ScratchDir::new("wave16-pcc-lattice-import");
     let out = Command::new(&lattice)
-        .args(["import", "--check"])
+        .arg("--data-dir")
+        .arg(&scratch.0)
+        .arg("import")
         .arg(&pcc)
         .output()
         .unwrap();
     assert!(
         out.status.success(),
-        "lattice import --check failed for {}:\nstdout: {}\nstderr: {}",
+        "lattice import failed for {}:\nstdout: {}\nstderr: {}",
         pcc.display(),
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("valid: true"), "{stdout}");
+    let show = Command::new(&lattice)
+        .arg("--data-dir")
+        .arg(&scratch.0)
+        .args(["workflow", "show", "proof-carrying-consolidation"])
+        .output()
+        .unwrap();
+    assert!(
+        show.status.success(),
+        "lattice workflow show failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&show.stdout),
+        String::from_utf8_lossy(&show.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&show.stdout);
+    assert!(stdout.contains("workflow_revision: blake3:"), "{stdout}");
     assert!(
         stdout.contains("name: proof-carrying-consolidation"),
         "{stdout}"
@@ -934,8 +965,11 @@ fn fleet_drift_fix_workflow_passes_lattice_check() {
         return;
     };
     let wf = repo_root().join("workflows/fleet-drift-fix.ncl");
+    let scratch = ScratchDir::new("wave16-drift-lattice-import");
     let out = Command::new(&lattice)
-        .args(["import", "--check"])
+        .arg("--data-dir")
+        .arg(&scratch.0)
+        .arg("import")
         .arg(&wf)
         .output()
         .unwrap();
@@ -946,11 +980,26 @@ fn fleet_drift_fix_workflow_passes_lattice_check() {
     );
     assert!(
         out.status.success(),
-        "lattice import --check workflows/fleet-drift-fix.ncl failed:\n{combined}"
+        "lattice import workflows/fleet-drift-fix.ncl failed:\n{combined}"
     );
-    assert!(combined.contains("valid: true"), "{combined}");
-    assert!(combined.contains("nodes: 3"), "{combined}");
-    assert!(combined.contains("edges: 2"), "{combined}");
+    let show = Command::new(&lattice)
+        .arg("--data-dir")
+        .arg(&scratch.0)
+        .args(["workflow", "show", "fleet-drift-fix"])
+        .output()
+        .unwrap();
+    let show_combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&show.stdout),
+        String::from_utf8_lossy(&show.stderr)
+    );
+    assert!(
+        show.status.success(),
+        "lattice workflow show fleet-drift-fix failed:\n{show_combined}"
+    );
+    assert!(show_combined.contains("workflow_revision: blake3:"), "{show_combined}");
+    assert!(show_combined.contains("nodes: 3"), "{show_combined}");
+    assert!(show_combined.contains("edges: 2"), "{show_combined}");
     let body = fs::read_to_string(&wf).unwrap();
     assert!(body.contains("--fix-all-drift"));
     assert!(body.contains("--fail-on-weaker-drift"));

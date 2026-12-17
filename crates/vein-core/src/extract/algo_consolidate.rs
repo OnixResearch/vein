@@ -1786,7 +1786,9 @@ fn replace_nth_replaceable_lit_block(
                 }
             }
             syn::Stmt::Expr(expr, _) => {
-                if replace_nth_replaceable_lit_expr(expr, target_occ, counter, param_ident) {
+                let replaced =
+                    replace_nth_replaceable_lit_expr(expr, target_occ, counter, param_ident);
+                if replaced {
                     return true;
                 }
             }
@@ -3486,10 +3488,10 @@ fn find_fn_at_line<'a>(
 ) -> Option<&'a syn::ItemFn> {
     for item in items {
         match item {
-            syn::Item::Fn(f) => {
-                if f.sig.ident == symbol && f.sig.ident.span().start().line == line {
-                    return Some(f);
-                }
+            syn::Item::Fn(f)
+                if f.sig.ident == symbol && f.sig.ident.span().start().line == line =>
+            {
+                return Some(f);
             }
             syn::Item::Mod(m) => {
                 if let Some((_, inner)) = &m.content
@@ -3540,10 +3542,10 @@ fn find_fn_with_enclosing_items_inner<'a>(
 ) {
     for item in items {
         match item {
-            syn::Item::Fn(f) => {
-                if f.sig.ident == symbol && f.sig.ident.span().start().line == line {
-                    out.push((items, f));
-                }
+            syn::Item::Fn(f)
+                if f.sig.ident == symbol && f.sig.ident.span().start().line == line =>
+            {
+                out.push((items, f));
             }
             syn::Item::Mod(m) => {
                 if let Some((_, inner)) = &m.content {

@@ -1247,12 +1247,10 @@ impl FileUseMap {
                     map.local_type_decls.insert(name.clone());
                     map.local_decls.insert(name);
                 }
-                syn::Item::Impl(i) => {
-                    if i.trait_.is_some() {
-                        for ii in &i.items {
-                            if let syn::ImplItem::Fn(f) = ii {
-                                map.local_trait_methods.insert(f.sig.ident.to_string());
-                            }
+                syn::Item::Impl(i) if i.trait_.is_some() => {
+                    for ii in &i.items {
+                        if let syn::ImplItem::Fn(f) = ii {
+                            map.local_trait_methods.insert(f.sig.ident.to_string());
                         }
                     }
                 }

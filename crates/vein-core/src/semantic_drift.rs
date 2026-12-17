@@ -718,10 +718,10 @@ pub(crate) fn find_item_fn_at_site<'a>(
     let short_name = symbol.rsplit("::").next().unwrap_or(symbol);
     for item in items {
         match item {
-            syn::Item::Fn(func) => {
-                if func.sig.ident == short_name && func.sig.ident.span().start().line == line {
-                    return Some(func);
-                }
+            syn::Item::Fn(func)
+                if func.sig.ident == short_name && func.sig.ident.span().start().line == line =>
+            {
+                return Some(func);
             }
             syn::Item::Mod(m) => {
                 if let Some((_, sub_items)) = &m.content

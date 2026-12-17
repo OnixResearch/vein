@@ -396,11 +396,11 @@ impl FleetLeafIndex {
         unit: &ExtractedUnit,
         config: &AnalysisConfig,
     ) -> Vec<FleetLeafMatch> {
-        let is_lean_stmt =
-            unit.kind == UnitKind::Block
-                && (unit.symbol_name.ends_with("#statement")
-                    || unit.symbol_name.ends_with("#spec"));
-        if !matches!(unit.kind, UnitKind::Function | UnitKind::Method) && !is_lean_stmt {
+        let is_template_block = unit.kind == UnitKind::Block
+            && (unit.symbol_name.ends_with("#statement")
+                || unit.symbol_name.ends_with("#spec")
+                || unit.symbol_name.contains("#inv@"));
+        if !matches!(unit.kind, UnitKind::Function | UnitKind::Method) && !is_template_block {
             return Vec::new();
         }
         let strict_tokens = strip_leading_visibility_tokens(&unit.strict_tokens);
@@ -631,6 +631,15 @@ pub fn extract_source_for_fleet_query_for_language(
                 usize::MAX,
             ))
         }
+        SourceLanguage::Nssa => {
+            let mut ext = crate::lang::nssa::extract_nssa(source, min_tokens, usize::MAX);
+            ext.units.extend(
+                crate::lang::nssa::extract_nssa_sub_blocks(source, min_tokens.min(4))
+                    .into_iter()
+                    .filter(|u| u.symbol_name.contains("#inv@")),
+            );
+            Some(ext)
+        }
         other => crate::lang::extract_source_for_language(other, source, min_tokens, usize::MAX),
     }
 }
@@ -803,12 +812,22 @@ fn index_single_crate(
 
     let mut parsed_files: Vec<ParsedCrateFile> = Vec::new();
     let mut lean_files: Vec<(String, &str)> = Vec::new();
+    let mut extra_lang_files: Vec<(SourceLanguage, String, &str)> = Vec::new();
     for (source_path, source) in normalized_files {
-        if SourceLanguage::from_path(&source_path) == Some(SourceLanguage::Lean) {
-            if !SourceLanguage::Lean.is_test_path(&source_path) {
-                lean_files.push((source_path, source));
+        match SourceLanguage::from_path(&source_path) {
+            Some(SourceLanguage::Lean) => {
+                if !SourceLanguage::Lean.is_test_path(&source_path) {
+                    lean_files.push((source_path, source));
+                }
+                continue;
             }
-            continue;
+            Some(lang @ (SourceLanguage::Nssa | SourceLanguage::C | SourceLanguage::Go)) => {
+                if !lang.is_test_path(&source_path) {
+                    extra_lang_files.push((lang, source_path, source));
+                }
+                continue;
+            }
+            _ => {}
         }
         let Some(mod_segments) =
             library_module_segments_for_root(&source_path, normalized_lib_root.as_deref())
@@ -1029,6 +1048,101 @@ fn index_single_crate(
                 format!("lean {} := {template}", unit.symbol_name)
             } else {
                 format!("lean {} ({source_path})", unit.symbol_name)
+            };
+            fn_entries.push(FleetLeafEntry {
+                crate_name: input.crate_name.clone(),
+                package_name: input.package_name.clone(),
+                repo: input.repo.clone(),
+                qualified_path,
+                fn_name,
+                signature,
+                param_count,
+                source_path: source_path.clone(),
+                start_line: unit.start_line,
+                end_line: unit.end_line,
+                token_count: unit.normalized_tokens.len(),
+                ast_hash: unit.strict_blake3.clone(),
+                literal_blind_hash: unit.literal_blake3.clone(),
+                shingles,
+                unit_kind: unit.kind,
+            });
+        }
+        for shape in &extracted.type_shapes {
+            if shape.is_test || !is_nontrivial_shape(shape) {
+                continue;
+            }
+            type_entries.push(FleetTypeEntry {
+                crate_name: input.crate_name.clone(),
+                package_name: input.package_name.clone(),
+                repo: input.repo.clone(),
+                qualified_path: format!("{}::{}", input.crate_name, shape.name),
+                name: shape.name.clone(),
+                kind: shape.kind,
+                canonical_signature: shape.canonical_signature.clone(),
+                shape_hash: shape.shape_blake3.clone(),
+                source_path: source_path.clone(),
+                line: shape.line,
+            });
+        }
+    }
+
+    for (lang, source_path, source) in extra_lang_files {
+        let Some(mut extracted) =
+            crate::lang::extract_source_for_language(lang, source, min_fn_tokens, usize::MAX)
+        else {
+            continue;
+        };
+        if lang == SourceLanguage::Nssa {
+            extracted.units.extend(
+                crate::lang::nssa::extract_nssa_sub_blocks(source, min_fn_tokens.min(4))
+                    .into_iter()
+                    .filter(|u| u.symbol_name.contains("#inv@")),
+            );
+        }
+        for unit in &extracted.units {
+            let is_nssa_template = lang == SourceLanguage::Nssa
+                && unit.kind == UnitKind::Block
+                && (unit.symbol_name.contains("#inv@") || unit.symbol_name.ends_with("#spec"));
+            if unit.is_test
+                || unit.visibility != Visibility::Public
+                || (!matches!(unit.kind, UnitKind::Function | UnitKind::Method) && !is_nssa_template)
+            {
+                continue;
+            }
+            let min_req = if is_nssa_template {
+                min_fn_tokens.min(4)
+            } else {
+                min_fn_tokens
+            };
+            if unit.normalized_tokens.len() < min_req {
+                continue;
+            }
+            let mut shingles = compute_shingles_tokens(&unit.normalized_tokens, shingle_width);
+            shingles.sort_unstable();
+            shingles.dedup();
+            let fn_name = unit
+                .symbol_name
+                .rsplit("::")
+                .next()
+                .unwrap_or(&unit.symbol_name)
+                .to_owned();
+            let qualified_path = format!("{}::{}", input.crate_name, unit.symbol_name);
+            let param_count = unit
+                .normalized_tokens
+                .iter()
+                .filter_map(|t| t.strip_prefix("$p")?.parse::<usize>().ok())
+                .max()
+                .map_or(0, |m| m + 1);
+            let signature = if is_nssa_template
+                && let Some(template) = slice_lean_decl_template(
+                    source,
+                    unit.start_line,
+                    unit.end_line,
+                    MAX_LEAN_SIG_TEMPLATE_BYTES,
+                ) {
+                format!("nssa {} := {template}", unit.symbol_name)
+            } else {
+                format!("{} {} ({source_path})", lang.name(), unit.symbol_name)
             };
             fn_entries.push(FleetLeafEntry {
                 crate_name: input.crate_name.clone(),

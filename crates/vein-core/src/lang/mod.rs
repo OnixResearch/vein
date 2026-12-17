@@ -12,9 +12,12 @@
 //! attribute keys, and free names (calls, globals, imports) are kept verbatim, and
 //! references to the unit's own name become `$SELF_FN`.
 
+pub mod c;
+pub mod go;
 pub mod lean;
 pub mod lean_elab;
 pub mod nix_nickel;
+pub mod nssa;
 pub mod python;
 pub mod typescript;
 pub mod verus;
@@ -37,17 +40,23 @@ pub enum SourceLanguage {
     #[serde(rename = "typescript")]
     TypeScript,
     Lean,
+    Nssa,
+    C,
+    Go,
 }
 
 impl SourceLanguage {
     /// Every supported language, in declaration order.
-    pub const ALL: [SourceLanguage; 6] = [
+    pub const ALL: [SourceLanguage; 9] = [
         SourceLanguage::Rust,
         SourceLanguage::Nix,
         SourceLanguage::Nickel,
         SourceLanguage::Python,
         SourceLanguage::TypeScript,
         SourceLanguage::Lean,
+        SourceLanguage::Nssa,
+        SourceLanguage::C,
+        SourceLanguage::Go,
     ];
 
     /// Language of `rel_path` by (ASCII case-insensitive) file extension.
@@ -63,7 +72,8 @@ impl SourceLanguage {
     }
 
     /// Parse a user-facing language name (`rust`/`rs`, `nix`, `nickel`/`ncl`,
-    /// `python`/`py`, `typescript`/`ts`/`tsx`, `lean`/`lean4`), ASCII case-insensitively.
+    /// `python`/`py`, `typescript`/`ts`/`tsx`, `lean`/`lean4`, `nssa`/`noble-ssa`,
+    /// `c`/`c99`/`c89`, `go`/`golang`), ASCII case-insensitively.
     pub fn parse_name(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "rust" | "rs" => Some(Self::Rust),
@@ -72,6 +82,9 @@ impl SourceLanguage {
             "python" | "py" => Some(Self::Python),
             "typescript" | "ts" | "tsx" => Some(Self::TypeScript),
             "lean" | "lean4" => Some(Self::Lean),
+            "nssa" | "noble-ssa" => Some(Self::Nssa),
+            "c" | "c99" | "c89" => Some(Self::C),
+            "go" | "golang" => Some(Self::Go),
             _ => None,
         }
     }
@@ -85,6 +98,9 @@ impl SourceLanguage {
             Self::Python => &["py"],
             Self::TypeScript => &["ts", "tsx", "mts", "cts"],
             Self::Lean => &["lean"],
+            Self::Nssa => &["nssa"],
+            Self::C => &["c", "h"],
+            Self::Go => &["go"],
         }
     }
 
@@ -97,13 +113,17 @@ impl SourceLanguage {
             Self::Python => "python",
             Self::TypeScript => "typescript",
             Self::Lean => "lean",
+            Self::Nssa => "nssa",
+            Self::C => "c",
+            Self::Go => "go",
         }
     }
 
     /// Whether `rel_path` is test code by path convention alone: a `tests`/`test`/
     /// `__tests__` directory component, Python `test_*.py`/`*_test.py`/`conftest.py`,
-    /// TypeScript `*.test.*`/`*.spec.*`, or Lean `Test`/`Tests` directories and
-    /// `Test.lean`/`*Test.lean`/`*Tests.lean`/`test_*.lean`/`*_test.lean` files.
+    /// TypeScript `*.test.*`/`*.spec.*`, Lean `Test`/`Tests` directories and
+    /// `Test.lean`/`*Test.lean`/`*Tests.lean`/`test_*.lean`/`*_test.lean` files,
+    /// Go `*_test.go`, or C/NSSA `test_*`/`*_test` files.
     ///
     /// Rust test code is detected from `#[test]`/`#[cfg(test)]` during extraction, so
     /// [`crate::Analyzer::ingest_source_for_language`] applies this only to other languages.
@@ -126,6 +146,8 @@ impl SourceLanguage {
                     || stem.starts_with("test_")
                     || stem.ends_with("_test")
             }
+            Self::Go => stem.ends_with("_test"),
+            Self::C | Self::Nssa => stem.starts_with("test_") || stem.ends_with("_test"),
             Self::Rust | Self::Nix | Self::Nickel => false,
         }
     }
@@ -163,6 +185,9 @@ pub fn extract_source_for_language(
             Some(typescript::extract_typescript(source, min_fn_tokens, min_file_tokens))
         }
         SourceLanguage::Lean => Some(lean::extract_lean(source, min_fn_tokens, min_file_tokens)),
+        SourceLanguage::Nssa => Some(nssa::extract_nssa(source, min_fn_tokens, min_file_tokens)),
+        SourceLanguage::C => Some(c::extract_c(source, min_fn_tokens, min_file_tokens)),
+        SourceLanguage::Go => Some(go::extract_go(source, min_fn_tokens, min_file_tokens)),
     }
 }
 
@@ -647,6 +672,10 @@ mod tests {
         assert_eq!(SourceLanguage::from_path("cfg/policy.ncl"), Some(SourceLanguage::Nickel));
         assert_eq!(SourceLanguage::from_path("pkg/mod.PY"), Some(SourceLanguage::Python));
         assert_eq!(SourceLanguage::from_path("Lean/Foo.lean"), Some(SourceLanguage::Lean));
+        assert_eq!(SourceLanguage::from_path("kernels/blake3.nssa"), Some(SourceLanguage::Nssa));
+        assert_eq!(SourceLanguage::from_path("include/npkg.h"), Some(SourceLanguage::C));
+        assert_eq!(SourceLanguage::from_path("src/loader.c"), Some(SourceLanguage::C));
+        assert_eq!(SourceLanguage::from_path("sdk/npkg.go"), Some(SourceLanguage::Go));
         for ext in ["ts", "tsx", "mts", "cts"] {
             assert_eq!(SourceLanguage::from_path(&format!("web/app.{ext}")), Some(SourceLanguage::TypeScript));
         }
@@ -666,10 +695,16 @@ mod tests {
             (" typescript ", SourceLanguage::TypeScript),
             ("lean", SourceLanguage::Lean),
             ("LEAN4", SourceLanguage::Lean),
+            ("nssa", SourceLanguage::Nssa),
+            ("noble-ssa", SourceLanguage::Nssa),
+            ("c", SourceLanguage::C),
+            ("c99", SourceLanguage::C),
+            ("go", SourceLanguage::Go),
+            ("golang", SourceLanguage::Go),
         ] {
             assert_eq!(SourceLanguage::parse_name(name), Some(lang), "{name}");
         }
-        assert_eq!(SourceLanguage::parse_name("go"), None);
+        assert_eq!(SourceLanguage::parse_name("cobol"), None);
         for lang in SourceLanguage::ALL {
             assert_eq!(SourceLanguage::parse_name(lang.name()), Some(lang));
             let json = serde_json::to_string(&lang).unwrap_or_default();
@@ -694,6 +729,12 @@ mod tests {
         assert!(SourceLanguage::Lean.is_test_path("Lean/SeqTest.lean"));
         assert!(SourceLanguage::Lean.is_test_path("Lean/test_seq.lean"));
         assert!(!SourceLanguage::Lean.is_test_path("Lean/Vermilion/Types.lean"));
+        assert!(SourceLanguage::Go.is_test_path("sdk/npkg_test.go"));
+        assert!(!SourceLanguage::Go.is_test_path("sdk/npkg.go"));
+        assert!(SourceLanguage::C.is_test_path("src/test_loader.c"));
+        assert!(!SourceLanguage::C.is_test_path("include/noble_npkg_core.h"));
+        assert!(SourceLanguage::Nssa.is_test_path("kernels/foo_test.nssa"));
+        assert!(!SourceLanguage::Nssa.is_test_path("kernels/blake3.nssa"));
     }
 
     #[test]
@@ -750,6 +791,9 @@ mod tests {
             SourceLanguage::Python,
             SourceLanguage::TypeScript,
             SourceLanguage::Lean,
+            SourceLanguage::Nssa,
+            SourceLanguage::C,
+            SourceLanguage::Go,
         ] {
             for src in nasty {
                 let a = extract_source_for_language(lang, src, 0, 0);

@@ -1096,6 +1096,9 @@ struct LanguageFingerprints {
     python: String,
     typescript: String,
     lean: String,
+    nssa: String,
+    c: String,
+    go: String,
 }
 
 impl LanguageFingerprints {
@@ -1108,6 +1111,9 @@ impl LanguageFingerprints {
             python: of(SourceLanguage::Python),
             typescript: of(SourceLanguage::TypeScript),
             lean: of(SourceLanguage::Lean),
+            nssa: of(SourceLanguage::Nssa),
+            c: of(SourceLanguage::C),
+            go: of(SourceLanguage::Go),
         }
     }
 
@@ -1119,6 +1125,9 @@ impl LanguageFingerprints {
             SourceLanguage::Python => &self.python,
             SourceLanguage::TypeScript => &self.typescript,
             SourceLanguage::Lean => &self.lean,
+            SourceLanguage::Nssa => &self.nssa,
+            SourceLanguage::C => &self.c,
+            SourceLanguage::Go => &self.go,
         }
     }
 }

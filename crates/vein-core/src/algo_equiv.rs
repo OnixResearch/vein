@@ -3917,19 +3917,17 @@ fn collect_non_test_fns_with_context(
     }
     for item in items {
         match item {
-            syn::Item::Fn(f) => {
-                if !f.attrs.iter().any(is_test_attr) {
-                    let name = f.sig.ident.to_string();
-                    out.push(CollectedAlgoFn {
-                        symbol: name.clone(),
-                        short_name: name,
-                        line: f.sig.ident.span().start().line,
-                        self_type: None,
-                        item_fn: f.clone(),
-                        consts: local_consts.clone(),
-                        adts: local_adts.clone(),
-                    });
-                }
+            syn::Item::Fn(f) if !f.attrs.iter().any(is_test_attr) => {
+                let name = f.sig.ident.to_string();
+                out.push(CollectedAlgoFn {
+                    symbol: name.clone(),
+                    short_name: name,
+                    line: f.sig.ident.span().start().line,
+                    self_type: None,
+                    item_fn: f.clone(),
+                    consts: local_consts.clone(),
+                    adts: local_adts.clone(),
+                });
             }
             syn::Item::Mod(m) => {
                 if m.attrs.iter().any(is_test_attr) {

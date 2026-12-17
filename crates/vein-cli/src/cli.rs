@@ -31,6 +31,7 @@ pub enum CliMode {
     FindAlgoEquiv,
     FindSemanticDrift,
     ConsolidateAlgoEquiv,
+    VerifyTripleKernel,
 }
 
 impl CliMode {
@@ -50,6 +51,7 @@ impl CliMode {
             CliMode::FindAlgoEquiv => "--find-algo-equiv",
             CliMode::FindSemanticDrift => "--find-semantic-drift",
             CliMode::ConsolidateAlgoEquiv => "--consolidate-algo-equiv",
+            CliMode::VerifyTripleKernel => "--verify-triple-kernel",
         }
     }
 }
@@ -76,6 +78,7 @@ pub enum VerifyMode {
     Off,
     CargoCheck,
     LakeCheck,
+    TripleKernel,
     VermilionCheck,
     Auto,
     CustomCommand(String),
@@ -273,7 +276,7 @@ fn parse_language_choice(s: &str) -> Result<LanguageChoice, String> {
     SourceLanguage::parse_name(s)
         .map(LanguageChoice::One)
         .ok_or_else(|| {
-            format!("unknown language `{s}` (expected rust, nix, nickel, python, ts, lean, or all)")
+            format!("unknown language `{s}` (expected rust, nix, nickel, python, ts, lean, nssa, c, go, or all)")
         })
 }
 
@@ -339,17 +342,23 @@ struct RawArgs {
     verify: bool,
     /// Verify applied Lean edits with the Lean 4 kernel (`lake build` / `lake env lean`),
     /// rolling back failures.
-    #[arg(long, conflicts_with_all = ["verify", "verify_vermilion", "verify_auto", "verify_cmd"])]
+    #[arg(long, conflicts_with_all = ["verify", "verify_triple_kernel", "verify_vermilion", "verify_auto", "verify_cmd"])]
     verify_lake: bool,
+    /// Verify Lean 4.35 proofs/certificates using the strict 3-kernel pipeline
+    /// (`#print axioms` 3-axiom allowlist + `leanexport` + `nanoda_bin` strict 8 MiB stack +
+    /// `con-ron --verified --jobs=1` + `leanchecker-paranoid --fresh --from-export --verbose`)
+    /// in an isolated temporary `.olean` directory (leaving zero stray `.olean`s).
+    #[arg(long, conflicts_with_all = ["verify", "verify_lake", "verify_vermilion", "verify_auto", "verify_cmd"])]
+    verify_triple_kernel: bool,
     /// Verify applied Verus-annotated Rust edits with Vermilion (`vrml run`, Lean 4 kernel),
     /// rolling back failures.
-    #[arg(long, conflicts_with_all = ["verify", "verify_lake", "verify_auto", "verify_cmd"])]
+    #[arg(long, conflicts_with_all = ["verify", "verify_lake", "verify_triple_kernel", "verify_auto", "verify_cmd"])]
     verify_vermilion: bool,
     /// Verify applied edits with zero-touch environment-aware verification (cached `flake.nix`
     /// dev-shell detection, Lean `lake` auto-detection when only `.lean` files are touched,
     /// `rust-toolchain.toml` rustup precedence, `CARGO_INCREMENTAL=0`, private
     /// `CARGO_TARGET_DIR`, linker fallback, and workspace package scoping).
-    #[arg(long, conflicts_with_all = ["verify", "verify_lake", "verify_vermilion", "verify_cmd"])]
+    #[arg(long, conflicts_with_all = ["verify", "verify_lake", "verify_triple_kernel", "verify_vermilion", "verify_cmd"])]
     verify_auto: bool,
     /// Verify applied edits with a custom shell command instead of `cargo check`.
     #[arg(long, value_name = "CMD")]
@@ -494,7 +503,7 @@ struct RawArgs {
     /// them (method calls are still restricted to inherent/prelude-safe methods).
     #[arg(long)]
     semantic: bool,
-    /// Comma-separated source languages to scan: rust, nix, nickel, python, ts, lean, or all
+    /// Comma-separated source languages to scan: rust, nix, nickel, python, ts, lean, nssa, c, go, or all
     /// (default: rust, or lean when `--extract-lean`/`--lean-elab-json` is passed alone).
     #[arg(
         long,
@@ -824,6 +833,10 @@ pub struct CliArgs {
     pub auto_rustfmt: bool,
     /// Independently audit `EquivCerts.lean` via `compiler-lab validate vein-equiv` (`--verify-compiler-lab`).
     pub verify_compiler_lab: bool,
+    /// Independently verify Lean 4.35 proofs/certificates via strict 3-kernel replay
+    /// (`#print axioms` + `leanexport` + `nanoda_bin` 8 MiB + `con-ron --verified --jobs=1`
+    /// + `leanchecker-paranoid --fresh`) (`--verify-triple-kernel`).
+    pub verify_triple_kernel: bool,
     /// Emit Kamacite Preserves/Valence proof-cert receipt at PATH (`--emit-kamacite-receipt`).
     pub emit_kamacite_receipt: Option<PathBuf>,
     /// Evaluate walked `.ncl` files via Kamacite's sandboxed `export-nickel-contracts` (`--use-kamacite-nickel`).
@@ -907,6 +920,14 @@ impl CliArgs {
         if self.consolidate_algo_equiv {
             active.push(CliMode::ConsolidateAlgoEquiv);
         }
+        // `--verify-triple-kernel` acts as a standalone verification mode when no other
+        // specialized mode or extraction/apply workflow is active.
+        if self.verify_triple_kernel
+            && active.is_empty()
+            && self.extract_mode == ExtractMode::Off
+        {
+            active.push(CliMode::VerifyTripleKernel);
+        }
 
         match active.as_slice() {
             [] => Ok(CliMode::Scan),
@@ -968,7 +989,8 @@ pub fn validate_mode_flags(cli: &CliArgs) -> Result<(), String> {
             | CliMode::FleetIndex
             | CliMode::EmitNickelContracts
             | CliMode::CheckSchemaDrift
-            | CliMode::AuditArch => {
+            | CliMode::AuditArch
+            | CliMode::VerifyTripleKernel => {
                 return Err(format!(
                     "--diff-base is not supported with {}",
                     mode.flag_name()
@@ -1003,7 +1025,8 @@ pub fn validate_mode_flags(cli: &CliArgs) -> Result<(), String> {
             | CliMode::EmitNickelContracts
             | CliMode::CheckSchemaDrift
             | CliMode::AuditArch
-            | CliMode::FindAlgoEquiv => {
+            | CliMode::FindAlgoEquiv
+            | CliMode::VerifyTripleKernel => {
                 return Err(format!(
                     "--apply is not supported with {}",
                     mode.flag_name()
@@ -1026,7 +1049,8 @@ pub fn validate_mode_flags(cli: &CliArgs) -> Result<(), String> {
             | CliMode::CheckRustNickelDrift
             | CliMode::FindAlgoEquiv
             | CliMode::FindSemanticDrift
-            | CliMode::ConsolidateAlgoEquiv => {
+            | CliMode::ConsolidateAlgoEquiv
+            | CliMode::VerifyTripleKernel => {
                 return Err(format!(
                     "--baseline is only supported in default scan mode, not with {}",
                     mode.flag_name()
@@ -1049,7 +1073,8 @@ pub fn validate_mode_flags(cli: &CliArgs) -> Result<(), String> {
             | CliMode::CheckRustNickelDrift
             | CliMode::FindAlgoEquiv
             | CliMode::FindSemanticDrift
-            | CliMode::ConsolidateAlgoEquiv => {
+            | CliMode::ConsolidateAlgoEquiv
+            | CliMode::VerifyTripleKernel => {
                 return Err(format!(
                     "--save-baseline is only supported in default scan mode, not with {}",
                     mode.flag_name()
@@ -1075,7 +1100,8 @@ pub fn validate_mode_flags(cli: &CliArgs) -> Result<(), String> {
             | CliMode::CheckSchemaDrift
             | CliMode::AuditArch
             | CliMode::FixAllDrift
-            | CliMode::ConsolidateAlgoEquiv => {
+            | CliMode::ConsolidateAlgoEquiv
+            | CliMode::VerifyTripleKernel => {
                 return Err(format!(
                     "--sarif cannot be combined with {}",
                     mode.flag_name()
@@ -1097,7 +1123,8 @@ pub fn validate_mode_flags(cli: &CliArgs) -> Result<(), String> {
             | CliMode::AuditArch
             | CliMode::FindAlgoEquiv
             | CliMode::FindSemanticDrift
-            | CliMode::ConsolidateAlgoEquiv => {
+            | CliMode::ConsolidateAlgoEquiv
+            | CliMode::VerifyTripleKernel => {
                 return Err(format!(
                     "--use-kamacite-nickel is only supported with --check-rust-nickel-drift or --fix-all-drift, not {}",
                     mode.flag_name()
@@ -1120,7 +1147,8 @@ pub fn validate_mode_flags(cli: &CliArgs) -> Result<(), String> {
             | CliMode::CheckRustNickelDrift
             | CliMode::FindAlgoEquiv
             | CliMode::FindSemanticDrift
-            | CliMode::ConsolidateAlgoEquiv => {
+            | CliMode::ConsolidateAlgoEquiv
+            | CliMode::VerifyTripleKernel => {
                 return Err(format!(
                     "--mneme-prev-state is only supported in default scan mode, not with {}",
                     mode.flag_name()
@@ -1143,7 +1171,8 @@ pub fn validate_mode_flags(cli: &CliArgs) -> Result<(), String> {
             | CliMode::CheckSchemaDrift
             | CliMode::AuditArch
             | CliMode::FindAlgoEquiv
-            | CliMode::ConsolidateAlgoEquiv => {
+            | CliMode::ConsolidateAlgoEquiv
+            | CliMode::VerifyTripleKernel => {
                 return Err(format!(
                     "--mneme-decisions is not supported with {}",
                     mode.flag_name()
@@ -1166,7 +1195,8 @@ pub fn validate_mode_flags(cli: &CliArgs) -> Result<(), String> {
             | CliMode::FleetIndex
             | CliMode::EmitNickelContracts
             | CliMode::CheckSchemaDrift
-            | CliMode::AuditArch => {
+            | CliMode::AuditArch
+            | CliMode::VerifyTripleKernel => {
                 return Err(format!(
                     "--emit-mneme is not supported with {}",
                     mode.flag_name()
@@ -1225,6 +1255,7 @@ impl From<RawArgs> for CliArgs {
         let verify_mode = match raw.verify_cmd {
             Some(cmd) => VerifyMode::CustomCommand(cmd),
             None if raw.verify_vermilion => VerifyMode::VermilionCheck,
+            None if raw.verify_triple_kernel => VerifyMode::TripleKernel,
             None if raw.verify_lake => VerifyMode::LakeCheck,
             None if raw.verify_auto => VerifyMode::Auto,
             None if raw.verify => VerifyMode::CargoCheck,
@@ -1381,6 +1412,7 @@ impl From<RawArgs> for CliArgs {
             consolidate_algo_equiv: raw.consolidate_algo_equiv,
             auto_rustfmt: raw.auto_rustfmt,
             verify_compiler_lab: raw.verify_compiler_lab,
+            verify_triple_kernel: raw.verify_triple_kernel,
             emit_kamacite_receipt: raw.emit_kamacite_receipt,
             use_kamacite_nickel: raw.use_kamacite_nickel,
             into_existing_crate: raw.into_crate.is_some(),

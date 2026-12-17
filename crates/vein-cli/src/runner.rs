@@ -166,6 +166,12 @@ impl Verifier for CommandVerifier<'_> {
                 let env = detect_repo_verify_env(working_dir);
                 return run_lake_verify_with_env(working_dir, &[], &env);
             }
+            VerifyMode::TripleKernel => {
+                return Err(
+                    "--verify-triple-kernel requires touched `.lean` files or explicit Lean targets"
+                        .to_owned(),
+                );
+            }
             VerifyMode::VermilionCheck => Command::new("vrml")
                 .arg("--help")
                 .current_dir(working_dir)
@@ -1184,6 +1190,45 @@ impl Verifier for LakeVerifier {
     }
 }
 
+/// Triple-kernel Lean 4.35 verifier (`--verify-triple-kernel`) for applied Lean edits:
+/// replays every touched `.lean` file through `#print axioms`, `leanexport`, `nanoda_bin`
+/// (strict 8 MiB stack), `con-ron --verified --jobs=1`, and `leanchecker-paranoid --fresh`
+/// in an isolated temporary `.olean` directory, rolling back on any failure.
+#[derive(Debug, Default)]
+pub struct TripleKernelVerifier;
+
+impl TripleKernelVerifier {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl Verifier for TripleKernelVerifier {
+    fn verify_touched_with_diffs(
+        &mut self,
+        working_dir: &Path,
+        touched_rel_paths: &[String],
+        _touched_diffs: &BTreeMap<String, (Option<String>, String)>,
+    ) -> Result<(), String> {
+        let policy = vein_core::triple_kernel::TripleKernelPolicy::default();
+        let lean_paths: BTreeSet<&str> = touched_rel_paths
+            .iter()
+            .map(String::as_str)
+            .filter(|p| p.ends_with(".lean"))
+            .collect();
+        if lean_paths.is_empty() {
+            return Err(
+                "--verify-triple-kernel verified 0 touched `.lean` files (fail-closed)".to_owned(),
+            );
+        }
+        for rel in lean_paths {
+            let abs = safe_destination(working_dir, rel)?;
+            crate::triple_kernel::verify_one_lean_file_strict(working_dir, &abs, &policy)?;
+        }
+        Ok(())
+    }
+}
+
 /// Build deterministic `vrml run <dir> <file>` invocations for each touched `.rs` file
 /// inside a Vermilion-initialized repository (`<root>/.vermilion/home`).
 pub(crate) fn vermilion_verify_commands(
@@ -1433,6 +1478,7 @@ fn with_verifier<R>(
             f(Some(&mut CommandVerifier { mode: verify_mode }))
         }
         VerifyMode::LakeCheck => f(Some(&mut LakeVerifier::new())),
+        VerifyMode::TripleKernel => f(Some(&mut TripleKernelVerifier::new())),
         VerifyMode::VermilionCheck => f(Some(&mut VermilionVerifier::new())),
         VerifyMode::Auto => f(Some(&mut AutoEnvVerifier::new())),
     }

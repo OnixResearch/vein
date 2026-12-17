@@ -1774,10 +1774,8 @@ impl SemanticCanonicalizer<'_> {
                     self.canonicalize_expr(arg);
                 }
             }
-            syn::Expr::Reference(r) => {
-                if !self.is_unshadowed_int_const_path(&r.expr) {
-                    self.canonicalize_expr(&mut r.expr);
-                }
+            syn::Expr::Reference(r) if !self.is_unshadowed_int_const_path(&r.expr) => {
+                self.canonicalize_expr(&mut r.expr);
             }
             syn::Expr::Paren(p) => self.canonicalize_expr(&mut p.expr),
             syn::Expr::Group(g) => self.canonicalize_expr(&mut g.expr),

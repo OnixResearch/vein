@@ -232,7 +232,11 @@ pub fn extract_schemas(
         SourceLanguage::Nickel => extract_nickel_schemas(repo, path, source),
         SourceLanguage::TypeScript => extract_typescript_schemas(repo, path, source),
         SourceLanguage::Lean => extract_lean_schemas(repo, path, source),
-        SourceLanguage::Nix | SourceLanguage::Python => Vec::new(),
+        SourceLanguage::Nssa => extract_nssa_schemas(repo, path, source),
+        SourceLanguage::C => extract_c_schemas(repo, path, source),
+        SourceLanguage::Go => extract_go_schemas(repo, path, source),
+        SourceLanguage::Python => extract_python_schemas(repo, path, source),
+        SourceLanguage::Nix => Vec::new(),
     }
 }
 
@@ -382,10 +386,13 @@ fn canonical_lang_priority(lang: SourceLanguage) -> u8 {
     match lang {
         SourceLanguage::Nickel => 0,
         SourceLanguage::Rust => 1,
-        SourceLanguage::TypeScript => 2,
-        SourceLanguage::Lean => 3,
-        SourceLanguage::Nix => 4,
-        SourceLanguage::Python => 5,
+        SourceLanguage::Nssa => 2,
+        SourceLanguage::C => 3,
+        SourceLanguage::TypeScript => 4,
+        SourceLanguage::Go => 5,
+        SourceLanguage::Lean => 6,
+        SourceLanguage::Python => 7,
+        SourceLanguage::Nix => 8,
     }
 }
 
@@ -1985,6 +1992,14 @@ fn parse_ts_type_nested(toks: &[TsTok]) -> CanonicalFieldType {
 }
 
 fn parse_ts_type(toks: &[TsTok]) -> CanonicalFieldType {
+    let toks = if toks
+        .first()
+        .is_some_and(|t| t.kind == TsTokKind::Ident && t.text == "readonly")
+    {
+        &toks[1..]
+    } else {
+        toks
+    };
     if toks.is_empty() {
         return CanonicalFieldType::Any;
     }
@@ -2044,12 +2059,25 @@ fn parse_ts_type(toks: &[TsTok]) -> CanonicalFieldType {
 
         return match head {
             "string" => CanonicalFieldType::String,
-            "boolean" => CanonicalFieldType::Bool,
+            "boolean" | "true" | "false" => CanonicalFieldType::Bool,
             "number" => CanonicalFieldType::Number,
             "bigint" => CanonicalFieldType::Int,
-            "any" | "unknown" | "never" | "void" | "object" | "null" | "undefined" => {
-                CanonicalFieldType::Any
-            }
+            "Uint8Array"
+            | "Int8Array"
+            | "Uint16Array"
+            | "Int16Array"
+            | "Uint32Array"
+            | "Int32Array"
+            | "BigUint64Array"
+            | "BigInt64Array" => CanonicalFieldType::Array(Box::new(CanonicalFieldType::Int)),
+            "typeof"
+            | "any"
+            | "unknown"
+            | "never"
+            | "void"
+            | "object"
+            | "null"
+            | "undefined" => CanonicalFieldType::Any,
             "Array" | "ReadonlyArray" | "Set" => {
                 let elem = generic_args
                     .as_deref()
@@ -2391,6 +2419,369 @@ fn split_first_lean_type_arg(args: &[String]) -> (&[String], &[String]) {
 
 fn second_lean_type_arg(args: &[String]) -> &[String] {
     split_first_lean_type_arg(args).1
+}
+
+// ---------------------------------------------------------------------------
+// Noble SSA (`.nssa`) Schema Extractor
+// ---------------------------------------------------------------------------
+
+fn extract_nssa_schemas(repo: &str, path: &str, source: &str) -> Vec<ExtractedSchema> {
+    let (raw_structs, aliases) = crate::lang::nssa::extract_nssa_raw_schemas(source);
+    let mut out = Vec::new();
+    for s in raw_structs {
+        let mut fields = BTreeMap::new();
+        for (fname, ftype) in s.fields {
+            let resolved = aliases.get(&ftype).map_or(ftype.as_str(), String::as_str);
+            let field_type = map_nssa_type(resolved);
+            let canonical_name = canonical_field_name(&fname);
+            fields.insert(
+                canonical_name.clone(),
+                SchemaField {
+                    raw_name: fname,
+                    canonical_name,
+                    field_type,
+                    optional: false,
+                },
+            );
+        }
+        if !fields.is_empty() {
+            out.push(ExtractedSchema {
+                kind: SchemaKind::Record,
+                canonical_name: canonical_schema_name(&s.name),
+                name: s.name,
+                language: SourceLanguage::Nssa,
+                repo: repo.to_owned(),
+                path: path.to_owned(),
+                line: s.line,
+                fields,
+            });
+        }
+    }
+    out
+}
+
+fn map_nssa_type(raw: &str) -> CanonicalFieldType {
+    match raw.trim() {
+        "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" | "usize" | "isize" => {
+            CanonicalFieldType::Int
+        }
+        "f32" | "f64" => CanonicalFieldType::Float,
+        "bool" => CanonicalFieldType::Bool,
+        "buf.u8" | "buf.u32" | "buf.u64" => {
+            CanonicalFieldType::Array(Box::new(CanonicalFieldType::Int))
+        }
+        other => CanonicalFieldType::Named(to_pascal_case(other)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// C89/C99 (`.c` / `.h`) Schema Extractor
+// ---------------------------------------------------------------------------
+
+fn extract_c_schemas(repo: &str, path: &str, source: &str) -> Vec<ExtractedSchema> {
+    let (raw_structs, raw_enums) = crate::lang::c::extract_c_raw_schemas(source);
+    let mut out = Vec::new();
+    for s in raw_structs {
+        let mut fields = BTreeMap::new();
+        for f in s.fields {
+            let field_type = map_c_field_type(&f);
+            let canonical_name = canonical_field_name(&f.name);
+            fields.insert(
+                canonical_name.clone(),
+                SchemaField {
+                    raw_name: f.name,
+                    canonical_name,
+                    field_type,
+                    optional: false,
+                },
+            );
+        }
+        if !fields.is_empty() {
+            out.push(ExtractedSchema {
+                kind: SchemaKind::Record,
+                canonical_name: canonical_schema_name(&s.name),
+                name: s.name,
+                language: SourceLanguage::C,
+                repo: repo.to_owned(),
+                path: path.to_owned(),
+                line: s.line,
+                fields,
+            });
+        }
+    }
+    for e in raw_enums {
+        let mut fields = BTreeMap::new();
+        for variant in e.variants {
+            let canonical_name = canonical_field_name(&variant);
+            fields.insert(
+                canonical_name.clone(),
+                SchemaField {
+                    raw_name: variant,
+                    canonical_name,
+                    field_type: CanonicalFieldType::Record,
+                    optional: false,
+                },
+            );
+        }
+        if !fields.is_empty() {
+            out.push(ExtractedSchema {
+                kind: SchemaKind::Enum,
+                canonical_name: canonical_schema_name(&e.name),
+                name: e.name,
+                language: SourceLanguage::C,
+                repo: repo.to_owned(),
+                path: path.to_owned(),
+                line: e.line,
+                fields,
+            });
+        }
+    }
+    out
+}
+
+fn map_c_field_type(f: &crate::lang::c::CFieldRaw) -> CanonicalFieldType {
+    if f.is_fn_ptr {
+        return CanonicalFieldType::Any;
+    }
+    let joined = f.type_tokens.join(" ");
+    let base = match joined.as_str() {
+        "char" => {
+            if f.is_pointer || f.is_array {
+                return CanonicalFieldType::String;
+            }
+            CanonicalFieldType::Int
+        }
+        "bool" | "_Bool" => CanonicalFieldType::Bool,
+        "float" | "double" | "long double" => CanonicalFieldType::Float,
+        "void" => CanonicalFieldType::Any,
+        "uint8_t" | "int8_t" | "uint16_t" | "int16_t" | "uint32_t" | "int32_t" | "uint64_t"
+        | "int64_t" | "size_t" | "ssize_t" | "ptrdiff_t" | "intptr_t" | "uintptr_t" | "int"
+        | "unsigned" | "signed" | "short" | "long" | "unsigned int" | "unsigned long"
+        | "unsigned short" | "unsigned char" | "signed char" | "long long"
+        | "unsigned long long" => CanonicalFieldType::Int,
+        other => CanonicalFieldType::Named(to_pascal_case(other)),
+    };
+    if f.is_array || (f.is_pointer && matches!(base, CanonicalFieldType::Int)) {
+        CanonicalFieldType::Array(Box::new(base))
+    } else {
+        base
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Go (`.go`) Schema Extractor
+// ---------------------------------------------------------------------------
+
+fn extract_go_schemas(repo: &str, path: &str, source: &str) -> Vec<ExtractedSchema> {
+    let raw_structs = crate::lang::go::extract_go_raw_schemas(source);
+    let mut out = Vec::new();
+    for s in raw_structs {
+        let mut fields = BTreeMap::new();
+        for f in s.fields {
+            if f.json_skip {
+                continue;
+            }
+            let wire_name = f.json_name.unwrap_or_else(|| f.raw_name.clone());
+            let (field_type, is_ptr) = map_go_type(&f.type_tokens);
+            let canonical_name = canonical_field_name(&wire_name);
+            fields.insert(
+                canonical_name.clone(),
+                SchemaField {
+                    raw_name: wire_name,
+                    canonical_name,
+                    field_type,
+                    optional: f.json_omitempty || is_ptr,
+                },
+            );
+        }
+        if !fields.is_empty() {
+            out.push(ExtractedSchema {
+                kind: SchemaKind::Record,
+                canonical_name: canonical_schema_name(&s.name),
+                name: s.name,
+                language: SourceLanguage::Go,
+                repo: repo.to_owned(),
+                path: path.to_owned(),
+                line: s.line,
+                fields,
+            });
+        }
+    }
+    out
+}
+
+fn map_go_type(toks: &[String]) -> (CanonicalFieldType, bool) {
+    if toks.is_empty() {
+        return (CanonicalFieldType::Any, false);
+    }
+    // Pointer `*T` -> optional `T`
+    if toks[0] == "*" {
+        let (inner, _) = map_go_type(&toks[1..]);
+        return (inner, true);
+    }
+    // Slice `[]T`
+    if toks.len() >= 3 && toks[0] == "[" && toks[1] == "]" {
+        let (inner, _) = map_go_type(&toks[2..]);
+        return (CanonicalFieldType::Array(Box::new(inner)), false);
+    }
+    // Fixed array `[N]T`
+    if toks.len() >= 4 && toks[0] == "[" && toks[2] == "]" {
+        let (inner, _) = map_go_type(&toks[3..]);
+        return (CanonicalFieldType::Array(Box::new(inner)), false);
+    }
+    // Map `map[K]V`
+    if toks.len() >= 5
+        && toks[0] == "map"
+        && toks[1] == "["
+        && let Some(close) = toks.iter().position(|t| t == "]")
+        && close + 1 < toks.len()
+    {
+        let (val, _) = map_go_type(&toks[close + 1..]);
+        return (CanonicalFieldType::Map(Box::new(val)), false);
+    }
+    if toks[0] == "interface" || toks[0] == "any" {
+        return (CanonicalFieldType::Any, false);
+    }
+    let last = toks.last().map(String::as_str).unwrap_or("");
+    let ty = match last {
+        "string" => CanonicalFieldType::String,
+        "bool" => CanonicalFieldType::Bool,
+        "int" | "int8" | "int16" | "int32" | "int64" | "uint" | "uint8" | "uint16" | "uint32"
+        | "uint64" | "uintptr" | "byte" | "rune" => CanonicalFieldType::Int,
+        "float32" | "float64" => CanonicalFieldType::Float,
+        other => CanonicalFieldType::Named(to_pascal_case(other)),
+    };
+    (ty, false)
+}
+
+// ---------------------------------------------------------------------------
+// Python (`@dataclass` / Typed Class) Schema Extractor
+// ---------------------------------------------------------------------------
+
+fn extract_python_schemas(repo: &str, path: &str, source: &str) -> Vec<ExtractedSchema> {
+    let lines: Vec<&str> = source.lines().collect();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+        let is_dataclass_dec = trimmed.starts_with("@dataclass");
+        if is_dataclass_dec {
+            let mut k = i + 1;
+            while k < lines.len() && (lines[k].trim().is_empty() || lines[k].trim().starts_with('@')) {
+                k += 1;
+            }
+            if k < lines.len()
+                && let Some(rest) = lines[k].trim().strip_prefix("class ")
+                && let Some(name) = rest
+                    .split(['(', ':'])
+                    .next()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                let class_indent = lines[k].len() - lines[k].trim_start().len();
+                let mut fields = BTreeMap::new();
+                let mut j = k + 1;
+                while j < lines.len() {
+                    let raw_line = lines[j];
+                    let t = raw_line.trim();
+                    if t.is_empty() || t.starts_with('#') {
+                        j += 1;
+                        continue;
+                    }
+                    let indent = raw_line.len() - raw_line.trim_start().len();
+                    if indent <= class_indent {
+                        break;
+                    }
+                    if t.starts_with("def ") || t.starts_with("async def ") || t.starts_with('@') {
+                        break;
+                    }
+                    if let Some((lhs, rhs)) = t.split_once(':') {
+                        let fname = lhs.trim();
+                        if !fname.is_empty()
+                            && !fname.starts_with('_')
+                            && fname.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                        {
+                            let ty_part = rhs.split('=').next().unwrap_or(rhs).trim();
+                            let (field_type, optional) = parse_python_type(ty_part);
+                            let canonical_name = canonical_field_name(fname);
+                            fields.insert(
+                                canonical_name.clone(),
+                                SchemaField {
+                                    raw_name: fname.to_owned(),
+                                    canonical_name,
+                                    field_type,
+                                    optional,
+                                },
+                            );
+                        }
+                    }
+                    j += 1;
+                }
+                if !fields.is_empty() {
+                    out.push(ExtractedSchema {
+                        kind: SchemaKind::Record,
+                        canonical_name: canonical_schema_name(name),
+                        name: name.to_owned(),
+                        language: SourceLanguage::Python,
+                        repo: repo.to_owned(),
+                        path: path.to_owned(),
+                        line: k + 1,
+                        fields,
+                    });
+                }
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn parse_python_type(raw: &str) -> (CanonicalFieldType, bool) {
+    let trimmed = raw.trim().trim_matches('"').trim_matches('\'');
+    if let Some(inner) = trimmed
+        .strip_prefix("Optional[")
+        .and_then(|s| s.strip_suffix(']'))
+    {
+        let (ty, _) = parse_python_type(inner);
+        return (ty, true);
+    }
+    if trimmed.contains('|') {
+        let parts: Vec<&str> = trimmed.split('|').map(str::trim).collect();
+        let has_none = parts.contains(&"None");
+        let non_none: Vec<&str> = parts.into_iter().filter(|p| *p != "None").collect();
+        if has_none && non_none.len() == 1 {
+            let (ty, _) = parse_python_type(non_none[0]);
+            return (ty, true);
+        }
+    }
+    for prefix in ["List[", "list[", "Sequence[", "Tuple[", "tuple[", "Set[", "set["] {
+        if let Some(inner) = trimmed.strip_prefix(prefix).and_then(|s| s.strip_suffix(']')) {
+            let first = inner.split(',').next().unwrap_or(inner).trim();
+            let (elem, _) = parse_python_type(first);
+            return (CanonicalFieldType::Array(Box::new(elem)), false);
+        }
+    }
+    for prefix in ["Dict[", "dict[", "Mapping[", "MutableMapping["] {
+        if let Some(inner) = trimmed.strip_prefix(prefix).and_then(|s| s.strip_suffix(']')) {
+            let val = inner.split_once(',').map_or("Any", |(_, v)| v.trim());
+            let (vt, _) = parse_python_type(val);
+            return (CanonicalFieldType::Map(Box::new(vt)), false);
+        }
+    }
+    let ty = match trimmed {
+        "str" => CanonicalFieldType::String,
+        "bool" => CanonicalFieldType::Bool,
+        "int" => CanonicalFieldType::Int,
+        "float" => CanonicalFieldType::Float,
+        "bytes" | "bytearray" | "memoryview" => {
+            CanonicalFieldType::Array(Box::new(CanonicalFieldType::Int))
+        }
+        "Any" | "object" => CanonicalFieldType::Any,
+        other => CanonicalFieldType::Named(to_pascal_case(other)),
+    };
+    (ty, false)
 }
 
 // ---------------------------------------------------------------------------

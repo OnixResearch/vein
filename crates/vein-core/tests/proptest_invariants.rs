@@ -855,3 +855,37 @@ fn two_pass_extraction_is_idempotent_for_exact_and_literal_divergent_clones() {
         "expected every generated case to perform Pass-1 extraction"
     );
 }
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 64, ..ProptestConfig::default() })]
+
+    #[test]
+    fn nssa_c_go_frontends_are_total_and_deterministic_on_arbitrary_input(src in ".*") {
+        for lang in [
+            vein_core::SourceLanguage::Nssa,
+            vein_core::SourceLanguage::C,
+            vein_core::SourceLanguage::Go,
+        ] {
+            let cfg = AnalysisConfig {
+                min_fn_tokens: 1,
+                min_file_tokens: 1,
+                block_detection: BlockDetectionPolicy::Enabled { min_block_tokens: 1 },
+                ..AnalysisConfig::default()
+            };
+            let an = Analyzer::new(cfg);
+            let a = an.extract_source_for_language(lang, &src);
+            let b = an.extract_source_for_language(lang, &src);
+            prop_assert!(a.is_some());
+            let ja = serde_json::to_string(&a).map_err(|e| TestCaseError::fail(e.to_string()))?;
+            let jb = serde_json::to_string(&b).map_err(|e| TestCaseError::fail(e.to_string()))?;
+            prop_assert_eq!(ja, jb);
+            let schemas_a = vein_core::schema_drift::extract_schemas(lang, "r", "f", &src);
+            let schemas_b = vein_core::schema_drift::extract_schemas(lang, "r", "f", &src);
+            prop_assert_eq!(schemas_a, schemas_b);
+        }
+        // Triple-kernel root extraction is total & deterministic too.
+        let r1 = vein_core::triple_kernel::extract_lean_export_roots(&src);
+        let r2 = vein_core::triple_kernel::extract_lean_export_roots(&src);
+        prop_assert_eq!(r1, r2);
+    }
+}

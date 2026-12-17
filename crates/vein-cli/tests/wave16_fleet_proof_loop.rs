@@ -628,19 +628,29 @@ fn prove_lean_goals_workflow_imports_shared_ncl_and_passes_lattice_import_check(
     let Some(lattice) = find_lattice_bin() else {
         return;
     };
+    let scratch = ScratchDir::new("wave16-lattice-import");
     let out = Command::new(&lattice)
-        .args(["import", "--check"])
+        .arg("--data-dir")
+        .arg(&scratch.0)
+        .arg("import")
         .arg(&workflow_path)
         .output()
         .unwrap();
     assert!(
         out.status.success(),
-        "lattice import --check failed (bin={}):\n{}",
+        "lattice import failed (bin={}):\n{}",
         lattice.display(),
         describe(&out)
     );
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("valid: true"), "{stdout}");
+    let show = Command::new(&lattice)
+        .arg("--data-dir")
+        .arg(&scratch.0)
+        .args(["workflow", "show", "prove-lean-goals"])
+        .output()
+        .unwrap();
+    assert!(show.status.success(), "lattice workflow show failed:\n{}", describe(&show));
+    let stdout = String::from_utf8_lossy(&show.stdout);
+    assert!(stdout.contains("workflow_revision: blake3:"), "{stdout}");
     assert!(stdout.contains("name: prove-lean-goals"), "{stdout}");
     assert!(stdout.contains("nodes: 4"), "{stdout}");
     assert!(stdout.contains("edges: 3"), "{stdout}");

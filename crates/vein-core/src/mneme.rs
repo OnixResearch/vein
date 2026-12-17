@@ -348,6 +348,9 @@ fn language_str(lang: Option<crate::lang::SourceLanguage>) -> &'static str {
         Some(crate::lang::SourceLanguage::Python) => "python",
         Some(crate::lang::SourceLanguage::TypeScript) => "typescript",
         Some(crate::lang::SourceLanguage::Lean) => "lean",
+        Some(crate::lang::SourceLanguage::Nssa) => "nssa",
+        Some(crate::lang::SourceLanguage::C) => "c",
+        Some(crate::lang::SourceLanguage::Go) => "go",
         None => "unknown",
     }
 }

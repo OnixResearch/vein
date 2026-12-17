@@ -332,20 +332,35 @@ fn generate_lean_proofs_workflow_has_five_stages_and_passes_lattice_import_check
         return;
     };
 
+    let scratch = ScratchDir::new("wave14-lattice-import");
     let out = Command::new(&lattice)
-        .args(["import", "--check"])
+        .arg("--data-dir")
+        .arg(&scratch.0)
+        .arg("import")
         .arg(&workflow_path)
         .output()
         .unwrap();
     assert!(
         out.status.success(),
-        "lattice import --check failed (bin={}):\nstdout: {}\nstderr: {}",
+        "lattice import failed (bin={}):\nstdout: {}\nstderr: {}",
         lattice.display(),
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("valid: true"), "{stdout}");
+    let show = Command::new(&lattice)
+        .arg("--data-dir")
+        .arg(&scratch.0)
+        .args(["workflow", "show", "generate-lean-proofs"])
+        .output()
+        .unwrap();
+    assert!(
+        show.status.success(),
+        "lattice workflow show failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&show.stdout),
+        String::from_utf8_lossy(&show.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&show.stdout);
+    assert!(stdout.contains("workflow_revision: blake3:"), "{stdout}");
     assert!(stdout.contains("name: generate-lean-proofs"), "{stdout}");
     assert!(stdout.contains("nodes: 5"), "{stdout}");
     assert!(stdout.contains("edges: 4"), "{stdout}");

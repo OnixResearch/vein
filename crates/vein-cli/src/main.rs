@@ -31,6 +31,7 @@ mod kiln;
 mod mcp;
 mod render;
 mod runner;
+mod triple_kernel;
 mod walk;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -1239,7 +1240,15 @@ fn run_build_fleet_index(cli: &CliArgs, out_path: &Path) -> Result<(), String> {
             let has_lib_root = input.files.iter().any(|(path, _)| {
                 path == &lib_path
                     || (!has_manifest && path == "lib.rs")
-                    || SourceLanguage::from_path(path) == Some(SourceLanguage::Lean)
+                    || matches!(
+                        SourceLanguage::from_path(path),
+                        Some(
+                            SourceLanguage::Lean
+                                | SourceLanguage::Nssa
+                                | SourceLanguage::C
+                                | SourceLanguage::Go
+                        )
+                    )
             });
             if !has_lib_root {
                 return None;
@@ -1707,6 +1716,94 @@ fn run_emit_nickel_contracts(cli: &CliArgs, out_dir: &Path) -> Result<(), String
     Ok(())
 }
 
+fn run_verify_triple_kernel(cli: &CliArgs) -> Result<(), String> {
+    reject_sarif(cli, "--verify-triple-kernel")?;
+    let (_, walk_opts, _) = load_walk_options(cli, false)?;
+    let lean_only = BTreeSet::from([SourceLanguage::Lean]);
+    let mut targets: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for entry in &cli.repos {
+        if entry.is_file() {
+            let root = entry
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
+                .to_path_buf();
+            targets.push((root, entry.clone()));
+        } else if entry.is_dir() {
+            let walked = walk_source_files(entry, &walk_opts, &lean_only)?;
+            for (file, _) in walked {
+                if !cli.include_tests && SourceLanguage::Lean.is_test_path(&file.rel_path) {
+                    continue;
+                }
+                targets.push((entry.clone(), entry.join(&file.rel_path)));
+            }
+        } else {
+            return Err(format!(
+                "--verify-triple-kernel path does not exist: {}",
+                entry.display()
+            ));
+        }
+    }
+    let policy = vein_core::TripleKernelPolicy::default();
+    let report = triple_kernel::verify_lean_files_triple_kernel(&targets, &policy)?;
+    let mut out = std::io::stdout().lock();
+    match cli.format {
+        OutputFormat::Sarif => {
+            return Err("--sarif cannot be combined with --verify-triple-kernel".to_owned());
+        }
+        OutputFormat::Json => {
+            write_mode_report_json(&mut out, "verify-triple-kernel", serde_json::to_value(&report))?;
+        }
+        OutputFormat::Human => {
+            writeln!(
+                out,
+                "verify-triple-kernel ({}): {} module(s) checked ({} passed, {} failed)",
+                report.trust_model,
+                report.modules_checked,
+                report.modules_passed,
+                report.modules_failed
+            )
+            .map_err(|e| format!("failed to write output: {e}"))?;
+            for m in &report.modules {
+                if m.passed {
+                    writeln!(
+                        out,
+                        "  PASS {} (nanoda={} @ 8 MiB, con-ron={}, paranoid=ok, axioms=[{}])",
+                        m.module_name,
+                        m.nanoda_declarations_checked,
+                        m.con_ron_declarations_checked,
+                        m.axioms.iter().cloned().collect::<Vec<_>>().join(", ")
+                    )
+                    .map_err(|e| format!("failed to write output: {e}"))?;
+                } else {
+                    writeln!(
+                        out,
+                        "  FAIL {}: {}",
+                        m.module_name,
+                        m.error.as_deref().unwrap_or("unknown failure")
+                    )
+                    .map_err(|e| format!("failed to write output: {e}"))?;
+                }
+            }
+        }
+    }
+    out.flush()
+        .map_err(|e| format!("failed to flush output: {e}"))?;
+    if report.modules_failed > 0 {
+        let first_err = report
+            .modules
+            .iter()
+            .find(|m| !m.passed)
+            .and_then(|m| m.error.as_deref())
+            .unwrap_or("triple-kernel verification failed");
+        return Err(format!(
+            "triple-kernel verification failed for {} of {} module(s): {first_err}",
+            report.modules_failed, report.modules_checked
+        ));
+    }
+    Ok(())
+}
+
 fn run_check_schema_drift(cli: &CliArgs) -> Result<(), String> {
     reject_sarif(cli, "--check-schema-drift")?;
     let langs = BTreeSet::from([
@@ -1714,6 +1811,10 @@ fn run_check_schema_drift(cli: &CliArgs) -> Result<(), String> {
         SourceLanguage::Nickel,
         SourceLanguage::TypeScript,
         SourceLanguage::Lean,
+        SourceLanguage::Nssa,
+        SourceLanguage::C,
+        SourceLanguage::Go,
+        SourceLanguage::Python,
     ]);
     let walked = walk_cli_repos(cli, &langs)?;
     let report = detect_cross_language_schema_drift(&walked.files, &SchemaDriftConfig::default());
@@ -2955,6 +3056,7 @@ fn run_check_rust_nickel_drift(cli: &CliArgs) -> Result<(), String> {
     let mut lean_cert_path: Option<String> = None;
     let mut lean_cert_theorem_count = 0usize;
     let mut compiler_lab_audit: Option<serde_json::Value> = None;
+    let mut triple_kernel_audit: Option<vein_core::TripleKernelModuleReport> = None;
     let mut kamacite_receipt_path: Option<String> = None;
 
     if let Some(cert_out) = &cli.emit_lean_certs {
@@ -2977,6 +3079,17 @@ fn run_check_rust_nickel_drift(cli: &CliArgs) -> Result<(), String> {
 
             if cli.verify_compiler_lab {
                 compiler_lab_audit = run_compiler_lab_audit(cert_out)?;
+            }
+            if cli.verify_triple_kernel {
+                let root = cert_out
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                triple_kernel_audit = Some(triple_kernel::verify_one_lean_file_strict(
+                    root,
+                    cert_out,
+                    &vein_core::TripleKernelPolicy::default(),
+                )?);
             }
             if let Some(receipt_out) = &cli.emit_kamacite_receipt {
                 let lean_bin = match &lean_bin_opt {
@@ -3075,6 +3188,12 @@ fn run_check_rust_nickel_drift(cli: &CliArgs) -> Result<(), String> {
                     "compiler_lab_audit".to_owned(),
                     serde_json::json!(&compiler_lab_audit),
                 );
+                if cli.verify_triple_kernel {
+                    obj.insert(
+                        "triple_kernel_audit".to_owned(),
+                        serde_json::json!(&triple_kernel_audit),
+                    );
+                }
                 obj.insert(
                     "kamacite_receipt_path".to_owned(),
                     serde_json::json!(&kamacite_receipt_path),
@@ -3507,6 +3626,17 @@ fn run_fix_all_drift(cli: &CliArgs) -> Result<(), String> {
             lean_cert_theorem_count = count;
             if cli.verify_compiler_lab {
                 compiler_lab_audit = run_compiler_lab_audit(cert_out)?;
+            }
+            if cli.verify_triple_kernel {
+                let root = cert_out
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                triple_kernel::verify_one_lean_file_strict(
+                    root,
+                    cert_out,
+                    &vein_core::TripleKernelPolicy::default(),
+                )?;
             }
             if let Some(receipt_out) = &cli.emit_kamacite_receipt {
                 let summary_json = serde_json::json!({
@@ -4080,10 +4210,11 @@ fn run_consolidate_algo_equiv(cli: &CliArgs) -> Result<(), String> {
     }
 
     let mut compiler_lab_report: Option<serde_json::Value> = None;
-    if cli.verify_compiler_lab && apply_errors.is_empty() {
+    let mut triple_kernel_report: Option<vein_core::TripleKernelModuleReport> = None;
+    if (cli.verify_compiler_lab || cli.verify_triple_kernel) && apply_errors.is_empty() {
         let Some(cert_rel) = built.proof_cert_path.as_deref() else {
             return Err(
-                "--verify-compiler-lab requires an emitted EquivCerts.lean certificate (do not pass --no-proof-cert)"
+                "--verify-compiler-lab / --verify-triple-kernel require an emitted EquivCerts.lean certificate (do not pass --no-proof-cert)"
                     .to_owned(),
             );
         };
@@ -4093,10 +4224,23 @@ fn run_consolidate_algo_equiv(cli: &CliArgs) -> Result<(), String> {
             .find(|p| p.is_file())
         else {
             return Err(format!(
-                "--verify-compiler-lab requires `--apply` so `{cert_rel}` exists on disk"
+                "--verify-compiler-lab / --verify-triple-kernel require `--apply` so `{cert_rel}` exists on disk"
             ));
         };
-        compiler_lab_report = run_compiler_lab_audit(&cert_abs)?;
+        if cli.verify_compiler_lab {
+            compiler_lab_report = run_compiler_lab_audit(&cert_abs)?;
+        }
+        if cli.verify_triple_kernel {
+            let root = cert_abs
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            triple_kernel_report = Some(triple_kernel::verify_one_lean_file_strict(
+                root,
+                &cert_abs,
+                &vein_core::TripleKernelPolicy::default(),
+            )?);
+        }
     }
 
     let mut kamacite_receipt_path: Option<String> = None;
@@ -4189,6 +4333,7 @@ fn run_consolidate_algo_equiv(cli: &CliArgs) -> Result<(), String> {
                 "synthesized_base_helpers": built.synthesized_base_helpers,
                 "proof_cert_path": built.proof_cert_path,
                 "compiler_lab_report": compiler_lab_report,
+                "triple_kernel_audit": triple_kernel_report,
                 "kamacite_receipt_path": kamacite_receipt_path,
                 "emitted_witness_tests": built.emitted_witness_tests,
                 "rewritten_functions": built.rewritten_functions,
@@ -4273,9 +4418,14 @@ fn run_find_algo_equiv(cli: &CliArgs) -> Result<(), String> {
         serde_json::Value::Object(obj)
     }
 
-    if cli.verify_mode == VerifyMode::LakeCheck && cli.emit_lean_proofs.is_none() {
+    if matches!(
+        cli.verify_mode,
+        VerifyMode::LakeCheck | VerifyMode::TripleKernel
+    ) && cli.emit_lean_proofs.is_none()
+    {
         return Err(
-            "--verify-lake with --find-algo-equiv requires --emit-lean-proofs <DIR>".to_owned(),
+            "--verify-lake / --verify-triple-kernel with --find-algo-equiv requires --emit-lean-proofs <DIR>"
+                .to_owned(),
         );
     }
     let rust_only = BTreeSet::from([SourceLanguage::Rust]);
@@ -4366,6 +4516,7 @@ fn run_find_algo_equiv(cli: &CliArgs) -> Result<(), String> {
     }
 
     let verify_lake = cli.verify_mode == VerifyMode::LakeCheck;
+    let verify_triple_kernel = cli.verify_mode == VerifyMode::TripleKernel;
     let mut emitted_proofs: Option<Vec<serde_json::Value>> = None;
     let mut verified_count = 0usize;
     let mut verify_failures: Vec<String> = Vec::new();
@@ -4479,6 +4630,15 @@ fn run_find_algo_equiv(cli: &CliArgs) -> Result<(), String> {
                     .collect();
                 for (idx, res) in results {
                     per_idx_verify.insert(idx, res);
+                }
+            }
+        } else if verify_triple_kernel && lean_count > 0 {
+            let policy = vein_core::TripleKernelPolicy::default();
+            for entry in &emitted_entries {
+                if let Some(lean_file) = &entry.lean_file {
+                    let res = triple_kernel::verify_one_lean_file_strict(out_dir, lean_file, &policy)
+                        .map(|_| ());
+                    per_idx_verify.insert(entry.idx, res);
                 }
             }
         }
@@ -4711,6 +4871,7 @@ fn run(cli: &CliArgs) -> Result<(), String> {
         CliMode::FindAlgoEquiv => return run_find_algo_equiv(cli),
         CliMode::FindSemanticDrift => return run_find_semantic_drift(cli),
         CliMode::ConsolidateAlgoEquiv => return run_consolidate_algo_equiv(cli),
+        CliMode::VerifyTripleKernel => return run_verify_triple_kernel(cli),
         CliMode::Scan => {}
     }
     if let Some(target) = &cli.extract_nickel {

@@ -903,22 +903,18 @@ pub fn {fn_b}(header: &PacketHeader, limit: u64) -> u64 {{
         .output()
         .is_ok_and(|o| o.status.success());
     if lattice_available {
+        let lattice_data = root.0.join("lattice-data");
         let check = Command::new("lattice")
-            .args(["import", "--check", plan_ncl.to_str().unwrap()])
+            .arg("--data-dir")
+            .arg(&lattice_data)
+            .args(["import", plan_ncl.to_str().unwrap()])
             .output()
             .unwrap();
         let out_str = stdout(&check);
         let err_str = stderr(&check);
         assert!(
             check.status.success(),
-            "lattice import --check failed:\nstdout:\n{out_str}\nstderr:\n{err_str}"
-        );
-        let combined = format!("{out_str}\n{err_str}");
-        assert!(
-            combined.contains("\"valid\": true")
-                || combined.contains("\"valid\":true")
-                || combined.contains("valid: true"),
-            "expected `valid: true` from lattice import --check:\n{combined}"
+            "lattice import failed:\nstdout:\n{out_str}\nstderr:\n{err_str}"
         );
     }
 
