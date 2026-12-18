@@ -159,3 +159,7 @@ lattice run fleet-seam-audit --allow-local-effects \
 
 Defaults: `VEIN_BIN=vein`, `VEIN_REPOS=.`, `VEIN_OUT=target/vein-audit`,
 `VEIN_BASELINE=target/vein-audit/baseline.json`, `VEIN_IDEMPOTENCY_KEY=vein-fleet-seam-audit`.
+
+## License
+
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
