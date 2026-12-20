@@ -27,6 +27,7 @@ mod cache;
 mod cli;
 mod deps;
 mod git_diff;
+mod guard;
 mod kiln;
 mod mcp;
 mod render;
@@ -119,14 +120,25 @@ use crate::walk::{
 };
 
 fn main() -> ExitCode {
-    let mut args = std::env::args_os().skip(1);
-    if let (Some(first), None) = (args.next(), args.next())
-        && first == "mcp"
-    {
+    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if raw_args.len() == 2 && raw_args[1] == "mcp" {
         return match mcp::run_mcp_stdio() {
             Ok(()) => ExitCode::SUCCESS,
             Err(msg) => {
                 eprintln!("vein mcp: {msg}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if raw_args.get(1).is_some_and(|a| a == "guard") {
+        let mut guard_argv = Vec::with_capacity(raw_args.len().saturating_sub(1));
+        guard_argv.push(std::ffi::OsString::from("vein guard"));
+        guard_argv.extend(raw_args.into_iter().skip(2));
+        return match guard::run_guard_from_args(guard_argv) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(msg) if msg.contains("Broken pipe") => ExitCode::SUCCESS,
+            Err(msg) => {
+                eprintln!("vein guard: {msg}");
                 ExitCode::FAILURE
             }
         };
@@ -2004,7 +2016,7 @@ fn run_audit_arch(cli: &CliArgs) -> Result<(), String> {
     Ok(())
 }
 
-fn resolve_lean_binary() -> Result<PathBuf, String> {
+pub(crate) fn resolve_lean_binary() -> Result<PathBuf, String> {
     if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
             let candidate = dir.join("lean");
