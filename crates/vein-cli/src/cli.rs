@@ -642,6 +642,10 @@ struct RawArgs {
     /// Ingest one or more Charon LLBC / rustc MIR JSON summary files during `--find-algo-equiv`.
     #[arg(long, value_name = "JSON_PATH", requires = "find_algo_equiv")]
     mir_json: Vec<PathBuf>,
+    /// Extract whole-crate MIR via `compiler-lab validate vein-equiv --emit-mir-manifest`
+    /// for Cargo manifests under the scanned repo roots during `--find-algo-equiv`.
+    #[arg(long)]
+    use_compiler_lab_mir: bool,
     /// Proof-carrying algorithmic consolidation: verify cross-crate pure equivalence classes
     /// in Lean 4, scaffold a `#![no_std]` zero-dependency shared crate, delegate every verified
     /// duplicate, and prune dead `const`/`use` items (dry-run by default; `--apply` writes).
@@ -831,6 +835,8 @@ pub struct CliArgs {
     pub emit_kani_harnesses: Option<PathBuf>,
     /// Charon LLBC / rustc MIR JSON files to ingest (`--mir-json`).
     pub mir_json: Vec<PathBuf>,
+    /// Extract whole-crate MIR via `compiler-lab validate vein-equiv --emit-mir-manifest` (`--use-compiler-lab-mir`).
+    pub use_compiler_lab_mir: bool,
     /// Run proof-carrying algorithmic consolidation (`--consolidate-algo-equiv`).
     pub consolidate_algo_equiv: bool,
     /// Auto-format synthesized shared crate with `rustfmt` (`--auto-rustfmt`).
@@ -1105,6 +1111,30 @@ pub fn validate_mode_flags(cli: &CliArgs) -> Result<(), String> {
             | CliMode::VerifyTripleKernel => {
                 return Err(format!(
                     "--sarif cannot be combined with {}",
+                    mode.flag_name()
+                ));
+            }
+        }
+    }
+
+    if cli.use_compiler_lab_mir {
+        match mode {
+            CliMode::FindAlgoEquiv => {}
+            CliMode::Scan
+            | CliMode::EmitLeanDumper
+            | CliMode::ApplyEdits
+            | CliMode::BuildFleetIndex
+            | CliMode::FleetIndex
+            | CliMode::EmitNickelContracts
+            | CliMode::CheckSchemaDrift
+            | CliMode::AuditArch
+            | CliMode::FixAllDrift
+            | CliMode::CheckRustNickelDrift
+            | CliMode::FindSemanticDrift
+            | CliMode::ConsolidateAlgoEquiv
+            | CliMode::VerifyTripleKernel => {
+                return Err(format!(
+                    "--use-compiler-lab-mir is only supported with --find-algo-equiv, not {}",
                     mode.flag_name()
                 ));
             }
@@ -1435,6 +1465,7 @@ impl From<RawArgs> for CliArgs {
             emit_lean_certs: raw.emit_lean_certs,
             emit_kani_harnesses: raw.emit_kani_harnesses,
             mir_json: raw.mir_json,
+            use_compiler_lab_mir: raw.use_compiler_lab_mir,
             consolidate_algo_equiv: raw.consolidate_algo_equiv,
             auto_rustfmt: raw.auto_rustfmt,
             verify_compiler_lab: raw.verify_compiler_lab,

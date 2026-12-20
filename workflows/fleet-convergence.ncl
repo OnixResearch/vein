@@ -32,6 +32,8 @@ let chain = (import "./shared.ncl").chain in
 # - MNEME_BIN: binary for committing epistemic workspace commands (default `"mneme"`).
 # - MNEME_VAULT: optional Mneme workspace root; when non-empty and `$MNEME_BIN` is executable,
 #   `mneme-publish` commits `$VEIN_OUT/mneme-epistemic.json` via `mneme workspace commit`.
+# - MNEME_USE_MINER: set to "1" (default) to emit via `--emit-mneme-miner "$VEIN_OUT/mneme-miner.json"`
+#   and commit via `mneme miner run`; set to "0" for legacy `--emit-mneme` + `mneme workspace commit`.
 # - MNEME_SCOPE: Mneme scope (`CLASS:LOCAL`, default `"project:onix-engineering"`).
 # - MNEME_BASE_REV: optional base revision hex for `--base-rev`.
 # - MNEME_IDEMPOTENCY_KEY: idempotency key for `--idempotency-key`.
@@ -42,6 +44,7 @@ let convergence_env = [
   { key = "OCTET_BIN", value = "cargo octet" },
   { key = "MNEME_BIN", value = "mneme" },
   { key = "MNEME_VAULT", value = "" },
+  { key = "MNEME_USE_MINER", value = "1" },
   { key = "MNEME_SCOPE", value = "project:onix-engineering" },
   { key = "MNEME_BASE_REV", value = "" },
   { key = "MNEME_IDEMPOTENCY_KEY", value = "vein-fleet-convergence" },
@@ -261,29 +264,85 @@ let mneme_publish = 6 in
           "\"$COMPILER_LAB_AUDIT_PATH\"" "\"$COMPILER_LAB_AUDIT_BLAKE3\"" \
           > "$VEIN_OUT/mneme-provenance.json"
         set -- ${VEIN_REPOS:-}
-        if [ "$#" -gt 0 ] && { command -v "$VEIN_BIN" >/dev/null 2>&1 || [ -x "$VEIN_BIN" ]; }; then
-          if [ -n "${VEIN_BASE_REV:-}" ]; then
-            set -- --diff-base "$VEIN_BASE_REV" "$@"
+        if [ "${MNEME_USE_MINER:-0}" = "1" ]; then
+          if [ "$#" -gt 0 ] && { command -v "$VEIN_BIN" >/dev/null 2>&1 || [ -x "$VEIN_BIN" ]; }; then
+            if [ -n "${VEIN_BASE_REV:-}" ]; then
+              set -- --diff-base "$VEIN_BASE_REV" "$@"
+            fi
+            if [ "${VEIN_RESPECT_KILN_CLAIMS:-1}" = "1" ]; then
+              set -- --respect-kiln-claims "$@"
+            fi
+            "$VEIN_BIN" --consolidate-algo-equiv \
+              --emit-mneme-miner "$VEIN_OUT/mneme-miner.json" \
+              --scope "${MNEME_SCOPE:-project:onix-engineering}" \
+              --base-rev "${MNEME_BASE_REV:-}" \
+              --idempotency-key "${MNEME_IDEMPOTENCY_KEY:-vein-fleet-convergence}" \
+              "$@" > /dev/null
           fi
-          if [ "${VEIN_RESPECT_KILN_CLAIMS:-1}" = "1" ]; then
-            set -- --respect-kiln-claims "$@"
+          if [ ! -f "$VEIN_OUT/mneme-miner.json" ]; then
+            printf 'mneme_publish=skipped\n'
+            exit 0
           fi
-          "$VEIN_BIN" --consolidate-algo-equiv \
-            --emit-mneme "$VEIN_OUT/mneme-epistemic.json" \
-            --scope "${MNEME_SCOPE:-project:onix-engineering}" \
-            --base-rev "${MNEME_BASE_REV:-}" \
-            --idempotency-key "${MNEME_IDEMPOTENCY_KEY:-vein-fleet-convergence}" \
-            "$@" > /dev/null
-        fi
-        if [ ! -f "$VEIN_OUT/mneme-epistemic.json" ]; then
-          printf 'mneme_publish=skipped\n'
-          exit 0
-        fi
-        if [ -n "${MNEME_VAULT:-}" ] && { command -v "$MNEME_BIN" >/dev/null 2>&1 || [ -x "$MNEME_BIN" ]; }; then
-          "$MNEME_BIN" workspace commit "$MNEME_VAULT" "$VEIN_OUT/mneme-epistemic.json" > "$VEIN_OUT/mneme-commit.json"
-          printf 'mneme_publish=committed:%s\n' "$VEIN_OUT/mneme-commit.json"
+          if [ -n "${MNEME_VAULT:-}" ] && { command -v "$MNEME_BIN" >/dev/null 2>&1 || [ -x "$MNEME_BIN" ]; }; then
+            MINER_EXEC="$VEIN_OUT/mneme-miner-exec.sh"
+            cat > "$MINER_EXEC" <<'EOF_MINER'
+#!/bin/sh
+set -eu
+req=$(cat)
+base=$(printf '%s' "$req" | sed -n 's/.*"baseRevision":"\([^"]*\)".*/\1/p')
+scope=$(printf '%s' "$req" | sed -n 's/.*"scope":"\([^"]*\)".*/\1/p')
+since=$(printf '%s' "$req" | sed -n 's/.*"sinceCursor":"\([^"]*\)".*/\1/p')
+if [ -z "$scope" ]; then scope="${MNEME_SCOPE:-project:onix-engineering}"; fi
+if [ -z "$base" ]; then base="${MNEME_BASE_REV:-}"; fi
+out="$VEIN_OUT/mneme-miner.json"
+"$VEIN_BIN" --consolidate-algo-equiv \
+  --emit-mneme-miner "$out" \
+  --scope "$scope" \
+  --base-rev "$base" \
+  --idempotency-key "${MNEME_IDEMPOTENCY_KEY:-vein-fleet-convergence}" \
+  "$@" > /dev/null
+new_cursor=$(sed -n 's/.*"newCursor": *"\([^"]*\)".*/\1/p' "$out" | head -n 1)
+if [ -n "$since" ] && [ "$since" = "$new_cursor" ]; then
+  printf '{"format":"mneme.miner-proposal","version":1,"minerId":"vein","minerVersion":"0.1.0","baseRevision":"'"$base"'","newCursor":"'"$new_cursor"'","records":[],"sourceBlobs":[],"diagnostics":[]}\n'
+else
+  cat "$out"
+fi
+EOF_MINER
+            chmod +x "$MINER_EXEC"
+            export VEIN_OUT VEIN_BIN MNEME_SCOPE MNEME_BASE_REV MNEME_IDEMPOTENCY_KEY
+            "$MNEME_BIN" miner run "$MNEME_VAULT" \
+              --scope "${MNEME_SCOPE:-project:onix-engineering}" \
+              --exec "$MINER_EXEC" \
+              -- "$@" > "$VEIN_OUT/mneme-commit.json"
+            printf 'mneme_publish=committed:%s\n' "$VEIN_OUT/mneme-commit.json"
+          else
+            printf 'mneme_publish=emitted:%s\n' "$VEIN_OUT/mneme-miner.json"
+          fi
         else
-          printf 'mneme_publish=emitted:%s\n' "$VEIN_OUT/mneme-epistemic.json"
+          if [ "$#" -gt 0 ] && { command -v "$VEIN_BIN" >/dev/null 2>&1 || [ -x "$VEIN_BIN" ]; }; then
+            if [ -n "${VEIN_BASE_REV:-}" ]; then
+              set -- --diff-base "$VEIN_BASE_REV" "$@"
+            fi
+            if [ "${VEIN_RESPECT_KILN_CLAIMS:-1}" = "1" ]; then
+              set -- --respect-kiln-claims "$@"
+            fi
+            "$VEIN_BIN" --consolidate-algo-equiv \
+              --emit-mneme "$VEIN_OUT/mneme-epistemic.json" \
+              --scope "${MNEME_SCOPE:-project:onix-engineering}" \
+              --base-rev "${MNEME_BASE_REV:-}" \
+              --idempotency-key "${MNEME_IDEMPOTENCY_KEY:-vein-fleet-convergence}" \
+              "$@" > /dev/null
+          fi
+          if [ ! -f "$VEIN_OUT/mneme-epistemic.json" ]; then
+            printf 'mneme_publish=skipped\n'
+            exit 0
+          fi
+          if [ -n "${MNEME_VAULT:-}" ] && { command -v "$MNEME_BIN" >/dev/null 2>&1 || [ -x "$MNEME_BIN" ]; }; then
+            "$MNEME_BIN" workspace commit "$MNEME_VAULT" "$VEIN_OUT/mneme-epistemic.json" > "$VEIN_OUT/mneme-commit.json"
+            printf 'mneme_publish=committed:%s\n' "$VEIN_OUT/mneme-commit.json"
+          else
+            printf 'mneme_publish=emitted:%s\n' "$VEIN_OUT/mneme-epistemic.json"
+          fi
         fi
       "%,
     ],

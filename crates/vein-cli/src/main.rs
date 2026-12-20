@@ -36,9 +36,9 @@ mod walk;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Stdio};
 
 use rayon::prelude::*;
 use vein_core::algo_equiv::{
@@ -53,14 +53,15 @@ use vein_core::extract::{
     CrossCrateExtraction, DEFAULT_LEAN_MIN_TOKENS, DEFAULT_NICKEL_MIN_TOKENS,
     DEFAULT_SHARED_CRATE_NAME, DepDelegationPolicy, ExtractConfig, ExtractionActionKind,
     ExtractionPlan, FileEdit, FleetLeafSource, LeanExtractConfig, ManualPlanReason,
-    MethodExtraction, NickelExtractConfig, PrivateInlinePolicy, SemanticInferencePolicy, SourceKey,
-    apply_file_edits, build_algo_consolidation_edits_with_witnesses,
-    check_lean_proof_soundness_tokens, find_mir_equivalences, parse_mir_json,
-    plan_algo_consolidation, plan_algo_consolidation_against_fleet,
-    plan_cross_repo_nickel_extraction, plan_extractions_with_unit_graph, plan_lean_extractions,
-    plan_nickel_extractions, render_unified_diff, sanitize_lean_ident,
-    synthesize_compiler_lab_equiv_manifest, synthesize_kani_equiv_harness_from_sources,
-    synthesize_lean_equiv_bundle, validate_lean_target, validate_nickel_target,
+    MethodExtraction, MirFunctionSummary, NickelExtractConfig, PrivateInlinePolicy,
+    SemanticInferencePolicy, SourceKey, apply_file_edits,
+    build_algo_consolidation_edits_with_witnesses, check_lean_proof_soundness_tokens,
+    find_mir_equivalences, parse_mir_json, plan_algo_consolidation,
+    plan_algo_consolidation_against_fleet, plan_cross_repo_nickel_extraction,
+    plan_extractions_with_unit_graph, plan_lean_extractions, plan_nickel_extractions,
+    render_unified_diff, sanitize_lean_ident, synthesize_compiler_lab_equiv_manifest,
+    synthesize_kani_equiv_harness_from_sources, synthesize_lean_equiv_bundle, validate_lean_target,
+    validate_nickel_target,
 };
 use vein_core::extract_dag::{ExtractDagConfig, build_extract_dag};
 use vein_core::fleet_index::{FleetLeafIndex, LeafCrateInput, parse_lib_target};
@@ -2335,6 +2336,7 @@ fn resolve_compiler_lab() -> Option<PathBuf> {
     resolve_external_tool(
         "compiler-lab",
         &[
+            ".cache/compiler-lab-target-w41/debug/compiler-lab",
             ".cache/compiler-lab-target-w38/debug/compiler-lab",
             ".cache/compiler-lab-target-w23/debug/compiler-lab",
         ],
@@ -2345,6 +2347,7 @@ fn resolve_kamacite_validate() -> Option<PathBuf> {
     resolve_external_tool(
         "kamacite-validate",
         &[
+            ".cache/kamacite-target-w41/debug/kamacite-validate",
             ".cache/kamacite-target-w38/debug/kamacite-validate",
             ".cache/kamacite-target-w23/debug/kamacite-validate",
         ],
@@ -2353,6 +2356,7 @@ fn resolve_kamacite_validate() -> Option<PathBuf> {
         resolve_external_tool(
             "kamacite",
             &[
+                ".cache/kamacite-target-w41/debug/kamacite",
                 ".cache/kamacite-target-w38/debug/kamacite",
                 ".cache/kamacite-target-w23/debug/kamacite",
             ],
@@ -2361,36 +2365,19 @@ fn resolve_kamacite_validate() -> Option<PathBuf> {
 }
 
 fn resolve_nickel_binary() -> Option<PathBuf> {
-    if let Some(found) = resolve_external_tool("nickel", &[]) {
-        return Some(found);
-    }
-    let entries = fs::read_dir("/nix/store").ok()?;
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if name_str.contains("-nickel-") && !name_str.ends_with(".drv") {
-            let bin = entry.path().join("bin/nickel");
-            if bin.is_file() {
-                candidates.push(bin);
-            }
-        }
-    }
-    candidates.sort();
-    candidates.pop()
+    resolve_external_tool("nickel", &[])
 }
 
-fn run_compiler_lab_audit(cert_abs: &Path) -> Result<Option<serde_json::Value>, String> {
-    let clab = resolve_compiler_lab().ok_or_else(|| {
-        "`compiler-lab` binary not found in PATH or ~/.local/bin for --verify-compiler-lab"
-            .to_owned()
-    })?;
+fn run_compiler_lab_audit_single(
+    clab: &Path,
+    cert_abs: &Path,
+) -> Result<serde_json::Value, String> {
     static AUDIT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let seq = AUDIT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp_out =
         std::env::temp_dir().join(format!("vein-clab-audit-{}-{seq}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp_out);
-    let out = Command::new(&clab)
+    let out = Command::new(clab)
         .args(["validate", "vein-equiv", "--cert"])
         .arg(cert_abs)
         .arg("--out")
@@ -2399,17 +2386,232 @@ fn run_compiler_lab_audit(cert_abs: &Path) -> Result<Option<serde_json::Value>, 
         .output()
         .map_err(|e| format!("failed to run {}: {e}", clab.display()))?;
     let _ = fs::remove_dir_all(&tmp_out);
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let stdout = String::from_utf8_lossy(&out.stdout);
+    if let Ok(report) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+        return Ok(report);
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    Err(format!(
+        "compiler-lab validate vein-equiv failed ({}): {} {}",
+        out.status,
+        stderr.trim(),
+        stdout.trim()
+    ))
+}
+
+fn run_compiler_lab_serve_batch(certs: &[&Path]) -> Result<Vec<serde_json::Value>, String> {
+    if certs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let clab = resolve_compiler_lab().ok_or_else(|| {
+        "`compiler-lab` binary not found in PATH or ~/.local/bin for --verify-compiler-lab"
+            .to_owned()
+    })?;
+    static SERVE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = SERVE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_out =
+        std::env::temp_dir().join(format!("vein-clab-serve-{}-{seq}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_out);
+
+    let mut child = Command::new(&clab)
+        .args(["validate", "vein-equiv", "--serve", "--out"])
+        .arg(&tmp_out)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to spawn {} --serve: {e}", clab.display()))?;
+
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "compiler-lab --serve stdin pipe unavailable".to_owned())?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "compiler-lab --serve stdout pipe unavailable".to_owned())?;
+    let mut stderr_pipe = child.stderr.take();
+    let mut reader = BufReader::new(stdout);
+
+    let mut reports = Vec::with_capacity(certs.len());
+    let mut serve_unsupported = false;
+
+    for (idx, cert) in certs.iter().enumerate() {
+        let req = serde_json::json!({
+            "cert_path": cert.to_string_lossy(),
+        });
+        let req_line = serde_json::to_string(&req)
+            .map_err(|e| format!("failed to serialize --serve request: {e}"))?;
+        if let Err(write_err) = writeln!(stdin, "{req_line}").and_then(|()| stdin.flush()) {
+            if idx == 0 {
+                serve_unsupported = true;
+                break;
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = fs::remove_dir_all(&tmp_out);
+            return Err(format!(
+                "failed writing request to compiler-lab --serve: {write_err}"
+            ));
+        }
+
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).map_err(|e| {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = fs::remove_dir_all(&tmp_out);
+            format!("failed reading response from compiler-lab --serve: {e}")
+        })?;
+        if n == 0 {
+            if idx == 0 {
+                serve_unsupported = true;
+                break;
+            }
+            let _ = child.wait();
+            let _ = fs::remove_dir_all(&tmp_out);
+            return Err(format!(
+                "compiler-lab --serve closed stdout early after {idx}/{} certs",
+                certs.len()
+            ));
+        }
+        let report: serde_json::Value = serde_json::from_str(line.trim()).map_err(|e| {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = fs::remove_dir_all(&tmp_out);
+            format!(
+                "invalid JSONL response from compiler-lab --serve: {e} (line: {})",
+                line.trim()
+            )
+        })?;
+        reports.push(report);
+    }
+
+    drop(stdin);
+    let status = child
+        .wait()
+        .map_err(|e| format!("failed waiting for compiler-lab --serve: {e}"))?;
+    let mut stderr_buf = String::new();
+    if let Some(mut err_pipe) = stderr_pipe.take() {
+        let _ = err_pipe.read_to_string(&mut stderr_buf);
+    }
+    let _ = fs::remove_dir_all(&tmp_out);
+
+    if serve_unsupported {
+        let lower = stderr_buf.to_ascii_lowercase();
+        if lower.contains("--serve")
+            || lower.contains("unexpected argument")
+            || lower.contains("unrecognized")
+        {
+            let mut fallback_reports = Vec::with_capacity(certs.len());
+            for cert in certs {
+                fallback_reports.push(run_compiler_lab_audit_single(&clab, cert)?);
+            }
+            return Ok(fallback_reports);
+        }
         return Err(format!(
-            "compiler-lab validate vein-equiv failed ({}): {} {}",
-            out.status,
-            stderr.trim(),
-            stdout.trim()
+            "compiler-lab validate vein-equiv --serve exited early ({status}): {}",
+            stderr_buf.trim()
         ));
     }
-    Ok(serde_json::from_slice(&out.stdout).ok())
+
+    if !status.success() {
+        return Err(format!(
+            "compiler-lab validate vein-equiv --serve failed ({status}): {}",
+            stderr_buf.trim()
+        ));
+    }
+
+    Ok(reports)
+}
+
+fn run_compiler_lab_audit(cert_abs: &Path) -> Result<Option<serde_json::Value>, String> {
+    let mut reports = run_compiler_lab_serve_batch(&[cert_abs])?;
+    let Some(report) = reports.pop() else {
+        return Err("compiler-lab validate vein-equiv returned no audit report".to_owned());
+    };
+    if report.get("passed").and_then(serde_json::Value::as_bool) != Some(true) {
+        let detail = report
+            .get("detail")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("certificate audit failed");
+        return Err(format!(
+            "compiler-lab validate vein-equiv rejected {}: {detail}",
+            cert_abs.display()
+        ));
+    }
+    Ok(Some(report))
+}
+
+fn run_compiler_lab_mir_manifests(
+    repo_roots: &BTreeMap<String, PathBuf>,
+    excludes: &[String],
+) -> Result<Vec<MirFunctionSummary>, String> {
+    let clab = resolve_compiler_lab().ok_or_else(|| {
+        "`compiler-lab` binary not found in PATH or ~/.local/bin for --use-compiler-lab-mir"
+            .to_owned()
+    })?;
+    static MIR_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let walk_opts = WalkOptions {
+        include_tests: false,
+        excludes: excludes.to_vec(),
+    };
+    let mut all_summaries = Vec::new();
+    for (repo_name, repo_root) in repo_roots {
+        let manifests = walk_cargo_manifests(repo_root, &walk_opts)?;
+        for (rel_path, manifest_text) in manifests {
+            if !manifest_text.contains("[package]") {
+                continue;
+            }
+            let manifest_abs = repo_root.join(&rel_path);
+            let manifest_dir = manifest_abs.parent().unwrap_or(repo_root);
+            let has_lib =
+                manifest_dir.join("src/lib.rs").is_file() || manifest_text.contains("[lib]");
+            if !has_lib {
+                continue;
+            }
+            let seq = MIR_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let tmp_out =
+                std::env::temp_dir().join(format!("vein-clab-mir-{}-{seq}", std::process::id()));
+            let _ = fs::remove_dir_all(&tmp_out);
+            let out = Command::new(&clab)
+                .args(["validate", "vein-equiv", "--emit-mir-manifest"])
+                .arg(&manifest_abs)
+                .args(["--repo", repo_name, "--out"])
+                .arg(&tmp_out)
+                .arg("--json")
+                .output()
+                .map_err(|e| format!("failed to run {}: {e}", clab.display()))?;
+            if !out.status.success() {
+                let _ = fs::remove_dir_all(&tmp_out);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                return Err(format!(
+                    "compiler-lab --emit-mir-manifest failed for {} ({}): {} {}",
+                    manifest_abs.display(),
+                    out.status,
+                    stderr.trim(),
+                    stdout.trim()
+                ));
+            }
+            let mir_json_path = tmp_out.join("vein-mir.json");
+            let mir_text = fs::read_to_string(&mir_json_path).map_err(|e| {
+                let _ = fs::remove_dir_all(&tmp_out);
+                format!(
+                    "failed to read emitted MIR JSON {}: {e}",
+                    mir_json_path.display()
+                )
+            })?;
+            let _ = fs::remove_dir_all(&tmp_out);
+            let parsed = parse_mir_json(&mir_text).map_err(|e| {
+                format!(
+                    "invalid MIR JSON emitted for {}: {e}",
+                    manifest_abs.display()
+                )
+            })?;
+            all_summaries.extend(parsed);
+        }
+    }
+    Ok(all_summaries)
 }
 
 fn derive_logical_cert_path(
@@ -4457,7 +4659,7 @@ fn run_find_algo_equiv(cli: &CliArgs) -> Result<(), String> {
     let non_syntactic = matches.iter().filter(|m| !m.syntactic_match).count();
 
     let mut mir_equivalences = Vec::new();
-    if !cli.mir_json.is_empty() {
+    if !cli.mir_json.is_empty() || cli.use_compiler_lab_mir {
         let mut all_summaries = Vec::new();
         for mir_path in &cli.mir_json {
             let text = fs::read_to_string(mir_path)
@@ -4465,6 +4667,10 @@ fn run_find_algo_equiv(cli: &CliArgs) -> Result<(), String> {
             let parsed = parse_mir_json(&text)
                 .map_err(|e| format!("invalid MIR JSON {}: {e}", mir_path.display()))?;
             all_summaries.extend(parsed);
+        }
+        if cli.use_compiler_lab_mir {
+            let extracted = run_compiler_lab_mir_manifests(&walked.repo_roots, &walked.excludes)?;
+            all_summaries.extend(extracted);
         }
         mir_equivalences = find_mir_equivalences(&all_summaries);
     }
