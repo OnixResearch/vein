@@ -406,6 +406,9 @@ struct RawArgs {
     /// Write a Mneme workspace command JSON to PATH.
     #[arg(long, value_name = "PATH")]
     emit_mneme: Option<PathBuf>,
+    /// Write a native Mneme external miner proposal (`mneme.miner-proposal.v1`) JSON to PATH.
+    #[arg(long, value_name = "PATH")]
+    emit_mneme_miner: Option<PathBuf>,
     /// Persist and load Mneme v2 lifecycle state (previous unit & relation IDs) at PATH
     /// so resolved seams emit `resolved` tombstones on subsequent scans.
     #[arg(long, value_name = "PATH")]
@@ -752,6 +755,7 @@ pub struct CliArgs {
     pub excludes: Vec<String>,
     pub jobs: Option<usize>,
     pub emit_mneme: Option<PathBuf>,
+    pub emit_mneme_miner: Option<PathBuf>,
     pub mneme_prev_state: Option<PathBuf>,
     pub mneme_decisions: Option<PathBuf>,
     pub base_rev: String,
@@ -922,10 +926,7 @@ impl CliArgs {
         }
         // `--verify-triple-kernel` acts as a standalone verification mode when no other
         // specialized mode or extraction/apply workflow is active.
-        if self.verify_triple_kernel
-            && active.is_empty()
-            && self.extract_mode == ExtractMode::Off
-        {
+        if self.verify_triple_kernel && active.is_empty() && self.extract_mode == ExtractMode::Off {
             active.push(CliMode::VerifyTripleKernel);
         }
 
@@ -1205,6 +1206,30 @@ pub fn validate_mode_flags(cli: &CliArgs) -> Result<(), String> {
         }
     }
 
+    if cli.emit_mneme_miner.is_some() {
+        match mode {
+            CliMode::Scan
+            | CliMode::FindAlgoEquiv
+            | CliMode::FindSemanticDrift
+            | CliMode::CheckRustNickelDrift
+            | CliMode::FixAllDrift
+            | CliMode::ConsolidateAlgoEquiv
+            | CliMode::BuildFleetIndex => {}
+            CliMode::EmitLeanDumper
+            | CliMode::ApplyEdits
+            | CliMode::FleetIndex
+            | CliMode::EmitNickelContracts
+            | CliMode::CheckSchemaDrift
+            | CliMode::AuditArch
+            | CliMode::VerifyTripleKernel => {
+                return Err(format!(
+                    "--emit-mneme-miner is not supported with {}",
+                    mode.flag_name()
+                ));
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -1297,6 +1322,7 @@ impl From<RawArgs> for CliArgs {
             excludes: raw.exclude,
             jobs: raw.jobs.map(usize::from),
             emit_mneme: raw.emit_mneme,
+            emit_mneme_miner: raw.emit_mneme_miner,
             mneme_prev_state: raw.mneme_prev_state,
             mneme_decisions: raw.mneme_decisions,
             base_rev: raw.base_rev,
@@ -2803,6 +2829,82 @@ mod tests {
             let err = parse_err(args);
             assert!(
                 err.contains("--emit-mneme is not supported with"),
+                "unexpected error for {args:?}: {err}"
+            );
+        }
+
+        // Supported `--emit-mneme-miner` modes.
+        for args in [
+            &["--emit-mneme-miner", "/tmp/mp.json", "/tmp/r"][..],
+            &[
+                "--find-algo-equiv",
+                "--emit-mneme-miner",
+                "/tmp/mp.json",
+                "/tmp/r",
+            ][..],
+            &[
+                "--find-semantic-drift",
+                "--emit-mneme-miner",
+                "/tmp/mp.json",
+                "/tmp/r",
+            ][..],
+            &[
+                "--check-rust-nickel-drift",
+                "--emit-mneme-miner",
+                "/tmp/mp.json",
+                "/tmp/r",
+            ][..],
+            &[
+                "--fix-all-drift",
+                "--emit-mneme-miner",
+                "/tmp/mp.json",
+                "/tmp/r",
+            ][..],
+            &[
+                "--consolidate-algo-equiv",
+                "--emit-mneme-miner",
+                "/tmp/mp.json",
+                "/tmp/r",
+            ][..],
+            &[
+                "--build-fleet-index",
+                "/tmp/fi.json",
+                "--emit-mneme-miner",
+                "/tmp/mp.json",
+                "/tmp/r",
+            ][..],
+        ] {
+            assert_eq!(
+                parse(args).emit_mneme_miner,
+                Some(PathBuf::from("/tmp/mp.json"))
+            );
+        }
+
+        // Rejected `--emit-mneme-miner` modes.
+        for args in [
+            &[
+                "--audit-arch",
+                "--emit-mneme-miner",
+                "/tmp/mp.json",
+                "/tmp/r",
+            ][..],
+            &[
+                "--check-schema-drift",
+                "--emit-mneme-miner",
+                "/tmp/mp.json",
+                "/tmp/r",
+            ][..],
+            &[
+                "--emit-lean-dumper",
+                "/tmp/d.lean",
+                "--emit-mneme-miner",
+                "/tmp/mp.json",
+                "/tmp/r",
+            ][..],
+        ] {
+            let err = parse_err(args);
+            assert!(
+                err.contains("--emit-mneme-miner is not supported with"),
                 "unexpected error for {args:?}: {err}"
             );
         }

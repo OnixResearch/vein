@@ -1467,14 +1467,13 @@ fn run_build_fleet_index(cli: &CliArgs, out_path: &Path) -> Result<(), String> {
     }
     let bytes = index.to_json_bytes()?;
     write_bytes_atomically(out_path, &bytes)?;
-    if let Some(mneme_out) = &cli.emit_mneme {
-        render::emit_mneme_epistemic(
+    if cli.emit_mneme.is_some() || cli.emit_mneme_miner.is_some() {
+        render::emit_mneme_epistemic_outputs(
             cli,
             &EpistemicEmitPayload {
                 fleet_index: Some(&index),
                 ..Default::default()
             },
-            mneme_out,
         )?;
     }
 
@@ -1752,7 +1751,11 @@ fn run_verify_triple_kernel(cli: &CliArgs) -> Result<(), String> {
             return Err("--sarif cannot be combined with --verify-triple-kernel".to_owned());
         }
         OutputFormat::Json => {
-            write_mode_report_json(&mut out, "verify-triple-kernel", serde_json::to_value(&report))?;
+            write_mode_report_json(
+                &mut out,
+                "verify-triple-kernel",
+                serde_json::to_value(&report),
+            )?;
         }
         OutputFormat::Human => {
             writeln!(
@@ -3134,13 +3137,13 @@ fn run_check_rust_nickel_drift(cli: &CliArgs) -> Result<(), String> {
         }
     }
 
-    if let Some(mneme_out) = &cli.emit_mneme {
+    if cli.emit_mneme.is_some() || cli.emit_mneme_miner.is_some() {
         let kamacite_blake3 = kamacite_receipt_path
             .as_deref()
             .and_then(|p| file_blake3_hex(Path::new(p)));
         let clab_blake3 = compiler_lab_audit.as_ref().and_then(json_blake3_hex);
         let lean_ver = lean_bin_opt.as_deref().and_then(detect_lean_version);
-        render::emit_mneme_epistemic(
+        render::emit_mneme_epistemic_outputs(
             cli,
             &EpistemicEmitPayload {
                 rust_nickel_drift: &findings,
@@ -3150,7 +3153,6 @@ fn run_check_rust_nickel_drift(cli: &CliArgs) -> Result<(), String> {
                 compiler_lab_audit_blake3: clab_blake3.as_deref(),
                 ..Default::default()
             },
-            mneme_out,
         )?;
     }
 
@@ -3671,7 +3673,7 @@ fn run_fix_all_drift(cli: &CliArgs) -> Result<(), String> {
 
     let applied = cli.extract_mode == ExtractMode::Apply
         && (!verified_rust.is_empty() || !verified_nickel.is_empty());
-    if let Some(mneme_out) = &cli.emit_mneme {
+    if cli.emit_mneme.is_some() || cli.emit_mneme_miner.is_some() {
         let kamacite_blake3 = kamacite_receipt_path
             .as_deref()
             .and_then(|p| file_blake3_hex(Path::new(p)));
@@ -3691,7 +3693,7 @@ fn run_fix_all_drift(cli: &CliArgs) -> Result<(), String> {
             compiler_lab_audit_blake3: clab_blake3.clone(),
             lean_version: lean_ver.clone(),
         }];
-        render::emit_mneme_epistemic(
+        render::emit_mneme_epistemic_outputs(
             cli,
             &EpistemicEmitPayload {
                 semantic_drift: &sd_findings,
@@ -3703,7 +3705,6 @@ fn run_fix_all_drift(cli: &CliArgs) -> Result<(), String> {
                 compiler_lab_audit_blake3: clab_blake3.as_deref(),
                 ..Default::default()
             },
-            mneme_out,
         )?;
     }
     let mut out = std::io::stdout().lock();
@@ -3843,15 +3844,14 @@ fn run_find_semantic_drift(cli: &CliArgs) -> Result<(), String> {
         .filter(|f| f.relation == DriftRelation::Incomparable)
         .count();
 
-    if let Some(mneme_out) = &cli.emit_mneme {
-        render::emit_mneme_epistemic(
+    if cli.emit_mneme.is_some() || cli.emit_mneme_miner.is_some() {
+        render::emit_mneme_epistemic_outputs(
             cli,
             &EpistemicEmitPayload {
                 semantic_drift: &findings,
                 lean_verified: true,
                 ..Default::default()
             },
-            mneme_out,
         )?;
     }
 
@@ -4282,7 +4282,7 @@ fn run_consolidate_algo_equiv(cli: &CliArgs) -> Result<(), String> {
         )?);
     }
 
-    if let Some(mneme_out) = &cli.emit_mneme {
+    if cli.emit_mneme.is_some() || cli.emit_mneme_miner.is_some() {
         let kamacite_blake3 = kamacite_receipt_path
             .as_deref()
             .and_then(|p| file_blake3_hex(Path::new(p)));
@@ -4300,7 +4300,7 @@ fn run_consolidate_algo_equiv(cli: &CliArgs) -> Result<(), String> {
             compiler_lab_audit_blake3: clab_blake3.clone(),
             lean_version: lean_ver.clone(),
         }];
-        render::emit_mneme_epistemic(
+        render::emit_mneme_epistemic_outputs(
             cli,
             &EpistemicEmitPayload {
                 semantic_drift: &drift_findings,
@@ -4311,7 +4311,6 @@ fn run_consolidate_algo_equiv(cli: &CliArgs) -> Result<(), String> {
                 compiler_lab_audit_blake3: clab_blake3.as_deref(),
                 ..Default::default()
             },
-            mneme_out,
         )?;
     }
 
@@ -4636,8 +4635,9 @@ fn run_find_algo_equiv(cli: &CliArgs) -> Result<(), String> {
             let policy = vein_core::TripleKernelPolicy::default();
             for entry in &emitted_entries {
                 if let Some(lean_file) = &entry.lean_file {
-                    let res = triple_kernel::verify_one_lean_file_strict(out_dir, lean_file, &policy)
-                        .map(|_| ());
+                    let res =
+                        triple_kernel::verify_one_lean_file_strict(out_dir, lean_file, &policy)
+                            .map(|_| ());
                     per_idx_verify.insert(entry.idx, res);
                 }
             }
@@ -4676,15 +4676,14 @@ fn run_find_algo_equiv(cli: &CliArgs) -> Result<(), String> {
         emitted_proofs = Some(records);
     }
 
-    if let Some(mneme_out) = &cli.emit_mneme {
-        render::emit_mneme_epistemic(
+    if cli.emit_mneme.is_some() || cli.emit_mneme_miner.is_some() {
+        render::emit_mneme_epistemic_outputs(
             cli,
             &EpistemicEmitPayload {
                 algo_matches: &matches,
                 lean_verified: verified_count > 0 && verify_failures.is_empty(),
                 ..Default::default()
             },
-            mneme_out,
         )?;
     }
 
@@ -4941,6 +4940,9 @@ fn run(cli: &CliArgs) -> Result<(), String> {
 
     if let Some(out_path) = &cli.emit_mneme {
         render::emit_mneme(cli, &report, out_path)?;
+    }
+    if let Some(miner_out) = &cli.emit_mneme_miner {
+        render::emit_mneme_miner_report(cli, &report, miner_out)?;
     }
     if let Some(baseline_out) = &cli.save_baseline {
         let snapshot = BaselineSnapshot::from_report(&report);

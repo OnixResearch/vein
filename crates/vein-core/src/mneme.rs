@@ -681,41 +681,6 @@ fn site_code_unit_ext_id(repo: &str, path: &str, symbol: &str, hash: &str) -> St
     format!("code-unit:{repo}:{path}:{symbol}:{short}")
 }
 
-fn site_code_unit_entity(
-    ctx: &RecordContext,
-    repo: &str,
-    path: &str,
-    symbol: &str,
-    line: usize,
-    hash: &str,
-) -> (String, String, Value) {
-    let ext = site_code_unit_ext_id(repo, path, symbol, hash);
-    let rid = entity_record_id(&ext);
-    let rev = stable_id(&format!("rev:{ext}:v1"));
-    let label = format!("{repo}/{path}::{symbol} (L{line})");
-    let record = ctx.record(
-        "entity",
-        &rid,
-        &rev,
-        dict(vec![
-            ("entity-type", sym("code_unit")),
-            ("label", st(&label)),
-            (
-                "properties",
-                dict(vec![
-                    ("blake3", st(hash)),
-                    ("external-id", st(&ext)),
-                    ("line", int(line as u64)),
-                    ("path", st(path)),
-                    ("repo", st(repo)),
-                    ("symbol", st(symbol)),
-                ]),
-            ),
-        ]),
-    );
-    (ext, rid, record)
-}
-
 fn drift_site_hash(site: &DriftSite, algo_hash: &str) -> String {
     if !algo_hash.is_empty() {
         return algo_hash.to_owned();
@@ -723,64 +688,6 @@ fn drift_site_hash(site: &DriftSite, algo_hash: &str) -> String {
     blake3::hash(format!("{}:{}:{}:{}", site.repo, site.path, site.symbol, site.line).as_bytes())
         .to_hex()
         .to_string()
-}
-
-fn canonical_primitive_entity(
-    ctx: &RecordContext,
-    entry: &FleetLeafEntry,
-) -> (String, String, Value) {
-    let ext = format!(
-        "canonical-primitive:{}:{}",
-        entry.crate_name, entry.qualified_path
-    );
-    let rid = entity_record_id(&ext);
-    let rev = stable_id(&format!("rev:{ext}:{}:v1", entry.ast_hash));
-    let kamacite_seed = format!(
-        "kamacite:fn:{}:{}:{}",
-        entry.crate_name, entry.qualified_path, entry.ast_hash
-    );
-    let kamacite_addr = blake3::hash(kamacite_seed.as_bytes()).to_hex().to_string();
-    let summary = format!(
-        "{}::{} — {} ({}/{}:L{}-L{})",
-        entry.crate_name,
-        entry.qualified_path,
-        entry.signature,
-        entry.repo,
-        entry.source_path,
-        entry.start_line,
-        entry.end_line
-    );
-    let label = format!("{}::{}", entry.crate_name, entry.qualified_path);
-    let record = ctx.record(
-        "entity",
-        &rid,
-        &rev,
-        dict(vec![
-            ("entity-type", sym(CANONICAL_PRIMITIVE)),
-            ("label", st(&label)),
-            (
-                "properties",
-                dict(vec![
-                    ("blake3", st(&entry.ast_hash)),
-                    ("crate-name", st(&entry.crate_name)),
-                    ("epistemic-kind", sym("observation")),
-                    ("external-id", st(&ext)),
-                    ("fn-name", st(&entry.fn_name)),
-                    ("kamacite-function-address", st(&kamacite_addr)),
-                    ("kamacite-function-address-seed", st(&kamacite_seed)),
-                    ("literal-blind-blake3", st(&entry.literal_blind_hash)),
-                    ("package-name", st(&entry.package_name)),
-                    ("qualified-path", st(&entry.qualified_path)),
-                    ("repo", st(&entry.repo)),
-                    ("signature", st(&entry.signature)),
-                    ("source-path", st(&entry.source_path)),
-                    ("summary", st(&summary)),
-                    ("symbol", st(&entry.qualified_path)),
-                ]),
-            ),
-        ]),
-    );
-    (ext, rid, record)
 }
 
 fn push_optional_evidence_props(
@@ -800,31 +707,6 @@ fn push_optional_evidence_props(
     }
 }
 
-fn epistemic_relation_record(
-    ctx: &RecordContext,
-    epistemic_kind: &str,
-    relation_type: &str,
-    from_rid: &str,
-    to_rid: &str,
-    rev_seed: &str,
-    mut properties: Vec<(&str, Value)>,
-) -> Value {
-    let rid = relation_record_id(relation_type, from_rid, to_rid);
-    let rev = stable_id(rev_seed);
-    properties.push(("epistemic-kind", sym(epistemic_kind)));
-    ctx.record(
-        "relation",
-        &rid,
-        &rev,
-        dict(vec![
-            ("from", local_ref(from_rid)),
-            ("properties", dict(properties)),
-            ("relation-type", sym(relation_type)),
-            ("to", local_ref(to_rid)),
-        ]),
-    )
-}
-
 fn algo_signature_key(m: &AlgoEquivalenceMatch, algo_hash: &str) -> String {
     if let Some(proof) = m.lean_proof.as_deref()
         && let Some(line) = proof.lines().find(|l| l.trim_start().starts_with("def "))
@@ -842,6 +724,101 @@ fn algo_signature_key(m: &AlgoEquivalenceMatch, algo_hash: &str) -> String {
 /// Build an epistemic v3 `mneme.workspace-command` Preserves-shaped JSON document with
 /// distinct epistemic record kinds (`observation`, `hypothesis`, `assertion`, `outcome`).
 pub fn build_epistemic_workspace_command(input: &MnemeEpistemicInput<'_>) -> Value {
+    let (records, _) = build_epistemic_records(input, None);
+    command_document(
+        input.base_revision,
+        input.scope_class,
+        input.scope_local,
+        input.idempotency_key,
+        records,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Wave 41: Native Mneme External Miner (`mneme.miner-proposal.v1`)
+// ---------------------------------------------------------------------------
+
+/// External miner proposal format identifier accepted by `mneme miner run`.
+pub const MINER_PROPOSAL_FORMAT: &str = "mneme.miner-proposal";
+/// External miner proposal schema version.
+pub const MINER_PROPOSAL_VERSION: u32 = 1;
+/// Stable miner identifier reported by Vein in `mneme.miner-proposal.v1`.
+pub const VEIN_MINER_ID: &str = "vein";
+/// Default 32-hex genesis workspace revision used when `--base-rev` is empty.
+pub const GENESIS_BASE_REVISION: &str = "00000000000000000000000000000000";
+
+fn normalize_miner_base_revision(base_revision: &str) -> &str {
+    let trimmed = base_revision.trim();
+    if trimmed.is_empty() {
+        GENESIS_BASE_REVISION
+    } else {
+        trimmed
+    }
+}
+
+fn scoped_entity_record_id(pin_base_rev: Option<&str>, ext: &str) -> String {
+    match pin_base_rev {
+        Some(base_rev) => stable_id(&format!("miner:{base_rev}:entity:{ext}")),
+        None => entity_record_id(ext),
+    }
+}
+
+fn scoped_relation_record_id(
+    pin_base_rev: Option<&str>,
+    relation_type: &str,
+    from_rid: &str,
+    to_rid: &str,
+) -> String {
+    match pin_base_rev {
+        Some(base_rev) => stable_id(&format!(
+            "miner:{base_rev}:rel:{relation_type}:{from_rid}:{to_rid}"
+        )),
+        None => relation_record_id(relation_type, from_rid, to_rid),
+    }
+}
+
+fn miner_cursor_from_fingerprints(fingerprints: &BTreeSet<String>) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"vein-miner-cursor-v1\n");
+    for fp in fingerprints {
+        hasher.update(fp.as_bytes());
+        hasher.update(b"\n");
+    }
+    let hex = hasher.finalize().to_hex();
+    let short = hex.as_str().get(..16).unwrap_or(hex.as_str());
+    format!("vein-miner-v1:{short}")
+}
+
+fn miner_proposal_document(
+    base_revision: &str,
+    new_cursor: &str,
+    records: Vec<Value>,
+    diag_code: &str,
+    diag_message: &str,
+) -> Value {
+    let work_units = records.len() as u64;
+    json!({
+        "format": MINER_PROPOSAL_FORMAT,
+        "version": MINER_PROPOSAL_VERSION,
+        "minerId": VEIN_MINER_ID,
+        "minerVersion": env!("CARGO_PKG_VERSION"),
+        "baseRevision": base_revision,
+        "newCursor": new_cursor,
+        "records": records,
+        "sourceBlobs": [],
+        "diagnostics": [{
+            "level": "info",
+            "code": diag_code,
+            "message": diag_message,
+            "workUnits": work_units,
+        }],
+    })
+}
+
+fn build_epistemic_records(
+    input: &MnemeEpistemicInput<'_>,
+    pin_base_rev: Option<&str>,
+) -> (Vec<Value>, BTreeSet<String>) {
     let ctx = RecordContext::new(
         input.scope_class,
         input.scope_local,
@@ -852,15 +829,71 @@ pub fn build_epistemic_workspace_command(input: &MnemeEpistemicInput<'_>) -> Val
     let mut epistemic_records = Vec::new();
     let mut emitted_entities = BTreeSet::new();
     let mut emitted_relations = BTreeSet::new();
+    let mut cursor_fingerprints = BTreeSet::new();
 
     let mut ensure_site =
         |repo: &str, path: &str, symbol: &str, line: usize, hash: &str| -> String {
-            let (ext, rid, record) = site_code_unit_entity(&ctx, repo, path, symbol, line, hash);
-            if emitted_entities.insert(ext) {
-                entity_records.push(record);
+            let ext = site_code_unit_ext_id(repo, path, symbol, hash);
+            let rid = scoped_entity_record_id(pin_base_rev, &ext);
+            if emitted_entities.insert(ext.clone()) {
+                let rev = match pin_base_rev {
+                    Some(base_rev) => stable_id(&format!("rev:miner:{base_rev}:{ext}:v1")),
+                    None => stable_id(&format!("rev:{ext}:v1")),
+                };
+                let label = format!("{repo}/{path}::{symbol} (L{line})");
+                let mut props = vec![
+                    ("blake3", st(hash)),
+                    ("external-id", st(&ext)),
+                    ("line", int(line as u64)),
+                    ("path", st(path)),
+                    ("repo", st(repo)),
+                    ("symbol", st(symbol)),
+                ];
+                if let Some(base_rev) = pin_base_rev {
+                    props.push(("base-revision", st(base_rev)));
+                }
+                entity_records.push(ctx.record(
+                    "entity",
+                    &rid,
+                    &rev,
+                    dict(vec![
+                        ("entity-type", sym("code_unit")),
+                        ("label", st(&label)),
+                        ("properties", dict(props)),
+                    ]),
+                ));
             }
             rid
         };
+
+    let push_rel = |epistemic_records: &mut Vec<Value>,
+                    epistemic_kind: &str,
+                    relation_type: &str,
+                    from_rid: &str,
+                    to_rid: &str,
+                    rev_seed: &str,
+                    mut properties: Vec<(&str, Value)>| {
+        if let Some(base_rev) = pin_base_rev {
+            properties.push(("base-revision", st(base_rev)));
+        }
+        let rid = scoped_relation_record_id(pin_base_rev, relation_type, from_rid, to_rid);
+        let rev = match pin_base_rev {
+            Some(base_rev) => stable_id(&format!("miner:{base_rev}:{rev_seed}")),
+            None => stable_id(rev_seed),
+        };
+        properties.push(("epistemic-kind", sym(epistemic_kind)));
+        epistemic_records.push(ctx.record(
+            "relation",
+            &rid,
+            &rev,
+            dict(vec![
+                ("from", local_ref(from_rid)),
+                ("properties", dict(properties)),
+                ("relation-type", sym(relation_type)),
+                ("to", local_ref(to_rid)),
+            ]),
+        ));
+    };
 
     // 1. `algorithmically_equivalent` assertions from `AlgoEquivalenceMatch`.
     for m in input.algo_matches {
@@ -882,6 +915,10 @@ pub fn build_epistemic_workspace_command(input: &MnemeEpistemicInput<'_>) -> Val
         );
         let rel_key = relation_lifecycle_id(ALGORITHMICALLY_EQUIVALENT, &l_rid, &r_rid);
         if emitted_relations.insert(rel_key) {
+            cursor_fingerprints.insert(format!(
+                "algo:{}:{}:{}<>{}:{}:{}:{algo_hash}",
+                m.left_repo, m.left_path, m.left_symbol, m.right_repo, m.right_path, m.right_symbol
+            ));
             let lean_verified = input.lean_verified || m.lean_proof.is_some();
             let mut props = vec![
                 ("algo-hash", st(&algo_hash)),
@@ -896,15 +933,15 @@ pub fn build_epistemic_workspace_command(input: &MnemeEpistemicInput<'_>) -> Val
                 input.compiler_lab_audit_blake3,
                 input.lean_version,
             );
-            epistemic_records.push(epistemic_relation_record(
-                &ctx,
+            push_rel(
+                &mut epistemic_records,
                 "assertion",
                 ALGORITHMICALLY_EQUIVALENT,
                 &l_rid,
                 &r_rid,
                 &format!("rev:epistemic:{ALGORITHMICALLY_EQUIVALENT}:{l_rid}:{r_rid}:{algo_hash}"),
                 props,
-            ));
+            );
         }
     }
 
@@ -951,6 +988,10 @@ pub fn build_epistemic_workspace_command(input: &MnemeEpistemicInput<'_>) -> Val
             for c_rid in &canon_rids {
                 let rel_key = relation_lifecycle_id(rel_type, d_rid, c_rid);
                 if emitted_relations.insert(rel_key) {
+                    cursor_fingerprints.insert(format!(
+                        "drift:{rel_type}:{}:{}:{}",
+                        f.drift_algo_hash, f.canonical_algo_hash, f.signature_key
+                    ));
                     let mut props = vec![
                         ("canonical-algo-hash", st(&f.canonical_algo_hash)),
                         ("drift-algo-hash", st(&f.drift_algo_hash)),
@@ -973,8 +1014,8 @@ pub fn build_epistemic_workspace_command(input: &MnemeEpistemicInput<'_>) -> Val
                         input.compiler_lab_audit_blake3,
                         input.lean_version,
                     );
-                    epistemic_records.push(epistemic_relation_record(
-                        &ctx,
+                    push_rel(
+                        &mut epistemic_records,
                         epistemic_kind,
                         rel_type,
                         d_rid,
@@ -984,7 +1025,7 @@ pub fn build_epistemic_workspace_command(input: &MnemeEpistemicInput<'_>) -> Val
                             f.drift_algo_hash
                         ),
                         props,
-                    ));
+                    );
                 }
             }
         }
@@ -1021,6 +1062,10 @@ pub fn build_epistemic_workspace_command(input: &MnemeEpistemicInput<'_>) -> Val
         };
         let rel_key = relation_lifecycle_id(rel_type, from_rid, to_rid);
         if emitted_relations.insert(rel_key) {
+            cursor_fingerprints.insert(format!(
+                "rn:{rel_type}:{rust_hash}:{nickel_hash}:{}",
+                f.signature_key
+            ));
             let mut props = vec![
                 ("high-confidence", boolean(f.high_confidence)),
                 ("nickel-ir", st(&f.nickel_ir)),
@@ -1039,15 +1084,15 @@ pub fn build_epistemic_workspace_command(input: &MnemeEpistemicInput<'_>) -> Val
                 input.compiler_lab_audit_blake3,
                 input.lean_version,
             );
-            epistemic_records.push(epistemic_relation_record(
-                &ctx,
+            push_rel(
+                &mut epistemic_records,
                 epistemic_kind,
                 rel_type,
                 from_rid,
                 to_rid,
                 &format!("rev:epistemic:{rel_type}:{from_rid}:{to_rid}:{rust_hash}:{nickel_hash}"),
                 props,
-            ));
+            );
         }
     }
 
@@ -1062,15 +1107,92 @@ pub fn build_epistemic_workspace_command(input: &MnemeEpistemicInput<'_>) -> Val
             ))
         });
         for entry in sorted_entries {
-            let (ext, rid, record) = canonical_primitive_entity(&ctx, entry);
+            let ext = format!(
+                "canonical-primitive:{}:{}",
+                entry.crate_name, entry.qualified_path
+            );
             if emitted_entities.insert(ext.clone()) {
-                entity_records.push(record);
-                let obs_rid = stable_id(&format!("obs:fleet-index:{rid}:{}", entry.ast_hash));
-                let obs_rev = stable_id(&format!("rev:obs:{obs_rid}:v1"));
+                cursor_fingerprints.insert(format!("{ext}:{}", entry.ast_hash));
+                let rid = scoped_entity_record_id(pin_base_rev, &ext);
+                let rev = match pin_base_rev {
+                    Some(base_rev) => {
+                        stable_id(&format!("rev:miner:{base_rev}:{ext}:{}:v1", entry.ast_hash))
+                    }
+                    None => stable_id(&format!("rev:{ext}:{}:v1", entry.ast_hash)),
+                };
+                let kamacite_seed = format!(
+                    "kamacite:fn:{}:{}:{}",
+                    entry.crate_name, entry.qualified_path, entry.ast_hash
+                );
+                let kamacite_addr = blake3::hash(kamacite_seed.as_bytes()).to_hex().to_string();
+                let summary = format!(
+                    "{}::{} — {} ({}/{}:L{}-L{})",
+                    entry.crate_name,
+                    entry.qualified_path,
+                    entry.signature,
+                    entry.repo,
+                    entry.source_path,
+                    entry.start_line,
+                    entry.end_line
+                );
+                let label = format!("{}::{}", entry.crate_name, entry.qualified_path);
+                let mut cp_props = vec![
+                    ("blake3", st(&entry.ast_hash)),
+                    ("crate-name", st(&entry.crate_name)),
+                    ("epistemic-kind", sym("observation")),
+                    ("external-id", st(&ext)),
+                    ("fn-name", st(&entry.fn_name)),
+                    ("kamacite-function-address", st(&kamacite_addr)),
+                    ("kamacite-function-address-seed", st(&kamacite_seed)),
+                    ("literal-blind-blake3", st(&entry.literal_blind_hash)),
+                    ("package-name", st(&entry.package_name)),
+                    ("qualified-path", st(&entry.qualified_path)),
+                    ("repo", st(&entry.repo)),
+                    ("signature", st(&entry.signature)),
+                    ("source-path", st(&entry.source_path)),
+                    ("summary", st(&summary)),
+                    ("symbol", st(&entry.qualified_path)),
+                ];
+                if let Some(base_rev) = pin_base_rev {
+                    cp_props.push(("base-revision", st(base_rev)));
+                }
+                entity_records.push(ctx.record(
+                    "entity",
+                    &rid,
+                    &rev,
+                    dict(vec![
+                        ("entity-type", sym(CANONICAL_PRIMITIVE)),
+                        ("label", st(&label)),
+                        ("properties", dict(cp_props)),
+                    ]),
+                ));
+
+                let obs_rid = match pin_base_rev {
+                    Some(base_rev) => stable_id(&format!(
+                        "miner:{base_rev}:obs:fleet-index:{rid}:{}",
+                        entry.ast_hash
+                    )),
+                    None => stable_id(&format!("obs:fleet-index:{rid}:{}", entry.ast_hash)),
+                };
+                let obs_rev = match pin_base_rev {
+                    Some(base_rev) => stable_id(&format!("rev:miner:{base_rev}:obs:{obs_rid}:v1")),
+                    None => stable_id(&format!("rev:obs:{obs_rid}:v1")),
+                };
                 let obs_label = format!(
                     "observed primitive {}::{}",
                     entry.crate_name, entry.qualified_path
                 );
+                let mut obs_props = vec![
+                    ("blake3", st(&entry.ast_hash)),
+                    ("crate-name", st(&entry.crate_name)),
+                    ("epistemic-kind", sym("observation")),
+                    ("external-id", st(&ext)),
+                    ("signature", st(&entry.signature)),
+                    ("subject-record-id", st(&rid)),
+                ];
+                if let Some(base_rev) = pin_base_rev {
+                    obs_props.push(("base-revision", st(base_rev)));
+                }
                 epistemic_records.push(ctx.record(
                     "entity",
                     &obs_rid,
@@ -1078,17 +1200,7 @@ pub fn build_epistemic_workspace_command(input: &MnemeEpistemicInput<'_>) -> Val
                     dict(vec![
                         ("entity-type", sym("fleet_primitive_observation")),
                         ("label", st(&obs_label)),
-                        (
-                            "properties",
-                            dict(vec![
-                                ("blake3", st(&entry.ast_hash)),
-                                ("crate-name", st(&entry.crate_name)),
-                                ("epistemic-kind", sym("observation")),
-                                ("external-id", st(&ext)),
-                                ("signature", st(&entry.signature)),
-                                ("subject-record-id", st(&rid)),
-                            ]),
-                        ),
+                        ("properties", dict(obs_props)),
                     ]),
                 ));
             }
@@ -1106,14 +1218,34 @@ pub fn build_epistemic_workspace_command(input: &MnemeEpistemicInput<'_>) -> Val
             .as_deref()
             .or(input.compiler_lab_audit_blake3);
         let lean_ver = outcome.lean_version.as_deref().or(input.lean_version);
-        let rid = stable_id(&format!(
-            "outcome:{CONSOLIDATION_OUTCOME}:{}:{}:{idx}",
-            outcome.shared_crate_name, input.idempotency_key
+        cursor_fingerprints.insert(format!(
+            "outcome:{}:{}:{}:{}:{}",
+            outcome.shared_crate_name,
+            outcome.applied,
+            outcome.consolidated_classes,
+            outcome.lean_verified_members,
+            outcome.rewritten_functions
         ));
-        let rev = stable_id(&format!(
-            "rev:outcome:{rid}:{}:{}",
-            input.base_revision, outcome.applied
-        ));
+        let rid = match pin_base_rev {
+            Some(base_rev) => stable_id(&format!(
+                "miner:{base_rev}:outcome:{CONSOLIDATION_OUTCOME}:{}:{}:{idx}",
+                outcome.shared_crate_name, input.idempotency_key
+            )),
+            None => stable_id(&format!(
+                "outcome:{CONSOLIDATION_OUTCOME}:{}:{}:{idx}",
+                outcome.shared_crate_name, input.idempotency_key
+            )),
+        };
+        let rev = match pin_base_rev {
+            Some(base_rev) => stable_id(&format!(
+                "rev:miner:{base_rev}:outcome:{rid}:{}",
+                outcome.applied
+            )),
+            None => stable_id(&format!(
+                "rev:outcome:{rid}:{}:{}",
+                input.base_revision, outcome.applied
+            )),
+        };
         let label = format!(
             "consolidation `{}` ({} classes, {} Lean-verified, {} rewritten)",
             outcome.shared_crate_name,
@@ -1142,6 +1274,9 @@ pub fn build_epistemic_workspace_command(input: &MnemeEpistemicInput<'_>) -> Val
             ),
             ("shared-crate-name", st(&outcome.shared_crate_name)),
         ];
+        if let Some(base_rev) = pin_base_rev {
+            props.push(("base-revision", st(base_rev)));
+        }
         if let Some(cert_path) = outcome.proof_cert_path.as_deref() {
             props.push(("proof-cert-path", st(cert_path)));
         }
@@ -1160,14 +1295,328 @@ pub fn build_epistemic_workspace_command(input: &MnemeEpistemicInput<'_>) -> Val
 
     let mut records = entity_records;
     records.extend(epistemic_records);
+    cursor_fingerprints.extend(emitted_entities);
+    (records, cursor_fingerprints)
+}
 
-    command_document(
-        input.base_revision,
+/// Build a native `mneme.miner-proposal.v1` JSON document from epistemic findings
+/// (algorithmic equivalence, semantic drift, Rust ↔ Nickel drift, `FleetLeafIndex`, and
+/// consolidation outcomes), suitable for direct atomic ingestion via `mneme miner run`.
+///
+/// Every record is emitted as a non-destructive addition (`predecessor: none`) with
+/// revision-pinned record IDs so repeated runs over overlapping repos into the same vault
+/// never collide with `invalid-predecessor`, while preserving canonical `external-id`,
+/// `base-revision`, `full-input-witness`, `kamacite-receipt-blake3`, and
+/// `compiler-lab-audit-blake3` provenance in record properties.
+pub fn build_miner_proposal_v1(input: &MnemeEpistemicInput<'_>) -> Value {
+    let base_rev = normalize_miner_base_revision(input.base_revision);
+    let (records, fingerprints) = build_epistemic_records(input, Some(base_rev));
+    let new_cursor = miner_cursor_from_fingerprints(&fingerprints);
+    let message = format!(
+        "mined {} epistemic record(s) (algo={}, drift={}, rust_nickel={}, outcomes={})",
+        records.len(),
+        input.algo_matches.len(),
+        input.semantic_drift.len(),
+        input.rust_nickel_drift.len(),
+        input.consolidation_outcomes.len()
+    );
+    miner_proposal_document(
+        base_rev,
+        &new_cursor,
+        records,
+        "vein.miner.epistemic",
+        &message,
+    )
+}
+
+/// Inputs to [`build_report_miner_proposal_v1`] for emitting default-scan seams,
+/// clusters, and structural type clusters as `mneme.miner-proposal.v1`.
+#[derive(Debug, Clone, Copy)]
+pub struct MnemeReportMinerInput<'a> {
+    pub report: &'a AnalysisReport,
+    pub base_revision: &'a str,
+    pub scope_class: &'a str,
+    pub scope_local: &'a str,
+    pub recorded_at_ns: u64,
+    pub recorded_order: u64,
+}
+
+/// Build a native `mneme.miner-proposal.v1` JSON document from a default-scan
+/// [`AnalysisReport`] (code units, seam clusters, structural type clusters, and strictly
+/// `proposed` relations), with revision-pinned record IDs and `predecessor: none`.
+pub fn build_report_miner_proposal_v1(input: &MnemeReportMinerInput<'_>) -> Value {
+    let base_rev = normalize_miner_base_revision(input.base_revision);
+    let report = input.report;
+    let ctx = RecordContext::new(
         input.scope_class,
         input.scope_local,
-        input.idempotency_key,
-        records,
-    )
+        input.recorded_at_ns,
+        input.recorded_order,
+    );
+
+    let mut unit_records = Vec::new();
+    let mut emitted_units = BTreeSet::new();
+    let mut fingerprints = BTreeSet::new();
+
+    let mut ensure_unit = |u: &CodeUnitRef| -> String {
+        let ext = unit_ext_id(u);
+        let rid = scoped_entity_record_id(Some(base_rev), &ext);
+        if emitted_units.insert(ext.clone()) {
+            let rev = stable_id(&format!("rev:miner:{base_rev}:{ext}:v1"));
+            let label = format!(
+                "{}/{}::{} (L{}-L{})",
+                u.repo, u.path, u.symbol, u.start_line, u.end_line
+            );
+            unit_records.push(ctx.record(
+                "entity",
+                &rid,
+                &rev,
+                dict(vec![
+                    ("entity-type", sym("code_unit")),
+                    ("label", st(&label)),
+                    (
+                        "properties",
+                        dict(vec![
+                            ("base-revision", st(base_rev)),
+                            ("blake3", st(&u.blake3)),
+                            ("external-id", st(&ext)),
+                            ("path", st(&u.path)),
+                            ("repo", st(&u.repo)),
+                            ("symbol", st(&u.symbol)),
+                        ]),
+                    ),
+                ]),
+            ));
+        }
+        rid
+    };
+
+    let mut emitted_relations = BTreeSet::new();
+    let mut relation_records = Vec::new();
+
+    for m in &report.matches {
+        let l_rid = ensure_unit(&m.left);
+        let r_rid = ensure_unit(&m.right);
+        let rel_key = relation_lifecycle_id(SIMILAR_STRUCTURE, &l_rid, &r_rid);
+        if emitted_relations.insert(rel_key) {
+            fingerprints.insert(format!(
+                "sim:{}:{}",
+                unit_ext_id(&m.left),
+                unit_ext_id(&m.right)
+            ));
+            let rid = scoped_relation_record_id(Some(base_rev), SIMILAR_STRUCTURE, &l_rid, &r_rid);
+            let rev = stable_id(&format!(
+                "rev:miner:{base_rev}:rel:{SIMILAR_STRUCTURE}:{l_rid}:{r_rid}:v1"
+            ));
+            relation_records.push(ctx.record(
+                "relation",
+                &rid,
+                &rev,
+                dict(vec![
+                    ("from", local_ref(&l_rid)),
+                    (
+                        "properties",
+                        dict(vec![
+                            ("base-revision", st(base_rev)),
+                            ("containment", st(&format!("{:.3}", m.containment))),
+                            ("exact-kind", sym(exact_kind_str(m.exact_ast_match))),
+                            ("jaccard", st(&format!("{:.3}", m.jaccard))),
+                            ("status", sym("proposed")),
+                        ]),
+                    ),
+                    ("relation-type", sym(SIMILAR_STRUCTURE)),
+                    ("to", local_ref(&r_rid)),
+                ]),
+            ));
+        }
+    }
+
+    let mut cluster_records = Vec::new();
+    for c in &report.clusters {
+        let ext = format!("seam-cluster:{}", c.id);
+        let cluster_rid = scoped_entity_record_id(Some(base_rev), &ext);
+        let rev = stable_id(&format!("rev:miner:{base_rev}:{ext}:{}:v1", c.member_count));
+        let symbol = c.members.first().map_or("", |m| m.symbol.as_str());
+        let label = format!(
+            "seam {} `{symbol}` ({} members, {} repos)",
+            c.id, c.member_count, c.repo_count
+        );
+        fingerprints.insert(ext.clone());
+        cluster_records.push(ctx.record(
+            "entity",
+            &cluster_rid,
+            &rev,
+            dict(vec![
+                ("entity-type", sym("seam_cluster")),
+                ("label", st(&label)),
+                (
+                    "properties",
+                    dict(vec![
+                        ("base-revision", st(base_rev)),
+                        ("canonical-hash", st(&c.id)),
+                        ("category", sym(seam_category_str(c.category))),
+                        ("crate-count", int(c.crate_count as u64)),
+                        ("duplicated-lines", int(c.duplicated_lines as u64)),
+                        ("exact-kind", sym(exact_kind_str(c.exact_kind))),
+                        ("external-id", st(&ext)),
+                        ("kind", sym(unit_kind_label(c.kind))),
+                        ("member-count", int(c.member_count as u64)),
+                        ("repo-count", int(c.repo_count as u64)),
+                        ("roi-score", st(&format!("{:.3}", c.roi_score))),
+                    ]),
+                ),
+            ]),
+        ));
+        for member in &c.members {
+            let unit_rid = ensure_unit(member);
+            if emitted_relations.insert(relation_lifecycle_id(MEMBER_OF, &unit_rid, &cluster_rid)) {
+                let rid =
+                    scoped_relation_record_id(Some(base_rev), MEMBER_OF, &unit_rid, &cluster_rid);
+                let rel_rev = stable_id(&format!(
+                    "rev:miner:{base_rev}:rel:{MEMBER_OF}:{unit_rid}:{cluster_rid}:v1"
+                ));
+                relation_records.push(ctx.record(
+                    "relation",
+                    &rid,
+                    &rel_rev,
+                    dict(vec![
+                        ("from", local_ref(&unit_rid)),
+                        (
+                            "properties",
+                            dict(vec![
+                                ("base-revision", st(base_rev)),
+                                ("status", sym("proposed")),
+                            ]),
+                        ),
+                        ("relation-type", sym(MEMBER_OF)),
+                        ("to", local_ref(&cluster_rid)),
+                    ]),
+                ));
+            }
+        }
+    }
+
+    for tc in &report.structural_type_clusters {
+        let short = tc.shape_blake3.get(..16).unwrap_or(&tc.shape_blake3);
+        let lang = language_str(tc.language);
+        let kind = type_kind_label(tc.kind);
+        let ext = format!("type-shape-cluster:{lang}:{kind}:{short}");
+        let cluster_rid = scoped_entity_record_id(Some(base_rev), &ext);
+        let rev = stable_id(&format!(
+            "rev:miner:{base_rev}:{ext}:{}:v1",
+            tc.member_count
+        ));
+        let sample = tc.members.first().map_or("", |m| m.name.as_str());
+        let label = format!(
+            "platonic {kind} `{sample}` ({} members, {} repos)",
+            tc.member_count, tc.repo_count
+        );
+        fingerprints.insert(ext.clone());
+        cluster_records.push(ctx.record(
+            "entity",
+            &cluster_rid,
+            &rev,
+            dict(vec![
+                ("entity-type", sym("type_shape_cluster")),
+                ("label", st(&label)),
+                (
+                    "properties",
+                    dict(vec![
+                        ("base-revision", st(base_rev)),
+                        ("canonical-signature", st(&tc.canonical_signature)),
+                        ("external-id", st(&ext)),
+                        ("kind", sym(kind)),
+                        ("language", sym(lang)),
+                        ("member-count", int(tc.member_count as u64)),
+                        ("repo-count", int(tc.repo_count as u64)),
+                        ("shape-blake3", st(&tc.shape_blake3)),
+                    ]),
+                ),
+            ]),
+        ));
+        for member in &tc.members {
+            let member_ext = type_unit_ext_id(member, &tc.shape_blake3);
+            let unit_rid = scoped_entity_record_id(Some(base_rev), &member_ext);
+            if emitted_units.insert(member_ext.clone()) {
+                fingerprints.insert(member_ext.clone());
+                let member_rev = stable_id(&format!("rev:miner:{base_rev}:{member_ext}:v1"));
+                let member_label = format!(
+                    "{}/{}::{} ({kind} L{})",
+                    member.repo, member.path, member.name, member.line
+                );
+                unit_records.push(ctx.record(
+                    "entity",
+                    &unit_rid,
+                    &member_rev,
+                    dict(vec![
+                        ("entity-type", sym("type_unit")),
+                        ("label", st(&member_label)),
+                        (
+                            "properties",
+                            dict(vec![
+                                ("base-revision", st(base_rev)),
+                                ("external-id", st(&member_ext)),
+                                ("kind", sym(kind)),
+                                ("language", sym(lang)),
+                                ("line", int(member.line as u64)),
+                                ("name", st(&member.name)),
+                                ("path", st(&member.path)),
+                                ("repo", st(&member.repo)),
+                                ("shape-blake3", st(&tc.shape_blake3)),
+                            ]),
+                        ),
+                    ]),
+                ));
+            }
+            if emitted_relations.insert(relation_lifecycle_id(
+                ISOMORPHIC_TYPE_SHAPE,
+                &unit_rid,
+                &cluster_rid,
+            )) {
+                let rid = scoped_relation_record_id(
+                    Some(base_rev),
+                    ISOMORPHIC_TYPE_SHAPE,
+                    &unit_rid,
+                    &cluster_rid,
+                );
+                let rel_rev = stable_id(&format!(
+                    "rev:miner:{base_rev}:rel:{ISOMORPHIC_TYPE_SHAPE}:{unit_rid}:{cluster_rid}:v1"
+                ));
+                relation_records.push(ctx.record(
+                    "relation",
+                    &rid,
+                    &rel_rev,
+                    dict(vec![
+                        ("from", local_ref(&unit_rid)),
+                        (
+                            "properties",
+                            dict(vec![
+                                ("base-revision", st(base_rev)),
+                                ("shape-blake3", st(&tc.shape_blake3)),
+                                ("status", sym("proposed")),
+                            ]),
+                        ),
+                        ("relation-type", sym(ISOMORPHIC_TYPE_SHAPE)),
+                        ("to", local_ref(&cluster_rid)),
+                    ]),
+                ));
+            }
+        }
+    }
+
+    let mut records = unit_records;
+    records.extend(cluster_records);
+    records.extend(relation_records);
+    fingerprints.extend(emitted_units);
+    let new_cursor = miner_cursor_from_fingerprints(&fingerprints);
+    let message = format!(
+        "mined {} seam record(s) (matches={}, clusters={}, type_clusters={})",
+        records.len(),
+        report.matches.len(),
+        report.clusters.len(),
+        report.structural_type_clusters.len()
+    );
+    miner_proposal_document(base_rev, &new_cursor, records, "vein.miner.scan", &message)
 }
 
 // ---------------------------------------------------------------------------
@@ -2523,5 +2972,210 @@ mod tests {
         }];
         assert_eq!(filter.filter_rust_nickel_drift(&mut rn), 1);
         assert!(rn.is_empty());
+    }
+
+    #[test]
+    fn wave41_build_miner_proposal_v1_preserves_provenance_and_pins_revisions() {
+        let drift = vec![SemanticDriftFinding {
+            canonical_algo_hash: "aaaa111122223333".to_owned(),
+            drift_algo_hash: "bbbb444455556666".to_owned(),
+            relation: DriftRelation::StrictlyWeaker,
+            signature_key: "(&str) -> bool".to_owned(),
+            shared_names: vec!["is_valid_id".to_owned()],
+            token_similarity: 0.92,
+            canonical_ir: "canonical".to_owned(),
+            drift_ir: "drift".to_owned(),
+            canonical_sites: vec![DriftSite {
+                repo: "repo-a".to_owned(),
+                path: "src/lib.rs".to_owned(),
+                symbol: "is_valid_id".to_owned(),
+                line: 10,
+            }],
+            drift_sites: vec![DriftSite {
+                repo: "repo-b".to_owned(),
+                path: "src/lib.rs".to_owned(),
+                symbol: "is_valid_id".to_owned(),
+                line: 20,
+            }],
+            counterexample: Some("A".to_owned()),
+            full_input_witness: Some("s = \"ABC\"".to_owned()),
+            high_confidence: true,
+        }];
+        let outcomes = vec![MnemeConsolidationOutcome {
+            shared_crate_name: "fleet-shared".to_owned(),
+            applied: true,
+            consolidated_classes: 2,
+            lean_verified_members: 2,
+            rewritten_functions: 4,
+            adopted_drift_functions: 1,
+            proof_cert_path: Some("proofs/cert.lean".to_owned()),
+            kamacite_receipt_blake3: Some("krcpt1111".to_owned()),
+            compiler_lab_audit_blake3: Some("clab2222".to_owned()),
+            lean_version: Some("4.16.0".to_owned()),
+        }];
+
+        let rev0 = "00000000000000000000000000000000";
+        let rev1 = "11111111111111111111111111111111";
+        let p0 = build_miner_proposal_v1(&MnemeEpistemicInput {
+            algo_matches: &[],
+            semantic_drift: &drift,
+            rust_nickel_drift: &[],
+            fleet_index: None,
+            consolidation_outcomes: &outcomes,
+            lean_verified: true,
+            lean_version: Some("4.16.0"),
+            kamacite_receipt_blake3: Some("krcpt1111"),
+            compiler_lab_audit_blake3: Some("clab2222"),
+            base_revision: "",
+            scope_class: "project",
+            scope_local: "fleet",
+            idempotency_key: "run-1",
+            recorded_at_ns: 1_700_000_000_000,
+            recorded_order: 1,
+        });
+        let p1 = build_miner_proposal_v1(&MnemeEpistemicInput {
+            algo_matches: &[],
+            semantic_drift: &drift,
+            rust_nickel_drift: &[],
+            fleet_index: None,
+            consolidation_outcomes: &outcomes,
+            lean_verified: true,
+            lean_version: Some("4.16.0"),
+            kamacite_receipt_blake3: Some("krcpt1111"),
+            compiler_lab_audit_blake3: Some("clab2222"),
+            base_revision: rev1,
+            scope_class: "project",
+            scope_local: "fleet",
+            idempotency_key: "run-2",
+            recorded_at_ns: 1_700_000_000_001,
+            recorded_order: 2,
+        });
+
+        // Strict `mneme.miner-proposal.v1` top-level keys only (deny_unknown_fields).
+        let obj = p0.as_object().expect("proposal object");
+        let keys: BTreeSet<&str> = obj.keys().map(String::as_str).collect();
+        let expected_keys: BTreeSet<&str> = [
+            "format",
+            "version",
+            "minerId",
+            "minerVersion",
+            "baseRevision",
+            "newCursor",
+            "records",
+            "sourceBlobs",
+            "diagnostics",
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(keys, expected_keys);
+        assert_eq!(p0["format"], "mneme.miner-proposal");
+        assert_eq!(p0["version"], 1);
+        assert_eq!(p0["minerId"], "vein");
+        assert_eq!(p0["baseRevision"], rev0);
+        assert_eq!(p1["baseRevision"], rev1);
+        // Content-addressed cursor is invariant across baseRevision changes for identical findings.
+        assert_eq!(p0["newCursor"], p1["newCursor"]);
+        assert!(
+            p0["newCursor"]
+                .as_str()
+                .is_some_and(|c| c.starts_with("vein-miner-v1:"))
+        );
+
+        let r0 = p0["records"].as_array().expect("records p0");
+        let r1 = p1["records"].as_array().expect("records p1");
+        assert_eq!(r0.len(), 4); // 2 code_unit + 1 strictly_weaker_than + 1 consolidation_outcome
+        assert_eq!(r1.len(), 4);
+
+        // Every record must have predecessor == none.
+        for rec in r0.iter().chain(r1.iter()) {
+            assert_eq!(rec["fields"][4]["t"], "symbol");
+            assert_eq!(rec["fields"][4]["v"], "none");
+        }
+
+        // Record IDs must be completely disjoint across distinct base revisions.
+        let ids0: BTreeSet<&str> = r0
+            .iter()
+            .filter_map(|r| r["fields"][2]["fields"][0]["v"].as_str())
+            .collect();
+        let ids1: BTreeSet<&str> = r1
+            .iter()
+            .filter_map(|r| r["fields"][2]["fields"][0]["v"].as_str())
+            .collect();
+        assert!(ids0.is_disjoint(&ids1));
+
+        // Provenance properties are preserved on the drift relation.
+        let drift_rel = r0
+            .iter()
+            .find(|r| r["fields"][1]["v"] == "relation")
+            .expect("drift relation");
+        let prop = |key: &str| -> Option<&str> {
+            drift_rel["fields"][7]["entries"]
+                .as_array()?
+                .iter()
+                .find(|e| e["key"]["v"] == "properties")?["value"]["entries"]
+                .as_array()?
+                .iter()
+                .find(|e| e["key"]["v"] == key)?["value"]["v"]
+                .as_str()
+        };
+        assert_eq!(prop("base-revision"), Some(rev0));
+        assert_eq!(prop("full-input-witness"), Some("s = \"ABC\""));
+        assert_eq!(prop("kamacite-receipt-blake3"), Some("krcpt1111"));
+        assert_eq!(prop("compiler-lab-audit-blake3"), Some("clab2222"));
+        assert_eq!(prop("lean-version"), Some("4.16.0"));
+    }
+
+    #[test]
+    fn wave41_build_report_miner_proposal_v1_emits_seams_and_clusters() {
+        let mut rep = two_match_report();
+        rep.clusters = vec![cluster(
+            "cluster-abc",
+            vec![
+                unit("repo-a", "src/a.rs", "parse", 3),
+                unit("repo-b", "src/b.rs", "parse", 7),
+            ],
+        )];
+        let p0 = build_report_miner_proposal_v1(&MnemeReportMinerInput {
+            report: &rep,
+            base_revision: "00000000000000000000000000000000",
+            scope_class: "project",
+            scope_local: "fleet",
+            recorded_at_ns: 100,
+            recorded_order: 1,
+        });
+        let p1 = build_report_miner_proposal_v1(&MnemeReportMinerInput {
+            report: &rep,
+            base_revision: "22222222222222222222222222222222",
+            scope_class: "project",
+            scope_local: "fleet",
+            recorded_at_ns: 200,
+            recorded_order: 2,
+        });
+        assert_eq!(p0["format"], "mneme.miner-proposal");
+        assert_eq!(p0["version"], 1);
+        assert_eq!(p0["newCursor"], p1["newCursor"]);
+        let recs0 = p0["records"].as_array().expect("records");
+        assert!(recs0.len() >= 6);
+        let entity_ids: BTreeSet<&str> = recs0
+            .iter()
+            .filter(|r| r["fields"][1]["v"] == "entity")
+            .filter_map(|r| r["fields"][2]["fields"][0]["v"].as_str())
+            .collect();
+        // Every relation's `from` and `to` local-ref must resolve to an emitted entity.
+        for rel in recs0.iter().filter(|r| r["fields"][1]["v"] == "relation") {
+            let entries = rel["fields"][7]["entries"].as_array().expect("entries");
+            let from_id = entries
+                .iter()
+                .find(|e| e["key"]["v"] == "from")
+                .and_then(|e| e["value"]["fields"][0]["fields"][0]["v"].as_str())
+                .expect("from id");
+            let to_id = entries
+                .iter()
+                .find(|e| e["key"]["v"] == "to")
+                .and_then(|e| e["value"]["fields"][0]["fields"][0]["v"].as_str())
+                .expect("to id");
+            assert!(entity_ids.contains(from_id));
+            assert!(entity_ids.contains(to_id));
+        }
     }
 }

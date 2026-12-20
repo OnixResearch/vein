@@ -462,6 +462,74 @@ pub fn emit_mneme_epistemic(
     write_atomic_no_symlink(out_path, &text)
 }
 
+/// Write a native `mneme.miner-proposal.v1` JSON document for a default-scan
+/// [`AnalysisReport`] atomically to `out_path`.
+pub fn emit_mneme_miner_report(
+    cli: &CliArgs,
+    report: &AnalysisReport,
+    out_path: &Path,
+) -> Result<(), String> {
+    let (scope_class, scope_local, now_ns) = mneme_scope_and_now(cli);
+    let proposal = vein_core::mneme::build_report_miner_proposal_v1(
+        &vein_core::mneme::MnemeReportMinerInput {
+            report,
+            base_revision: &cli.base_rev,
+            scope_class,
+            scope_local,
+            recorded_at_ns: now_ns,
+            recorded_order: 1,
+        },
+    );
+    let text = serde_json::to_string_pretty(&proposal)
+        .map_err(|e| format!("failed to serialize Mneme miner proposal: {e}"))?;
+    write_atomic_no_symlink(out_path, &text)
+}
+
+/// Write a native `mneme.miner-proposal.v1` JSON document for epistemic findings
+/// atomically to `out_path`.
+pub fn emit_mneme_miner_epistemic(
+    cli: &CliArgs,
+    payload: &EpistemicEmitPayload<'_>,
+    out_path: &Path,
+) -> Result<(), String> {
+    let (scope_class, scope_local, now_ns) = mneme_scope_and_now(cli);
+    let proposal =
+        vein_core::mneme::build_miner_proposal_v1(&vein_core::mneme::MnemeEpistemicInput {
+            algo_matches: payload.algo_matches,
+            semantic_drift: payload.semantic_drift,
+            rust_nickel_drift: payload.rust_nickel_drift,
+            fleet_index: payload.fleet_index,
+            consolidation_outcomes: payload.consolidation_outcomes,
+            lean_verified: payload.lean_verified,
+            lean_version: payload.lean_version,
+            kamacite_receipt_blake3: payload.kamacite_receipt_blake3,
+            compiler_lab_audit_blake3: payload.compiler_lab_audit_blake3,
+            base_revision: &cli.base_rev,
+            scope_class,
+            scope_local,
+            idempotency_key: &cli.idempotency_key,
+            recorded_at_ns: now_ns,
+            recorded_order: 1,
+        });
+    let text = serde_json::to_string_pretty(&proposal)
+        .map_err(|e| format!("failed to serialize Mneme epistemic miner proposal: {e}"))?;
+    write_atomic_no_symlink(out_path, &text)
+}
+
+/// Emit `--emit-mneme` and/or `--emit-mneme-miner` epistemic outputs when configured.
+pub fn emit_mneme_epistemic_outputs(
+    cli: &CliArgs,
+    payload: &EpistemicEmitPayload<'_>,
+) -> Result<(), String> {
+    if let Some(out_path) = &cli.emit_mneme {
+        emit_mneme_epistemic(cli, payload, out_path)?;
+    }
+    if let Some(miner_out) = &cli.emit_mneme_miner {
+        emit_mneme_miner_epistemic(cli, payload, miner_out)?;
+    }
+    Ok(())
+}
+
 pub fn human_scan(
     out: &mut impl Write,
     report: &AnalysisReport,
