@@ -1403,6 +1403,9 @@ fn run_build_fleet_index(cli: &CliArgs, out_path: &Path) -> Result<(), String> {
                         literal_blind_hash: unit.literal_blake3.clone(),
                         shingles,
                         unit_kind: unit.kind,
+                        algo_hash: None,
+                        canonical_ir: None,
+                        signature_key: None,
                     });
                     added += 1;
                 }

@@ -3751,6 +3751,9 @@ pub fn index_algo_functions_in_file(
     source: &str,
     min_nodes: usize,
 ) -> Vec<IndexedAlgoEntry> {
+    if crate::is_generated_source(source) {
+        return Vec::new();
+    }
     let Ok(file) = syn::parse_file(source) else {
         return Vec::new();
     };

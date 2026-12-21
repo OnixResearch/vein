@@ -22,6 +22,7 @@
 //! * `vein_find_algo_equiv`: bounded e-graph algorithmic equivalence across Rust repos.
 //! * `vein_check_semantic_drift`: semantic-drift candidate discovery with optional Lean 4 verification.
 //! * `vein_check_rust_nickel_drift`: cross-language Rust <-> Nickel contract drift discovery with optional Lean 4 verification.
+//! * `vein_preflight`: T-0 pre-implementation guardrail lookup (fleet primitives, Kamacite domain newtypes, Mneme playbook pitfalls).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -378,6 +379,7 @@ impl McpServer {
             "vein_find_algo_equiv" => self.find_algo_equiv(args),
             "vein_check_semantic_drift" => self.check_semantic_drift(args),
             "vein_check_rust_nickel_drift" => self.check_rust_nickel_drift(args),
+            "vein_preflight" => self.preflight(args),
             other => {
                 return Err(RpcError::new(
                     INVALID_PARAMS,
@@ -1263,6 +1265,449 @@ impl McpServer {
             "elapsed_ms": elapsed_ms(started),
         }))
     }
+
+    fn preflight(&self, args: &Args) -> Result<Value, String> {
+        const ALLOWED: &[&str] = &[
+            "query",
+            "fleet_index_path",
+            "kamacite_receipt_path",
+            "mneme_playbook_path",
+            "limit",
+        ];
+        check_keys(args, ALLOWED)?;
+
+        let started = Instant::now();
+        let query = args
+            .get("query")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "`query` must be a string".to_owned())?;
+        let limit = match args.get("limit") {
+            None => 10usize,
+            Some(v) => {
+                let raw = v
+                    .as_u64()
+                    .ok_or_else(|| "`limit` must be an integer between 1 and 100".to_owned())?;
+                if raw == 0 || raw > 100 {
+                    return Err("`limit` must be between 1 and 100".to_owned());
+                }
+                usize::try_from(raw).unwrap_or(100)
+            }
+        };
+
+        let fleet_path = resolve_optional_preflight_path(
+            args.get("fleet_index_path"),
+            "fleet_index_path",
+            "VEIN_FLEET_INDEX",
+        )?;
+        let kamacite_path = resolve_optional_preflight_path(
+            args.get("kamacite_receipt_path"),
+            "kamacite_receipt_path",
+            "KAMACITE_DOMAIN_TYPES_RECEIPT",
+        )?;
+        let playbook_path = resolve_optional_preflight_path(
+            args.get("mneme_playbook_path"),
+            "mneme_playbook_path",
+            "MNEME_PLAYBOOK_PATH",
+        )?;
+
+        let tokens = tokenize_preflight_query(query);
+
+        let fleet_primitives = match &fleet_path {
+            Some(path) => query_preflight_fleet_primitives(path, &tokens, limit)?,
+            None => Vec::new(),
+        };
+        let kamacite_newtypes = match &kamacite_path {
+            Some(path) => query_preflight_kamacite_newtypes(path, &tokens, limit)?,
+            None => Vec::new(),
+        };
+        let mneme_pitfalls = match &playbook_path {
+            Some(path) => query_preflight_mneme_pitfalls(path, &tokens, limit)?,
+            None => Vec::new(),
+        };
+
+        Ok(json!({
+            "mode": "preflight",
+            "query": query,
+            "limit": limit,
+            "fleet_primitives": fleet_primitives,
+            "kamacite_newtypes": kamacite_newtypes,
+            "mneme_pitfalls": mneme_pitfalls,
+            "sources": {
+                "fleet_index_path": fleet_path.as_ref().map(|p| p.display().to_string()),
+                "kamacite_receipt_path": kamacite_path.as_ref().map(|p| p.display().to_string()),
+                "mneme_playbook_path": playbook_path.as_ref().map(|p| p.display().to_string()),
+            },
+            "elapsed_ms": elapsed_ms(started),
+        }))
+    }
+}
+
+fn resolve_optional_preflight_path(
+    arg: Option<&Value>,
+    arg_name: &str,
+    env_var: &str,
+) -> Result<Option<PathBuf>, String> {
+    if let Some(val) = arg {
+        if val.is_null() {
+            return Ok(None);
+        }
+        let s = val
+            .as_str()
+            .ok_or_else(|| format!("`{arg_name}` must be a string path"))?;
+        if s.trim().is_empty() {
+            return Ok(None);
+        }
+        return Ok(Some(PathBuf::from(s)));
+    }
+    if let Some(env_val) = std::env::var_os(env_var)
+        && !env_val.is_empty()
+    {
+        let p = PathBuf::from(env_val);
+        if p.is_file() {
+            return Ok(Some(p));
+        }
+    }
+    Ok(None)
+}
+
+fn tokenize_preflight_query(query: &str) -> BTreeSet<String> {
+    let mut raw_tokens = BTreeSet::new();
+    let mut current = String::new();
+    let mut prev_lower = false;
+
+    for ch in query.chars() {
+        if ch.is_ascii_alphanumeric() {
+            if ch.is_ascii_uppercase() && prev_lower && !current.is_empty() {
+                raw_tokens.insert(current.to_ascii_lowercase());
+                current.clear();
+            }
+            current.push(ch);
+            prev_lower = ch.is_ascii_lowercase();
+        } else {
+            if !current.is_empty() {
+                raw_tokens.insert(current.to_ascii_lowercase());
+                current.clear();
+            }
+            prev_lower = false;
+        }
+    }
+    if !current.is_empty() {
+        raw_tokens.insert(current.to_ascii_lowercase());
+    }
+
+    let long_tokens: BTreeSet<String> = raw_tokens
+        .iter()
+        .filter(|t| t.len() >= 2)
+        .cloned()
+        .collect();
+    if long_tokens.is_empty() {
+        raw_tokens
+    } else {
+        long_tokens
+    }
+}
+
+fn score_preflight_fields(tokens: &BTreeSet<String>, fields: &[&str]) -> usize {
+    if tokens.is_empty() {
+        return 1;
+    }
+    let lowered: Vec<String> = fields.iter().map(|f| f.to_ascii_lowercase()).collect();
+    let mut score = 0usize;
+    for tok in tokens {
+        let mut matched = false;
+        for field in &lowered {
+            if field.contains(tok.as_str()) {
+                score += 1;
+                if field.split(|c: char| !c.is_ascii_alphanumeric()).any(|w| w == tok) {
+                    score += 1;
+                }
+                matched = true;
+                break;
+            }
+        }
+        if matched {
+            score += 1;
+        }
+    }
+    score
+}
+
+fn query_preflight_fleet_primitives(
+    path: &Path,
+    tokens: &BTreeSet<String>,
+    limit: usize,
+) -> Result<Vec<Value>, String> {
+    let bytes =
+        fs::read(path).map_err(|e| format!("failed to read fleet index {}: {e}", path.display()))?;
+    let index = FleetLeafIndex::from_json_bytes(&bytes)
+        .map_err(|e| format!("invalid fleet index {}: {e}", path.display()))?;
+
+    let mut scored: Vec<(usize, String, Value)> = Vec::new();
+    for entry in &index.entries {
+        let ir = entry.canonical_ir.as_deref().unwrap_or("");
+        let sig_key = entry.signature_key.as_deref().unwrap_or("");
+        let score = score_preflight_fields(
+            tokens,
+            &[
+                &entry.qualified_path,
+                &entry.fn_name,
+                &entry.crate_name,
+                &entry.package_name,
+                &entry.signature,
+                &entry.source_path,
+                ir,
+                sig_key,
+            ],
+        );
+        if score == 0 {
+            continue;
+        }
+        let canonical_import = match entry.unit_kind {
+            vein_core::UnitKind::Method => entry
+                .qualified_path
+                .rsplit_once("::")
+                .map(|(owner, _)| format!("use {owner}"))
+                .unwrap_or_else(|| format!("use {}", entry.qualified_path)),
+            _ => format!("use {}", entry.qualified_path),
+        };
+        let mut obj = Map::new();
+        obj.insert("canonical_import".to_owned(), json!(canonical_import));
+        obj.insert("crate_name".to_owned(), json!(entry.crate_name));
+        obj.insert("package_name".to_owned(), json!(entry.package_name));
+        obj.insert("qualified_path".to_owned(), json!(entry.qualified_path));
+        obj.insert("fn_name".to_owned(), json!(entry.fn_name));
+        obj.insert("signature".to_owned(), json!(entry.signature));
+        obj.insert("ast_hash".to_owned(), json!(entry.ast_hash));
+        if let Some(h) = &entry.algo_hash {
+            obj.insert("algo_hash".to_owned(), json!(h));
+        }
+        if let Some(sk) = &entry.signature_key {
+            obj.insert("signature_key".to_owned(), json!(sk));
+        }
+        obj.insert("source_path".to_owned(), json!(entry.source_path));
+        obj.insert("start_line".to_owned(), json!(entry.start_line));
+        obj.insert("score".to_owned(), json!(score));
+        scored.push((score, entry.qualified_path.clone(), Value::Object(obj)));
+    }
+
+    scored.sort_by(|a, b| (std::cmp::Reverse(a.0), a.1.as_str()).cmp(&(std::cmp::Reverse(b.0), b.1.as_str())));
+    Ok(scored.into_iter().take(limit).map(|(_, _, v)| v).collect())
+}
+
+fn first_str_field<'a>(obj: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .find_map(|k| obj.get(*k).and_then(Value::as_str))
+        .filter(|s| !s.is_empty())
+}
+
+fn query_preflight_kamacite_newtypes(
+    path: &Path,
+    tokens: &BTreeSet<String>,
+    limit: usize,
+) -> Result<Vec<Value>, String> {
+    let text = fs::read_to_string(path)
+        .map_err(|e| format!("failed to read Kamacite receipt {}: {e}", path.display()))?;
+    let val: Value = serde_json::from_str(&text)
+        .map_err(|e| format!("invalid Kamacite receipt JSON {}: {e}", path.display()))?;
+
+    if let Some(schema) = val
+        .as_object()
+        .and_then(|o| first_str_field(o, &["schema_version", "schema"]))
+        && schema != "kamacite.domain-types-codegen.v1"
+    {
+        return Err(format!(
+            "unsupported Kamacite receipt schema `{schema}` (expected `kamacite.domain-types-codegen.v1`)"
+        ));
+    }
+
+    let items: &[Value] = if let Some(arr) = val.as_array() {
+        arr.as_slice()
+    } else if let Some(obj) = val.as_object() {
+        ["newtypes", "types", "domain_types", "generated_types"]
+            .iter()
+            .find_map(|k| obj.get(*k).and_then(Value::as_array))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    } else {
+        &[]
+    };
+
+    let root_crate = val
+        .as_object()
+        .and_then(|o| first_str_field(o, &["crate_name", "crate", "target_crate"]));
+    let root_path = val
+        .as_object()
+        .and_then(|o| first_str_field(o, &["output_path", "generated_path", "file"]));
+
+    let mut scored: Vec<(usize, String, Value)> = Vec::new();
+    for item in items {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let name = first_str_field(obj, &["name", "type_name", "rust_type"]).unwrap_or("");
+        if name.is_empty() {
+            continue;
+        }
+        let crate_name = first_str_field(obj, &["crate_name", "crate", "module"]).or(root_crate);
+        let qualified_path = first_str_field(obj, &["qualified_path", "rust_path"])
+            .map(str::to_owned)
+            .unwrap_or_else(|| match crate_name {
+                Some(c) => format!("{c}::{name}"),
+                None => name.to_owned(),
+            });
+        let inner_type = first_str_field(obj, &["inner_type", "underlying_type", "repr"]);
+        let validator = first_str_field(obj, &["validator", "contract", "predicate", "invariant"]);
+        let source_path =
+            first_str_field(obj, &["source_path", "generated_path", "file"]).or(root_path);
+
+        let score = score_preflight_fields(
+            tokens,
+            &[
+                name,
+                &qualified_path,
+                crate_name.unwrap_or(""),
+                inner_type.unwrap_or(""),
+                validator.unwrap_or(""),
+                source_path.unwrap_or(""),
+            ],
+        );
+        if score == 0 {
+            continue;
+        }
+
+        let mut out = Map::new();
+        out.insert("name".to_owned(), json!(name));
+        out.insert("qualified_path".to_owned(), json!(qualified_path));
+        out.insert(
+            "canonical_import".to_owned(),
+            json!(format!("use {qualified_path}")),
+        );
+        if let Some(c) = crate_name {
+            out.insert("crate_name".to_owned(), json!(c));
+        }
+        if let Some(inner) = inner_type {
+            out.insert("inner_type".to_owned(), json!(inner));
+        }
+        if let Some(v) = validator {
+            out.insert("validator".to_owned(), json!(v));
+        }
+        if let Some(sp) = source_path {
+            out.insert("source_path".to_owned(), json!(sp));
+        }
+        out.insert("score".to_owned(), json!(score));
+        scored.push((score, qualified_path, Value::Object(out)));
+    }
+
+    scored.sort_by(|a, b| (std::cmp::Reverse(a.0), a.1.as_str()).cmp(&(std::cmp::Reverse(b.0), b.1.as_str())));
+    Ok(scored.into_iter().take(limit).map(|(_, _, v)| v).collect())
+}
+
+fn query_preflight_mneme_pitfalls(
+    path: &Path,
+    tokens: &BTreeSet<String>,
+    limit: usize,
+) -> Result<Vec<Value>, String> {
+    let text = fs::read_to_string(path)
+        .map_err(|e| format!("failed to read Mneme playbook {}: {e}", path.display()))?;
+    let val: Value = serde_json::from_str(&text)
+        .map_err(|e| format!("invalid Mneme playbook JSON {}: {e}", path.display()))?;
+
+    let entries: Vec<&Value> = if let Some(arr) = val.as_array() {
+        arr.iter().collect()
+    } else if let Some(obj) = val.as_object() {
+        if let Some(arr) = ["entries", "playbooks", "items", "pitfalls"]
+            .iter()
+            .find_map(|k| obj.get(*k).and_then(Value::as_array))
+        {
+            arr.iter().collect()
+        } else {
+            vec![&val]
+        }
+    } else {
+        Vec::new()
+    };
+
+    let mut scored: Vec<(usize, String, Value)> = Vec::new();
+    for entry in entries {
+        let Some(obj) = entry.as_object() else {
+            continue;
+        };
+        if let Some(schema) = first_str_field(obj, &["schema_version", "schema"])
+            && schema != "kiln.mneme-playbook-entry.v1"
+        {
+            return Err(format!(
+                "unsupported Mneme playbook schema `{schema}` (expected `kiln.mneme-playbook-entry.v1`)"
+            ));
+        }
+        let id = first_str_field(obj, &["id", "entry_id", "slug"]).unwrap_or("");
+        let title = first_str_field(obj, &["title", "name", "summary"]).unwrap_or("");
+        let pitfall = first_str_field(
+            obj,
+            &["pitfall", "anti_pattern", "failure_mode", "description", "body"],
+        )
+        .unwrap_or("");
+        let guidance = first_str_field(
+            obj,
+            &["guidance", "remediation", "fix", "recommendation", "rule"],
+        )
+        .unwrap_or("");
+        let scope = first_str_field(obj, &["scope", "domain"]);
+        let tags: Vec<&str> = obj
+            .get("tags")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        let tags_joined = tags.join(" ");
+
+        if id.is_empty() && title.is_empty() && pitfall.is_empty() {
+            continue;
+        }
+
+        let score = score_preflight_fields(
+            tokens,
+            &[
+                id,
+                title,
+                pitfall,
+                guidance,
+                scope.unwrap_or(""),
+                &tags_joined,
+            ],
+        );
+        if score == 0 {
+            continue;
+        }
+
+        let sort_key = if !id.is_empty() {
+            id.to_owned()
+        } else {
+            title.to_owned()
+        };
+        let mut out = Map::new();
+        if !id.is_empty() {
+            out.insert("id".to_owned(), json!(id));
+        }
+        if !title.is_empty() {
+            out.insert("title".to_owned(), json!(title));
+        }
+        if !pitfall.is_empty() {
+            out.insert("pitfall".to_owned(), json!(pitfall));
+        }
+        if !guidance.is_empty() {
+            out.insert("guidance".to_owned(), json!(guidance));
+        }
+        if let Some(sc) = scope {
+            out.insert("scope".to_owned(), json!(sc));
+        }
+        if !tags.is_empty() {
+            out.insert("tags".to_owned(), json!(tags));
+        }
+        out.insert("score".to_owned(), json!(score));
+        scored.push((score, sort_key, Value::Object(out)));
+    }
+
+    scored.sort_by(|a, b| (std::cmp::Reverse(a.0), a.1.as_str()).cmp(&(std::cmp::Reverse(b.0), b.1.as_str())));
+    Ok(scored.into_iter().take(limit).map(|(_, _, v)| v).collect())
 }
 
 fn walk_rust_sources_for_mcp(
@@ -2512,6 +2957,40 @@ fn tool_definitions() -> Value {
                     }
                 },
                 "required": ["repos"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "vein_preflight",
+            "description": "T-0 pre-implementation guardrail lookup: deterministically returns matching fleet leaf primitives (`use <crate>::<fn>`, signature, `ast_hash`), active Kamacite domain newtypes (`kamacite.domain-types-codegen.v1`), and matching Mneme playbook pitfalls (`kiln.mneme-playbook-entry.v1`) for `query` before writing line 1.",
+            "annotations": read_only,
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Free-text or identifier query describing the helper, domain type, or task (e.g. 'blake3 hex digest validator')."
+                    },
+                    "fleet_index_path": {
+                        "type": "string",
+                        "description": "Optional path to a pre-built FleetLeafIndex JSON (defaults to $VEIN_FLEET_INDEX if set)."
+                    },
+                    "kamacite_receipt_path": {
+                        "type": "string",
+                        "description": "Optional path to a Kamacite domain-types codegen receipt JSON (`kamacite.domain-types-codegen.v1`, defaults to $KAMACITE_DOMAIN_TYPES_RECEIPT if set)."
+                    },
+                    "mneme_playbook_path": {
+                        "type": "string",
+                        "description": "Optional path to a Mneme playbook JSON file (`kiln.mneme-playbook-entry.v1`, single entry, array, or object with `entries`/`items`/`playbooks`, defaults to $MNEME_PLAYBOOK_PATH if set)."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 100,
+                        "description": "Maximum matches returned per category (default 10, capped at 100)."
+                    }
+                },
+                "required": ["query"],
                 "additionalProperties": false
             }
         }
@@ -3876,6 +4355,7 @@ mod tests {
                 "vein_find_algo_equiv",
                 "vein_check_semantic_drift",
                 "vein_check_rust_nickel_drift",
+                "vein_preflight",
             ]
         );
         for tool in tools {

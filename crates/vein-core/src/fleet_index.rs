@@ -153,6 +153,15 @@ pub struct FleetLeafEntry {
     /// Sorted, deduplicated 64-bit shingles over the visibility-stripped literal-blind tokens.
     pub shingles: Vec<u64>,
     pub unit_kind: UnitKind,
+    /// Canonical algorithmic e-graph hash (BLAKE3 hex) when the function lowers to pure `AlgoExpr`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub algo_hash: Option<String>,
+    /// Canonical e-graph S-expression IR when the function lowers to pure `AlgoExpr`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_ir: Option<String>,
+    /// Pure Lean-translatable signature key (e.g. `(&str) -> bool`) when applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_key: Option<String>,
 }
 
 /// One indexed public structural type exported by an owned leaf crate.
@@ -762,8 +771,9 @@ fn match_sort_order(a: &FleetLeafMatch, b: &FleetLeafMatch) -> Ordering {
 // Single-crate indexing, module visibility & `pub use` re-export resolution
 // ---------------------------------------------------------------------------
 
-struct ParsedCrateFile {
+struct ParsedCrateFile<'a> {
     source_path: String,
+    source: &'a str,
     mod_segments: Vec<String>,
     file: syn::File,
     total_lines: usize,
@@ -810,7 +820,7 @@ fn index_single_crate(
     normalized_files.sort();
     normalized_files.dedup_by(|later, first| later.0 == first.0);
 
-    let mut parsed_files: Vec<ParsedCrateFile> = Vec::new();
+    let mut parsed_files: Vec<ParsedCrateFile<'_>> = Vec::new();
     let mut lean_files: Vec<(String, &str)> = Vec::new();
     let mut extra_lang_files: Vec<(SourceLanguage, String, &str)> = Vec::new();
     for (source_path, source) in normalized_files {
@@ -839,6 +849,7 @@ fn index_single_crate(
         };
         parsed_files.push(ParsedCrateFile {
             source_path,
+            source,
             mod_segments,
             file,
             total_lines: source.lines().count(),
@@ -861,7 +872,7 @@ fn index_single_crate(
 
     // First pass: collect per-file metadata and crate-wide public type visibility so
     // cross-file inherent `impl` blocks can verify their owner type is genuinely public.
-    let mut file_states: Vec<(&ParsedCrateFile, bool, FileMeta)> =
+    let mut file_states: Vec<(&ParsedCrateFile<'_>, bool, FileMeta)> =
         Vec::with_capacity(parsed_files.len());
     let mut crate_type_decl_count: BTreeMap<String, usize> = BTreeMap::new();
     let mut crate_pub_type_paths: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -897,6 +908,30 @@ fn index_single_crate(
 
     for (pf, file_chain_pub, meta) in file_states {
         let extracted = extract_syn_file(&pf.file, pf.total_lines, min_fn_tokens, usize::MAX);
+        let algo_entries = crate::algo_equiv::index_algo_functions_in_file(
+            &input.repo,
+            &pf.source_path,
+            pf.source,
+            3,
+        );
+        let mut algo_by_name_line: BTreeMap<(String, usize), (String, String, Option<String>)> =
+            BTreeMap::new();
+        for algo in algo_entries {
+            let short_name = algo
+                .symbol
+                .rsplit("::")
+                .next()
+                .unwrap_or(&algo.symbol)
+                .to_owned();
+            let sig_key = syn::parse_str::<syn::ItemFn>(&algo.item_fn_tokens)
+                .ok()
+                .and_then(|item_fn| crate::extract::lean_proof::extract_lean_sig_key(&item_fn));
+            algo_by_name_line.entry((short_name, algo.line)).or_insert((
+                algo.algo_hash,
+                algo.canonical_ir,
+                sig_key,
+            ));
+        }
 
         for unit in &extracted.units {
             if unit.is_test
@@ -942,6 +977,22 @@ fn index_single_crate(
             let ast_hash = hash_tokens(strict_tokens);
             let literal_blind_hash = hash_tokens(literal_tokens);
             let shingles = compute_shingles_tokens(literal_tokens, shingle_width);
+            let algo_meta = algo_by_name_line
+                .get(&(fn_meta.fn_name.clone(), unit.start_line))
+                .or_else(|| {
+                    algo_by_name_line
+                        .iter()
+                        .find(|((name, line), _)| {
+                            name == &fn_meta.fn_name
+                                && *line >= unit.start_line
+                                && *line <= unit.end_line
+                        })
+                        .map(|(_, val)| val)
+                });
+            let (algo_hash, canonical_ir, signature_key) = match algo_meta {
+                Some((h, ir, sig)) => (Some(h.clone()), Some(ir.clone()), sig.clone()),
+                None => (None, None, None),
+            };
 
             fn_entries.push(FleetLeafEntry {
                 crate_name: input.crate_name.clone(),
@@ -959,6 +1010,9 @@ fn index_single_crate(
                 literal_blind_hash,
                 shingles,
                 unit_kind: unit.kind,
+                algo_hash,
+                canonical_ir,
+                signature_key,
             });
         }
 
@@ -1065,6 +1119,9 @@ fn index_single_crate(
                 literal_blind_hash: unit.literal_blake3.clone(),
                 shingles,
                 unit_kind: unit.kind,
+                algo_hash: None,
+                canonical_ir: None,
+                signature_key: None,
             });
         }
         for shape in &extracted.type_shapes {
@@ -1105,7 +1162,8 @@ fn index_single_crate(
                 && (unit.symbol_name.contains("#inv@") || unit.symbol_name.ends_with("#spec"));
             if unit.is_test
                 || unit.visibility != Visibility::Public
-                || (!matches!(unit.kind, UnitKind::Function | UnitKind::Method) && !is_nssa_template)
+                || (!matches!(unit.kind, UnitKind::Function | UnitKind::Method)
+                    && !is_nssa_template)
             {
                 continue;
             }
@@ -1160,6 +1218,9 @@ fn index_single_crate(
                 literal_blind_hash: unit.literal_blake3.clone(),
                 shingles,
                 unit_kind: unit.kind,
+                algo_hash: None,
+                canonical_ir: None,
+                signature_key: None,
             });
         }
         for shape in &extracted.type_shapes {
@@ -2592,7 +2653,8 @@ pub fn hex_nibble(b: u8) -> Option<u8> {
         .expect("lean query extraction");
         let hits = index.query_extraction("lean/App.lean", &extracted, &cfg);
         assert!(
-            hits.iter().any(|h| h.best_match.entry.fn_name == "clampIndex"),
+            hits.iter()
+                .any(|h| h.best_match.entry.fn_name == "clampIndex"),
             "expected Lean fleet query match: {hits:?}"
         );
     }
@@ -2617,5 +2679,54 @@ pub fn hex_nibble(b: u8) -> Option<u8> {
         let small = truncate_utf8_bytes(&emojis, 6);
         assert!(small.len() <= 6);
         assert_eq!(small, "🦀");
+    }
+
+    #[test]
+    fn ir_enriched_fleet_index_round_trips_and_loads_legacy_json() {
+        let input = LeafCrateInput {
+            crate_name: "content_identity_core".to_owned(),
+            package_name: "content-identity-core".to_owned(),
+            repo: "content-identity-core".to_owned(),
+            files: vec![(
+                "src/lib.rs".to_owned(),
+                r#"pub fn is_blake3_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+"#
+                .to_owned(),
+            )],
+        };
+        let index = FleetLeafIndex::build(&[input], &AnalysisConfig::default());
+        assert_eq!(index.entries.len(), 1);
+        let entry = &index.entries[0];
+        assert!(entry.algo_hash.is_some(), "expected algo_hash on pure fn");
+        assert!(
+            entry.canonical_ir.is_some(),
+            "expected canonical_ir on pure fn"
+        );
+        assert_eq!(entry.signature_key.as_deref(), Some("(&str) -> Bool"));
+        assert_eq!(entry.param_count, 1);
+
+        // Round-trip via JSON preserves IR metadata.
+        let bytes = index.to_json_bytes().expect("serialize IR-enriched index");
+        let restored = FleetLeafIndex::from_json_bytes(&bytes).expect("deserialize");
+        assert_eq!(restored, index);
+
+        // Legacy JSON without algo_hash/canonical_ir/signature_key still deserializes cleanly.
+        let mut legacy_val: serde_json::Value =
+            serde_json::from_slice(&bytes).expect("parse json value");
+        let obj = legacy_val["entries"][0]
+            .as_object_mut()
+            .expect("entry object");
+        obj.remove("algo_hash");
+        obj.remove("canonical_ir");
+        obj.remove("signature_key");
+        let legacy_bytes = serde_json::to_vec(&legacy_val).expect("serialize legacy json");
+        let legacy_index =
+            FleetLeafIndex::from_json_bytes(&legacy_bytes).expect("deserialize legacy");
+        assert_eq!(legacy_index.entries.len(), 1);
+        assert_eq!(legacy_index.entries[0].algo_hash, None);
+        assert_eq!(legacy_index.entries[0].canonical_ir, None);
+        assert_eq!(legacy_index.entries[0].signature_key, None);
     }
 }

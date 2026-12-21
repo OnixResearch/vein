@@ -451,6 +451,9 @@ pub fn check_sources_against_fleet_index(
     let mut type_diags: Vec<OctetSeamDiagnostic> = Vec::new();
 
     for (repo, path, source) in ordered {
+        if crate::is_generated_source(source) {
+            continue;
+        }
         collect_fleet_index_diagnostics(
             repo,
             path,

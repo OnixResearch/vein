@@ -34,9 +34,10 @@ use vein_core::octet_api::{
 use vein_core::semantic_drift::{
     DriftCandidate, DriftConfidenceInput, DriftRelation, DriftSite, RustDriftRepairPlan,
     SemanticDriftConfig, SemanticDriftFinding, classify_drift_probes,
-    find_semantic_drift_candidates_from_groups, has_domain_name_affinity,
-    is_high_confidence_drift_with_affinity, is_length_constant_only_diff,
-    parse_bv_decide_counterexample, plan_semantic_drift_repairs, synthesize_full_input_witness,
+    find_fleet_drift_candidates_for_source, find_semantic_drift_candidates_from_groups,
+    has_domain_name_affinity, is_high_confidence_drift_with_affinity, is_length_constant_only_diff,
+    parse_bv_decide_counterexample, plan_fleet_primitive_delegation_repair,
+    plan_semantic_drift_repairs, synthesize_full_input_witness,
 };
 
 use crate::walk::{WalkOptions, canonical_or_self, resolve_repo_name, walk_source_files};
@@ -83,6 +84,11 @@ pub struct GuardArgs {
     /// Verify weaker-drift findings in Lean 4 via `lean --stdin`.
     #[arg(long)]
     pub verify_lean: bool,
+
+    /// Atomically apply non-overlapping verified `suggested_repair` spans to `<FILE>`
+    /// after validating the resulting Rust file parses cleanly via `syn::parse_file`.
+    #[arg(long)]
+    pub fix: bool,
 
     /// Emit structured JSON output.
     #[arg(long)]
@@ -184,6 +190,32 @@ impl GuardFinding {
     }
 }
 
+/// Record of one verified repair span applied by `vein guard --fix`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuardAppliedFix {
+    pub kind: String,
+    pub symbol: String,
+    pub line: usize,
+    pub start_byte: usize,
+    pub end_byte: usize,
+    pub replacement: String,
+    pub description: String,
+}
+
+impl GuardAppliedFix {
+    fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "kind": self.kind,
+            "symbol": self.symbol,
+            "line": self.line,
+            "start_byte": self.start_byte,
+            "end_byte": self.end_byte,
+            "replacement": self.replacement,
+            "description": self.description,
+        })
+    }
+}
+
 /// Top-level JSON report emitted by `vein guard --json`.
 #[derive(Debug, Clone)]
 pub struct GuardReport {
@@ -195,22 +227,47 @@ pub struct GuardReport {
     pub weaker_drift_count: usize,
     pub suppressed_count: usize,
     pub findings: Vec<GuardFinding>,
+    pub applied_fixes: Option<usize>,
+    pub applied_fix_details: Option<Vec<GuardAppliedFix>>,
 }
 
 impl GuardReport {
     fn to_json(&self) -> serde_json::Value {
         let findings: Vec<serde_json::Value> =
             self.findings.iter().map(GuardFinding::to_json).collect();
-        serde_json::json!({
-            "schema_version": self.schema_version,
-            "mode": self.mode,
-            "file": self.file,
-            "elapsed_ms": self.elapsed_ms,
-            "duplicate_count": self.duplicate_count,
-            "weaker_drift_count": self.weaker_drift_count,
-            "suppressed_count": self.suppressed_count,
-            "findings": findings,
-        })
+        let mut map = serde_json::Map::new();
+        map.insert(
+            "schema_version".to_owned(),
+            serde_json::json!(self.schema_version),
+        );
+        map.insert("mode".to_owned(), serde_json::json!(self.mode));
+        map.insert("file".to_owned(), serde_json::json!(self.file));
+        map.insert("elapsed_ms".to_owned(), serde_json::json!(self.elapsed_ms));
+        map.insert(
+            "duplicate_count".to_owned(),
+            serde_json::json!(self.duplicate_count),
+        );
+        map.insert(
+            "weaker_drift_count".to_owned(),
+            serde_json::json!(self.weaker_drift_count),
+        );
+        map.insert(
+            "suppressed_count".to_owned(),
+            serde_json::json!(self.suppressed_count),
+        );
+        map.insert("findings".to_owned(), serde_json::Value::Array(findings));
+        if let Some(count) = self.applied_fixes {
+            map.insert("applied_fixes".to_owned(), serde_json::json!(count));
+        }
+        if let Some(details) = &self.applied_fix_details {
+            let items: Vec<serde_json::Value> =
+                details.iter().map(GuardAppliedFix::to_json).collect();
+            map.insert(
+                "applied_fix_details".to_owned(),
+                serde_json::Value::Array(items),
+            );
+        }
+        serde_json::Value::Object(map)
     }
 }
 
@@ -242,6 +299,8 @@ pub fn run_guard(args: &GuardArgs) -> Result<(), String> {
             weaker_drift_count: 0,
             suppressed_count: 0,
             findings: Vec::new(),
+            applied_fixes: args.fix.then_some(0),
+            applied_fix_details: args.fix.then_some(Vec::new()),
         };
         emit_guard_report(&report, args.json)?;
         return Ok(());
@@ -249,6 +308,23 @@ pub fn run_guard(args: &GuardArgs) -> Result<(), String> {
 
     let source = fs::read_to_string(&args.file)
         .map_err(|e| format!("failed to read {}: {e}", args.file.display()))?;
+
+    if vein_core::is_generated_source(&source) {
+        let report = GuardReport {
+            schema_version: GUARD_SCHEMA_VERSION,
+            mode: "guard",
+            file: file_display,
+            elapsed_ms: elapsed_millis(started),
+            duplicate_count: 0,
+            weaker_drift_count: 0,
+            suppressed_count: 0,
+            findings: Vec::new(),
+            applied_fixes: args.fix.then_some(0),
+            applied_fix_details: args.fix.then_some(Vec::new()),
+        };
+        emit_guard_report(&report, args.json)?;
+        return Ok(());
+    }
 
     let decisions = load_guard_mneme_decisions(args.mneme_decisions.as_deref())?;
     let fleet_index = load_guard_fleet_index(args.fleet_index.as_deref())?;
@@ -261,22 +337,30 @@ pub fn run_guard(args: &GuardArgs) -> Result<(), String> {
 
     // 1. Fast duplicate-primitive check against FleetLeafIndex.
     if let Some(index) = &fleet_index {
-        let (dup_findings, dup_suppressed) =
-            check_guard_duplicates(&repo_name, &rel_path, &source, index, decisions.as_ref());
+        let (dup_findings, dup_suppressed) = check_guard_duplicates(
+            lang,
+            &repo_name,
+            &rel_path,
+            &source,
+            index,
+            decisions.as_ref(),
+        );
         findings.extend(dup_findings);
         suppressed_count += dup_suppressed;
     }
 
-    // 2. Fast weaker semantic-drift check for Rust files against enclosing repo.
+    // 2. Fast weaker semantic-drift check for Rust files against enclosing repo and FleetLeafIndex.
     if lang == SourceLanguage::Rust {
-        let (drift_findings, drift_suppressed) = check_guard_weaker_drift(
-            &repo_root,
-            &repo_name,
-            &rel_path,
-            &source,
-            args.verify_lean,
-            decisions.as_ref(),
-        )?;
+        let drift_ctx = GuardDriftContext {
+            repo_root: &repo_root,
+            repo_name: &repo_name,
+            rel_path: &rel_path,
+            source: &source,
+            verify_lean: args.verify_lean,
+            fleet_index: fleet_index.as_ref(),
+            decisions: decisions.as_ref(),
+        };
+        let (drift_findings, drift_suppressed) = check_guard_weaker_drift(&drift_ctx)?;
         findings.extend(drift_findings);
         suppressed_count += drift_suppressed;
     }
@@ -287,6 +371,39 @@ pub fn run_guard(args: &GuardArgs) -> Result<(), String> {
         .count();
     let weaker_drift_count = findings.iter().filter(|f| f.kind == "weaker-drift").count();
 
+    let (applied_fixes, applied_fix_details) = if args.fix {
+        let applied = if lang == SourceLanguage::Rust {
+            apply_guard_fixes(&args.file, &source, &findings)?
+        } else {
+            Vec::new()
+        };
+        let count = applied.len();
+        (Some(count), Some(applied))
+    } else {
+        (None, None)
+    };
+
+    let fixed_keys: BTreeSet<(&str, &str, usize)> = applied_fix_details
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .map(|f| (f.kind.as_str(), f.symbol.as_str(), f.line))
+        .collect();
+    let remaining_duplicates = findings
+        .iter()
+        .filter(|f| {
+            f.kind == "duplicate-primitive"
+                && !fixed_keys.contains(&(f.kind.as_str(), f.symbol.as_str(), f.line))
+        })
+        .count();
+    let remaining_weaker_drift = findings
+        .iter()
+        .filter(|f| {
+            f.kind == "weaker-drift"
+                && !fixed_keys.contains(&(f.kind.as_str(), f.symbol.as_str(), f.line))
+        })
+        .count();
+
     let report = GuardReport {
         schema_version: GUARD_SCHEMA_VERSION,
         mode: "guard",
@@ -296,21 +413,21 @@ pub fn run_guard(args: &GuardArgs) -> Result<(), String> {
         weaker_drift_count,
         suppressed_count,
         findings,
+        applied_fixes,
+        applied_fix_details,
     };
 
     emit_guard_report(&report, args.json)?;
 
     let mut failures = Vec::new();
-    if args.fail_on_duplicates && report.duplicate_count > 0 {
+    if args.fail_on_duplicates && remaining_duplicates > 0 {
         failures.push(format!(
-            "{} duplicate fleet primitive(s)",
-            report.duplicate_count
+            "{remaining_duplicates} duplicate fleet primitive(s)"
         ));
     }
-    if args.fail_on_weaker_drift && report.weaker_drift_count > 0 {
+    if args.fail_on_weaker_drift && remaining_weaker_drift > 0 {
         failures.push(format!(
-            "{} weaker semantic drift finding(s)",
-            report.weaker_drift_count
+            "{remaining_weaker_drift} weaker semantic drift finding(s)"
         ));
     }
     if !failures.is_empty() {
@@ -321,6 +438,115 @@ pub fn run_guard(args: &GuardArgs) -> Result<(), String> {
         ));
     }
 
+    Ok(())
+}
+
+fn apply_guard_fixes(
+    file_path: &Path,
+    source: &str,
+    findings: &[GuardFinding],
+) -> Result<Vec<GuardAppliedFix>, String> {
+    let weaker_drift_sites: BTreeSet<(&str, usize)> = findings
+        .iter()
+        .filter(|f| f.kind == "weaker-drift" && f.suggested_repair.is_some())
+        .map(|f| (f.symbol.as_str(), f.line))
+        .collect();
+
+    let mut repairs: Vec<GuardAppliedFix> = Vec::new();
+    for finding in findings {
+        if finding.kind == "duplicate-primitive"
+            && weaker_drift_sites.contains(&(finding.symbol.as_str(), finding.line))
+        {
+            continue;
+        }
+        let Some(span) = &finding.suggested_repair else {
+            continue;
+        };
+        if span.start_byte > span.end_byte
+            || span.end_byte > source.len()
+            || !source.is_char_boundary(span.start_byte)
+            || !source.is_char_boundary(span.end_byte)
+        {
+            return Err(format!(
+                "vein guard --fix refused out-of-bounds repair span {}..{} for `{}`",
+                span.start_byte, span.end_byte, finding.symbol
+            ));
+        }
+        repairs.push(GuardAppliedFix {
+            kind: finding.kind.clone(),
+            symbol: finding.symbol.clone(),
+            line: finding.line,
+            start_byte: span.start_byte,
+            end_byte: span.end_byte,
+            replacement: span.replacement.clone(),
+            description: span.description.clone(),
+        });
+    }
+    if repairs.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    repairs.sort_by_key(|r| (r.start_byte, r.end_byte));
+    for pair in repairs.windows(2) {
+        if pair[0].end_byte > pair[1].start_byte {
+            return Err(format!(
+                "vein guard --fix refused overlapping repair spans: `{}` ({}..{}) overlaps `{}` ({}..{})",
+                pair[0].symbol,
+                pair[0].start_byte,
+                pair[0].end_byte,
+                pair[1].symbol,
+                pair[1].start_byte,
+                pair[1].end_byte,
+            ));
+        }
+    }
+
+    let mut patched = String::with_capacity(source.len());
+    let mut cursor = 0usize;
+    for repair in &repairs {
+        patched.push_str(&source[cursor..repair.start_byte]);
+        patched.push_str(&repair.replacement);
+        cursor = repair.end_byte;
+    }
+    patched.push_str(&source[cursor..]);
+
+    vein_core::validate_rust_syntax(&patched).map_err(|e| {
+        format!(
+            "vein guard --fix refused to write invalid Rust to {}: {e}",
+            file_path.display()
+        )
+    })?;
+
+    atomic_write_file(file_path, patched.as_bytes())?;
+    Ok(repairs)
+}
+
+fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_owned());
+    let tmp_path = parent.join(format!(
+        ".{file_name}.vein-guard-fix-{}.tmp",
+        std::process::id()
+    ));
+    if let Err(e) = fs::write(&tmp_path, bytes) {
+        return Err(format!(
+            "failed to write temp file {}: {e}",
+            tmp_path.display()
+        ));
+    }
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "failed to atomically replace {}: {e}",
+            path.display()
+        ));
+    }
     Ok(())
 }
 
@@ -457,6 +683,7 @@ fn canonical_import_for_leaf_entry(entry: &FleetLeafEntry) -> String {
 }
 
 fn check_guard_duplicates(
+    lang: SourceLanguage,
     repo_name: &str,
     rel_path: &str,
     source: &str,
@@ -501,6 +728,20 @@ fn check_guard_duplicates(
             continue;
         }
 
+        let matched_entry = fn_lookup
+            .get(&(
+                diag.counterpart_repo.as_str(),
+                diag.counterpart_symbol.as_str(),
+            ))
+            .copied();
+        let delegation_repair = if lang == SourceLanguage::Rust {
+            matched_entry.and_then(|entry| {
+                plan_fleet_primitive_delegation_repair(source, &diag.symbol, diag.start_line, entry)
+            })
+        } else {
+            None
+        };
+
         findings.push(GuardFinding {
             kind: "duplicate-primitive".to_owned(),
             symbol: diag.symbol,
@@ -516,8 +757,15 @@ fn check_guard_duplicates(
             jaccard: Some(diag.jaccard),
             counterexample: None,
             full_input_witness: None,
-            repair_kind: None,
-            suggested_repair: None,
+            repair_kind: delegation_repair
+                .as_ref()
+                .map(|_| "delegate-fleet-primitive".to_owned()),
+            suggested_repair: delegation_repair.map(|r| GuardRepairSpan {
+                start_byte: r.start_byte,
+                end_byte: r.end_byte,
+                replacement: r.replacement,
+                description: r.description,
+            }),
             lean_verified: None,
         });
     }
@@ -579,18 +827,27 @@ fn is_duplicate_suppressed(
     kamacite_addr.is_some_and(|addr| filter.matches_cluster_id(addr))
 }
 
-fn check_guard_weaker_drift(
-    repo_root: &Path,
-    repo_name: &str,
-    rel_path: &str,
-    source: &str,
+struct GuardDriftContext<'a> {
+    repo_root: &'a Path,
+    repo_name: &'a str,
+    rel_path: &'a str,
+    source: &'a str,
     verify_lean: bool,
-    decisions: Option<&MnemeDecisionFilter>,
+    fleet_index: Option<&'a FleetLeafIndex>,
+    decisions: Option<&'a MnemeDecisionFilter>,
+}
+
+fn check_guard_weaker_drift(
+    ctx: &GuardDriftContext<'_>,
 ) -> Result<(Vec<GuardFinding>, usize), String> {
     // Fast-path: index the edited file first; if it has no pure indexable functions,
-    // skip walking the repository entirely.
-    let edited_entries =
-        index_algo_functions_in_file(repo_name, rel_path, source, GUARD_DRIFT_MIN_NODES);
+    // skip walking the repository and fleet-index drift comparisons entirely.
+    let edited_entries = index_algo_functions_in_file(
+        ctx.repo_name,
+        ctx.rel_path,
+        ctx.source,
+        GUARD_DRIFT_MIN_NODES,
+    );
     if edited_entries.is_empty() {
         return Ok((Vec::new(), 0));
     }
@@ -603,194 +860,348 @@ fn check_guard_weaker_drift(
         include_tests: false,
         excludes: Vec::new(),
     };
-    let walked = walk_source_files(repo_root, &walk_opts, &rust_only)?;
+    let walked = walk_source_files(ctx.repo_root, &walk_opts, &rust_only)?;
 
     let mut sources: Vec<(String, String, String)> = Vec::with_capacity(walked.len() + 1);
     let mut saw_edited = false;
     for (file, _) in walked {
-        if file.rel_path == rel_path {
-            sources.push((repo_name.to_owned(), rel_path.to_owned(), source.to_owned()));
+        if file.rel_path == ctx.rel_path {
+            sources.push((
+                ctx.repo_name.to_owned(),
+                ctx.rel_path.to_owned(),
+                ctx.source.to_owned(),
+            ));
             saw_edited = true;
         } else {
-            sources.push((repo_name.to_owned(), file.rel_path, file.source));
+            sources.push((ctx.repo_name.to_owned(), file.rel_path, file.source));
         }
     }
     if !saw_edited {
-        sources.push((repo_name.to_owned(), rel_path.to_owned(), source.to_owned()));
-    }
-    if sources.len() < 2 {
-        return Ok((Vec::new(), 0));
-    }
-
-    let all_entries: Vec<_> = sources
-        .par_iter()
-        .flat_map(|(r, p, src)| index_algo_functions_in_file(r, p, src, GUARD_DRIFT_MIN_NODES))
-        .collect();
-    let mut groups = group_indexed_algo_functions(all_entries);
-    groups.retain(|(param_count, _), _| edited_param_counts.contains(param_count));
-
-    let raw_candidates =
-        find_semantic_drift_candidates_from_groups(&groups, &SemanticDriftConfig::default());
-
-    let oriented_candidates: Vec<DriftCandidate> = raw_candidates
-        .into_iter()
-        .filter_map(|cand| orient_candidate_for_edited_file(cand, repo_name, rel_path))
-        .collect();
-
-    if oriented_candidates.is_empty() {
-        return Ok((Vec::new(), 0));
-    }
-
-    let lean_bin = if verify_lean {
-        Some(crate::resolve_lean_binary()?)
-    } else {
-        None
-    };
-
-    let mut drift_findings: Vec<(SemanticDriftFinding, Option<bool>)> = Vec::new();
-    for cand in &oriented_candidates {
-        if is_length_constant_only_diff(&cand.canonical_ir, &cand.drift_ir) {
-            continue;
-        }
-        if !has_domain_name_affinity(&cand.canonical_sites, &cand.drift_sites, &cand.shared_names) {
-            continue;
-        }
-
-        let Some(eval) = evaluate_guard_drift_candidate(cand, lean_bin.as_deref()) else {
-            continue;
-        };
-
-        if eval.relation != DriftRelation::StrictlyWeaker {
-            continue;
-        }
-
-        let effective_witness = eval
-            .counterexample
-            .as_deref()
-            .or(eval.full_input_witness.as_deref());
-        let high_confidence = is_high_confidence_drift_with_affinity(&DriftConfidenceInput {
-            relation: eval.relation,
-            canonical_ir: &cand.canonical_ir,
-            drift_ir: &cand.drift_ir,
-            shared_names: &cand.shared_names,
-            canonical_sites: &cand.canonical_sites,
-            drift_sites: &cand.drift_sites,
-            counterexample: effective_witness,
-            include_cross_domain: false,
-        }) || (effective_witness.is_some()
-            && has_domain_name_affinity(
-                &cand.canonical_sites,
-                &cand.drift_sites,
-                &cand.shared_names,
-            ));
-
-        drift_findings.push((
-            SemanticDriftFinding {
-                canonical_algo_hash: cand.canonical_algo_hash.clone(),
-                drift_algo_hash: cand.drift_algo_hash.clone(),
-                relation: eval.relation,
-                signature_key: cand.signature_key.clone(),
-                shared_names: cand.shared_names.clone(),
-                token_similarity: cand.token_similarity,
-                canonical_ir: cand.canonical_ir.clone(),
-                drift_ir: cand.drift_ir.clone(),
-                canonical_sites: cand.canonical_sites.clone(),
-                drift_sites: cand.drift_sites.clone(),
-                counterexample: eval.counterexample,
-                full_input_witness: eval.full_input_witness,
-                high_confidence,
-            },
-            eval.lean_verified,
+        sources.push((
+            ctx.repo_name.to_owned(),
+            ctx.rel_path.to_owned(),
+            ctx.source.to_owned(),
         ));
-    }
-
-    let raw_findings: Vec<SemanticDriftFinding> =
-        drift_findings.iter().map(|(f, _)| f.clone()).collect();
-    let repair_plans = plan_semantic_drift_repairs(&raw_findings, &sources);
-    let mut repairs_by_site: BTreeMap<(&str, &str, usize, &str), &RustDriftRepairPlan> =
-        BTreeMap::new();
-    for plan in &repair_plans {
-        repairs_by_site.insert(
-            (
-                plan.repo.as_str(),
-                plan.path.as_str(),
-                plan.line,
-                plan.symbol.as_str(),
-            ),
-            plan,
-        );
     }
 
     let mut out = Vec::new();
     let mut suppressed = 0usize;
     let mut seen_sites: BTreeSet<(String, String, usize, String)> = BTreeSet::new();
 
-    for (finding, lean_verified) in &drift_findings {
-        let Some(canonical) = finding.canonical_sites.first() else {
-            continue;
-        };
-        for site in &finding.drift_sites {
-            if site.repo != repo_name || site.path != rel_path {
-                continue;
-            }
-            if !seen_sites.insert((
-                site.repo.clone(),
-                site.path.clone(),
-                site.line,
-                site.symbol.clone(),
-            )) {
-                continue;
+    // 2a. Enclosing-repo weaker semantic-drift comparison (requires >= 2 Rust files).
+    if sources.len() >= 2 {
+        let all_entries: Vec<_> = sources
+            .par_iter()
+            .flat_map(|(r, p, src)| index_algo_functions_in_file(r, p, src, GUARD_DRIFT_MIN_NODES))
+            .collect();
+        let mut groups = group_indexed_algo_functions(all_entries);
+        groups.retain(|(param_count, _), _| edited_param_counts.contains(param_count));
+
+        let raw_candidates =
+            find_semantic_drift_candidates_from_groups(&groups, &SemanticDriftConfig::default());
+
+        let oriented_candidates: Vec<DriftCandidate> = raw_candidates
+            .into_iter()
+            .filter_map(|cand| orient_candidate_for_edited_file(cand, ctx.repo_name, ctx.rel_path))
+            .collect();
+
+        if !oriented_candidates.is_empty() {
+            let lean_bin = if ctx.verify_lean {
+                Some(crate::resolve_lean_binary()?)
+            } else {
+                None
+            };
+
+            let mut drift_findings: Vec<(SemanticDriftFinding, Option<bool>)> = Vec::new();
+            for cand in &oriented_candidates {
+                if is_length_constant_only_diff(&cand.canonical_ir, &cand.drift_ir) {
+                    continue;
+                }
+                if !has_domain_name_affinity(
+                    &cand.canonical_sites,
+                    &cand.drift_sites,
+                    &cand.shared_names,
+                ) {
+                    continue;
+                }
+
+                let Some(eval) = evaluate_guard_drift_candidate(cand, lean_bin.as_deref()) else {
+                    continue;
+                };
+
+                if eval.relation != DriftRelation::StrictlyWeaker {
+                    continue;
+                }
+
+                let effective_witness = eval
+                    .counterexample
+                    .as_deref()
+                    .or(eval.full_input_witness.as_deref());
+                let high_confidence =
+                    is_high_confidence_drift_with_affinity(&DriftConfidenceInput {
+                        relation: eval.relation,
+                        canonical_ir: &cand.canonical_ir,
+                        drift_ir: &cand.drift_ir,
+                        shared_names: &cand.shared_names,
+                        canonical_sites: &cand.canonical_sites,
+                        drift_sites: &cand.drift_sites,
+                        counterexample: effective_witness,
+                        include_cross_domain: false,
+                    }) || (effective_witness.is_some()
+                        && has_domain_name_affinity(
+                            &cand.canonical_sites,
+                            &cand.drift_sites,
+                            &cand.shared_names,
+                        ));
+
+                drift_findings.push((
+                    SemanticDriftFinding {
+                        canonical_algo_hash: cand.canonical_algo_hash.clone(),
+                        drift_algo_hash: cand.drift_algo_hash.clone(),
+                        relation: eval.relation,
+                        signature_key: cand.signature_key.clone(),
+                        shared_names: cand.shared_names.clone(),
+                        token_similarity: cand.token_similarity,
+                        canonical_ir: cand.canonical_ir.clone(),
+                        drift_ir: cand.drift_ir.clone(),
+                        canonical_sites: cand.canonical_sites.clone(),
+                        drift_sites: cand.drift_sites.clone(),
+                        counterexample: eval.counterexample,
+                        full_input_witness: eval.full_input_witness,
+                        high_confidence,
+                    },
+                    eval.lean_verified,
+                ));
             }
 
-            if let Some(filter) = decisions
-                && is_drift_suppressed(filter, finding, site, canonical)
+            let raw_findings: Vec<SemanticDriftFinding> =
+                drift_findings.iter().map(|(f, _)| f.clone()).collect();
+            let repair_plans = plan_semantic_drift_repairs(&raw_findings, &sources);
+            let mut repairs_by_site: BTreeMap<(&str, &str, usize, &str), &RustDriftRepairPlan> =
+                BTreeMap::new();
+            for plan in &repair_plans {
+                repairs_by_site.insert(
+                    (
+                        plan.repo.as_str(),
+                        plan.path.as_str(),
+                        plan.line,
+                        plan.symbol.as_str(),
+                    ),
+                    plan,
+                );
+            }
+
+            for (finding, lean_verified) in &drift_findings {
+                let Some(canonical) = finding.canonical_sites.first() else {
+                    continue;
+                };
+                for site in &finding.drift_sites {
+                    if site.repo != ctx.repo_name || site.path != ctx.rel_path {
+                        continue;
+                    }
+                    if !seen_sites.insert((
+                        site.repo.clone(),
+                        site.path.clone(),
+                        site.line,
+                        site.symbol.clone(),
+                    )) {
+                        continue;
+                    }
+
+                    if let Some(filter) = ctx.decisions
+                        && is_drift_suppressed(filter, finding, site, canonical)
+                    {
+                        suppressed += 1;
+                        continue;
+                    }
+
+                    let repair = repairs_by_site.get(&(
+                        site.repo.as_str(),
+                        site.path.as_str(),
+                        site.line,
+                        site.symbol.as_str(),
+                    ));
+
+                    let witness_note = finding
+                        .full_input_witness
+                        .as_deref()
+                        .map(|w| format!("; witness={w:?}"))
+                        .unwrap_or_default();
+                    let repair_note = repair
+                        .map(|r| format!("; suggested repair: `{}`", r.edit.replacement))
+                        .unwrap_or_default();
+
+                    out.push(GuardFinding {
+                        kind: "weaker-drift".to_owned(),
+                        symbol: site.symbol.clone(),
+                        line: site.line,
+                        end_line: None,
+                        message: format!(
+                            "function `{}` is strictly weaker than canonical `{}` at {}:{}{witness_note}{repair_note}",
+                            site.symbol, canonical.symbol, canonical.path, canonical.line
+                        ),
+                        canonical_import: None,
+                        crate_name: None,
+                        package_name: None,
+                        canonical_symbol: Some(canonical.symbol.clone()),
+                        canonical_path: Some(canonical.path.clone()),
+                        kamacite_function_address: None,
+                        jaccard: Some(finding.token_similarity),
+                        counterexample: finding.counterexample.clone(),
+                        full_input_witness: finding.full_input_witness.clone(),
+                        repair_kind: repair.map(|r| r.repair_kind.clone()),
+                        suggested_repair: repair.map(|r| GuardRepairSpan {
+                            start_byte: r.edit.start_byte,
+                            end_byte: r.edit.end_byte,
+                            replacement: r.edit.replacement.clone(),
+                            description: r.edit.description.clone(),
+                        }),
+                        lean_verified: *lean_verified,
+                    });
+                }
+            }
+        }
+    }
+
+    // 2b. Cross-repo weaker semantic-drift comparison against IR-enriched FleetLeafIndex
+    //     (works even when `--repo` contains only 1 file!).
+    if let Some(index) = ctx.fleet_index {
+        let fleet_matches = find_fleet_drift_candidates_for_source(
+            ctx.repo_name,
+            ctx.rel_path,
+            ctx.source,
+            index,
+            GUARD_DRIFT_MIN_NODES,
+        );
+        let edited_only = vec![(
+            ctx.repo_name.to_owned(),
+            ctx.rel_path.to_owned(),
+            ctx.source.to_owned(),
+        )];
+        for m in fleet_matches {
+            let site_key = (
+                m.edited_site.repo.clone(),
+                m.edited_site.path.clone(),
+                m.edited_site.line,
+                m.edited_site.symbol.clone(),
+            );
+            if seen_sites.contains(&site_key) {
+                continue;
+            }
+            let (Some(canon_algo_hash), Some(canon_ir)) = (
+                m.canonical_entry.algo_hash.as_deref(),
+                m.canonical_entry.canonical_ir.as_deref(),
+            ) else {
+                continue;
+            };
+            let Some((counterexample, full_input_witness)) =
+                classify_static_weaker_drift(canon_ir, &m.edited_ir)
+            else {
+                continue;
+            };
+
+            let canonical_site = DriftSite {
+                repo: m.canonical_entry.package_name.clone(),
+                path: m.canonical_entry.source_path.clone(),
+                symbol: m.canonical_entry.qualified_path.clone(),
+                line: m.canonical_entry.start_line,
+            };
+            let synthetic_finding = SemanticDriftFinding {
+                canonical_algo_hash: canon_algo_hash.to_owned(),
+                drift_algo_hash: m.edited_algo_hash.clone(),
+                relation: DriftRelation::StrictlyWeaker,
+                signature_key: m.signature_key.clone(),
+                shared_names: m.shared_names.clone(),
+                token_similarity: m.token_similarity,
+                canonical_ir: canon_ir.to_owned(),
+                drift_ir: m.edited_ir.clone(),
+                canonical_sites: vec![canonical_site.clone()],
+                drift_sites: vec![m.edited_site.clone()],
+                counterexample: counterexample.clone(),
+                full_input_witness: full_input_witness.clone(),
+                high_confidence: true,
+            };
+
+            seen_sites.insert(site_key);
+            let kamacite_addr = kamacite_function_address(&m.canonical_entry);
+            if let Some(filter) = ctx.decisions
+                && (is_drift_suppressed(
+                    filter,
+                    &synthetic_finding,
+                    &m.edited_site,
+                    &canonical_site,
+                ) || filter.matches_cluster_id(&kamacite_addr))
             {
                 suppressed += 1;
                 continue;
             }
 
-            let repair = repairs_by_site.get(&(
-                site.repo.as_str(),
-                site.path.as_str(),
-                site.line,
-                site.symbol.as_str(),
-            ));
+            let repair_plans =
+                plan_semantic_drift_repairs(std::slice::from_ref(&synthetic_finding), &edited_only);
+            let (repair_kind, suggested_repair) =
+                if let Some(plan) = repair_plans.into_iter().next() {
+                    (
+                        Some(plan.repair_kind),
+                        Some(GuardRepairSpan {
+                            start_byte: plan.edit.start_byte,
+                            end_byte: plan.edit.end_byte,
+                            replacement: plan.edit.replacement,
+                            description: plan.edit.description,
+                        }),
+                    )
+                } else if let Some(deleg) = plan_fleet_primitive_delegation_repair(
+                    ctx.source,
+                    &m.edited_site.symbol,
+                    m.edited_site.line,
+                    &m.canonical_entry,
+                ) {
+                    (
+                        Some("delegate-fleet-primitive".to_owned()),
+                        Some(GuardRepairSpan {
+                            start_byte: deleg.start_byte,
+                            end_byte: deleg.end_byte,
+                            replacement: deleg.replacement,
+                            description: deleg.description,
+                        }),
+                    )
+                } else {
+                    (None, None)
+                };
 
-            let witness_note = finding
-                .full_input_witness
+            let canonical_import = canonical_import_for_leaf_entry(&m.canonical_entry);
+            let witness_note = full_input_witness
                 .as_deref()
                 .map(|w| format!("; witness={w:?}"))
                 .unwrap_or_default();
-            let repair_note = repair
-                .map(|r| format!("; suggested repair: `{}`", r.edit.replacement))
+            let repair_note = suggested_repair
+                .as_ref()
+                .map(|r| format!("; suggested repair: `{}`", r.replacement))
                 .unwrap_or_default();
 
             out.push(GuardFinding {
                 kind: "weaker-drift".to_owned(),
-                symbol: site.symbol.clone(),
-                line: site.line,
+                symbol: m.edited_site.symbol.clone(),
+                line: m.edited_site.line,
                 end_line: None,
                 message: format!(
-                    "function `{}` is strictly weaker than canonical `{}` at {}:{}{witness_note}{repair_note}",
-                    site.symbol, canonical.symbol, canonical.path, canonical.line
+                    "function `{}` is strictly weaker than canonical `{}` ({}:{}){witness_note}{repair_note}",
+                    m.edited_site.symbol,
+                    m.canonical_entry.qualified_path,
+                    m.canonical_entry.source_path,
+                    m.canonical_entry.start_line
                 ),
-                canonical_import: None,
-                crate_name: None,
-                package_name: None,
-                canonical_symbol: Some(canonical.symbol.clone()),
-                canonical_path: Some(canonical.path.clone()),
-                kamacite_function_address: None,
-                jaccard: Some(finding.token_similarity),
-                counterexample: finding.counterexample.clone(),
-                full_input_witness: finding.full_input_witness.clone(),
-                repair_kind: repair.map(|r| r.repair_kind.clone()),
-                suggested_repair: repair.map(|r| GuardRepairSpan {
-                    start_byte: r.edit.start_byte,
-                    end_byte: r.edit.end_byte,
-                    replacement: r.edit.replacement.clone(),
-                    description: r.edit.description.clone(),
-                }),
-                lean_verified: *lean_verified,
+                canonical_import: Some(canonical_import),
+                crate_name: Some(m.canonical_entry.crate_name.clone()),
+                package_name: Some(m.canonical_entry.package_name.clone()),
+                canonical_symbol: Some(m.canonical_entry.qualified_path.clone()),
+                canonical_path: Some(m.canonical_entry.source_path.clone()),
+                kamacite_function_address: Some(kamacite_addr),
+                jaccard: Some(m.token_similarity),
+                counterexample,
+                full_input_witness,
+                repair_kind,
+                suggested_repair,
+                lean_verified: None,
             });
         }
     }

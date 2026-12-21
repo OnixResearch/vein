@@ -639,6 +639,190 @@ pub fn find_semantic_drift_candidates_from_groups(
     candidates
 }
 
+/// One cross-repo semantic-drift candidate pairing an edited pure Rust function against an
+/// IR-enriched canonical entry in [`crate::fleet_index::FleetLeafIndex`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct FleetWeakerDriftMatch {
+    pub edited_site: DriftSite,
+    pub edited_algo_hash: String,
+    pub edited_ir: String,
+    pub canonical_entry: crate::fleet_index::FleetLeafEntry,
+    pub signature_key: String,
+    pub token_similarity: f64,
+    pub shared_names: Vec<String>,
+}
+
+/// Compare pure Rust functions in one `(repo_name, rel_path, source)` file against IR-enriched
+/// canonical entries in `fleet_index`, returning deterministic cross-repo drift candidates
+/// even when the enclosing repository contains only a single file.
+pub fn find_fleet_drift_candidates_for_source(
+    repo_name: &str,
+    rel_path: &str,
+    source: &str,
+    fleet_index: &crate::fleet_index::FleetLeafIndex,
+    min_nodes: usize,
+) -> Vec<FleetWeakerDriftMatch> {
+    let edited_entries =
+        crate::algo_equiv::index_algo_functions_in_file(repo_name, rel_path, source, min_nodes);
+    if edited_entries.is_empty() {
+        return Vec::new();
+    }
+
+    let min_sim = SemanticDriftConfig::default().min_similarity;
+    let mut matches = Vec::new();
+
+    for edited in &edited_entries {
+        let Ok(item_fn) = syn::parse_str::<syn::ItemFn>(&edited.item_fn_tokens) else {
+            continue;
+        };
+        let Some(edited_sig_key) = extract_lean_sig_key(&item_fn) else {
+            continue;
+        };
+        let edited_tokens = ir_token_set(&edited.canonical_ir);
+        let edited_short = edited.symbol.rsplit("::").next().unwrap_or(&edited.symbol);
+        let edited_site = DriftSite {
+            repo: repo_name.to_owned(),
+            path: rel_path.to_owned(),
+            symbol: edited.symbol.clone(),
+            line: edited.line,
+        };
+
+        for entry in &fleet_index.entries {
+            if entry.repo == repo_name
+                || entry.package_name == repo_name
+                || entry.crate_name == repo_name
+            {
+                continue;
+            }
+            if entry.param_count != edited.param_count {
+                continue;
+            }
+            let (Some(entry_algo_hash), Some(entry_ir), Some(entry_sig_key)) = (
+                entry.algo_hash.as_deref(),
+                entry.canonical_ir.as_deref(),
+                entry.signature_key.as_deref(),
+            ) else {
+                continue;
+            };
+            if entry_sig_key != edited_sig_key || entry_algo_hash == edited.algo_hash {
+                continue;
+            }
+            if is_length_constant_only_diff(entry_ir, &edited.canonical_ir) {
+                continue;
+            }
+
+            let canonical_site = DriftSite {
+                repo: entry.package_name.clone(),
+                path: entry.source_path.clone(),
+                symbol: entry.fn_name.clone(),
+                line: entry.start_line,
+            };
+            let shared_names = if entry.fn_name == edited.symbol || entry.fn_name == edited_short {
+                vec![entry.fn_name.clone()]
+            } else {
+                Vec::new()
+            };
+            let canon_tokens = ir_token_set(entry_ir);
+            let sim = jaccard_tokens(&canon_tokens, &edited_tokens);
+            if shared_names.is_empty() && sim < min_sim {
+                continue;
+            }
+            if !has_domain_name_affinity(
+                std::slice::from_ref(&canonical_site),
+                std::slice::from_ref(&edited_site),
+                &shared_names,
+            ) {
+                continue;
+            }
+
+            matches.push(FleetWeakerDriftMatch {
+                edited_site: edited_site.clone(),
+                edited_algo_hash: edited.algo_hash.clone(),
+                edited_ir: edited.canonical_ir.clone(),
+                canonical_entry: entry.clone(),
+                signature_key: edited_sig_key.clone(),
+                token_similarity: sim,
+                shared_names,
+            });
+        }
+    }
+
+    matches.sort_by(|a, b| {
+        (
+            &a.edited_site,
+            a.shared_names.is_empty(),
+            std::cmp::Reverse(a.token_similarity.to_bits()),
+            a.canonical_entry.qualified_path.as_str(),
+        )
+            .cmp(&(
+                &b.edited_site,
+                b.shared_names.is_empty(),
+                std::cmp::Reverse(b.token_similarity.to_bits()),
+                b.canonical_entry.qualified_path.as_str(),
+            ))
+    });
+    matches
+}
+
+/// Actionable 1-line body-delegation repair span redirecting a duplicate or drifted free
+/// function to a canonical owned fleet primitive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FleetDelegationRepair {
+    pub start_byte: usize,
+    pub end_byte: usize,
+    pub replacement: String,
+    pub description: String,
+}
+
+/// Plan a safe 1-line body-delegation repair replacing the body of `(symbol, start_line)` in
+/// `source` with `{ <qualified_path>(args...) }` when `entry` is a free function with matching
+/// parameter count and every local parameter is a simple identifier pattern.
+pub fn plan_fleet_primitive_delegation_repair(
+    source: &str,
+    symbol: &str,
+    start_line: usize,
+    entry: &crate::fleet_index::FleetLeafEntry,
+) -> Option<FleetDelegationRepair> {
+    if entry.unit_kind != crate::normalize::UnitKind::Function {
+        return None;
+    }
+    let parsed = syn::parse_file(source).ok()?;
+    let func = find_item_fn_at_site(&parsed.items, symbol, start_line)?;
+    if func.sig.inputs.len() != entry.param_count {
+        return None;
+    }
+    let mut arg_names = Vec::with_capacity(func.sig.inputs.len());
+    for input in &func.sig.inputs {
+        match input {
+            syn::FnArg::Typed(pat_ty) => match pat_ty.pat.as_ref() {
+                syn::Pat::Ident(pat_ident) => arg_names.push(pat_ident.ident.to_string()),
+                _ => return None,
+            },
+            syn::FnArg::Receiver(_) => return None,
+        }
+    }
+    let start_byte = line_col_to_byte_offset(source, func.block.span().start())?;
+    let end_byte = line_col_to_byte_offset(source, func.block.span().end())?;
+    if start_byte >= end_byte || end_byte > source.len() {
+        return None;
+    }
+    let replacement = format!("{{ {}({}) }}", entry.qualified_path, arg_names.join(", "));
+    let mut candidate = String::with_capacity(source.len() + replacement.len());
+    candidate.push_str(&source[..start_byte]);
+    candidate.push_str(&replacement);
+    candidate.push_str(&source[end_byte..]);
+    syn::parse_file(&candidate).ok()?;
+    Some(FleetDelegationRepair {
+        start_byte,
+        end_byte,
+        replacement,
+        description: format!(
+            "delegate `{symbol}` to canonical `{}`",
+            entry.qualified_path
+        ),
+    })
+}
+
 /// Discover same-signature, non-equivalent pure function equivalence classes across `sources`
 /// and synthesize Lean 4 equivalence, implication, and counterexample probes for each pair.
 pub fn find_semantic_drift_candidates(
