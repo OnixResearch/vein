@@ -1408,6 +1408,44 @@ fn mir_fingerprint(signature_key: &str, has_mut_ref: bool, alpha_ops: &[String])
     hasher.finalize().to_hex().to_string()
 }
 
+/// Compute the deterministic `(mir_hash, mir_summary)` pair for a single pure
+/// [`MirFunctionSummary`], returning `None` fail-closed when the summary is impure
+/// or has no normalized MIR operations.
+pub fn compute_mir_entry_fingerprint(summary: &MirFunctionSummary) -> Option<(String, String)> {
+    if !summary.is_pure
+        || summary.normalized_mir_ops.is_empty()
+        || ops_contain_impure_effect(&summary.normalized_mir_ops)
+        || summary
+            .param_types
+            .iter()
+            .any(|t| type_contains_impure_marker(t))
+        || type_contains_impure_marker(&summary.return_type)
+    {
+        return None;
+    }
+    let resolver = AdtResolver::new(&summary.resolved_adt_fields);
+    let norm_params: Vec<String> = summary
+        .param_types
+        .iter()
+        .map(|t| resolver.normalize_type(t, 0))
+        .collect();
+    let norm_ret = resolver.normalize_type(&summary.return_type, 0);
+    let signature_key = format!("({}) -> {norm_ret}", norm_params.join(", "));
+    let has_mut_ref = summary.has_mut_ref || norm_params.iter().any(|t| t.starts_with("&mut "));
+    let alpha_ops = alpha_normalize_mir_ops(summary, &resolver);
+    if alpha_ops.is_empty() {
+        return None;
+    }
+    let hash = mir_fingerprint(&signature_key, has_mut_ref, &alpha_ops);
+    let raw_summary = format!(
+        "{signature_key} | {} ops | {}",
+        alpha_ops.len(),
+        alpha_ops.join("; ")
+    );
+    let bounded_summary = crate::fleet_index::truncate_utf8_bytes(&raw_summary, 512);
+    Some((hash, bounded_summary))
+}
+
 type MirEquivBucketKey = (String, bool, String);
 type MirEquivBucketEntry<'a> = (&'a MirFunctionSummary, usize);
 

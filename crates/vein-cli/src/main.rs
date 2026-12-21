@@ -1274,7 +1274,36 @@ fn run_build_fleet_index(cli: &CliArgs, out_path: &Path) -> Result<(), String> {
         .iter()
         .map(|(input, root)| (input, root.as_deref()))
         .collect();
-    let mut index = FleetLeafIndex::build_with_lib_paths(&inputs_with_roots, &cfg);
+    let mut fleet_cache = cache::FleetIndexCache::open(&cli.cache)?;
+    let rust_sources: Vec<&str> = inputs_with_roots
+        .iter()
+        .flat_map(|(input, lib_root)| {
+            input.files.iter().filter_map(move |(path, src)| {
+                vein_core::fleet_index::is_library_rust_path(path, *lib_root)
+                    .then_some(src.as_str())
+            })
+        })
+        .collect();
+    let min_fn_tokens = vein_core::fleet_index::effective_leaf_min_fn_tokens(&cfg);
+    let min_method_tokens = vein_core::fleet_index::effective_leaf_min_method_tokens(&cfg);
+    let preindexed = fleet_cache.preindex_rust_sources_parallel(
+        &rust_sources,
+        min_fn_tokens,
+        min_method_tokens,
+        cfg.shingle_width,
+    );
+    let mut index =
+        FleetLeafIndex::build_with_preindexed_rust(&inputs_with_roots, &cfg, &preindexed);
+    if let Err(err) = fleet_cache.finish() {
+        eprintln!("vein: warning: {err}");
+    }
+    if cli.cache.print_stats {
+        let stats = fleet_cache.stats();
+        eprintln!(
+            "fleet-index cache: {} entries, {} hits, {} misses",
+            stats.entries, stats.hits, stats.misses
+        );
+    }
     if !cli.lean_elab_json.is_empty() {
         use vein_core::fleet_index::{
             DEFAULT_MIN_LEAF_FN_TOKENS, FleetCrateSummary, FleetLeafEntry,
@@ -1406,6 +1435,8 @@ fn run_build_fleet_index(cli: &CliArgs, out_path: &Path) -> Result<(), String> {
                         algo_hash: None,
                         canonical_ir: None,
                         signature_key: None,
+                        mir_hash: None,
+                        mir_summary: None,
                     });
                     added += 1;
                 }
@@ -1480,6 +1511,24 @@ fn run_build_fleet_index(cli: &CliArgs, out_path: &Path) -> Result<(), String> {
                 .unwrap_or(0);
         }
         index.rebuild_lookup_tables();
+    }
+    if !cli.mir_manifests.is_empty() {
+        let mut manifest_paths: Vec<&PathBuf> = cli.mir_manifests.iter().collect();
+        manifest_paths.sort();
+        for manifest_path in manifest_paths {
+            let raw = fs::read_to_string(manifest_path).map_err(|e| {
+                format!(
+                    "failed to read MIR manifest {}: {e}",
+                    manifest_path.display()
+                )
+            })?;
+            vein_core::enrich_fleet_index_with_mir_manifest(&mut index, &raw).map_err(|e| {
+                format!(
+                    "failed to apply MIR manifest {}: {e}",
+                    manifest_path.display()
+                )
+            })?;
+        }
     }
     let bytes = index.to_json_bytes()?;
     write_bytes_atomically(out_path, &bytes)?;
@@ -4171,6 +4220,90 @@ fn run_find_semantic_drift(cli: &CliArgs) -> Result<(), String> {
     Ok(())
 }
 
+fn run_find_nickel_drift(cli: &CliArgs) -> Result<(), String> {
+    reject_sarif(cli, "--find-nickel-drift")?;
+    let (_, walk_opts, _) = load_walk_options(cli, false)?;
+    let repos = resolve_repo_names(&cli.repos)?;
+    let nickel_only = BTreeSet::from([SourceLanguage::Nickel]);
+
+    let mut sources: Vec<(String, String, String)> = Vec::new();
+    for (repo_name, repo_dir) in &repos {
+        let files = walk_source_files(repo_dir, &walk_opts, &nickel_only)?;
+        for (file, _) in files {
+            sources.push((repo_name.clone(), file.rel_path, file.source));
+        }
+    }
+
+    let report = vein_core::find_nickel_contract_drifts(&sources);
+    let stdout = std::io::stdout();
+    let mut out = std::io::BufWriter::new(stdout.lock());
+
+    match cli.format {
+        OutputFormat::Json => {
+            let payload = serde_json::json!({
+                "mode": "find-nickel-drift",
+                "contracts_extracted": report.contracts_extracted,
+                "pairs_compared": report.pairs_compared,
+                "equivalent_count": report.equivalent_count,
+                "strictly_weaker_count": report.strictly_weaker_count,
+                "incomparable_count": report.incomparable_count,
+                "findings": report.findings,
+            });
+            let json = serde_json::to_string_pretty(&payload)
+                .map_err(|e| format!("failed to serialize nickel drift report: {e}"))?;
+            writeln!(out, "{json}").map_err(|e| format!("failed to write output: {e}"))?;
+        }
+        OutputFormat::Human | OutputFormat::Sarif => {
+            writeln!(
+                out,
+                "vein nickel contract drift: {} contracts, {} aligned pairs ({} equivalent, {} strictly-weaker, {} incomparable)",
+                report.contracts_extracted,
+                report.pairs_compared,
+                report.equivalent_count,
+                report.strictly_weaker_count,
+                report.incomparable_count,
+            )
+            .map_err(|e| format!("failed to write output: {e}"))?;
+            for finding in &report.findings {
+                writeln!(
+                    out,
+                    "  [{:?}] {}:{}:{} `{}` ({}) vs canonical {}:{}:{} `{}` ({}) | witness={:?}",
+                    finding.relation,
+                    finding.drift_repo,
+                    finding.drift_path,
+                    finding.drift_line,
+                    finding.drift_symbol,
+                    finding.drift_regex,
+                    finding.canonical_repo,
+                    finding.canonical_path,
+                    finding.canonical_line,
+                    finding.canonical_symbol,
+                    finding.canonical_regex,
+                    finding.witness,
+                )
+                .map_err(|e| format!("failed to write output: {e}"))?;
+            }
+        }
+    }
+    out.flush()
+        .map_err(|e| format!("failed to flush output: {e}"))?;
+
+    let high_confidence_weaker = report
+        .findings
+        .iter()
+        .filter(|f| {
+            f.relation == vein_core::semantic_drift::DriftRelation::StrictlyWeaker
+                && f.high_confidence
+        })
+        .count();
+    if cli.fail_on_weaker_drift && high_confidence_weaker > 0 {
+        return Err(format!(
+            "--fail-on-weaker-drift: found {high_confidence_weaker} high-confidence strictly-weaker Nickel contract drift finding(s)"
+        ));
+    }
+    Ok(())
+}
+
 fn load_fleet_leaf_sources(leaf_repos: &[PathBuf]) -> Result<Vec<FleetLeafSource>, String> {
     let rust_only = BTreeSet::from([SourceLanguage::Rust]);
     let walk_opts = WalkOptions {
@@ -5090,6 +5223,7 @@ fn run(cli: &CliArgs) -> Result<(), String> {
         CliMode::CheckRustNickelDrift => return run_check_rust_nickel_drift(cli),
         CliMode::FindAlgoEquiv => return run_find_algo_equiv(cli),
         CliMode::FindSemanticDrift => return run_find_semantic_drift(cli),
+        CliMode::FindNickelDrift => return run_find_nickel_drift(cli),
         CliMode::ConsolidateAlgoEquiv => return run_consolidate_algo_equiv(cli),
         CliMode::VerifyTripleKernel => return run_verify_triple_kernel(cli),
         CliMode::Scan => {}

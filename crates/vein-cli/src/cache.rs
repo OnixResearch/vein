@@ -1650,6 +1650,276 @@ impl DriftProbeCache {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Content-Addressed Fleet Leaf-Index Per-File Cache
+// ---------------------------------------------------------------------------
+
+const FLEET_INDEX_CACHE_SCHEMA_VERSION: u32 = 1;
+const FLEET_INDEX_CACHE_FILE_NAME: &str = "fleet-index-cache-v1.json";
+const MAX_FLEET_INDEX_CACHE_ENTRIES: usize = MAX_CACHE_ENTRIES;
+
+/// Default path for the persistent fleet-index per-file cache
+/// (`$XDG_CACHE_HOME/vein/fleet-index-cache-v1.json`).
+pub fn default_fleet_index_cache_path() -> Option<PathBuf> {
+    cache_root_from(std::env::var_os("XDG_CACHE_HOME"), std::env::var_os("HOME"))
+        .map(|root| root.join(FLEET_INDEX_CACHE_FILE_NAME))
+}
+
+/// Content-addressed key for one pre-indexed Rust library file inside [`FleetIndexCache`].
+pub fn fleet_file_cache_key(
+    file_hash: &str,
+    min_fn_tokens: usize,
+    min_method_tokens: usize,
+    shingle_width: usize,
+) -> String {
+    format!("fn{min_fn_tokens}:m{min_method_tokens}:w{shingle_width}:{file_hash}")
+}
+
+fn decode_fleet_index_cache(
+    bytes: &[u8],
+    expected_build_id: &str,
+) -> Option<BTreeMap<String, vein_core::PreindexedRustFile>> {
+    let root: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let obj = root.as_object()?;
+    let schema_version = obj.get("schema_version")?.as_u64()?;
+    if schema_version != u64::from(FLEET_INDEX_CACHE_SCHEMA_VERSION) {
+        return None;
+    }
+    let build_id = obj.get("build_id")?.as_str()?;
+    if build_id != expected_build_id {
+        return None;
+    }
+    let entries_val = obj.get("entries")?;
+    let entries_obj = entries_val.as_object()?;
+    if entries_obj.len() > MAX_FLEET_INDEX_CACHE_ENTRIES {
+        return None;
+    }
+    serde_json::from_value::<BTreeMap<String, vein_core::PreindexedRustFile>>(entries_val.clone())
+        .ok()
+}
+
+fn encode_fleet_index_cache(
+    build_id: &str,
+    entries: &BTreeMap<String, vein_core::PreindexedRustFile>,
+) -> Result<Vec<u8>, String> {
+    let entries_val = serde_json::to_value(entries)
+        .map_err(|e| format!("failed to serialize fleet index cache entries: {e}"))?;
+    let root = serde_json::json!({
+        "schema_version": FLEET_INDEX_CACHE_SCHEMA_VERSION,
+        "build_id": build_id,
+        "entries": entries_val,
+    });
+    serde_json::to_vec(&root).map_err(|e| format!("failed to serialize fleet index cache: {e}"))
+}
+
+/// Persistent content-addressed cache of [`vein_core::PreindexedRustFile`] summaries
+/// keyed by `(blake3(source), min_fn_tokens, min_method_tokens, shingle_width)` and
+/// invalidated automatically when the running `vein` binary changes (`build_id`).
+#[derive(Debug)]
+pub struct FleetIndexCache {
+    build_id: String,
+    path: Option<PathBuf>,
+    entries: BTreeMap<String, vein_core::PreindexedRustFile>,
+    dirty: bool,
+    hits: AtomicUsize,
+    misses: AtomicUsize,
+}
+
+impl FleetIndexCache {
+    /// Open the persistent fleet-index cache, honoring `--no-cache` and `--clear-cache`.
+    pub fn open(opts: &CacheOptions) -> Result<Self, String> {
+        Self::open_at(opts, default_fleet_index_cache_path(), current_build_id())
+    }
+
+    /// Open a fleet-index cache at an explicit path and build id (used by tests).
+    pub fn open_at(
+        opts: &CacheOptions,
+        path: Option<PathBuf>,
+        build_id: Option<String>,
+    ) -> Result<Self, String> {
+        if opts.clear_first
+            && let Some(p) = path.as_deref()
+        {
+            reject_symlinks(p)?;
+            match fs::remove_file(p) {
+                Ok(()) => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(format!(
+                        "failed to remove fleet index cache {}: {e}",
+                        p.display()
+                    ));
+                }
+            }
+        }
+        let persistent = match (opts.mode, path, build_id) {
+            (CacheMode::Enabled, Some(p), Some(id)) => Some((p, id)),
+            _ => None,
+        };
+        let Some((path, build_id)) = persistent else {
+            return Ok(Self {
+                build_id: String::new(),
+                path: None,
+                entries: BTreeMap::new(),
+                dirty: false,
+                hits: AtomicUsize::new(0),
+                misses: AtomicUsize::new(0),
+            });
+        };
+        let (entries, dirty) = match read_cache_file(&path) {
+            CacheRead::Absent | CacheRead::Refused => (BTreeMap::new(), false),
+            CacheRead::Invalid => (BTreeMap::new(), true),
+            CacheRead::Bytes(bytes) => match decode_fleet_index_cache(&bytes, &build_id) {
+                Some(entries) => (entries, false),
+                None => (BTreeMap::new(), true),
+            },
+        };
+        Ok(Self {
+            build_id,
+            path: Some(path),
+            entries,
+            dirty,
+            hits: AtomicUsize::new(0),
+            misses: AtomicUsize::new(0),
+        })
+    }
+
+    /// Pre-index `rust_sources` (slice of raw Rust file contents) in parallel via `rayon`,
+    /// reusing cached entries for hits and recording fresh misses when persistence is enabled.
+    ///
+    /// Returns a deterministic `BTreeMap<file_blake3, PreindexedRustFile>` ready for
+    /// [`vein_core::FleetLeafIndex::build_with_preindexed_rust`].
+    pub fn preindex_rust_sources_parallel(
+        &mut self,
+        rust_sources: &[&str],
+        min_fn_tokens: usize,
+        min_method_tokens: usize,
+        shingle_width: usize,
+    ) -> BTreeMap<String, vein_core::PreindexedRustFile> {
+        // Compute content hashes in parallel and deduplicate identical sources.
+        let hashed: Vec<(String, &str)> = rust_sources
+            .par_iter()
+            .map(|&src| (file_blake3(src), src))
+            .collect();
+        let mut unique: BTreeMap<String, &str> = BTreeMap::new();
+        for (hash, src) in hashed {
+            unique.entry(hash).or_insert(src);
+        }
+
+        let mut resolved: BTreeMap<String, vein_core::PreindexedRustFile> = BTreeMap::new();
+        let mut misses: Vec<(String, String, &str)> = Vec::new();
+        for (hash, src) in unique {
+            let key = fleet_file_cache_key(&hash, min_fn_tokens, min_method_tokens, shingle_width);
+            if let Some(cached) = self.entries.get(&key) {
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                resolved.insert(hash, cached.clone());
+            } else {
+                self.misses.fetch_add(1, Ordering::Relaxed);
+                misses.push((hash, key, src));
+            }
+        }
+
+        if !misses.is_empty() {
+            let computed: Vec<(String, String, Option<vein_core::PreindexedRustFile>)> = misses
+                .par_iter()
+                .map(|(hash, key, src)| {
+                    let pre = vein_core::preindex_rust_file(
+                        src,
+                        min_fn_tokens,
+                        min_method_tokens,
+                        shingle_width,
+                    );
+                    (hash.clone(), key.clone(), pre)
+                })
+                .collect();
+
+            let persist = self.path.is_some();
+            for (hash, key, pre_opt) in computed {
+                if let Some(pre) = pre_opt {
+                    if persist {
+                        if self.entries.len() >= MAX_FLEET_INDEX_CACHE_ENTRIES
+                            && !self.entries.contains_key(&key)
+                            && let Some(victim) = self.entries.keys().next().cloned()
+                        {
+                            self.entries.remove(&victim);
+                        }
+                        self.entries.insert(key, pre.clone());
+                        self.dirty = true;
+                    }
+                    resolved.insert(hash, pre);
+                }
+            }
+        }
+
+        resolved
+    }
+
+    pub fn stats(&self) -> CacheStats {
+        CacheStats {
+            entries: self.entries.len(),
+            hits: self.hits.load(Ordering::Relaxed),
+            misses: self.misses.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Atomically persist the fleet-index cache when enabled and modified.
+    /// Refuses symlinked cache paths or ancestor directories.
+    pub fn finish(&self) -> Result<(), String> {
+        let Some(path) = self.path.as_deref() else {
+            return Ok(());
+        };
+        if !self.dirty {
+            return Ok(());
+        }
+        reject_symlinks(path)?;
+        let parent = path
+            .parent()
+            .ok_or_else(|| format!("fleet index cache path {} has no parent", path.display()))?;
+        fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "failed to create fleet index cache dir {}: {e}",
+                parent.display()
+            )
+        })?;
+        reject_symlinks(path)?;
+        let payload = encode_fleet_index_cache(&self.build_id, &self.entries)?;
+        if payload.len() as u64 > MAX_CACHE_FILE_BYTES {
+            return Err(format!(
+                "fleet index cache would be {} bytes, over the {MAX_CACHE_FILE_BYTES}-byte limit",
+                payload.len()
+            ));
+        }
+        let suffix = NEXT_TEMP_SUFFIX.fetch_add(1, Ordering::Relaxed);
+        let tmp = parent.join(format!(
+            ".{FLEET_INDEX_CACHE_FILE_NAME}.tmp.{}.{suffix}",
+            std::process::id()
+        ));
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| {
+                format!(
+                    "failed to create fleet index cache temp {}: {e}",
+                    tmp.display()
+                )
+            })?;
+        if let Err(e) = file.write_all(&payload).and_then(|()| file.sync_all()) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("failed to write fleet index cache temp: {e}"));
+        }
+        drop(file);
+        if let Err(e) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!(
+                "failed to replace fleet index cache {}: {e}",
+                path.display()
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

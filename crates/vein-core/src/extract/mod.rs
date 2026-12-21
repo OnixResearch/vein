@@ -132,8 +132,8 @@ pub use lean_proof::{
 };
 pub(crate) use methods::{qualify, walk_modules};
 pub use mir_bridge::{
-    MIR_BRIDGE_SCHEMA_VERSION, MirEquivMatch, MirFunctionSummary, find_mir_equivalences,
-    parse_mir_json,
+    MIR_BRIDGE_SCHEMA_VERSION, MirEquivMatch, MirFunctionSummary, compute_mir_entry_fingerprint,
+    find_mir_equivalences, parse_mir_json,
 };
 pub use nickel::{
     CrossRepoNickelPlan, DEFAULT_NICKEL_MIN_TOKENS, NICKEL_MODULE_HEADER, NickelExtractConfig,

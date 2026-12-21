@@ -30,6 +30,7 @@ pub enum CliMode {
     CheckRustNickelDrift,
     FindAlgoEquiv,
     FindSemanticDrift,
+    FindNickelDrift,
     ConsolidateAlgoEquiv,
     VerifyTripleKernel,
 }
@@ -50,6 +51,7 @@ impl CliMode {
             CliMode::CheckRustNickelDrift => "--check-rust-nickel-drift",
             CliMode::FindAlgoEquiv => "--find-algo-equiv",
             CliMode::FindSemanticDrift => "--find-semantic-drift",
+            CliMode::FindNickelDrift => "--find-nickel-drift",
             CliMode::ConsolidateAlgoEquiv => "--consolidate-algo-equiv",
             CliMode::VerifyTripleKernel => "--verify-triple-kernel",
         }
@@ -312,6 +314,11 @@ fn parse_dep_match_scope(s: &str) -> Result<DepMatchScope, String> {
         ArgGroup::new("rn_cert_mode")
             .args(["check_rust_nickel_drift", "fix_all_drift"])
             .multiple(true)
+    ),
+    group(
+        ArgGroup::new("weaker_drift_mode")
+            .args(["find_semantic_drift", "find_nickel_drift"])
+            .multiple(true)
     )
 )]
 struct RawArgs {
@@ -562,6 +569,10 @@ struct RawArgs {
     /// Build a pre-indexed fleet leaf-crate index JSON file at PATH from the given leaf repositories.
     #[arg(long, value_name = "PATH", conflicts_with = "fleet_index")]
     build_fleet_index: Option<PathBuf>,
+    /// Enrich a built fleet leaf-crate index with `compiler-lab --emit-mir-manifest` JSON
+    /// (`mir_hash` and `mir_summary` on matching entries; repeatable).
+    #[arg(long, value_name = "PATH", requires = "build_fleet_index")]
+    mir_manifest: Vec<PathBuf>,
     /// Check scanned repositories against a pre-built fleet leaf-crate index JSON file.
     #[arg(long, value_name = "PATH", conflicts_with = "build_fleet_index")]
     fleet_index: Option<PathBuf>,
@@ -592,9 +603,13 @@ struct RawArgs {
     /// concrete counterexamples.
     #[arg(long)]
     find_semantic_drift: bool,
-    /// Exit non-zero when `--find-semantic-drift` reports any high-confidence
-    /// `strictly-weaker` semantic drift finding (CI regression gate).
-    #[arg(long, requires = "find_semantic_drift")]
+    /// Find Nickel-vs-Nickel contract semantic drift across `.ncl` files by comparing anchored
+    /// regex string languages with concrete counterexample witnesses.
+    #[arg(long)]
+    find_nickel_drift: bool,
+    /// Exit non-zero when `--find-semantic-drift` or `--find-nickel-drift` reports any
+    /// high-confidence `strictly-weaker` drift finding (CI regression gate).
+    #[arg(long, requires = "weaker_drift_mode")]
     fail_on_weaker_drift: bool,
     /// Include cross-domain pairs with no shared identifier stem in `--find-semantic-drift`
     /// high-confidence classification and `--fail-on-weaker-drift` gating.
@@ -792,6 +807,8 @@ pub struct CliArgs {
     pub plan_shared_libs: bool,
     /// Output path for building a pre-indexed fleet leaf-crate index (`--build-fleet-index`).
     pub build_fleet_index: Option<PathBuf>,
+    /// Repeatable `compiler-lab --emit-mir-manifest` JSON paths to enrich `--build-fleet-index`.
+    pub mir_manifests: Vec<PathBuf>,
     /// Pre-built fleet leaf-crate index JSON to check scanned repos against (`--fleet-index`).
     pub fleet_index: Option<PathBuf>,
     /// Exit non-zero when `--fleet-index` finds duplicates (`--fail-on-fleet-seams`).
@@ -810,8 +827,10 @@ pub struct CliArgs {
     pub emit_lean_proofs: Option<PathBuf>,
     /// Run Lean 4 semantic-drift counterexample finder (`--find-semantic-drift`).
     pub find_semantic_drift: bool,
-    /// Exit non-zero when `--find-semantic-drift` reports high-confidence `strictly-weaker`
-    /// findings (`--fail-on-weaker-drift`).
+    /// Run Nickel-vs-Nickel anchored-regex contract drift finder (`--find-nickel-drift`).
+    pub find_nickel_drift: bool,
+    /// Exit non-zero when `--find-semantic-drift` or `--find-nickel-drift` reports high-confidence
+    /// `strictly-weaker` findings (`--fail-on-weaker-drift`).
     pub fail_on_weaker_drift: bool,
     /// Include cross-domain pairs in high-confidence drift gating (`--drift-include-cross-domain`).
     pub drift_include_cross_domain: bool,
@@ -927,6 +946,9 @@ impl CliArgs {
         if self.find_semantic_drift {
             active.push(CliMode::FindSemanticDrift);
         }
+        if self.find_nickel_drift {
+            active.push(CliMode::FindNickelDrift);
+        }
         if self.consolidate_algo_equiv {
             active.push(CliMode::ConsolidateAlgoEquiv);
         }
@@ -997,6 +1019,7 @@ pub fn validate_mode_flags(cli: &CliArgs) -> Result<(), String> {
             | CliMode::EmitNickelContracts
             | CliMode::CheckSchemaDrift
             | CliMode::AuditArch
+            | CliMode::FindNickelDrift
             | CliMode::VerifyTripleKernel => {
                 return Err(format!(
                     "--diff-base is not supported with {}",
@@ -1033,6 +1056,7 @@ pub fn validate_mode_flags(cli: &CliArgs) -> Result<(), String> {
             | CliMode::CheckSchemaDrift
             | CliMode::AuditArch
             | CliMode::FindAlgoEquiv
+            | CliMode::FindNickelDrift
             | CliMode::VerifyTripleKernel => {
                 return Err(format!(
                     "--apply is not supported with {}",
@@ -1056,6 +1080,7 @@ pub fn validate_mode_flags(cli: &CliArgs) -> Result<(), String> {
             | CliMode::CheckRustNickelDrift
             | CliMode::FindAlgoEquiv
             | CliMode::FindSemanticDrift
+            | CliMode::FindNickelDrift
             | CliMode::ConsolidateAlgoEquiv
             | CliMode::VerifyTripleKernel => {
                 return Err(format!(
@@ -1080,6 +1105,7 @@ pub fn validate_mode_flags(cli: &CliArgs) -> Result<(), String> {
             | CliMode::CheckRustNickelDrift
             | CliMode::FindAlgoEquiv
             | CliMode::FindSemanticDrift
+            | CliMode::FindNickelDrift
             | CliMode::ConsolidateAlgoEquiv
             | CliMode::VerifyTripleKernel => {
                 return Err(format!(
@@ -1107,6 +1133,7 @@ pub fn validate_mode_flags(cli: &CliArgs) -> Result<(), String> {
             | CliMode::CheckSchemaDrift
             | CliMode::AuditArch
             | CliMode::FixAllDrift
+            | CliMode::FindNickelDrift
             | CliMode::ConsolidateAlgoEquiv
             | CliMode::VerifyTripleKernel => {
                 return Err(format!(
@@ -1131,6 +1158,7 @@ pub fn validate_mode_flags(cli: &CliArgs) -> Result<(), String> {
             | CliMode::FixAllDrift
             | CliMode::CheckRustNickelDrift
             | CliMode::FindSemanticDrift
+            | CliMode::FindNickelDrift
             | CliMode::ConsolidateAlgoEquiv
             | CliMode::VerifyTripleKernel => {
                 return Err(format!(
@@ -1154,6 +1182,7 @@ pub fn validate_mode_flags(cli: &CliArgs) -> Result<(), String> {
             | CliMode::AuditArch
             | CliMode::FindAlgoEquiv
             | CliMode::FindSemanticDrift
+            | CliMode::FindNickelDrift
             | CliMode::ConsolidateAlgoEquiv
             | CliMode::VerifyTripleKernel => {
                 return Err(format!(
@@ -1178,6 +1207,7 @@ pub fn validate_mode_flags(cli: &CliArgs) -> Result<(), String> {
             | CliMode::CheckRustNickelDrift
             | CliMode::FindAlgoEquiv
             | CliMode::FindSemanticDrift
+            | CliMode::FindNickelDrift
             | CliMode::ConsolidateAlgoEquiv
             | CliMode::VerifyTripleKernel => {
                 return Err(format!(
@@ -1202,6 +1232,7 @@ pub fn validate_mode_flags(cli: &CliArgs) -> Result<(), String> {
             | CliMode::CheckSchemaDrift
             | CliMode::AuditArch
             | CliMode::FindAlgoEquiv
+            | CliMode::FindNickelDrift
             | CliMode::ConsolidateAlgoEquiv
             | CliMode::VerifyTripleKernel => {
                 return Err(format!(
@@ -1227,6 +1258,7 @@ pub fn validate_mode_flags(cli: &CliArgs) -> Result<(), String> {
             | CliMode::EmitNickelContracts
             | CliMode::CheckSchemaDrift
             | CliMode::AuditArch
+            | CliMode::FindNickelDrift
             | CliMode::VerifyTripleKernel => {
                 return Err(format!(
                     "--emit-mneme is not supported with {}",
@@ -1251,6 +1283,7 @@ pub fn validate_mode_flags(cli: &CliArgs) -> Result<(), String> {
             | CliMode::EmitNickelContracts
             | CliMode::CheckSchemaDrift
             | CliMode::AuditArch
+            | CliMode::FindNickelDrift
             | CliMode::VerifyTripleKernel => {
                 return Err(format!(
                     "--emit-mneme-miner is not supported with {}",
@@ -1301,7 +1334,7 @@ impl From<RawArgs> for CliArgs {
         } else {
             resolve_languages(&raw.lang)
         };
-        if raw.extract_nickel.is_some() {
+        if raw.extract_nickel.is_some() || raw.find_nickel_drift {
             languages.insert(SourceLanguage::Nickel);
         }
         if raw.extract_lean.is_some() || !raw.lean_elab_json.is_empty() {
@@ -1444,6 +1477,7 @@ impl From<RawArgs> for CliArgs {
             offline: raw.offline,
             plan_shared_libs: raw.plan_shared_libs,
             build_fleet_index: raw.build_fleet_index,
+            mir_manifests: raw.mir_manifest,
             fleet_index: raw.fleet_index,
             fail_on_fleet_seams: raw.fail_on_fleet_seams,
             emit_nickel_contracts: raw.emit_nickel_contracts,
@@ -1453,6 +1487,7 @@ impl From<RawArgs> for CliArgs {
             find_algo_equiv: raw.find_algo_equiv,
             emit_lean_proofs: raw.emit_lean_proofs,
             find_semantic_drift: raw.find_semantic_drift,
+            find_nickel_drift: raw.find_nickel_drift,
             fail_on_weaker_drift: raw.fail_on_weaker_drift,
             drift_include_cross_domain: raw.drift_include_cross_domain,
             fix_semantic_drift: raw.fix_semantic_drift,

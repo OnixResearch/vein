@@ -131,6 +131,7 @@ pub struct GuardFinding {
     pub canonical_symbol: Option<String>,
     pub canonical_path: Option<String>,
     pub kamacite_function_address: Option<String>,
+    pub mir_hash: Option<String>,
     pub jaccard: Option<f64>,
 
     pub counterexample: Option<String>,
@@ -167,6 +168,9 @@ impl GuardFinding {
         }
         if let Some(v) = &self.kamacite_function_address {
             map.insert("kamacite_function_address".to_owned(), serde_json::json!(v));
+        }
+        if let Some(v) = &self.mir_hash {
+            map.insert("mir_hash".to_owned(), serde_json::json!(v));
         }
         if let Some(v) = self.jaccard {
             map.insert("jaccard".to_owned(), serde_json::json!(v));
@@ -754,6 +758,7 @@ fn check_guard_duplicates(
             canonical_symbol: Some(diag.counterpart_symbol),
             canonical_path: Some(diag.counterpart_path),
             kamacite_function_address: kamacite_addr,
+            mir_hash: matched_entry.and_then(|entry| entry.mir_hash.clone()),
             jaccard: Some(diag.jaccard),
             counterexample: None,
             full_input_witness: None,
@@ -1046,6 +1051,7 @@ fn check_guard_weaker_drift(
                         canonical_symbol: Some(canonical.symbol.clone()),
                         canonical_path: Some(canonical.path.clone()),
                         kamacite_function_address: None,
+                        mir_hash: None,
                         jaccard: Some(finding.token_similarity),
                         counterexample: finding.counterexample.clone(),
                         full_input_witness: finding.full_input_witness.clone(),
@@ -1196,6 +1202,7 @@ fn check_guard_weaker_drift(
                 canonical_symbol: Some(m.canonical_entry.qualified_path.clone()),
                 canonical_path: Some(m.canonical_entry.source_path.clone()),
                 kamacite_function_address: Some(kamacite_addr),
+                mir_hash: m.canonical_entry.mir_hash.clone(),
                 jaccard: Some(m.token_similarity),
                 counterexample,
                 full_input_witness,

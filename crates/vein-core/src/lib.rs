@@ -23,6 +23,7 @@ pub mod intern;
 pub mod lang;
 pub(crate) mod macro_ast;
 pub mod mneme;
+pub mod nickel_drift;
 pub mod nickel_rust_equiv;
 pub mod normalize;
 pub mod octet_api;
@@ -40,31 +41,39 @@ pub mod workspace;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::cluster::TypeShape as IndexedTypeShape;
-use crate::index::{AnalysisConfig, AnalysisReport, CodeUnitRef, ScoreInput, score_index_with_input};
+use crate::index::{
+    AnalysisConfig, AnalysisReport, CodeUnitRef, ScoreInput, score_index_with_input,
+};
 use crate::intern::compute_shingles_tokens;
 use crate::normalize::{FileExtraction, extract_syn_file};
 
 pub use crate::cluster::{SeamCategory, SeamCluster, StructuralTypeCluster, TypeMemberRef};
 pub use crate::derive_convergence::{
     AntiUnifyMode, AntiUnifyParameterizeRecipeV1, BisectHunksResult, CairnEvidenceTransferWitness,
-    CampaignFrontierDedupKey, CertLogicalArtifact, EquivCertWitnessRecord, FleetConvergenceCandidate,
-    FleetConvergencePlan, KamaciteAuditChainRecord, KilnClaimScope, MnemeTombstoneChainReceipt,
-    RATCHET_STATUS_MONOTONIC, RATCHET_STATUS_REGRESSED, RatchetVerdict, RustNickelZeroDriftVerdict,
-    SkippedClaimedScope, ThreeTierFingerprint, TransferQualification, VeinFloatingTipDerivationV1,
-    VeinFloatingTipInput, VeinFloatingTipMode, WeakerRustNickelViolation, bisect_failing_hunks,
-    build_atomic_mneme_tombstone_chain, distill_anti_unify_parameterize_recipe,
-    evaluate_lyapunov_ratchet, plan_fleet_convergence_respecting_claims,
-    verify_rust_nickel_zero_drift,
+    CampaignFrontierDedupKey, CertLogicalArtifact, EquivCertWitnessRecord,
+    FleetConvergenceCandidate, FleetConvergencePlan, KamaciteAuditChainRecord, KilnClaimScope,
+    MnemeTombstoneChainReceipt, RATCHET_STATUS_MONOTONIC, RATCHET_STATUS_REGRESSED, RatchetVerdict,
+    RustNickelZeroDriftVerdict, SkippedClaimedScope, ThreeTierFingerprint, TransferQualification,
+    VeinFloatingTipDerivationV1, VeinFloatingTipInput, VeinFloatingTipMode,
+    WeakerRustNickelViolation, bisect_failing_hunks, build_atomic_mneme_tombstone_chain,
+    distill_anti_unify_parameterize_recipe, evaluate_lyapunov_ratchet,
+    plan_fleet_convergence_respecting_claims, verify_rust_nickel_zero_drift,
 };
 pub use crate::fleet_index::{
     FLEET_INDEX_SCHEMA_VERSION, FleetCrateSummary, FleetExtractionMatch, FleetLeafEntry,
     FleetLeafIndex, FleetLeafMatch, FleetTypeEntry, FleetTypeMatch, LeafCrateInput,
+    PreindexedRustFile, enrich_fleet_index_with_mir_manifest, preindex_rust_file,
 };
 pub use crate::index::{
     BlockDetectionPolicy, CloneMatch, CrossRepoPolicy, DepMatchScope, ExactMatchKind,
     REPORT_SCHEMA_VERSION, RepeatedType, SourceRole, TestPolicy,
 };
 pub use crate::lang::SourceLanguage;
+pub use crate::nickel_drift::{
+    NickelContractDriftFinding, NickelContractDriftReport, NickelRegexContract,
+    RegexLanguageComparison, compare_anchored_regex_languages, extract_nickel_regex_contracts,
+    find_nickel_contract_drifts,
+};
 pub use crate::normalize::{TypeDecl, TypeDeclKind, UnitKind, Visibility};
 pub use crate::sarif::render_rust_nickel_drift_sarif;
 pub use crate::triple_kernel::{
@@ -142,7 +151,13 @@ impl Analyzer {
     /// Rust sources that fail to parse count as parse errors; other languages always
     /// extract. For non-Rust languages, a test path ([`SourceLanguage::is_test_path`])
     /// marks every unit and type shape as test code.
-    pub fn ingest_source_for_language(&mut self, lang: SourceLanguage, repo: &str, path: &str, source: &str) {
+    pub fn ingest_source_for_language(
+        &mut self,
+        lang: SourceLanguage,
+        repo: &str,
+        path: &str,
+        source: &str,
+    ) {
         if is_generated_source(source) {
             return;
         }
@@ -160,7 +175,11 @@ impl Analyzer {
     /// [`Analyzer::extract_source`] for any [`SourceLanguage`]: Rust, Lean, NSSA, C, and Go
     /// honor `block_detection`; other languages use their pure frontends with this analyzer's
     /// `min_fn_tokens`/`min_file_tokens`, and never return `None`.
-    pub fn extract_source_for_language(&self, lang: SourceLanguage, source: &str) -> Option<FileExtraction> {
+    pub fn extract_source_for_language(
+        &self,
+        lang: SourceLanguage,
+        source: &str,
+    ) -> Option<FileExtraction> {
         match lang {
             SourceLanguage::Rust => self.extract_source(source),
             SourceLanguage::Lean
@@ -221,7 +240,13 @@ impl Analyzer {
     }
 
     /// Ingest an already-parsed `syn::File` (zero double-parsing when imported by `octet`).
-    pub fn ingest_syn_file(&mut self, repo: &str, path: &str, file: &syn::File, total_lines: usize) {
+    pub fn ingest_syn_file(
+        &mut self,
+        repo: &str,
+        path: &str,
+        file: &syn::File,
+        total_lines: usize,
+    ) {
         let extracted = self.extract_syn_file_with_config(file, total_lines);
         self.ingest_extraction_in(Some(SourceLanguage::Rust), repo, path, &extracted);
     }
@@ -441,7 +466,10 @@ mod tests {
         assert_eq!(report.structural_type_clusters.len(), 1);
         assert_eq!(report.structural_type_clusters[0].member_count, 2);
         assert_eq!(report.structural_type_clusters[0].repo_count, 2);
-        assert_eq!(report.structural_type_clusters[0].language, Some(SourceLanguage::Rust));
+        assert_eq!(
+            report.structural_type_clusters[0].language,
+            Some(SourceLanguage::Rust)
+        );
     }
 
     #[test]
@@ -465,7 +493,12 @@ mod tests {
         analyzer.ingest_source_for_language(SourceLanguage::Nickel, "repo-a", "env.ncl", nickel);
         analyzer.ingest_source_for_language(SourceLanguage::Nickel, "repo-b", "env.ncl", nickel);
         let report = analyzer.finish();
-        assert_eq!(report.structural_type_clusters.len(), 1, "{:?}", report.structural_type_clusters);
+        assert_eq!(
+            report.structural_type_clusters.len(),
+            1,
+            "{:?}",
+            report.structural_type_clusters
+        );
         let cluster = &report.structural_type_clusters[0];
         assert_eq!(cluster.language, Some(SourceLanguage::Nickel));
         assert_eq!(cluster.member_count, 2);
@@ -522,12 +555,20 @@ mod tests {
     /// families never match each other); `variant` renames bindings (1, an exact
     /// clone) or adds a statement (2, a near clone).
     fn family_fn(k: usize, variant: usize) -> String {
-        let (acc, item, src) = if variant == 1 { ("total", "x", "data") } else { ("acc", "v", "input") };
+        let (acc, item, src) = if variant == 1 {
+            ("total", "x", "data")
+        } else {
+            ("acc", "v", "input")
+        };
         let m1 = format!("fold_{k}");
         let steps: String = (0..3)
             .map(|s| format!("        {acc} = {acc}.step_{k}_{s}({acc} >> {s}, *{item});\n"))
             .collect();
-        let extra = if variant == 2 { format!("        let _ = {src}.len();\n") } else { String::new() };
+        let extra = if variant == 2 {
+            format!("        let _ = {src}.len();\n")
+        } else {
+            String::new()
+        };
         format!(
             "pub fn fam{k}_v{variant}({src}: &[u32], bias: u32) -> u32 {{\n\
              \x20   let mut {acc} = bias;\n\
@@ -547,7 +588,9 @@ mod tests {
         let mut files: Vec<(String, String, String)> = Vec::new();
         for (variant, repo) in ["repo-a", "repo-b", "repo-c"].iter().enumerate() {
             for half in 0..2 {
-                let src: String = (half * 4..half * 4 + 4).map(|k| family_fn(k, variant)).collect();
+                let src: String = (half * 4..half * 4 + 4)
+                    .map(|k| family_fn(k, variant))
+                    .collect();
                 files.push(((*repo).to_owned(), format!("src/part{half}.rs"), src));
             }
         }
@@ -570,7 +613,12 @@ mod tests {
 
         assert_eq!(forward.units_indexed, 24);
         assert!(forward.units_indexed > cfg.lsh_threshold_units);
-        assert!(forward.matches.iter().any(|m| m.exact_ast_match == ExactMatchKind::NearClone));
+        assert!(
+            forward
+                .matches
+                .iter()
+                .any(|m| m.exact_ast_match == ExactMatchKind::NearClone)
+        );
         assert!(
             forward
                 .matches
@@ -648,10 +696,17 @@ mod tests {
         assert_eq!(report.clusters[0].category, SeamCategory::DependencyReuse);
         assert_eq!(report.clusters[0].members[0].repo, "my-app");
         assert_eq!(report.clusters[0].members[1].repo, "dep:cargo:publib@1.0");
-        assert_eq!(report.clusters[0].members[1].package_name.as_deref(), Some("publib"));
+        assert_eq!(
+            report.clusters[0].members[1].package_name.as_deref(),
+            Some("publib")
+        );
 
         // `DepOnlyWidget` appeared in 2 dep-only repos -> excluded from repeated_types under FirstPartyVsDeps!
-        let repeated_names: Vec<&str> = report.repeated_types.iter().map(|t| t.name.as_str()).collect();
+        let repeated_names: Vec<&str> = report
+            .repeated_types
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect();
         assert_eq!(repeated_names, vec!["DomainPacket"]);
     }
 
@@ -670,7 +725,9 @@ mod tests {
         assert!(is_generated_source(&line10));
         let line11 = format!("{}// @generated\npub fn f() {{}}\n", "\n".repeat(10));
         assert!(!is_generated_source(&line11));
-        assert!(!is_generated_source("pub fn normal_fn(x: u32) -> u32 { x + 1 }\n"));
+        assert!(!is_generated_source(
+            "pub fn normal_fn(x: u32) -> u32 { x + 1 }\n"
+        ));
     }
 
     #[test]

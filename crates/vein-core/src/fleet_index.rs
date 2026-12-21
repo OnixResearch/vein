@@ -162,6 +162,12 @@ pub struct FleetLeafEntry {
     /// Pure Lean-translatable signature key (e.g. `(&str) -> bool`) when applicable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature_key: Option<String>,
+    /// Alpha-normalized MIR BLAKE3 hash when enriched from a `compiler-lab --emit-mir-manifest` JSON.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mir_hash: Option<String>,
+    /// Compact deterministic MIR signature + op summary when enriched from a MIR manifest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mir_summary: Option<String>,
 }
 
 /// One indexed public structural type exported by an owned leaf crate.
@@ -275,6 +281,19 @@ impl FleetLeafIndex {
         inputs: &[(&LeafCrateInput, Option<&str>)],
         config: &AnalysisConfig,
     ) -> Self {
+        let empty = BTreeMap::new();
+        Self::build_with_preindexed_rust(inputs, config, &empty)
+    }
+
+    /// Like [`FleetLeafIndex::build_with_lib_paths`], but reuses pre-indexed per-file
+    /// Rust summaries keyed by `blake3(source)` hex when present. Any Rust library file
+    /// absent from `preindexed` is pre-indexed on demand. Output is bit-for-bit identical
+    /// to [`FleetLeafIndex::build_with_lib_paths`].
+    pub fn build_with_preindexed_rust(
+        inputs: &[(&LeafCrateInput, Option<&str>)],
+        config: &AnalysisConfig,
+        preindexed: &BTreeMap<String, PreindexedRustFile>,
+    ) -> Self {
         let mut sorted_inputs: Vec<(&LeafCrateInput, Option<&str>)> = inputs.to_vec();
         sorted_inputs.sort_by(|(a, a_root), (b, b_root)| {
             (
@@ -306,6 +325,7 @@ impl FleetLeafIndex {
                 min_fn_tokens,
                 min_method_tokens,
                 shingle_width,
+                preindexed,
             );
             crates.push(FleetCrateSummary {
                 name: input.crate_name.clone(),
@@ -653,6 +673,92 @@ pub fn extract_source_for_fleet_query_for_language(
     }
 }
 
+/// Effective minimum normalized token count for free functions indexed in a [`FleetLeafIndex`].
+pub fn effective_leaf_min_fn_tokens(config: &AnalysisConfig) -> usize {
+    effective_leaf_min_tokens(config)
+}
+
+/// Effective minimum normalized token count for inherent methods indexed in a [`FleetLeafIndex`].
+pub fn effective_leaf_min_method_tokens(config: &AnalysisConfig) -> usize {
+    effective_leaf_min_tokens_for_kind(config, UnitKind::Method)
+}
+
+/// Return `true` when `path` is a Rust library source file under `lib_root` (i.e. eligible
+/// for [`preindex_rust_file`] during [`FleetLeafIndex`] construction).
+pub fn is_library_rust_path(path: &str, lib_root: Option<&str>) -> bool {
+    let normalized = normalize_rel_path(path);
+    let normalized_root = lib_root.map(normalize_rel_path);
+    library_module_segments_for_root(&normalized, normalized_root.as_deref()).is_some()
+}
+
+/// Enrich a [`FleetLeafIndex`] with `compiler-lab --emit-mir-manifest` JSON (native Vein MIR
+/// wrapper/array or Charon LLBC JSON), attaching `mir_hash` and `mir_summary` to matching
+/// [`FleetLeafEntry`] items by `(crate_name/package_name, qualified_path/fn_name)`.
+///
+/// Pure, zero-I/O, deterministic, and fail-closed on impure MIR entries. Returns the number
+/// of [`FleetLeafEntry`] items enriched.
+pub fn enrich_fleet_index_with_mir_manifest(
+    index: &mut FleetLeafIndex,
+    manifest_json: &str,
+) -> Result<usize, String> {
+    let summaries = crate::extract::parse_mir_json(manifest_json)?;
+    let mut exact_by_crate_qpath: BTreeMap<(String, String), (String, String)> = BTreeMap::new();
+    let mut by_crate_fn: BTreeMap<(String, String), (String, String)> = BTreeMap::new();
+
+    for summary in &summaries {
+        let Some((mir_hash, mir_summary)) = crate::extract::compute_mir_entry_fingerprint(summary)
+        else {
+            continue;
+        };
+        let norm_crate = if summary.crate_name.is_empty() {
+            summary.repo.replace('-', "_")
+        } else {
+            summary.crate_name.replace('-', "_")
+        };
+        if norm_crate.is_empty() || summary.symbol.is_empty() {
+            continue;
+        }
+        let val = (mir_hash, mir_summary);
+        exact_by_crate_qpath
+            .entry((norm_crate.clone(), summary.symbol.clone()))
+            .or_insert_with(|| val.clone());
+        let crate_prefix = format!("{norm_crate}::");
+        if !summary.symbol.starts_with(&crate_prefix) {
+            exact_by_crate_qpath
+                .entry((
+                    norm_crate.clone(),
+                    format!("{crate_prefix}{}", summary.symbol),
+                ))
+                .or_insert_with(|| val.clone());
+        }
+        let short_name = summary
+            .symbol
+            .rsplit("::")
+            .next()
+            .unwrap_or(&summary.symbol)
+            .to_owned();
+        by_crate_fn.entry((norm_crate, short_name)).or_insert(val);
+    }
+
+    let mut enriched = 0usize;
+    for entry in &mut index.entries {
+        let norm_crate = entry.crate_name.replace('-', "_");
+        let norm_pkg = entry.package_name.replace('-', "_");
+        let matched = exact_by_crate_qpath
+            .get(&(norm_crate.clone(), entry.qualified_path.clone()))
+            .or_else(|| exact_by_crate_qpath.get(&(norm_pkg.clone(), entry.qualified_path.clone())))
+            .or_else(|| by_crate_fn.get(&(norm_crate, entry.fn_name.clone())))
+            .or_else(|| by_crate_fn.get(&(norm_pkg, entry.fn_name.clone())));
+        if let Some((hash, summary)) = matched {
+            entry.mir_hash = Some(hash.clone());
+            entry.mir_summary = Some(summary.clone());
+            enriched += 1;
+        }
+    }
+
+    Ok(enriched)
+}
+
 fn effective_leaf_min_tokens(config: &AnalysisConfig) -> usize {
     config.min_fn_tokens.min(DEFAULT_MIN_LEAF_FN_TOKENS)
 }
@@ -771,15 +877,64 @@ fn match_sort_order(a: &FleetLeafMatch, b: &FleetLeafMatch) -> Ordering {
 // Single-crate indexing, module visibility & `pub use` re-export resolution
 // ---------------------------------------------------------------------------
 
-struct ParsedCrateFile<'a> {
-    source_path: String,
-    source: &'a str,
-    mod_segments: Vec<String>,
-    file: syn::File,
-    total_lines: usize,
+/// Cached per-file Rust indexing summary produced by [`preindex_rust_file`].
+///
+/// Pure function of `(source, min_fn_tokens, min_method_tokens, shingle_width)` — independent
+/// of crate name, package name, repo name, or file path — so callers can compute it in
+/// parallel and cache it content-addressed by `blake3(source)`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PreindexedRustFile {
+    root_reexports: RootReexports,
+    external_mod_decls: BTreeMap<String, bool>,
+    type_decls: Vec<PreindexedTypeDecl>,
+    pub_fns: Vec<PreindexedFn>,
+    pub_types: Vec<PreindexedTypeShape>,
 }
 
-#[derive(Default)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct PreindexedTypeDecl {
+    name: String,
+    is_public: bool,
+    inline_mods: Vec<String>,
+    inline_mods_all_pub: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct PreindexedFn {
+    unit_kind: UnitKind,
+    fn_name: String,
+    signature: String,
+    param_count: usize,
+    start_line: usize,
+    end_line: usize,
+    token_count: usize,
+    ast_hash: String,
+    literal_blind_hash: String,
+    shingles: Vec<u64>,
+    inline_mods: Vec<String>,
+    inline_mods_all_pub: bool,
+    owner_type: Option<String>,
+    owner_is_public: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    algo_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    canonical_ir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    signature_key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct PreindexedTypeShape {
+    name: String,
+    kind: TypeDeclKind,
+    canonical_signature: String,
+    shape_hash: String,
+    line: usize,
+    inline_mods: Vec<String>,
+    inline_mods_all_pub: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct RootReexports {
     /// Exact internal path segments -> sorted exported root names.
     exact: BTreeMap<Vec<String>, BTreeSet<String>>,
@@ -804,12 +959,166 @@ impl RootReexports {
     }
 }
 
+/// Parse, normalize, shingle, and algo-index a single Rust library source file into a
+/// cacheable [`PreindexedRustFile`]. Returns `None` when `source` fails to parse.
+pub fn preindex_rust_file(
+    source: &str,
+    min_fn_tokens: usize,
+    min_method_tokens: usize,
+    shingle_width: usize,
+) -> Option<PreindexedRustFile> {
+    let file = syn::parse_file(source).ok()?;
+    let total_lines = source.lines().count();
+    let root_reexports = collect_root_reexports(&file);
+    let external_mod_decls = collect_external_mod_decls(&file);
+    let meta = collect_file_meta(&file);
+    let extracted = extract_syn_file(&file, total_lines, min_fn_tokens, usize::MAX);
+
+    let algo_entries = crate::algo_equiv::index_algo_functions_in_file("", "", source, 3);
+    let mut algo_by_name_line: BTreeMap<(String, usize), (String, String, Option<String>)> =
+        BTreeMap::new();
+    for algo in algo_entries {
+        let short_name = algo
+            .symbol
+            .rsplit("::")
+            .next()
+            .unwrap_or(&algo.symbol)
+            .to_owned();
+        let sig_key = syn::parse_str::<syn::ItemFn>(&algo.item_fn_tokens)
+            .ok()
+            .and_then(|item_fn| crate::extract::lean_proof::extract_lean_sig_key(&item_fn));
+        algo_by_name_line.entry((short_name, algo.line)).or_insert((
+            algo.algo_hash,
+            algo.canonical_ir,
+            sig_key,
+        ));
+    }
+
+    let type_decls: Vec<PreindexedTypeDecl> = meta
+        .types
+        .iter()
+        .map(|((_, type_name, _), type_meta)| PreindexedTypeDecl {
+            name: type_name.clone(),
+            is_public: type_meta.is_public,
+            inline_mods: type_meta.inline_mods.clone(),
+            inline_mods_all_pub: type_meta.inline_mods_all_pub,
+        })
+        .collect();
+
+    let mut pub_fns = Vec::new();
+    for unit in &extracted.units {
+        if unit.is_test
+            || unit.visibility != Visibility::Public
+            || !matches!(unit.kind, UnitKind::Function | UnitKind::Method)
+        {
+            continue;
+        }
+        let key = (
+            unit.kind,
+            unit.symbol_name.clone(),
+            unit.start_line,
+            unit.end_line,
+        );
+        let Some(fn_meta) = meta.fns.get(&key) else {
+            continue;
+        };
+        if fn_meta.is_trait_impl {
+            continue;
+        }
+        let strict_tokens = strip_leading_visibility_tokens(&unit.strict_tokens);
+        let literal_tokens = strip_leading_visibility_tokens(&unit.normalized_tokens);
+        let unit_min_tokens = match unit.kind {
+            UnitKind::Method => min_method_tokens,
+            _ => min_fn_tokens,
+        };
+        if literal_tokens.len() < unit_min_tokens {
+            continue;
+        }
+        let ast_hash = hash_tokens(strict_tokens);
+        let literal_blind_hash = hash_tokens(literal_tokens);
+        let shingles = compute_shingles_tokens(literal_tokens, shingle_width);
+        let algo_meta = algo_by_name_line
+            .get(&(fn_meta.fn_name.clone(), unit.start_line))
+            .or_else(|| {
+                algo_by_name_line
+                    .iter()
+                    .find(|((name, line), _)| {
+                        name == &fn_meta.fn_name
+                            && *line >= unit.start_line
+                            && *line <= unit.end_line
+                    })
+                    .map(|(_, val)| val)
+            });
+        let (algo_hash, canonical_ir, signature_key) = match algo_meta {
+            Some((h, ir, sig)) => (Some(h.clone()), Some(ir.clone()), sig.clone()),
+            None => (None, None, None),
+        };
+        pub_fns.push(PreindexedFn {
+            unit_kind: unit.kind,
+            fn_name: fn_meta.fn_name.clone(),
+            signature: fn_meta.signature.clone(),
+            param_count: fn_meta.param_count,
+            start_line: unit.start_line,
+            end_line: unit.end_line,
+            token_count: literal_tokens.len(),
+            ast_hash,
+            literal_blind_hash,
+            shingles,
+            inline_mods: fn_meta.inline_mods.clone(),
+            inline_mods_all_pub: fn_meta.inline_mods_all_pub,
+            owner_type: fn_meta.owner_type.clone(),
+            owner_is_public: fn_meta.owner_is_public,
+            algo_hash,
+            canonical_ir,
+            signature_key,
+        });
+    }
+
+    let mut pub_types = Vec::new();
+    for shape in &extracted.type_shapes {
+        if shape.is_test || !is_nontrivial_shape(shape) {
+            continue;
+        }
+        let key = (type_kind_rank(shape.kind), shape.name.clone(), shape.line);
+        let Some(type_meta) = meta.types.get(&key) else {
+            continue;
+        };
+        if !type_meta.is_public {
+            continue;
+        }
+        pub_types.push(PreindexedTypeShape {
+            name: shape.name.clone(),
+            kind: shape.kind,
+            canonical_signature: shape.canonical_signature.clone(),
+            shape_hash: shape.shape_blake3.clone(),
+            line: shape.line,
+            inline_mods: type_meta.inline_mods.clone(),
+            inline_mods_all_pub: type_meta.inline_mods_all_pub,
+        });
+    }
+
+    Some(PreindexedRustFile {
+        root_reexports,
+        external_mod_decls,
+        type_decls,
+        pub_fns,
+        pub_types,
+    })
+}
+
+struct CrateRustFile<'a> {
+    source_path: String,
+    mod_segments: Vec<String>,
+    preindexed: std::borrow::Cow<'a, PreindexedRustFile>,
+}
+
 fn index_single_crate(
     input: &LeafCrateInput,
     lib_root: Option<&str>,
     min_fn_tokens: usize,
     min_method_tokens: usize,
     shingle_width: usize,
+    preindexed_cache: &BTreeMap<String, PreindexedRustFile>,
 ) -> (Vec<FleetLeafEntry>, Vec<FleetTypeEntry>) {
     let normalized_lib_root = lib_root.map(normalize_rel_path);
     let mut normalized_files: Vec<(String, &str)> = input
@@ -820,7 +1129,7 @@ fn index_single_crate(
     normalized_files.sort();
     normalized_files.dedup_by(|later, first| later.0 == first.0);
 
-    let mut parsed_files: Vec<ParsedCrateFile<'_>> = Vec::new();
+    let mut rust_files: Vec<CrateRustFile<'_>> = Vec::new();
     let mut lean_files: Vec<(String, &str)> = Vec::new();
     let mut extra_lang_files: Vec<(SourceLanguage, String, &str)> = Vec::new();
     for (source_path, source) in normalized_files {
@@ -844,154 +1153,96 @@ fn index_single_crate(
         else {
             continue;
         };
-        let Ok(file) = syn::parse_file(source) else {
-            continue;
+        let preindexed = if !preindexed_cache.is_empty() {
+            let hash = blake3::hash(source.as_bytes()).to_hex().to_string();
+            if let Some(cached) = preindexed_cache.get(&hash) {
+                std::borrow::Cow::Borrowed(cached)
+            } else {
+                let Some(fresh) =
+                    preindex_rust_file(source, min_fn_tokens, min_method_tokens, shingle_width)
+                else {
+                    continue;
+                };
+                std::borrow::Cow::Owned(fresh)
+            }
+        } else {
+            let Some(fresh) =
+                preindex_rust_file(source, min_fn_tokens, min_method_tokens, shingle_width)
+            else {
+                continue;
+            };
+            std::borrow::Cow::Owned(fresh)
         };
-        parsed_files.push(ParsedCrateFile {
+        rust_files.push(CrateRustFile {
             source_path,
-            source,
             mod_segments,
-            file,
-            total_lines: source.lines().count(),
+            preindexed,
         });
     }
 
-    let lib_file = parsed_files
-        .iter()
-        .find(|f| f.mod_segments.is_empty())
-        .map(|f| &f.file);
+    let lib_file = rust_files.iter().find(|f| f.mod_segments.is_empty());
     let has_lib_root = lib_file.is_some();
-    let reexports = lib_file.map(collect_root_reexports).unwrap_or_default();
+    let empty_reexports = RootReexports::default();
+    let reexports = lib_file
+        .map(|f| &f.preindexed.root_reexports)
+        .unwrap_or(&empty_reexports);
 
     // Map each parsed file's module path -> declared external child `mod <name>;` visibility.
     let mut external_mod_vis: BTreeMap<Vec<String>, BTreeMap<String, bool>> = BTreeMap::new();
-    for pf in &parsed_files {
-        let children = collect_external_mod_decls(&pf.file);
-        external_mod_vis.insert(pf.mod_segments.clone(), children);
+    for rf in &rust_files {
+        external_mod_vis.insert(
+            rf.mod_segments.clone(),
+            rf.preindexed.external_mod_decls.clone(),
+        );
     }
 
-    // First pass: collect per-file metadata and crate-wide public type visibility so
-    // cross-file inherent `impl` blocks can verify their owner type is genuinely public.
-    let mut file_states: Vec<(&ParsedCrateFile<'_>, bool, FileMeta)> =
-        Vec::with_capacity(parsed_files.len());
+    // First pass: collect crate-wide public type visibility so cross-file inherent `impl`
+    // blocks can verify their owner type is genuinely public.
+    let mut file_states: Vec<(&CrateRustFile<'_>, bool)> = Vec::with_capacity(rust_files.len());
     let mut crate_type_decl_count: BTreeMap<String, usize> = BTreeMap::new();
     let mut crate_pub_type_paths: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
-    for pf in &parsed_files {
+    for rf in &rust_files {
         let file_chain_pub =
-            is_file_mod_chain_pub(&pf.mod_segments, &external_mod_vis, has_lib_root);
-        let meta = collect_file_meta(&pf.file);
-        for ((_, type_name, _), type_meta) in &meta.types {
-            *crate_type_decl_count.entry(type_name.clone()).or_default() += 1;
-            if type_meta.is_public {
-                let all_mods_pub = file_chain_pub && type_meta.inline_mods_all_pub;
+            is_file_mod_chain_pub(&rf.mod_segments, &external_mod_vis, has_lib_root);
+        for td in &rf.preindexed.type_decls {
+            *crate_type_decl_count.entry(td.name.clone()).or_default() += 1;
+            if td.is_public {
+                let all_mods_pub = file_chain_pub && td.inline_mods_all_pub;
                 if let Some(qpath) = resolve_item_qualified_path(
                     &input.crate_name,
-                    &pf.mod_segments,
-                    &type_meta.inline_mods,
-                    type_name,
+                    &rf.mod_segments,
+                    &td.inline_mods,
+                    &td.name,
                     all_mods_pub,
-                    &reexports,
+                    reexports,
                 ) {
                     crate_pub_type_paths
-                        .entry(type_name.clone())
+                        .entry(td.name.clone())
                         .or_default()
                         .insert(qpath);
                 }
             }
         }
-        file_states.push((pf, file_chain_pub, meta));
+        file_states.push((rf, file_chain_pub));
     }
 
     let mut fn_entries = Vec::new();
     let mut type_entries = Vec::new();
 
-    for (pf, file_chain_pub, meta) in file_states {
-        let extracted = extract_syn_file(&pf.file, pf.total_lines, min_fn_tokens, usize::MAX);
-        let algo_entries = crate::algo_equiv::index_algo_functions_in_file(
-            &input.repo,
-            &pf.source_path,
-            pf.source,
-            3,
-        );
-        let mut algo_by_name_line: BTreeMap<(String, usize), (String, String, Option<String>)> =
-            BTreeMap::new();
-        for algo in algo_entries {
-            let short_name = algo
-                .symbol
-                .rsplit("::")
-                .next()
-                .unwrap_or(&algo.symbol)
-                .to_owned();
-            let sig_key = syn::parse_str::<syn::ItemFn>(&algo.item_fn_tokens)
-                .ok()
-                .and_then(|item_fn| crate::extract::lean_proof::extract_lean_sig_key(&item_fn));
-            algo_by_name_line.entry((short_name, algo.line)).or_insert((
-                algo.algo_hash,
-                algo.canonical_ir,
-                sig_key,
-            ));
-        }
-
-        for unit in &extracted.units {
-            if unit.is_test
-                || unit.visibility != Visibility::Public
-                || !matches!(unit.kind, UnitKind::Function | UnitKind::Method)
-            {
-                continue;
-            }
-            let key = (
-                unit.kind,
-                unit.symbol_name.clone(),
-                unit.start_line,
-                unit.end_line,
-            );
-            let Some(fn_meta) = meta.fns.get(&key) else {
-                continue;
-            };
-            if fn_meta.is_trait_impl {
-                continue;
-            }
-            let all_mods_pub = file_chain_pub && fn_meta.inline_mods_all_pub;
-            let Some(qualified_path) = resolve_fn_qualified_path(
+    for (rf, file_chain_pub) in file_states {
+        for pfn in &rf.preindexed.pub_fns {
+            let all_mods_pub = file_chain_pub && pfn.inline_mods_all_pub;
+            let Some(qualified_path) = resolve_preindexed_fn_qualified_path(
                 &input.crate_name,
-                &pf.mod_segments,
-                fn_meta,
+                &rf.mod_segments,
+                pfn,
                 all_mods_pub,
-                &reexports,
+                reexports,
                 &crate_type_decl_count,
                 &crate_pub_type_paths,
             ) else {
                 continue;
-            };
-
-            let strict_tokens = strip_leading_visibility_tokens(&unit.strict_tokens);
-            let literal_tokens = strip_leading_visibility_tokens(&unit.normalized_tokens);
-            let unit_min_tokens = match unit.kind {
-                UnitKind::Method => min_method_tokens,
-                _ => min_fn_tokens,
-            };
-            if literal_tokens.len() < unit_min_tokens {
-                continue;
-            }
-            let ast_hash = hash_tokens(strict_tokens);
-            let literal_blind_hash = hash_tokens(literal_tokens);
-            let shingles = compute_shingles_tokens(literal_tokens, shingle_width);
-            let algo_meta = algo_by_name_line
-                .get(&(fn_meta.fn_name.clone(), unit.start_line))
-                .or_else(|| {
-                    algo_by_name_line
-                        .iter()
-                        .find(|((name, line), _)| {
-                            name == &fn_meta.fn_name
-                                && *line >= unit.start_line
-                                && *line <= unit.end_line
-                        })
-                        .map(|(_, val)| val)
-                });
-            let (algo_hash, canonical_ir, signature_key) = match algo_meta {
-                Some((h, ir, sig)) => (Some(h.clone()), Some(ir.clone()), sig.clone()),
-                None => (None, None, None),
             };
 
             fn_entries.push(FleetLeafEntry {
@@ -999,42 +1250,34 @@ fn index_single_crate(
                 package_name: input.package_name.clone(),
                 repo: input.repo.clone(),
                 qualified_path,
-                fn_name: fn_meta.fn_name.clone(),
-                signature: fn_meta.signature.clone(),
-                param_count: fn_meta.param_count,
-                source_path: pf.source_path.clone(),
-                start_line: unit.start_line,
-                end_line: unit.end_line,
-                token_count: literal_tokens.len(),
-                ast_hash,
-                literal_blind_hash,
-                shingles,
-                unit_kind: unit.kind,
-                algo_hash,
-                canonical_ir,
-                signature_key,
+                fn_name: pfn.fn_name.clone(),
+                signature: pfn.signature.clone(),
+                param_count: pfn.param_count,
+                source_path: rf.source_path.clone(),
+                start_line: pfn.start_line,
+                end_line: pfn.end_line,
+                token_count: pfn.token_count,
+                ast_hash: pfn.ast_hash.clone(),
+                literal_blind_hash: pfn.literal_blind_hash.clone(),
+                shingles: pfn.shingles.clone(),
+                unit_kind: pfn.unit_kind,
+                algo_hash: pfn.algo_hash.clone(),
+                canonical_ir: pfn.canonical_ir.clone(),
+                signature_key: pfn.signature_key.clone(),
+                mir_hash: None,
+                mir_summary: None,
             });
         }
 
-        for shape in &extracted.type_shapes {
-            if shape.is_test || !is_nontrivial_shape(shape) {
-                continue;
-            }
-            let key = (type_kind_rank(shape.kind), shape.name.clone(), shape.line);
-            let Some(type_meta) = meta.types.get(&key) else {
-                continue;
-            };
-            if !type_meta.is_public {
-                continue;
-            }
-            let all_mods_pub = file_chain_pub && type_meta.inline_mods_all_pub;
+        for shape in &rf.preindexed.pub_types {
+            let all_mods_pub = file_chain_pub && shape.inline_mods_all_pub;
             let Some(qualified_path) = resolve_item_qualified_path(
                 &input.crate_name,
-                &pf.mod_segments,
-                &type_meta.inline_mods,
+                &rf.mod_segments,
+                &shape.inline_mods,
                 &shape.name,
                 all_mods_pub,
-                &reexports,
+                reexports,
             ) else {
                 continue;
             };
@@ -1046,8 +1289,8 @@ fn index_single_crate(
                 name: shape.name.clone(),
                 kind: shape.kind,
                 canonical_signature: shape.canonical_signature.clone(),
-                shape_hash: shape.shape_blake3.clone(),
-                source_path: pf.source_path.clone(),
+                shape_hash: shape.shape_hash.clone(),
+                source_path: rf.source_path.clone(),
                 line: shape.line,
             });
         }
@@ -1122,6 +1365,8 @@ fn index_single_crate(
                 algo_hash: None,
                 canonical_ir: None,
                 signature_key: None,
+                mir_hash: None,
+                mir_summary: None,
             });
         }
         for shape in &extracted.type_shapes {
@@ -1221,6 +1466,8 @@ fn index_single_crate(
                 algo_hash: None,
                 canonical_ir: None,
                 signature_key: None,
+                mir_hash: None,
+                mir_summary: None,
             });
         }
         for shape in &extracted.type_shapes {
@@ -1521,10 +1768,10 @@ fn resolve_item_qualified_path(
     None
 }
 
-fn resolve_fn_qualified_path(
+fn resolve_preindexed_fn_qualified_path(
     crate_name: &str,
     file_mods: &[String],
-    meta: &FnMeta,
+    meta: &PreindexedFn,
     all_mods_pub: bool,
     reexports: &RootReexports,
     crate_type_decl_count: &BTreeMap<String, usize>,
@@ -2728,5 +2975,128 @@ pub fn hex_nibble(b: u8) -> Option<u8> {
         assert_eq!(legacy_index.entries[0].algo_hash, None);
         assert_eq!(legacy_index.entries[0].canonical_ir, None);
         assert_eq!(legacy_index.entries[0].signature_key, None);
+        assert_eq!(legacy_index.entries[0].mir_hash, None);
+        assert_eq!(legacy_index.entries[0].mir_summary, None);
+    }
+
+    #[test]
+    fn enrich_fleet_index_with_mir_manifest_populates_mir_fields_and_skips_impure() {
+        let input = LeafCrateInput {
+            crate_name: "content_identity_core".to_owned(),
+            package_name: "content-identity-core".to_owned(),
+            repo: "content-identity-core".to_owned(),
+            files: vec![(
+                "src/lib.rs".to_owned(),
+                r#"pub fn is_blake3_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+pub fn impure_helper(x: u64) -> u64 {
+    let y = x.wrapping_add(1);
+    y.wrapping_mul(2)
+}
+"#
+                .to_owned(),
+            )],
+        };
+        let mut index = FleetLeafIndex::build(&[input], &AnalysisConfig::default());
+        assert_eq!(index.entries.len(), 2);
+
+        let manifest_json = r#"{
+  "schema_version": 1,
+  "functions": [
+    {
+      "repo": "content-identity-core",
+      "crate_name": "content-identity-core",
+      "symbol": "content_identity_core::is_blake3_hex",
+      "path": "src/lib.rs",
+      "line": 1,
+      "param_types": ["&str"],
+      "return_type": "bool",
+      "is_pure": true,
+      "has_mut_ref": false,
+      "normalized_mir_ops": [
+        "_1 = len(_0)",
+        "_2 = Eq(_1, 64)",
+        "return _2"
+      ]
+    },
+    {
+      "repo": "content-identity-core",
+      "crate_name": "content_identity_core",
+      "symbol": "impure_helper",
+      "path": "src/lib.rs",
+      "line": 5,
+      "param_types": ["u64"],
+      "return_type": "u64",
+      "is_pure": true,
+      "has_mut_ref": false,
+      "normalized_mir_ops": [
+        "call std::io::stdout()",
+        "return _0"
+      ]
+    }
+  ]
+}"#;
+
+        let count = enrich_fleet_index_with_mir_manifest(&mut index, manifest_json)
+            .expect("enrich with MIR manifest");
+        assert_eq!(count, 1, "impure MIR summary must be rejected fail-closed");
+
+        let b3 = index
+            .entries
+            .iter()
+            .find(|e| e.fn_name == "is_blake3_hex")
+            .expect("is_blake3_hex entry");
+        assert!(b3.mir_hash.as_deref().is_some_and(|h| h.len() == 64));
+        assert!(
+            b3.mir_summary
+                .as_deref()
+                .is_some_and(|s| s.contains("(&str) -> bool") && s.contains("3 ops"))
+        );
+
+        let impure = index
+            .entries
+            .iter()
+            .find(|e| e.fn_name == "impure_helper")
+            .expect("impure_helper entry");
+        assert_eq!(impure.mir_hash, None);
+        assert_eq!(impure.mir_summary, None);
+
+        // Round-trip via JSON preserves mir_hash and mir_summary.
+        let bytes = index.to_json_bytes().expect("serialize");
+        let restored = FleetLeafIndex::from_json_bytes(&bytes).expect("deserialize");
+        assert_eq!(restored, index);
+    }
+
+    #[test]
+    fn build_with_preindexed_rust_is_bit_for_bit_identical_to_build() {
+        let src = r#"pub fn is_blake3_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+"#;
+        let input = LeafCrateInput {
+            crate_name: "content_identity_core".to_owned(),
+            package_name: "content-identity-core".to_owned(),
+            repo: "content-identity-core".to_owned(),
+            files: vec![("src/lib.rs".to_owned(), src.to_owned())],
+        };
+        let cfg = AnalysisConfig::default();
+        let direct = FleetLeafIndex::build(std::slice::from_ref(&input), &cfg);
+        let pre = preindex_rust_file(
+            src,
+            effective_leaf_min_fn_tokens(&cfg),
+            effective_leaf_min_method_tokens(&cfg),
+            cfg.shingle_width,
+        )
+        .expect("preindex rust file");
+        let mut cache = BTreeMap::new();
+        cache.insert(blake3::hash(src.as_bytes()).to_hex().to_string(), pre);
+        let from_cache =
+            FleetLeafIndex::build_with_preindexed_rust(&[(&input, None)], &cfg, &cache);
+        assert_eq!(
+            direct.to_json_bytes().expect("direct json"),
+            from_cache.to_json_bytes().expect("cached json")
+        );
     }
 }
