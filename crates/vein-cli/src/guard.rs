@@ -14,7 +14,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
@@ -27,6 +27,11 @@ use vein_core::extract::check_lean_proof_soundness_tokens;
 use vein_core::fleet_index::{FleetLeafEntry, FleetLeafIndex, FleetTypeEntry};
 use vein_core::index::{AnalysisConfig, TestPolicy};
 use vein_core::mneme::{MnemeDecisionFilter, parse_mneme_decisions_json};
+use vein_core::nickel_drift::{
+    BUILTIN_CANONICAL_NICKEL_PATH, BUILTIN_CANONICAL_NICKEL_REPO, BUILTIN_CANONICAL_NICKEL_SOURCE,
+    NickelContractDriftFinding, extract_nickel_regex_contracts, find_nickel_contract_drifts,
+    plan_nickel_regex_repair, validate_nickel_syntax,
+};
 use vein_core::normalize::UnitKind;
 use vein_core::octet_api::{
     OctetSeamCheckConfig, OctetSeamDiagnostic, check_sources_against_fleet_index,
@@ -86,9 +91,14 @@ pub struct GuardArgs {
     pub verify_lean: bool,
 
     /// Atomically apply non-overlapping verified `suggested_repair` spans to `<FILE>`
-    /// after validating the resulting Rust file parses cleanly via `syn::parse_file`.
+    /// after validating the resulting source parses cleanly.
     #[arg(long)]
     pub fix: bool,
+
+    /// Read proposed file contents from stdin instead of disk, using `<FILE>` purely as the
+    /// logical path (allows pre-write guarding even before `<FILE>` exists on disk).
+    #[arg(long)]
+    pub stdin: bool,
 
     /// Emit structured JSON output.
     #[arg(long)]
@@ -286,10 +296,19 @@ pub fn run_guard_from_args(args: Vec<OsString>) -> Result<(), String> {
 pub fn run_guard(args: &GuardArgs) -> Result<(), String> {
     let started = Instant::now();
 
-    let file_meta = fs::metadata(&args.file)
-        .map_err(|e| format!("failed to stat {}: {e}", args.file.display()))?;
-    if !file_meta.is_file() {
-        return Err(format!("not a regular file: {}", args.file.display()));
+    if args.stdin && args.fix {
+        return Err(
+            "vein guard: --stdin cannot be combined with --fix (cannot modify stdin in-place)"
+                .to_owned(),
+        );
+    }
+
+    if !args.stdin {
+        let file_meta = fs::metadata(&args.file)
+            .map_err(|e| format!("failed to stat {}: {e}", args.file.display()))?;
+        if !file_meta.is_file() {
+            return Err(format!("not a regular file: {}", args.file.display()));
+        }
     }
 
     let file_display = args.file.display().to_string();
@@ -310,8 +329,17 @@ pub fn run_guard(args: &GuardArgs) -> Result<(), String> {
         return Ok(());
     };
 
-    let source = fs::read_to_string(&args.file)
-        .map_err(|e| format!("failed to read {}: {e}", args.file.display()))?;
+    let source = if args.stdin {
+        let mut buf = String::new();
+        std::io::stdin()
+            .lock()
+            .read_to_string(&mut buf)
+            .map_err(|e| format!("failed to read stdin for {}: {e}", args.file.display()))?;
+        buf
+    } else {
+        fs::read_to_string(&args.file)
+            .map_err(|e| format!("failed to read {}: {e}", args.file.display()))?
+    };
 
     if vein_core::is_generated_source(&source) {
         let report = GuardReport {
@@ -353,20 +381,34 @@ pub fn run_guard(args: &GuardArgs) -> Result<(), String> {
         suppressed_count += dup_suppressed;
     }
 
-    // 2. Fast weaker semantic-drift check for Rust files against enclosing repo and FleetLeafIndex.
-    if lang == SourceLanguage::Rust {
-        let drift_ctx = GuardDriftContext {
-            repo_root: &repo_root,
-            repo_name: &repo_name,
-            rel_path: &rel_path,
-            source: &source,
-            verify_lean: args.verify_lean,
-            fleet_index: fleet_index.as_ref(),
-            decisions: decisions.as_ref(),
-        };
-        let (drift_findings, drift_suppressed) = check_guard_weaker_drift(&drift_ctx)?;
-        findings.extend(drift_findings);
-        suppressed_count += drift_suppressed;
+    // 2. Fast weaker semantic-drift check against enclosing repo, FleetLeafIndex, or Nickel baselines.
+    match lang {
+        SourceLanguage::Rust => {
+            let drift_ctx = GuardDriftContext {
+                repo_root: &repo_root,
+                repo_name: &repo_name,
+                rel_path: &rel_path,
+                source: &source,
+                verify_lean: args.verify_lean,
+                fleet_index: fleet_index.as_ref(),
+                decisions: decisions.as_ref(),
+            };
+            let (drift_findings, drift_suppressed) = check_guard_weaker_drift(&drift_ctx)?;
+            findings.extend(drift_findings);
+            suppressed_count += drift_suppressed;
+        }
+        SourceLanguage::Nickel => {
+            let (ncl_findings, ncl_suppressed) = check_guard_nickel_weaker_drift(
+                &repo_root,
+                &repo_name,
+                &rel_path,
+                &source,
+                decisions.as_ref(),
+            )?;
+            findings.extend(ncl_findings);
+            suppressed_count += ncl_suppressed;
+        }
+        _ => {}
     }
 
     let duplicate_count = findings
@@ -376,11 +418,7 @@ pub fn run_guard(args: &GuardArgs) -> Result<(), String> {
     let weaker_drift_count = findings.iter().filter(|f| f.kind == "weaker-drift").count();
 
     let (applied_fixes, applied_fix_details) = if args.fix {
-        let applied = if lang == SourceLanguage::Rust {
-            apply_guard_fixes(&args.file, &source, &findings)?
-        } else {
-            Vec::new()
-        };
+        let applied = apply_guard_fixes(&args.file, lang, &source, &findings)?;
         let count = applied.len();
         (Some(count), Some(applied))
     } else {
@@ -447,6 +485,7 @@ pub fn run_guard(args: &GuardArgs) -> Result<(), String> {
 
 fn apply_guard_fixes(
     file_path: &Path,
+    lang: SourceLanguage,
     source: &str,
     findings: &[GuardFinding],
 ) -> Result<Vec<GuardAppliedFix>, String> {
@@ -514,12 +553,25 @@ fn apply_guard_fixes(
     }
     patched.push_str(&source[cursor..]);
 
-    vein_core::validate_rust_syntax(&patched).map_err(|e| {
-        format!(
-            "vein guard --fix refused to write invalid Rust to {}: {e}",
-            file_path.display()
-        )
-    })?;
+    match lang {
+        SourceLanguage::Rust => {
+            vein_core::validate_rust_syntax(&patched).map_err(|e| {
+                format!(
+                    "vein guard --fix refused to write invalid Rust to {}: {e}",
+                    file_path.display()
+                )
+            })?;
+        }
+        SourceLanguage::Nickel => {
+            validate_nickel_syntax(&patched).map_err(|e| {
+                format!(
+                    "vein guard --fix refused to write invalid Nickel to {}: {e}",
+                    file_path.display()
+                )
+            })?;
+        }
+        _ => {}
+    }
 
     atomic_write_file(file_path, patched.as_bytes())?;
     Ok(repairs)
@@ -604,11 +656,41 @@ fn load_guard_fleet_index(explicit: Option<&Path>) -> Result<Option<FleetLeafInd
     Ok(None)
 }
 
+fn canonicalize_logical_path(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    let mut suffix: Vec<OsString> = Vec::new();
+    let mut cursor = abs.as_path();
+    while !cursor.exists() {
+        let Some(name) = cursor.file_name() else {
+            break;
+        };
+        suffix.push(name.to_os_string());
+        let Some(parent) = cursor.parent() else {
+            break;
+        };
+        cursor = parent;
+    }
+    let mut base = canonical_or_self(cursor);
+    for comp in suffix.into_iter().rev() {
+        base.push(comp);
+    }
+    base
+}
+
 fn resolve_guard_repo_context(
     file: &Path,
     explicit_repo: Option<&Path>,
 ) -> Result<(PathBuf, String, String), String> {
-    let file_canon = canonical_or_self(file);
+    let file_canon = canonicalize_logical_path(file);
     let repo_root = if let Some(dir) = explicit_repo {
         if !dir.is_dir() {
             return Err(format!("--repo path is not a directory: {}", dir.display()));
@@ -865,7 +947,11 @@ fn check_guard_weaker_drift(
         include_tests: false,
         excludes: Vec::new(),
     };
-    let walked = walk_source_files(ctx.repo_root, &walk_opts, &rust_only)?;
+    let walked = if ctx.repo_root.is_dir() {
+        walk_source_files(ctx.repo_root, &walk_opts, &rust_only)?
+    } else {
+        Vec::new()
+    };
 
     let mut sources: Vec<(String, String, String)> = Vec::with_capacity(walked.len() + 1);
     let mut saw_edited = false;
@@ -1212,6 +1298,141 @@ fn check_guard_weaker_drift(
             });
         }
     }
+
+    Ok((out, suppressed))
+}
+
+fn check_guard_nickel_weaker_drift(
+    repo_root: &Path,
+    repo_name: &str,
+    rel_path: &str,
+    source: &str,
+    decisions: Option<&MnemeDecisionFilter>,
+) -> Result<(Vec<GuardFinding>, usize), String> {
+    // Fast-path: if the edited `.ncl` file defines no anchored regex contracts, skip walking.
+    let edited_contracts = extract_nickel_regex_contracts(repo_name, rel_path, source);
+    if edited_contracts.is_empty() {
+        return Ok((Vec::new(), 0));
+    }
+
+    let nickel_only = BTreeSet::from([SourceLanguage::Nickel]);
+    let walk_opts = WalkOptions {
+        include_tests: false,
+        excludes: Vec::new(),
+    };
+    let walked = if repo_root.is_dir() {
+        walk_source_files(repo_root, &walk_opts, &nickel_only)?
+    } else {
+        Vec::new()
+    };
+
+    let mut sibling_sources: Vec<(String, String, String)> = Vec::with_capacity(walked.len() + 1);
+    let mut saw_edited = false;
+    for (file, _) in walked {
+        if file.rel_path == rel_path {
+            sibling_sources.push((repo_name.to_owned(), rel_path.to_owned(), source.to_owned()));
+            saw_edited = true;
+        } else {
+            sibling_sources.push((repo_name.to_owned(), file.rel_path, file.source));
+        }
+    }
+    if !saw_edited {
+        sibling_sources.push((repo_name.to_owned(), rel_path.to_owned(), source.to_owned()));
+    }
+
+    let mut out = Vec::new();
+    let mut suppressed = 0usize;
+    let mut seen_sites: BTreeSet<(String, String, usize, String)> = BTreeSet::new();
+
+    let mut absorb = |drift_findings: Vec<NickelContractDriftFinding>| {
+        for f in drift_findings {
+            if f.relation != DriftRelation::StrictlyWeaker {
+                continue;
+            }
+            if f.drift_repo != repo_name || f.drift_path != rel_path {
+                continue;
+            }
+            let site_key = (
+                f.drift_repo.clone(),
+                f.drift_path.clone(),
+                f.drift_line,
+                f.drift_symbol.clone(),
+            );
+            if !seen_sites.insert(site_key) {
+                continue;
+            }
+            if let Some(filter) = decisions
+                && (filter.matches_site(&f.drift_repo, &f.drift_path, &f.drift_symbol)
+                    || filter.matches_site(
+                        &f.canonical_repo,
+                        &f.canonical_path,
+                        &f.canonical_symbol,
+                    ))
+            {
+                suppressed += 1;
+                continue;
+            }
+            let repair =
+                plan_nickel_regex_repair(source, &f.drift_symbol, f.drift_line, &f.canonical_regex);
+            let repair_note = repair
+                .as_ref()
+                .map(|r| format!("; suggested repair: `{}`", r.replacement))
+                .unwrap_or_default();
+            out.push(GuardFinding {
+                kind: "weaker-drift".to_owned(),
+                symbol: f.drift_symbol.clone(),
+                line: f.drift_line,
+                end_line: None,
+                message: format!(
+                    "Nickel contract `{}` (`{}`) is strictly weaker than canonical `{}` (`{}`) at {}:{}; witness={:?}{repair_note}",
+                    f.drift_symbol,
+                    f.drift_regex,
+                    f.canonical_symbol,
+                    f.canonical_regex,
+                    f.canonical_path,
+                    f.canonical_line,
+                    f.witness,
+                ),
+                canonical_import: None,
+                crate_name: None,
+                package_name: None,
+                canonical_symbol: Some(f.canonical_symbol),
+                canonical_path: Some(f.canonical_path),
+                kamacite_function_address: None,
+                mir_hash: None,
+                jaccard: None,
+                counterexample: None,
+                full_input_witness: Some(f.witness),
+                repair_kind: repair.as_ref().map(|_| "tighten-nickel-regex".to_owned()),
+                suggested_repair: repair.map(|r| GuardRepairSpan {
+                    start_byte: r.start_byte,
+                    end_byte: r.end_byte,
+                    replacement: r.replacement,
+                    description: r.description,
+                }),
+                lean_verified: None,
+            });
+        }
+    };
+
+    // (a) Compare against sibling `.ncl` files in `repo_root` (prefer repo canonicals first).
+    if sibling_sources.len() >= 2 {
+        let sibling_report = find_nickel_contract_drifts(&sibling_sources);
+        absorb(sibling_report.findings);
+    }
+
+    // (b) Compare against built-in canonical lowercase domain baselines so even a 1-file
+    //     repo or `--stdin` pre-write check catches `^[0-9a-fA-F]{64}$` immediately.
+    let builtin_sources = vec![
+        (repo_name.to_owned(), rel_path.to_owned(), source.to_owned()),
+        (
+            BUILTIN_CANONICAL_NICKEL_REPO.to_owned(),
+            BUILTIN_CANONICAL_NICKEL_PATH.to_owned(),
+            BUILTIN_CANONICAL_NICKEL_SOURCE.to_owned(),
+        ),
+    ];
+    let builtin_report = find_nickel_contract_drifts(&builtin_sources);
+    absorb(builtin_report.findings);
 
     Ok((out, suppressed))
 }

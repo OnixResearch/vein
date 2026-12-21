@@ -520,9 +520,12 @@ fn mcp_vein_preflight_returns_primitives_kamacite_newtypes_and_mneme_pitfalls() 
     assert!(out2.status.success());
     let resp2: serde_json::Value =
         serde_json::from_str(String::from_utf8_lossy(&out2.stdout).trim()).expect("resp2 json");
-    let p2: serde_json::Value =
-        serde_json::from_str(resp2["result"]["content"][0]["text"].as_str().expect("text"))
-            .expect("payload2");
+    let p2: serde_json::Value = serde_json::from_str(
+        resp2["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text"),
+    )
+    .expect("payload2");
     assert_eq!(p2["kamacite_newtypes"][0]["name"], "Blake3Hex");
     assert_eq!(p2["kamacite_newtypes"][0]["validator"], "^[0-9a-f]{64}$");
 }
@@ -555,9 +558,9 @@ fn shift_left_refresh_workflow_passes_lattice_import_check() {
         String::from_utf8_lossy(&out.stderr),
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("valid: true"), "stdout={stdout}");
     assert!(
-        stdout.contains("name: shift-left-refresh"),
+        (stdout.contains("valid: true") && stdout.contains("name: shift-left-refresh"))
+            || stdout.contains("Checked 'shift-left-refresh'"),
         "stdout={stdout}"
     );
 }

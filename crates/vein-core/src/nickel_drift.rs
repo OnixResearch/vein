@@ -1245,21 +1245,30 @@ pub fn extract_nickel_regex_contracts(
 // ---------------------------------------------------------------------------
 
 const GENERIC_CONTRACT_STEMS: &[&str] = &[
+    "canonical",
     "check",
     "contract",
+    "default",
+    "empty",
     "field",
     "is",
     "match",
+    "name",
     "non",
     "nonempty",
+    "optional",
     "pat",
     "pattern",
     "pred",
     "predicate",
+    "raw",
     "re",
     "regex",
+    "safe",
     "str",
+    "strict",
     "string",
+    "text",
     "type",
     "valid",
     "validate",
@@ -1319,7 +1328,10 @@ fn is_digest64_contract(stems: &[String], canon: &str) -> bool {
     }) || canon.contains("blake3")
         || canon.contains("sha256")
         || canon.contains("hex64")
-        || (stems.iter().any(|s| s == "hex") && stems.iter().any(|s| s == "64" || s == "hash"))
+        || (stems.iter().any(|s| s == "hex")
+            && stems
+                .iter()
+                .any(|s| s == "64" || s == "hash" || s == "identity"))
 }
 
 /// Determine whether two Nickel contract bindings are domain-aligned, returning their
@@ -1524,6 +1536,252 @@ pub fn find_nickel_contract_drifts(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Built-in Canonical Baselines, Regex Repair Planning & Syntax Validation
+// ---------------------------------------------------------------------------
+
+/// Virtual repository label for built-in canonical lowercase Nickel domain baselines.
+pub const BUILTIN_CANONICAL_NICKEL_REPO: &str = "vein-builtin";
+
+/// Virtual path label for built-in canonical lowercase Nickel domain baselines.
+pub const BUILTIN_CANONICAL_NICKEL_PATH: &str = "<builtin:canonical-domains.ncl>";
+
+/// Built-in canonical lowercase domain regex contracts used by `vein guard` so even a
+/// single-file repository catches weaker uppercase-hex drift immediately.
+pub const BUILTIN_CANONICAL_NICKEL_SOURCE: &str = "{\n  Blake3Hex = std.contract.from_predicate (std.string.is_match \"^[0-9a-f]{64}$\"),\n  B3Digest = std.contract.from_predicate (std.string.is_match \"^b3:[0-9a-f]{64}$\"),\n}\n";
+
+/// Exact byte-span source edit replacing a weaker Nickel regex literal with a stricter
+/// canonical anchored regex literal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NickelRegexRepair {
+    pub start_byte: usize,
+    pub end_byte: usize,
+    pub replacement: String,
+    pub description: String,
+}
+
+fn format_ncl_string_literal(existing_raw: &str, new_pattern: &str) -> String {
+    if let Some(after_m) = existing_raw.strip_prefix('m') {
+        let mut percents = after_m.bytes().take_while(|&b| b == b'%').count();
+        if percents > 0 && after_m.get(percents..).is_some_and(|s| s.starts_with('"')) {
+            while new_pattern.contains(&format!("\"{}", "%".repeat(percents)))
+                || new_pattern.contains(&format!("{}{{", "%".repeat(percents)))
+            {
+                percents += 1;
+            }
+            let pct = "%".repeat(percents);
+            return format!("m{pct}\"{new_pattern}\"{pct}");
+        }
+    }
+    let mut escaped = String::with_capacity(new_pattern.len() + 2);
+    escaped.push('"');
+    let chars: Vec<char> = new_pattern.chars().collect();
+    for (idx, &ch) in chars.iter().enumerate() {
+        match ch {
+            '\\' => escaped.push_str("\\\\"),
+            '"' => escaped.push_str("\\\""),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            '%' if chars.get(idx + 1) == Some(&'{') => escaped.push_str("\\%"),
+            other => escaped.push(other),
+        }
+    }
+    escaped.push('"');
+    escaped
+}
+
+fn find_single_is_match_regex_span(
+    rhs: &[NclTok],
+    let_string_spans: &BTreeMap<String, (usize, usize)>,
+) -> Option<(usize, usize)> {
+    if rhs.iter().any(|t| t.is_punct("!") || t.is_punct("||")) {
+        return None;
+    }
+    if rhs.iter().any(|t| t.as_ident() == Some("length")) {
+        return None;
+    }
+    let mut found: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0usize;
+    while i + 5 < rhs.len() {
+        if rhs[i].as_ident() == Some("std")
+            && rhs[i + 1].is_punct(".")
+            && rhs[i + 2].as_ident() == Some("string")
+            && rhs[i + 3].is_punct(".")
+            && rhs[i + 4].as_ident() == Some("is_match")
+        {
+            let arg = &rhs[i + 5];
+            let span = if arg.as_str().is_some() {
+                Some((arg.start, arg.end))
+            } else if let Some(ident) = arg.as_ident() {
+                let_string_spans.get(ident).copied()
+            } else {
+                None
+            };
+            found.push(span?);
+            i += 6;
+            continue;
+        }
+        i += 1;
+    }
+    if found.len() != 1 {
+        return None;
+    }
+    found.into_iter().next()
+}
+
+/// Plan a 1-line byte-span replacement tightening the anchored regex literal inside
+/// Nickel contract binding `(symbol, line)` to `canonical_regex`.
+///
+/// Returns `None` fail-closed if `canonical_regex` is outside the supported anchored ASCII
+/// regex fragment or the target literal span cannot be resolved unambiguously.
+pub fn plan_nickel_regex_repair(
+    source: &str,
+    symbol: &str,
+    line: usize,
+    canonical_regex: &str,
+) -> Option<NickelRegexRepair> {
+    parse_anchored_regex_ast(canonical_regex)?;
+    let toks = lex_ncl(source);
+    let mut let_string_spans: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+
+    let mut i = 0usize;
+    while i < toks.len() {
+        let binding = if toks[i].is_kw("let") {
+            let mut j = i + 1;
+            if toks.get(j).is_some_and(|t| t.is_kw("rec")) {
+                j += 1;
+            }
+            if let Some(name_tok) = toks.get(j)
+                && let Some(sym) = name_tok.as_ident()
+                && let Some(eq_idx) = find_ncl_binding_eq(&toks, j + 1)
+            {
+                Some((sym, name_tok.line, eq_idx + 1, true))
+            } else {
+                None
+            }
+        } else if let Some(sym) = toks[i].as_ident()
+            && can_start_ncl_record_field(i.checked_sub(1).and_then(|p| toks.get(p)))
+            && let Some(eq_idx) = find_ncl_binding_eq(&toks, i + 1)
+        {
+            Some((sym, toks[i].line, eq_idx + 1, false))
+        } else {
+            None
+        };
+
+        if let Some((sym, bind_line, rhs_start, is_let)) = binding {
+            let rhs_end = find_ncl_rhs_end(&toks, rhs_start, is_let);
+            let rhs = toks.get(rhs_start..rhs_end).unwrap_or_default();
+            if rhs.len() == 1 && rhs[0].as_str().is_some() {
+                let_string_spans.insert(sym.to_owned(), (rhs[0].start, rhs[0].end));
+            } else if sym == symbol && bind_line == line {
+                let (start_byte, end_byte) =
+                    find_single_is_match_regex_span(rhs, &let_string_spans)?;
+                let existing_raw = source.get(start_byte..end_byte)?;
+                let replacement = format_ncl_string_literal(existing_raw, canonical_regex);
+                return Some(NickelRegexRepair {
+                    start_byte,
+                    end_byte,
+                    replacement,
+                    description: format!(
+                        "tighten `{symbol}` regex literal to canonical `{canonical_regex}`"
+                    ),
+                });
+            }
+        }
+        i += 1;
+    }
+
+    None
+}
+
+/// Pure, zero-I/O structural syntax validator for `.ncl` files (verifies terminated plain
+/// and multiline string literals and balanced `()`, `{}`, `[]` delimiters).
+pub fn validate_nickel_syntax(source: &str) -> Result<(), String> {
+    let bytes = source.as_bytes();
+    let mut i = 0usize;
+    let mut line = 1usize;
+    let mut stack: Vec<(char, usize)> = Vec::new();
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\n' {
+            line += 1;
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'm' && bytes.get(i + 1) == Some(&b'%') {
+            if let Some((end, _)) = lex_ncl_multiline_string(source, i) {
+                if let Some(span) = source.get(i..end) {
+                    line += span.bytes().filter(|&x| x == b'\n').count();
+                }
+                i = end;
+                continue;
+            }
+            return Err(format!(
+                "Nickel syntax error: unterminated multiline string starting at line {line}"
+            ));
+        }
+        if b == b'"' {
+            if let Some((end, _)) = lex_ncl_plain_string(source, i) {
+                if let Some(span) = source.get(i..end) {
+                    line += span.bytes().filter(|&x| x == b'\n').count();
+                }
+                i = end;
+                continue;
+            }
+            return Err(format!(
+                "Nickel syntax error: unterminated string literal starting at line {line}"
+            ));
+        }
+        match b {
+            b'(' => stack.push((')', line)),
+            b'{' => stack.push(('}', line)),
+            b'[' => stack.push((']', line)),
+            b')' | b'}' | b']' => {
+                let got = char::from(b);
+                match stack.pop() {
+                    Some((expected, _)) if expected == got => {}
+                    Some((expected, open_line)) => {
+                        return Err(format!(
+                            "Nickel syntax error: mismatched delimiter `{got}` at line {line} (expected `{expected}` for delimiter opened at line {open_line})"
+                        ));
+                    }
+                    None => {
+                        return Err(format!(
+                            "Nickel syntax error: unexpected closing delimiter `{got}` at line {line}"
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+        let ch_len = source
+            .get(i..)
+            .and_then(|s| s.chars().next())
+            .map_or(1, char::len_utf8);
+        i += ch_len;
+    }
+
+    if let Some((expected, open_line)) = stack.pop() {
+        return Err(format!(
+            "Nickel syntax error: unclosed delimiter (expected `{expected}` for delimiter opened at line {open_line})"
+        ));
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1628,5 +1886,123 @@ mod tests {
         assert_eq!(report.equivalent_count, 1);
         assert_eq!(report.strictly_weaker_count, 0);
         assert!(report.findings.is_empty());
+    }
+
+    #[test]
+    fn generic_modifier_stems_do_not_false_pair_safe_argument_and_safe_executable() {
+        let sources = vec![
+            (
+                "kamacite".to_owned(),
+                "domain/exec.ncl".to_owned(),
+                "{\n  SafeArgument = std.contract.from_predicate (std.string.is_match \"^[-A-Za-z0-9._/+=:@]+$\"),\n  SafeExecutable = std.contract.from_predicate (std.string.is_match \"^[A-Za-z0-9._/-]+$\"),\n  CanonicalName = std.contract.from_predicate (std.string.is_match \"^[a-z0-9_-]+$\"),\n  ValidName = std.contract.from_predicate (std.string.is_match \"^[a-zA-Z0-9_-]+$\"),\n  RawText = std.contract.from_predicate (std.string.is_match \"^[a-z]+$\"),\n  StrictText = std.contract.from_predicate (std.string.is_match \"^[a-z0-9]+$\"),\n}\n"
+                    .to_owned(),
+            ),
+        ];
+
+        let report = find_nickel_contract_drifts(&sources);
+        assert_eq!(report.contracts_extracted, 6);
+        assert_eq!(
+            report.pairs_compared, 0,
+            "generic modifier stems must not pair unrelated contracts: {:?}",
+            report.findings
+        );
+        assert!(report.findings.is_empty());
+    }
+
+    #[test]
+    fn genuine_domain_pairs_remain_detected_with_concrete_witnesses() {
+        let sources = vec![
+            (
+                "canonical".to_owned(),
+                "domains.ncl".to_owned(),
+                "{\n  Blake3Hex = std.contract.from_predicate (std.string.is_match \"^[0-9a-f]{64}$\"),\n  B3Digest = std.contract.from_predicate (std.string.is_match \"^b3:[0-9a-f]{64}$\"),\n  StableId = std.contract.from_predicate (std.string.is_match \"^[a-z][a-z0-9_-]{1,63}$\"),\n  ChangeSlug = std.contract.from_predicate (std.string.is_match \"^[a-z0-9][a-z0-9-]{0,62}$\"),\n  RepoSlug = std.contract.from_predicate (std.string.is_match \"^[a-z0-9][a-z0-9._-]{0,62}$\"),\n  GitRevision = std.contract.from_predicate (std.string.is_match \"^[0-9a-f]{7,40}$\"),\n}\n"
+                    .to_owned(),
+            ),
+            (
+                "downstream".to_owned(),
+                "contracts.ncl".to_owned(),
+                "{\n  Blake3HexContract = std.contract.from_predicate (std.string.is_match \"^[0-9a-fA-F]{64}$\"),\n  HexIdentity = std.contract.from_predicate (std.string.is_match \"^[0-9a-fA-F]{64}$\"),\n  Digest = std.contract.from_predicate (std.string.is_match \"^b3:[0-9a-fA-F]{64}$\"),\n  StableIdContract = std.contract.from_predicate (std.string.is_match \"^[a-z0-9_-]+$\"),\n  ChangeSlugContract = std.contract.from_predicate (std.string.is_match \"^[a-z0-9-]+$\"),\n  RepoSlugContract = std.contract.from_predicate (std.string.is_match \"^[a-z0-9._-]+$\"),\n  GitRevisionContract = std.contract.from_predicate (std.string.is_match \"^[0-9a-fA-F]{7,40}$\"),\n}\n"
+                    .to_owned(),
+            ),
+        ];
+
+        let report = find_nickel_contract_drifts(&sources);
+        let blake3_finding = report
+            .findings
+            .iter()
+            .find(|f| {
+                f.canonical_symbol == "Blake3Hex"
+                    && f.drift_symbol == "Blake3HexContract"
+                    && f.relation == DriftRelation::StrictlyWeaker
+            })
+            .expect("Blake3Hex vs Blake3HexContract strictly-weaker finding");
+        assert_eq!(blake3_finding.witness, "A".repeat(64));
+
+        assert!(
+            report.findings.iter().any(|f| {
+                f.canonical_symbol == "Blake3Hex"
+                    && f.drift_symbol == "HexIdentity"
+                    && f.relation == DriftRelation::StrictlyWeaker
+                    && f.witness == "A".repeat(64)
+            }),
+            "expected Blake3Hex vs HexIdentity strictly-weaker finding"
+        );
+        assert!(
+            report.findings.iter().any(|f| {
+                f.canonical_symbol == "B3Digest"
+                    && f.drift_symbol == "Digest"
+                    && f.relation == DriftRelation::StrictlyWeaker
+                    && f.witness == format!("b3:{}", "A".repeat(64))
+            }),
+            "expected B3Digest vs Digest strictly-weaker finding"
+        );
+        for (canon, drift) in [
+            ("StableId", "StableIdContract"),
+            ("ChangeSlug", "ChangeSlugContract"),
+            ("RepoSlug", "RepoSlugContract"),
+            ("GitRevision", "GitRevisionContract"),
+        ] {
+            assert!(
+                report.findings.iter().any(|f| {
+                    f.canonical_symbol == canon
+                        && f.drift_symbol == drift
+                        && f.relation == DriftRelation::StrictlyWeaker
+                        && !f.witness.is_empty()
+                }),
+                "expected {canon} vs {drift} strictly-weaker finding"
+            );
+        }
+    }
+
+    #[test]
+    fn plan_nickel_regex_repair_tightens_plain_and_multiline_literals_and_validates_syntax() {
+        let plain_src = "{\n  Blake3Hex = std.contract.from_predicate (std.string.is_match \"^[0-9a-fA-F]{64}$\"),\n}\n";
+        let repair = plan_nickel_regex_repair(plain_src, "Blake3Hex", 2, "^[0-9a-f]{64}$")
+            .expect("plain regex repair");
+        assert_eq!(repair.replacement, "\"^[0-9a-f]{64}$\"");
+        let patched = format!(
+            "{}{}{}",
+            &plain_src[..repair.start_byte],
+            repair.replacement,
+            &plain_src[repair.end_byte..]
+        );
+        assert!(patched.contains("\"^[0-9a-f]{64}$\""));
+        assert!(validate_nickel_syntax(&patched).is_ok());
+
+        let multi_src = "{\n  B3Digest = std.contract.from_predicate (std.string.is_match m%\"^b3:[0-9a-fA-F]{64}$\"%),\n}\n";
+        let m_repair = plan_nickel_regex_repair(multi_src, "B3Digest", 2, "^b3:[0-9a-f]{64}$")
+            .expect("multiline regex repair");
+        assert_eq!(m_repair.replacement, "m%\"^b3:[0-9a-f]{64}$\"%");
+        let m_patched = format!(
+            "{}{}{}",
+            &multi_src[..m_repair.start_byte],
+            m_repair.replacement,
+            &multi_src[m_repair.end_byte..]
+        );
+        assert!(validate_nickel_syntax(&m_patched).is_ok());
+
+        assert!(validate_nickel_syntax("{ a = \"unterminated }").is_err());
+        assert!(validate_nickel_syntax("{ a = (1 + 2] }").is_err());
+        assert!(validate_nickel_syntax("{ a = 1").is_err());
     }
 }
