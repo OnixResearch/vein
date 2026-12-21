@@ -11,6 +11,7 @@
 //!    `--verify-lean`).
 //! 3. Honors `--mneme-decisions` so human-rejected seams/drifts never nag.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
@@ -42,7 +43,7 @@ use vein_core::octet_api::{
 };
 use vein_core::semantic_drift::{
     DriftCandidate, DriftConfidenceInput, DriftRelation, DriftSite, RustDriftRepairPlan,
-    SemanticDriftConfig, SemanticDriftFinding, classify_drift_probes,
+    SemanticDriftConfig, SemanticDriftFinding, classify_drift_probes, drift_probe_fingerprint,
     find_fleet_drift_candidates_for_source, find_semantic_drift_candidates_from_groups,
     has_domain_name_affinity, is_high_confidence_drift_with_affinity, is_length_constant_only_diff,
     parse_bv_decide_counterexample, plan_fleet_primitive_delegation_repair,
@@ -50,6 +51,7 @@ use vein_core::semantic_drift::{
 };
 use vein_core::valence_cache::{ProvenanceBadges, ValenceProofCache};
 
+use crate::cache::DriftProbeCache;
 use crate::walk::{WalkOptions, canonical_or_self, resolve_repo_name, walk_source_files};
 
 /// Schema version for `vein guard --json` reports.
@@ -119,6 +121,11 @@ pub struct GuardArgs {
     #[arg(long)]
     pub stdin: bool,
 
+    /// Optional Unix socket path of a resident `vein daemon` to query in `<2ms`;
+    /// falls back gracefully to local in-process analysis if missing or unreachable.
+    #[arg(long, value_name = "PATH")]
+    pub daemon_socket: Option<PathBuf>,
+
     /// Emit structured JSON output.
     #[arg(long)]
     pub json: bool,
@@ -142,6 +149,61 @@ impl GuardRepairSpan {
             "description": self.description,
         })
     }
+
+    fn from_json(val: &serde_json::Value) -> Result<Self, String> {
+        let obj = val
+            .as_object()
+            .ok_or_else(|| "suggested_repair must be a JSON object".to_owned())?;
+        let start_byte = json_usize(obj, "start_byte")?;
+        let end_byte = json_usize(obj, "end_byte")?;
+        let replacement = json_str(obj, "replacement")?;
+        let description = json_str(obj, "description")?;
+        Ok(Self {
+            start_byte,
+            end_byte,
+            replacement,
+            description,
+        })
+    }
+}
+
+fn json_usize(obj: &serde_json::Map<String, serde_json::Value>, key: &str) -> Result<usize, String> {
+    let raw = obj
+        .get(key)
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| format!("missing or non-integer `{key}`"))?;
+    usize::try_from(raw).map_err(|_| format!("`{key}` overflows usize"))
+}
+
+fn json_opt_usize(obj: &serde_json::Map<String, serde_json::Value>, key: &str) -> Option<usize> {
+    obj.get(key)
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok())
+}
+
+fn json_str(obj: &serde_json::Map<String, serde_json::Value>, key: &str) -> Result<String, String> {
+    obj.get(key)
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| format!("missing or non-string `{key}`"))
+}
+
+fn json_opt_str(obj: &serde_json::Map<String, serde_json::Value>, key: &str) -> Option<String> {
+    obj.get(key)
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+}
+
+fn json_opt_str_vec(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Option<Vec<String>> {
+    let arr = obj.get(key)?.as_array()?;
+    Some(
+        arr.iter()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect(),
+    )
 }
 
 /// One finding emitted by `vein guard`.
@@ -242,6 +304,48 @@ impl GuardFinding {
         }
         serde_json::Value::Object(map)
     }
+
+    fn from_json(val: &serde_json::Value) -> Result<Self, String> {
+        let obj = val
+            .as_object()
+            .ok_or_else(|| "guard finding must be a JSON object".to_owned())?;
+        let suggested_repair = match obj.get("suggested_repair") {
+            Some(v) if !v.is_null() => Some(GuardRepairSpan::from_json(v)?),
+            _ => None,
+        };
+        let provenance_badges = obj
+            .get("provenance_badges")
+            .filter(|v| !v.is_null())
+            .and_then(|v| serde_json::from_value::<ProvenanceBadges>(v.clone()).ok());
+        Ok(Self {
+            kind: json_str(obj, "kind")?,
+            symbol: json_str(obj, "symbol")?,
+            line: json_usize(obj, "line")?,
+            end_line: json_opt_usize(obj, "end_line"),
+            message: json_str(obj, "message")?,
+            canonical_import: json_opt_str(obj, "canonical_import"),
+            crate_name: json_opt_str(obj, "crate_name"),
+            package_name: json_opt_str(obj, "package_name"),
+            canonical_symbol: json_opt_str(obj, "canonical_symbol"),
+            canonical_path: json_opt_str(obj, "canonical_path"),
+            kamacite_function_address: json_opt_str(obj, "kamacite_function_address"),
+            mir_hash: json_opt_str(obj, "mir_hash"),
+            jaccard: obj.get("jaccard").and_then(serde_json::Value::as_f64),
+            counterexample: json_opt_str(obj, "counterexample"),
+            full_input_witness: json_opt_str(obj, "full_input_witness"),
+            repair_kind: json_opt_str(obj, "repair_kind"),
+            suggested_repair,
+            lean_verified: obj.get("lean_verified").and_then(serde_json::Value::as_bool),
+            effect_mask: obj
+                .get("effect_mask")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok()),
+            effect_names: json_opt_str_vec(obj, "effect_names"),
+            effect_witness_chain: json_opt_str(obj, "effect_witness_chain"),
+            onix_replacement_hint: json_opt_str(obj, "onix_replacement_hint"),
+            provenance_badges,
+        })
+    }
 }
 
 /// Record of one verified repair span applied by `vein guard --fix`.
@@ -287,7 +391,7 @@ pub struct GuardReport {
 }
 
 impl GuardReport {
-    fn to_json(&self) -> serde_json::Value {
+    pub(crate) fn to_json(&self) -> serde_json::Value {
         let findings: Vec<serde_json::Value> =
             self.findings.iter().map(GuardFinding::to_json).collect();
         let mut map = serde_json::Map::new();
@@ -328,6 +432,208 @@ impl GuardReport {
         }
         serde_json::Value::Object(map)
     }
+
+    pub(crate) fn from_json(val: &serde_json::Value) -> Result<Self, String> {
+        let obj = val
+            .as_object()
+            .ok_or_else(|| "guard report must be a JSON object".to_owned())?;
+        if obj.get("mode").and_then(serde_json::Value::as_str) != Some("guard") {
+            return Err("unexpected daemon response: missing `mode: \"guard\"`".to_owned());
+        }
+        let schema_version = obj
+            .get("schema_version")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or_else(|| "missing or invalid `schema_version`".to_owned())?;
+        let findings_arr = obj
+            .get("findings")
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| "missing or non-array `findings`".to_owned())?;
+        let mut findings = Vec::with_capacity(findings_arr.len());
+        for item in findings_arr {
+            findings.push(GuardFinding::from_json(item)?);
+        }
+        Ok(Self {
+            schema_version,
+            mode: "guard",
+            file: json_str(obj, "file")?,
+            elapsed_ms: obj
+                .get("elapsed_ms")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0),
+            duplicate_count: json_usize(obj, "duplicate_count")?,
+            weaker_drift_count: json_usize(obj, "weaker_drift_count")?,
+            effect_leak_count: json_usize(obj, "effect_leak_count")?,
+            suppressed_count: json_usize(obj, "suppressed_count")?,
+            findings,
+            applied_fixes: None,
+            applied_fix_details: None,
+        })
+    }
+}
+
+/// Pre-loaded hot inputs for [`evaluate_guard_in_memory`], shared by both CLI `vein guard`
+/// and the resident `<2ms` Unix-socket `vein daemon`.
+pub(crate) struct GuardEvalInput<'a> {
+    pub file: &'a Path,
+    pub repo: Option<&'a Path>,
+    pub source: Option<&'a str>,
+    pub pure_scope: &'a [String],
+    pub verify_lean: bool,
+    pub fleet_index: Option<&'a FleetLeafIndex>,
+    pub external_effects: Option<&'a BTreeMap<String, (u32, Option<String>)>>,
+    pub valence_cache: Option<&'a ValenceProofCache>,
+    pub drift_probes: Option<&'a DriftProbeCache>,
+    pub decisions: Option<&'a MnemeDecisionFilter>,
+}
+
+/// Evaluate all `vein guard` checks (duplicate fleet primitives, weaker semantic drift,
+/// pure-scope transitive effect leaks, and Valence provenance badges) using pre-loaded
+/// in-memory indices.
+pub(crate) fn evaluate_guard_in_memory(input: &GuardEvalInput<'_>) -> Result<GuardReport, String> {
+    let started = Instant::now();
+    let file_display = input.file.display().to_string();
+
+    if input.source.is_none() {
+        let file_meta = fs::metadata(input.file)
+            .map_err(|e| format!("failed to stat {}: {e}", input.file.display()))?;
+        if !file_meta.is_file() {
+            return Err(format!("not a regular file: {}", input.file.display()));
+        }
+    }
+
+    let Some(lang) = guard_supported_language(input.file) else {
+        return Ok(GuardReport {
+            schema_version: GUARD_SCHEMA_VERSION,
+            mode: "guard",
+            file: file_display,
+            elapsed_ms: elapsed_millis(started),
+            duplicate_count: 0,
+            weaker_drift_count: 0,
+            effect_leak_count: 0,
+            suppressed_count: 0,
+            findings: Vec::new(),
+            applied_fixes: None,
+            applied_fix_details: None,
+        });
+    };
+
+    let source: Cow<'_, str> = match input.source {
+        Some(src) => Cow::Borrowed(src),
+        None => Cow::Owned(
+            fs::read_to_string(input.file)
+                .map_err(|e| format!("failed to read {}: {e}", input.file.display()))?,
+        ),
+    };
+
+    if vein_core::is_generated_source(&source) {
+        return Ok(GuardReport {
+            schema_version: GUARD_SCHEMA_VERSION,
+            mode: "guard",
+            file: file_display,
+            elapsed_ms: elapsed_millis(started),
+            duplicate_count: 0,
+            weaker_drift_count: 0,
+            effect_leak_count: 0,
+            suppressed_count: 0,
+            findings: Vec::new(),
+            applied_fixes: None,
+            applied_fix_details: None,
+        });
+    }
+
+    let (repo_root, repo_name, rel_path) = resolve_guard_repo_context(input.file, input.repo)?;
+
+    let mut findings = Vec::new();
+    let mut suppressed_count = 0usize;
+
+    // 1. Fast duplicate-primitive check against FleetLeafIndex.
+    if let Some(index) = input.fleet_index {
+        let dup_ctx = GuardDuplicateContext {
+            lang,
+            repo_name: &repo_name,
+            rel_path: &rel_path,
+            source: &source,
+            index,
+            decisions: input.decisions,
+            valence_cache: input.valence_cache,
+        };
+        let (dup_findings, dup_suppressed) = check_guard_duplicates(&dup_ctx);
+        findings.extend(dup_findings);
+        suppressed_count += dup_suppressed;
+    }
+
+    // 2. Fast weaker semantic-drift check against enclosing repo, FleetLeafIndex, or Nickel baselines.
+    match lang {
+        SourceLanguage::Rust => {
+            let drift_ctx = GuardDriftContext {
+                repo_root: &repo_root,
+                repo_name: &repo_name,
+                rel_path: &rel_path,
+                source: &source,
+                verify_lean: input.verify_lean,
+                fleet_index: input.fleet_index,
+                drift_probes: input.drift_probes,
+                decisions: input.decisions,
+                valence_cache: input.valence_cache,
+            };
+            let (drift_findings, drift_suppressed) = check_guard_weaker_drift(&drift_ctx)?;
+            findings.extend(drift_findings);
+            suppressed_count += drift_suppressed;
+
+            // 3. Fast direct + transitive effect-leak check for pure/core scopes (`*-core/src/` or `--pure-scope`).
+            let repo_qualified_path = format!("{repo_name}/{rel_path}");
+            let raw_file_path = normalize_path_slashes(input.file);
+            if is_pure_scope_path(&rel_path, input.pure_scope)
+                || is_pure_scope_path(&repo_qualified_path, input.pure_scope)
+                || is_pure_scope_path(&raw_file_path, input.pure_scope)
+            {
+                let (effect_findings, effect_suppressed) = check_guard_effect_leaks(
+                    &repo_name,
+                    &rel_path,
+                    &source,
+                    input.fleet_index,
+                    input.external_effects,
+                    input.decisions,
+                );
+                findings.extend(effect_findings);
+                suppressed_count += effect_suppressed;
+            }
+        }
+        SourceLanguage::Nickel => {
+            let (ncl_findings, ncl_suppressed) = check_guard_nickel_weaker_drift(
+                &repo_root,
+                &repo_name,
+                &rel_path,
+                &source,
+                input.decisions,
+            )?;
+            findings.extend(ncl_findings);
+            suppressed_count += ncl_suppressed;
+        }
+        _ => {}
+    }
+
+    let duplicate_count = findings
+        .iter()
+        .filter(|f| f.kind == "duplicate-primitive")
+        .count();
+    let weaker_drift_count = findings.iter().filter(|f| f.kind == "weaker-drift").count();
+    let effect_leak_count = findings.iter().filter(|f| f.kind == "effect-leak").count();
+
+    Ok(GuardReport {
+        schema_version: GUARD_SCHEMA_VERSION,
+        mode: "guard",
+        file: file_display,
+        elapsed_ms: elapsed_millis(started),
+        duplicate_count,
+        weaker_drift_count,
+        effect_leak_count,
+        suppressed_count,
+        findings,
+        applied_fixes: None,
+        applied_fix_details: None,
+    })
 }
 
 /// Parse `vein guard ...` arguments from `args` (starting with `"vein guard"` as argv[0])
@@ -337,10 +643,18 @@ pub fn run_guard_from_args(args: Vec<OsString>) -> Result<(), String> {
     run_guard(&parsed)
 }
 
+fn absolutize_for_daemon(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    }
+}
+
 /// Execute `vein guard` with parsed [`GuardArgs`].
 pub fn run_guard(args: &GuardArgs) -> Result<(), String> {
-    let started = Instant::now();
-
     if args.stdin && args.fix {
         return Err(
             "vein guard: --stdin cannot be combined with --fix (cannot modify stdin in-place)"
@@ -356,180 +670,119 @@ pub fn run_guard(args: &GuardArgs) -> Result<(), String> {
         }
     }
 
-    let file_display = args.file.display().to_string();
-    let Some(lang) = guard_supported_language(&args.file) else {
-        let report = GuardReport {
-            schema_version: GUARD_SCHEMA_VERSION,
-            mode: "guard",
-            file: file_display,
-            elapsed_ms: elapsed_millis(started),
-            duplicate_count: 0,
-            weaker_drift_count: 0,
-            effect_leak_count: 0,
-            suppressed_count: 0,
-            findings: Vec::new(),
-            applied_fixes: args.fix.then_some(0),
-            applied_fix_details: args.fix.then_some(Vec::new()),
-        };
-        emit_guard_report(&report, args.json)?;
-        return Ok(());
-    };
-
-    let source = if args.stdin {
+    let stdin_source = if args.stdin {
         let mut buf = String::new();
         std::io::stdin()
             .lock()
             .read_to_string(&mut buf)
             .map_err(|e| format!("failed to read stdin for {}: {e}", args.file.display()))?;
-        buf
+        Some(buf)
     } else {
-        fs::read_to_string(&args.file)
-            .map_err(|e| format!("failed to read {}: {e}", args.file.display()))?
+        None
     };
 
-    if vein_core::is_generated_source(&source) {
-        let report = GuardReport {
-            schema_version: GUARD_SCHEMA_VERSION,
-            mode: "guard",
-            file: file_display,
-            elapsed_ms: elapsed_millis(started),
-            duplicate_count: 0,
-            weaker_drift_count: 0,
-            effect_leak_count: 0,
-            suppressed_count: 0,
-            findings: Vec::new(),
-            applied_fixes: args.fix.then_some(0),
-            applied_fix_details: args.fix.then_some(Vec::new()),
-        };
-        emit_guard_report(&report, args.json)?;
-        return Ok(());
-    }
-
-    let decisions = load_guard_mneme_decisions(args.mneme_decisions.as_deref())?;
-    let fleet_index = load_guard_fleet_index(args.fleet_index.as_deref())?;
-    let valence_cache =
-        load_optional_valence_cache(args.valence_cache.as_deref())?.map(|(_, cache)| cache);
-
-    let (repo_root, repo_name, rel_path) =
-        resolve_guard_repo_context(&args.file, args.repo.as_deref())?;
-
-    let mut findings = Vec::new();
-    let mut suppressed_count = 0usize;
-
-    // 1. Fast duplicate-primitive check against FleetLeafIndex.
-    if let Some(index) = &fleet_index {
-        let dup_ctx = GuardDuplicateContext {
-            lang,
-            repo_name: &repo_name,
-            rel_path: &rel_path,
-            source: &source,
-            index,
-            decisions: decisions.as_ref(),
-            valence_cache: valence_cache.as_ref(),
-        };
-        let (dup_findings, dup_suppressed) = check_guard_duplicates(&dup_ctx);
-        findings.extend(dup_findings);
-        suppressed_count += dup_suppressed;
-    }
-
-    // 2. Fast weaker semantic-drift check against enclosing repo, FleetLeafIndex, or Nickel baselines.
-    match lang {
-        SourceLanguage::Rust => {
-            let drift_ctx = GuardDriftContext {
-                repo_root: &repo_root,
-                repo_name: &repo_name,
-                rel_path: &rel_path,
-                source: &source,
-                verify_lean: args.verify_lean,
-                fleet_index: fleet_index.as_ref(),
-                decisions: decisions.as_ref(),
-                valence_cache: valence_cache.as_ref(),
-            };
-            let (drift_findings, drift_suppressed) = check_guard_weaker_drift(&drift_ctx)?;
-            findings.extend(drift_findings);
-            suppressed_count += drift_suppressed;
-
-            // 3. Fast direct + transitive effect-leak check for pure/core scopes (`*-core/src/` or `--pure-scope`).
-            let repo_qualified_path = format!("{repo_name}/{rel_path}");
-            let raw_file_path = normalize_path_slashes(&args.file);
-            if is_pure_scope_path(&rel_path, &args.pure_scope)
-                || is_pure_scope_path(&repo_qualified_path, &args.pure_scope)
-                || is_pure_scope_path(&raw_file_path, &args.pure_scope)
-            {
-                let (effect_findings, effect_suppressed) = check_guard_effect_leaks(
-                    &repo_name,
-                    &rel_path,
-                    &source,
-                    fleet_index.as_ref(),
-                    decisions.as_ref(),
-                );
-                findings.extend(effect_findings);
-                suppressed_count += effect_suppressed;
+    // Fast path: forward to resident `vein daemon` over Unix socket when `--daemon-socket` is
+    // provided, falling back gracefully to local in-process evaluation on connection failure.
+    let mut report = if let Some(sock_path) = args.daemon_socket.as_deref() {
+        let abs_file = absolutize_for_daemon(&args.file);
+        let mut req = serde_json::Map::new();
+        req.insert("op".to_owned(), serde_json::json!("guard"));
+        req.insert(
+            "path".to_owned(),
+            serde_json::json!(abs_file.to_string_lossy().into_owned()),
+        );
+        if let Some(src) = stdin_source.as_deref() {
+            req.insert("source".to_owned(), serde_json::json!(src));
+        }
+        if let Some(repo) = args.repo.as_deref() {
+            let abs_repo = absolutize_for_daemon(repo);
+            req.insert(
+                "repo".to_owned(),
+                serde_json::json!(abs_repo.to_string_lossy().into_owned()),
+            );
+        }
+        if !args.pure_scope.is_empty() {
+            req.insert("pure_scope".to_owned(), serde_json::json!(args.pure_scope));
+        }
+        if args.verify_lean {
+            req.insert("verify_lean".to_owned(), serde_json::json!(true));
+        }
+        match crate::daemon::query_daemon_guard(sock_path, &serde_json::Value::Object(req))
+            .and_then(|val| GuardReport::from_json(&val))
+        {
+            Ok(mut remote) => {
+                remote.file = args.file.display().to_string();
+                Some(remote)
             }
+            Err(_) => None,
         }
-        SourceLanguage::Nickel => {
-            let (ncl_findings, ncl_suppressed) = check_guard_nickel_weaker_drift(
-                &repo_root,
-                &repo_name,
-                &rel_path,
-                &source,
-                decisions.as_ref(),
-            )?;
-            findings.extend(ncl_findings);
-            suppressed_count += ncl_suppressed;
-        }
-        _ => {}
-    }
-
-    let duplicate_count = findings
-        .iter()
-        .filter(|f| f.kind == "duplicate-primitive")
-        .count();
-    let weaker_drift_count = findings.iter().filter(|f| f.kind == "weaker-drift").count();
-    let effect_leak_count = findings.iter().filter(|f| f.kind == "effect-leak").count();
-
-    let (applied_fixes, applied_fix_details) = if args.fix {
-        let applied = apply_guard_fixes(&args.file, lang, &source, &findings)?;
-        let count = applied.len();
-        (Some(count), Some(applied))
     } else {
-        (None, None)
+        None
     };
 
-    let fixed_keys: BTreeSet<(&str, &str, usize)> = applied_fix_details
+    if report.is_none() {
+        let decisions = load_guard_mneme_decisions(args.mneme_decisions.as_deref())?;
+        let fleet_index = load_guard_fleet_index(args.fleet_index.as_deref())?;
+        let valence_cache =
+            load_optional_valence_cache(args.valence_cache.as_deref())?.map(|(_, cache)| cache);
+        let eval_input = GuardEvalInput {
+            file: &args.file,
+            repo: args.repo.as_deref(),
+            source: stdin_source.as_deref(),
+            pure_scope: &args.pure_scope,
+            verify_lean: args.verify_lean,
+            fleet_index: fleet_index.as_ref(),
+            external_effects: None,
+            valence_cache: valence_cache.as_ref(),
+            drift_probes: None,
+            decisions: decisions.as_ref(),
+        };
+        report = Some(evaluate_guard_in_memory(&eval_input)?);
+    }
+
+    let Some(mut report) = report else {
+        return Err("internal error: missing guard report".to_owned());
+    };
+
+    if args.fix {
+        let applied = if let Some(lang) = guard_supported_language(&args.file) {
+            let source = fs::read_to_string(&args.file)
+                .map_err(|e| format!("failed to read {}: {e}", args.file.display()))?;
+            if vein_core::is_generated_source(&source) {
+                Vec::new()
+            } else {
+                apply_guard_fixes(&args.file, lang, &source, &report.findings)?
+            }
+        } else {
+            Vec::new()
+        };
+        report.applied_fixes = Some(applied.len());
+        report.applied_fix_details = Some(applied);
+    }
+
+    let fixed_keys: BTreeSet<(&str, &str, usize)> = report
+        .applied_fix_details
         .as_deref()
         .unwrap_or(&[])
         .iter()
         .map(|f| (f.kind.as_str(), f.symbol.as_str(), f.line))
         .collect();
-    let remaining_duplicates = findings
+    let remaining_duplicates = report
+        .findings
         .iter()
         .filter(|f| {
             f.kind == "duplicate-primitive"
                 && !fixed_keys.contains(&(f.kind.as_str(), f.symbol.as_str(), f.line))
         })
         .count();
-    let remaining_weaker_drift = findings
+    let remaining_weaker_drift = report
+        .findings
         .iter()
         .filter(|f| {
             f.kind == "weaker-drift"
                 && !fixed_keys.contains(&(f.kind.as_str(), f.symbol.as_str(), f.line))
         })
         .count();
-
-    let report = GuardReport {
-        schema_version: GUARD_SCHEMA_VERSION,
-        mode: "guard",
-        file: file_display,
-        elapsed_ms: elapsed_millis(started),
-        duplicate_count,
-        weaker_drift_count,
-        effect_leak_count,
-        suppressed_count,
-        findings,
-        applied_fixes,
-        applied_fix_details,
-    };
 
     emit_guard_report(&report, args.json)?;
 
@@ -544,8 +797,11 @@ pub fn run_guard(args: &GuardArgs) -> Result<(), String> {
             "{remaining_weaker_drift} weaker semantic drift finding(s)"
         ));
     }
-    if args.fail_on_effect_leaks && effect_leak_count > 0 {
-        failures.push(format!("{effect_leak_count} pure-scope effect leak(s)"));
+    if args.fail_on_effect_leaks && report.effect_leak_count > 0 {
+        failures.push(format!(
+            "{} pure-scope effect leak(s)",
+            report.effect_leak_count
+        ));
     }
     if !failures.is_empty() {
         return Err(format!(
@@ -691,6 +947,8 @@ fn guard_supported_language(path: &Path) -> Option<SourceLanguage> {
         Some(SourceLanguage::Rust)
     } else if ext.eq_ignore_ascii_case("ncl") {
         Some(SourceLanguage::Nickel)
+    } else if ext.eq_ignore_ascii_case("nssa") {
+        Some(SourceLanguage::Nssa)
     } else {
         None
     }
@@ -1008,15 +1266,22 @@ fn check_guard_effect_leaks(
     rel_path: &str,
     source: &str,
     fleet_index: Option<&FleetLeafIndex>,
+    precomputed_effects: Option<&BTreeMap<String, (u32, Option<String>)>>,
     decisions: Option<&MnemeDecisionFilter>,
 ) -> (Vec<GuardFinding>, usize) {
     let Ok(summaries) = extract_file_effects(rel_path, source) else {
         return (Vec::new(), 0);
     };
-    let external_effects = fleet_index
-        .map(FleetLeafIndex::effect_map)
-        .unwrap_or_default();
-    let transitive = compute_transitive_effects(&summaries, &external_effects);
+    let owned_effects;
+    let external_effects = if let Some(cached) = precomputed_effects {
+        cached
+    } else {
+        owned_effects = fleet_index
+            .map(FleetLeafIndex::effect_map)
+            .unwrap_or_default();
+        &owned_effects
+    };
+    let transitive = compute_transitive_effects(&summaries, external_effects);
 
     let mut leaks: Vec<_> = transitive
         .into_values()
@@ -1152,6 +1417,7 @@ struct GuardDriftContext<'a> {
     source: &'a str,
     verify_lean: bool,
     fleet_index: Option<&'a FleetLeafIndex>,
+    drift_probes: Option<&'a DriftProbeCache>,
     decisions: Option<&'a MnemeDecisionFilter>,
     valence_cache: Option<&'a ValenceProofCache>,
 }
@@ -1248,7 +1514,9 @@ fn check_guard_weaker_drift(
                     continue;
                 }
 
-                let Some(eval) = evaluate_guard_drift_candidate(cand, lean_bin.as_deref()) else {
+                let Some(eval) =
+                    evaluate_guard_drift_candidate(cand, lean_bin.as_deref(), ctx.drift_probes)
+                else {
                     continue;
                 };
 
@@ -1742,7 +2010,41 @@ struct GuardDriftEval {
 fn evaluate_guard_drift_candidate(
     cand: &DriftCandidate,
     lean_bin: Option<&Path>,
+    drift_probes: Option<&DriftProbeCache>,
 ) -> Option<GuardDriftEval> {
+    if let Some(cache) = drift_probes {
+        let fp = drift_probe_fingerprint(cand);
+        if let Some(verdict) = cache.get(&fp) {
+            if verdict.equiv_ok {
+                return None;
+            }
+            let relation = classify_drift_probes(
+                false,
+                verdict.left_implies_right,
+                verdict.right_implies_left,
+            );
+            if relation != DriftRelation::StrictlyWeaker {
+                return Some(GuardDriftEval {
+                    relation,
+                    counterexample: None,
+                    full_input_witness: None,
+                    lean_verified: Some(true),
+                });
+            }
+            let full_input_witness = synthesize_full_input_witness(
+                &cand.canonical_ir,
+                &cand.drift_ir,
+                verdict.counterexample.as_deref(),
+            );
+            return Some(GuardDriftEval {
+                relation,
+                counterexample: verdict.counterexample.clone(),
+                full_input_witness,
+                lean_verified: Some(true),
+            });
+        }
+    }
+
     if let Some(lean) = lean_bin {
         let (equiv_ok, _) = run_lean_probe_stdin(lean, &cand.equiv_probe_lean);
         if equiv_ok {

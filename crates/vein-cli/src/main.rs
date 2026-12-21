@@ -25,6 +25,7 @@
 
 mod cache;
 mod cli;
+mod daemon;
 mod deps;
 mod git_diff;
 mod guard;
@@ -147,6 +148,19 @@ fn main() -> ExitCode {
             Err(msg) if msg.contains("Broken pipe") => ExitCode::SUCCESS,
             Err(msg) => {
                 eprintln!("vein guard: {msg}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if raw_args.get(1).is_some_and(|a| a == "daemon") {
+        let mut daemon_argv = Vec::with_capacity(raw_args.len().saturating_sub(1));
+        daemon_argv.push(std::ffi::OsString::from("vein daemon"));
+        daemon_argv.extend(raw_args.into_iter().skip(2));
+        return match daemon::run_daemon_from_args(daemon_argv) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(msg) if msg.contains("Broken pipe") => ExitCode::SUCCESS,
+            Err(msg) => {
+                eprintln!("vein daemon: {msg}");
                 ExitCode::FAILURE
             }
         };

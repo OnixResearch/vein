@@ -18,6 +18,8 @@ pub mod lean;
 pub mod lean_elab;
 pub mod nix_nickel;
 pub mod nssa;
+/// Alias for the Noble SSA (`.nssa`) frontend (`--lang noble`).
+pub use nssa as noble;
 pub mod python;
 pub mod typescript;
 pub mod verus;
@@ -72,7 +74,7 @@ impl SourceLanguage {
     }
 
     /// Parse a user-facing language name (`rust`/`rs`, `nix`, `nickel`/`ncl`,
-    /// `python`/`py`, `typescript`/`ts`/`tsx`, `lean`/`lean4`, `nssa`/`noble-ssa`,
+    /// `python`/`py`, `typescript`/`ts`/`tsx`, `lean`/`lean4`, `nssa`/`noble`/`noble-ssa`,
     /// `c`/`c99`/`c89`, `go`/`golang`), ASCII case-insensitively.
     pub fn parse_name(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
@@ -82,7 +84,7 @@ impl SourceLanguage {
             "python" | "py" => Some(Self::Python),
             "typescript" | "ts" | "tsx" => Some(Self::TypeScript),
             "lean" | "lean4" => Some(Self::Lean),
-            "nssa" | "noble-ssa" => Some(Self::Nssa),
+            "nssa" | "noble" | "noble-ssa" => Some(Self::Nssa),
             "c" | "c99" | "c89" => Some(Self::C),
             "go" | "golang" => Some(Self::Go),
             _ => None,
@@ -696,6 +698,8 @@ mod tests {
             ("lean", SourceLanguage::Lean),
             ("LEAN4", SourceLanguage::Lean),
             ("nssa", SourceLanguage::Nssa),
+            ("noble", SourceLanguage::Nssa),
+            ("NOBLE", SourceLanguage::Nssa),
             ("noble-ssa", SourceLanguage::Nssa),
             ("c", SourceLanguage::C),
             ("c99", SourceLanguage::C),

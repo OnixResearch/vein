@@ -23,9 +23,10 @@ use crate::normalize::{ExtractedUnit, FileExtraction, TypeDecl, TypeDeclKind, Un
 use crate::types::TypeShape;
 
 const KEYWORDS: &[&str] = &[
-    "fn", "let", "mut", "const", "copy", "for", "in", "while", "if", "else", "ret", "return",
-    "call", "call_sw", "where", "forall", "self", "buf", "mem", "struct", "i8", "i16", "i32",
-    "i64", "u8", "u16", "u32", "u64", "usize", "isize", "bool", "void", "true", "false",
+    "fn", "let", "mut", "const", "copy", "for", "in", "iter", "while", "loop", "if", "then",
+    "else", "yield", "break", "continue", "ret", "return", "call", "call_sw", "select", "phi",
+    "where", "forall", "self", "buf", "mem", "struct", "i8", "i16", "i32", "i64", "u8", "u16",
+    "u32", "u64", "f32", "f64", "usize", "isize", "bool", "void", "true", "false",
     "readable_const", "writable_const", "readable_slice", "writable_slice", "readable_table",
     "arg_bound", "disjoint", "slice_eq", "preserved",
 ];
@@ -402,7 +403,11 @@ impl Nssa<'_> {
                 && let Some(params_close) = self.m[i + 2]
             {
                 let mut k = params_close + 1;
-                while k < self.toks.len() && !self.toks[k].is("{") {
+                while k < self.toks.len()
+                    && !self.toks[k].is("{")
+                    && !self.toks[k].is(";")
+                    && !self.toks[k].is_word("fn")
+                {
                     k += 1;
                 }
                 if k < self.toks.len() && self.toks[k].is("{") {
@@ -433,17 +438,32 @@ impl Nssa<'_> {
         let mut counters = Counters::default();
         let mut names: BTreeMap<String, String> = BTreeMap::new();
 
-        // Bind function parameters (`%param`) in declaration order.
+        // Bind function parameters (`%param` or `param: Type`) in declaration order.
         for seg in split_top_level(self.toks, self.m, f.params_open + 1, f.params_close, ",") {
-            for idx in seg {
+            let mut bound_sigil = false;
+            for idx in seg.clone() {
                 let text = &self.toks[idx].text;
                 if text.starts_with('%') {
                     names.entry(text.clone()).or_insert_with(|| counters.param());
+                    bound_sigil = true;
+                }
+            }
+            if !bound_sigil
+                && let Some(colon) = (seg.start..seg.end).find(|&k| self.toks[k].is(":"))
+                && colon > seg.start
+            {
+                let param_tok = &self.toks[colon - 1];
+                let after_dot = colon >= 2 && self.toks[colon - 2].is(".");
+                if param_tok.is_ident() && !after_dot && !is_keyword(&param_tok.text) {
+                    names
+                        .entry(param_tok.text.clone())
+                        .or_insert_with(|| counters.param());
                 }
             }
         }
 
-        // Bind SSA locals (`%v = ...`, `let mut %v = ...`, `for %i in ...`) and normalize `call_sw @alias#hash`.
+        // Bind SSA locals (`%v = ...`, `%v: Type = ...`, `let mut %v = ...`, `for %i in ...`)
+        // and normalize `call_sw @alias#hash`.
         let mut i = f.body_range.start;
         while i < f.body_range.end {
             let tok = &self.toks[i];
@@ -455,9 +475,7 @@ impl Nssa<'_> {
                     .entry(iter_tok.text.clone())
                     .or_insert_with(|| counters.local());
             }
-            if tok.text.starts_with('%')
-                && self.toks.get(i + 1).is_some_and(|n| n.is("="))
-            {
+            if tok.text.starts_with('%') && self.is_ssa_lhs_binding(i, f.body_range.end) {
                 names
                     .entry(tok.text.clone())
                     .or_insert_with(|| counters.local());
@@ -484,8 +502,42 @@ impl Nssa<'_> {
             }
         }
 
+        // Sweep any remaining `%reg` SSA registers in first-use order so block args,
+        // tuple destructuring, or `@pre` registers are always alpha-normalized.
+        for idx in f.full_range.clone() {
+            let text = &self.toks[idx].text;
+            if text.starts_with('%') {
+                names.entry(text.clone()).or_insert_with(|| counters.local());
+            }
+        }
+
         analysis.push_scope(f.full_range.start, f.full_range.end, names);
         analysis
+    }
+
+    /// Whether `%reg` at `idx` sits on the LHS of an SSA assignment (`%x = ...`,
+    /// `%x: i64 = ...`, or `%a, %b = ...`) on the same source line.
+    fn is_ssa_lhs_binding(&self, idx: usize, limit: usize) -> bool {
+        let Some(next) = self.toks.get(idx + 1) else {
+            return false;
+        };
+        if next.is("=") {
+            return true;
+        }
+        if next.is(":") {
+            let line = self.toks[idx].line;
+            let mut k = idx + 2;
+            while k < limit && self.toks[k].line == line {
+                if self.toks[k].is("=") {
+                    return true;
+                }
+                if self.toks[k].is("{") || self.toks[k].is("}") {
+                    return false;
+                }
+                k += 1;
+            }
+        }
+        false
     }
 
     fn analyze_file(&self) -> Analysis {
@@ -702,5 +754,125 @@ fn fill_zero(buf.u8 %dst, %n: i64) -> i64 {
         let blocks = extract_nssa_sub_blocks(src, 4);
         assert!(blocks.iter().any(|b| b.symbol_name.starts_with("fill_zero#inv@")));
         assert!(blocks.iter().any(|b| b.symbol_name.starts_with("fill_zero#for@")));
+    }
+
+    #[test]
+    fn noble_mem_fill_alpha_renaming_matches_across_repos_preserving_opcodes_and_pre() {
+        use crate::{AnalysisConfig, Analyzer, CrossRepoPolicy, ExactMatchKind, SourceLanguage};
+
+        let kernel_a = r#"
+// Pilot mem_fill kernel with typed SSA registers and yield
+@pre writable_slice %dst %len
+@pre arg_bound %len 0 4096
+fn mem_fill(%dst: buf.u8, %val: u8, %len: i64) -> i64 {
+  %0: i64 = const 0
+  %1: i64 = const 1
+  for %i in %0..%len {
+    buf.store.u8 %dst, %i, %val
+  }
+  %next: i64 = i64.add %len, %1
+  if %next {
+    yield %next
+  }
+  ret %next
+}
+"#;
+        let kernel_b = r#"
+// Renamed copy in another repository
+@pre writable_slice %out_buf %count
+@pre arg_bound %count 0 4096
+fn zero_or_fill_buf(%out_buf: buf.u8, %byte: u8, %count: i64) -> i64 {
+  %start: i64 = const 0
+  %step: i64 = const 1
+  for %idx in %start..%count {
+    buf.store.u8 %out_buf, %idx, %byte
+  }
+  %total: i64 = i64.add %count, %step
+  if %total {
+    yield %total
+  }
+  ret %total
+}
+"#;
+        let ea = extract_nssa(kernel_a, 1, usize::MAX);
+        let eb = extract_nssa(kernel_b, 1, usize::MAX);
+        let fa = ea
+            .units
+            .iter()
+            .find(|u| u.kind == UnitKind::Function)
+            .expect("mem_fill unit");
+        let fb = eb
+            .units
+            .iter()
+            .find(|u| u.kind == UnitKind::Function)
+            .expect("zero_or_fill_buf unit");
+
+        assert_eq!(fa.strict_tokens, fb.strict_tokens);
+        assert_eq!(fa.strict_blake3, fb.strict_blake3);
+        // Verify opcodes, types, and `@pre` structure are preserved verbatim while registers are normalized.
+        assert!(fa.strict_tokens.iter().any(|t| t == "@pre"));
+        assert!(fa.strict_tokens.iter().any(|t| t == "buf"));
+        assert!(fa.strict_tokens.iter().any(|t| t == "store"));
+        assert!(fa.strict_tokens.iter().any(|t| t == "i64"));
+        assert!(fa.strict_tokens.iter().any(|t| t == "add"));
+        assert!(fa.strict_tokens.iter().any(|t| t == "yield"));
+        assert!(fa.strict_tokens.iter().any(|t| t == "$p0"));
+        assert!(fa.strict_tokens.iter().any(|t| t == "$l0"));
+        assert!(!fa.strict_tokens.iter().any(|t| t.starts_with('%')));
+
+        // End-to-end Analyzer cross-repo exact match detection via SourceLanguage::Nssa (`--lang noble`).
+        assert_eq!(SourceLanguage::parse_name("noble"), Some(SourceLanguage::Nssa));
+        let mut analyzer = Analyzer::new(AnalysisConfig {
+            cross_repo: CrossRepoPolicy::CrossRepoOnly,
+            min_fn_tokens: 4,
+            min_file_tokens: usize::MAX,
+            ..Default::default()
+        });
+        analyzer.ingest_source_for_language(
+            SourceLanguage::Nssa,
+            "repo-alpha",
+            "fixtures/pilot/mem_fill.nssa",
+            kernel_a,
+        );
+        analyzer.ingest_source_for_language(
+            SourceLanguage::Nssa,
+            "repo-beta",
+            "kernels/fill.nssa",
+            kernel_b,
+        );
+        let report = analyzer.finish();
+        assert!(
+            report.matches.iter().any(|m| {
+                m.exact_ast_match == ExactMatchKind::ExactNormalizedAst
+                    && ((m.left.symbol == "mem_fill" && m.right.symbol == "zero_or_fill_buf")
+                        || (m.left.symbol == "zero_or_fill_buf" && m.right.symbol == "mem_fill"))
+            }),
+            "expected exact cross-repo Noble match, got: {:?}",
+            report.matches
+        );
+    }
+
+    #[test]
+    fn noble_plain_params_and_f64_ops_alpha_normalize() {
+        let a = r#"
+fn scale_a(input: f64, gain: f64) -> f64 {
+  %0 = f64.mul input, gain
+  ret %0
+}
+"#;
+        let b = r#"
+fn scale_b(x: f64, k: f64) -> f64 {
+  %res = f64.mul x, k
+  ret %res
+}
+"#;
+        let ea = extract_nssa(a, 1, usize::MAX);
+        let eb = extract_nssa(b, 1, usize::MAX);
+        let fa = ea.units.iter().find(|u| u.kind == UnitKind::Function).expect("scale_a");
+        let fb = eb.units.iter().find(|u| u.kind == UnitKind::Function).expect("scale_b");
+        assert_eq!(fa.strict_tokens, fb.strict_tokens);
+        assert_eq!(fa.strict_blake3, fb.strict_blake3);
+        assert!(fa.strict_tokens.iter().any(|t| t == "f64"));
+        assert!(fa.strict_tokens.iter().any(|t| t == "mul"));
     }
 }

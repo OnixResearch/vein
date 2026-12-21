@@ -1591,6 +1591,62 @@ impl DriftProbeCache {
         self.entries.get(fingerprint)
     }
 
+    /// Number of cached drift probe verdicts loaded in memory.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Load a [`DriftProbeCache`] strictly from `path` (failing closed on missing, symlinked,
+    /// oversized, or malformed JSON), used by `vein daemon --drift-probes`.
+    pub fn load_strict(path: &Path) -> Result<Self, String> {
+        reject_symlinks(path)?;
+        let meta = fs::symlink_metadata(path)
+            .map_err(|e| format!("failed to stat drift probe cache {}: {e}", path.display()))?;
+        if !meta.file_type().is_file() {
+            return Err(format!(
+                "drift probe cache {} is not a regular file",
+                path.display()
+            ));
+        }
+        if meta.len() > MAX_DRIFT_CACHE_BYTES {
+            return Err(format!(
+                "drift probe cache {} exceeds {MAX_DRIFT_CACHE_BYTES}-byte limit",
+                path.display()
+            ));
+        }
+        let bytes = fs::read(path)
+            .map_err(|e| format!("failed to read drift probe cache {}: {e}", path.display()))?;
+        let root: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|e| format!("invalid drift probe cache JSON {}: {e}", path.display()))?;
+        let obj = root.as_object().ok_or_else(|| {
+            format!(
+                "invalid drift probe cache {}: expected JSON object",
+                path.display()
+            )
+        })?;
+        if obj.len() > MAX_DRIFT_CACHE_ENTRIES {
+            return Err(format!(
+                "drift probe cache {} exceeds {MAX_DRIFT_CACHE_ENTRIES}-entry limit",
+                path.display()
+            ));
+        }
+        let mut entries = BTreeMap::new();
+        for (k, v) in obj {
+            let verdict = CachedDriftVerdict::from_json_value(v).ok_or_else(|| {
+                format!(
+                    "invalid drift probe verdict for key `{k}` in {}",
+                    path.display()
+                )
+            })?;
+            entries.insert(k.clone(), verdict);
+        }
+        Ok(Self {
+            path: Some(path.to_path_buf()),
+            entries,
+            dirty: false,
+        })
+    }
+
     pub fn insert(&mut self, fingerprint: String, verdict: CachedDriftVerdict) {
         if self.entries.len() >= MAX_DRIFT_CACHE_ENTRIES
             && !self.entries.contains_key(&fingerprint)

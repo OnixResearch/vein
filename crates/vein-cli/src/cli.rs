@@ -278,7 +278,7 @@ fn parse_language_choice(s: &str) -> Result<LanguageChoice, String> {
     SourceLanguage::parse_name(s)
         .map(LanguageChoice::One)
         .ok_or_else(|| {
-            format!("unknown language `{s}` (expected rust, nix, nickel, python, ts, lean, nssa, c, go, or all)")
+            format!("unknown language `{s}` (expected rust, nix, nickel, python, ts, lean, nssa/noble, c, go, or all)")
         })
 }
 
@@ -513,7 +513,7 @@ struct RawArgs {
     /// them (method calls are still restricted to inherent/prelude-safe methods).
     #[arg(long)]
     semantic: bool,
-    /// Comma-separated source languages to scan: rust, nix, nickel, python, ts, lean, nssa, c, go, or all
+    /// Comma-separated source languages to scan: rust, nix, nickel, python, ts, lean, nssa/noble, c, go, or all
     /// (default: rust, or lean when `--extract-lean`/`--lean-elab-json` is passed alone).
     #[arg(
         long,
