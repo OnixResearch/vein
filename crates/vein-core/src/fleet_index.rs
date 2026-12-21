@@ -936,15 +936,22 @@ struct PreindexedTypeShape {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct RootReexports {
-    /// Exact internal path segments -> sorted exported root names.
-    exact: BTreeMap<Vec<String>, BTreeSet<String>>,
+    /// Exact internal path (`seg1::seg2`) -> sorted exported root names.
+    /// Uses a `String` key (rather than `Vec<String>`) so `PreindexedRustFile`
+    /// serializes cleanly to JSON in `FleetIndexCache`.
+    exact: BTreeMap<String, BTreeSet<String>>,
     /// Module paths glob-re-exported at crate root (`pub use foo::bar::*;`).
     globs: BTreeSet<Vec<String>>,
 }
 
 impl RootReexports {
+    fn key_for(path: &[String]) -> String {
+        path.join("::")
+    }
+
     fn resolve(&self, internal_path: &[String]) -> Option<String> {
-        if let Some(names) = self.exact.get(internal_path)
+        let key = Self::key_for(internal_path);
+        if let Some(names) = self.exact.get(&key)
             && let Some(first) = names.iter().next()
         {
             return Some(first.clone());
@@ -1700,12 +1707,18 @@ fn collect_use_tree(tree: &syn::UseTree, prefix: &mut Vec<String>, out: &mut Roo
             let name = n.ident.to_string();
             if name == "self" {
                 if let Some(last) = prefix.last().cloned() {
-                    out.exact.entry(prefix.clone()).or_default().insert(last);
+                    out.exact
+                        .entry(RootReexports::key_for(prefix))
+                        .or_default()
+                        .insert(last);
                 }
             } else {
                 let mut full = prefix.clone();
                 full.push(name.clone());
-                out.exact.entry(full).or_default().insert(name);
+                out.exact
+                    .entry(RootReexports::key_for(&full))
+                    .or_default()
+                    .insert(name);
             }
         }
         syn::UseTree::Rename(r) => {
@@ -1716,12 +1729,18 @@ fn collect_use_tree(tree: &syn::UseTree, prefix: &mut Vec<String>, out: &mut Roo
             }
             if orig == "self" {
                 if !prefix.is_empty() {
-                    out.exact.entry(prefix.clone()).or_default().insert(alias);
+                    out.exact
+                        .entry(RootReexports::key_for(prefix))
+                        .or_default()
+                        .insert(alias);
                 }
             } else {
                 let mut full = prefix.clone();
                 full.push(orig);
-                out.exact.entry(full).or_default().insert(alias);
+                out.exact
+                    .entry(RootReexports::key_for(&full))
+                    .or_default()
+                    .insert(alias);
             }
         }
         syn::UseTree::Glob(_) => {
