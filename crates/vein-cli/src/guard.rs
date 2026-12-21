@@ -23,6 +23,10 @@ use clap::Parser;
 use rayon::prelude::*;
 use vein_core::SourceLanguage;
 use vein_core::algo_equiv::{group_indexed_algo_functions, index_algo_functions_in_file};
+use vein_core::effect_index::{
+    EffectMask, compute_transitive_effects, effect_names, extract_file_effects, is_pure_scope_path,
+    suggest_onix_replacement,
+};
 use vein_core::extract::check_lean_proof_soundness_tokens;
 use vein_core::fleet_index::{FleetLeafEntry, FleetLeafIndex, FleetTypeEntry};
 use vein_core::index::{AnalysisConfig, TestPolicy};
@@ -44,6 +48,7 @@ use vein_core::semantic_drift::{
     parse_bv_decide_counterexample, plan_fleet_primitive_delegation_repair,
     plan_semantic_drift_repairs, synthesize_full_input_witness,
 };
+use vein_core::valence_cache::{ProvenanceBadges, ValenceProofCache};
 
 use crate::walk::{WalkOptions, canonical_or_self, resolve_repo_name, walk_source_files};
 
@@ -78,6 +83,16 @@ pub struct GuardArgs {
     #[arg(long, value_name = "PATH")]
     pub mneme_decisions: Option<PathBuf>,
 
+    /// Optional Valence proof-cache JSON (`valence.verification-cache.v1`;
+    /// defaults to `$VEIN_VALENCE_CACHE` or `~/.cache/vein/valence-proof-cache.json` if present).
+    #[arg(long, value_name = "PATH")]
+    pub valence_cache: Option<PathBuf>,
+
+    /// Path prefix or glob treated as a pure/core scope for `[effect-leak]` checks
+    /// (repeatable; `*-core/src/` paths are auto-detected).
+    #[arg(long, value_name = "GLOB_OR_PREFIX")]
+    pub pure_scope: Vec<String>,
+
     /// Exit non-zero if any `duplicate-primitive` finding is reported.
     #[arg(long)]
     pub fail_on_duplicates: bool,
@@ -85,6 +100,10 @@ pub struct GuardArgs {
     /// Exit non-zero if any `weaker-drift` finding is reported.
     #[arg(long)]
     pub fail_on_weaker_drift: bool,
+
+    /// Exit non-zero if any `effect-leak` finding is reported.
+    #[arg(long)]
+    pub fail_on_effect_leaks: bool,
 
     /// Verify weaker-drift findings in Lean 4 via `lean --stdin`.
     #[arg(long)]
@@ -128,7 +147,7 @@ impl GuardRepairSpan {
 /// One finding emitted by `vein guard`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GuardFinding {
-    /// `"duplicate-primitive"` or `"weaker-drift"`.
+    /// `"duplicate-primitive"`, `"weaker-drift"`, or `"effect-leak"`.
     pub kind: String,
     pub symbol: String,
     pub line: usize,
@@ -149,6 +168,12 @@ pub struct GuardFinding {
     pub repair_kind: Option<String>,
     pub suggested_repair: Option<GuardRepairSpan>,
     pub lean_verified: Option<bool>,
+
+    pub effect_mask: Option<u32>,
+    pub effect_names: Option<Vec<String>>,
+    pub effect_witness_chain: Option<String>,
+    pub onix_replacement_hint: Option<String>,
+    pub provenance_badges: Option<ProvenanceBadges>,
 }
 
 impl GuardFinding {
@@ -200,6 +225,21 @@ impl GuardFinding {
         if let Some(v) = self.lean_verified {
             map.insert("lean_verified".to_owned(), serde_json::json!(v));
         }
+        if let Some(v) = self.effect_mask {
+            map.insert("effect_mask".to_owned(), serde_json::json!(v));
+        }
+        if let Some(v) = &self.effect_names {
+            map.insert("effect_names".to_owned(), serde_json::json!(v));
+        }
+        if let Some(v) = &self.effect_witness_chain {
+            map.insert("effect_witness_chain".to_owned(), serde_json::json!(v));
+        }
+        if let Some(v) = &self.onix_replacement_hint {
+            map.insert("onix_replacement_hint".to_owned(), serde_json::json!(v));
+        }
+        if let Some(v) = &self.provenance_badges {
+            map.insert("provenance_badges".to_owned(), serde_json::json!(v));
+        }
         serde_json::Value::Object(map)
     }
 }
@@ -239,6 +279,7 @@ pub struct GuardReport {
     pub elapsed_ms: u64,
     pub duplicate_count: usize,
     pub weaker_drift_count: usize,
+    pub effect_leak_count: usize,
     pub suppressed_count: usize,
     pub findings: Vec<GuardFinding>,
     pub applied_fixes: Option<usize>,
@@ -264,6 +305,10 @@ impl GuardReport {
         map.insert(
             "weaker_drift_count".to_owned(),
             serde_json::json!(self.weaker_drift_count),
+        );
+        map.insert(
+            "effect_leak_count".to_owned(),
+            serde_json::json!(self.effect_leak_count),
         );
         map.insert(
             "suppressed_count".to_owned(),
@@ -320,6 +365,7 @@ pub fn run_guard(args: &GuardArgs) -> Result<(), String> {
             elapsed_ms: elapsed_millis(started),
             duplicate_count: 0,
             weaker_drift_count: 0,
+            effect_leak_count: 0,
             suppressed_count: 0,
             findings: Vec::new(),
             applied_fixes: args.fix.then_some(0),
@@ -349,6 +395,7 @@ pub fn run_guard(args: &GuardArgs) -> Result<(), String> {
             elapsed_ms: elapsed_millis(started),
             duplicate_count: 0,
             weaker_drift_count: 0,
+            effect_leak_count: 0,
             suppressed_count: 0,
             findings: Vec::new(),
             applied_fixes: args.fix.then_some(0),
@@ -360,6 +407,8 @@ pub fn run_guard(args: &GuardArgs) -> Result<(), String> {
 
     let decisions = load_guard_mneme_decisions(args.mneme_decisions.as_deref())?;
     let fleet_index = load_guard_fleet_index(args.fleet_index.as_deref())?;
+    let valence_cache =
+        load_optional_valence_cache(args.valence_cache.as_deref())?.map(|(_, cache)| cache);
 
     let (repo_root, repo_name, rel_path) =
         resolve_guard_repo_context(&args.file, args.repo.as_deref())?;
@@ -369,14 +418,16 @@ pub fn run_guard(args: &GuardArgs) -> Result<(), String> {
 
     // 1. Fast duplicate-primitive check against FleetLeafIndex.
     if let Some(index) = &fleet_index {
-        let (dup_findings, dup_suppressed) = check_guard_duplicates(
+        let dup_ctx = GuardDuplicateContext {
             lang,
-            &repo_name,
-            &rel_path,
-            &source,
+            repo_name: &repo_name,
+            rel_path: &rel_path,
+            source: &source,
             index,
-            decisions.as_ref(),
-        );
+            decisions: decisions.as_ref(),
+            valence_cache: valence_cache.as_ref(),
+        };
+        let (dup_findings, dup_suppressed) = check_guard_duplicates(&dup_ctx);
         findings.extend(dup_findings);
         suppressed_count += dup_suppressed;
     }
@@ -392,10 +443,29 @@ pub fn run_guard(args: &GuardArgs) -> Result<(), String> {
                 verify_lean: args.verify_lean,
                 fleet_index: fleet_index.as_ref(),
                 decisions: decisions.as_ref(),
+                valence_cache: valence_cache.as_ref(),
             };
             let (drift_findings, drift_suppressed) = check_guard_weaker_drift(&drift_ctx)?;
             findings.extend(drift_findings);
             suppressed_count += drift_suppressed;
+
+            // 3. Fast direct + transitive effect-leak check for pure/core scopes (`*-core/src/` or `--pure-scope`).
+            let repo_qualified_path = format!("{repo_name}/{rel_path}");
+            let raw_file_path = normalize_path_slashes(&args.file);
+            if is_pure_scope_path(&rel_path, &args.pure_scope)
+                || is_pure_scope_path(&repo_qualified_path, &args.pure_scope)
+                || is_pure_scope_path(&raw_file_path, &args.pure_scope)
+            {
+                let (effect_findings, effect_suppressed) = check_guard_effect_leaks(
+                    &repo_name,
+                    &rel_path,
+                    &source,
+                    fleet_index.as_ref(),
+                    decisions.as_ref(),
+                );
+                findings.extend(effect_findings);
+                suppressed_count += effect_suppressed;
+            }
         }
         SourceLanguage::Nickel => {
             let (ncl_findings, ncl_suppressed) = check_guard_nickel_weaker_drift(
@@ -416,6 +486,7 @@ pub fn run_guard(args: &GuardArgs) -> Result<(), String> {
         .filter(|f| f.kind == "duplicate-primitive")
         .count();
     let weaker_drift_count = findings.iter().filter(|f| f.kind == "weaker-drift").count();
+    let effect_leak_count = findings.iter().filter(|f| f.kind == "effect-leak").count();
 
     let (applied_fixes, applied_fix_details) = if args.fix {
         let applied = apply_guard_fixes(&args.file, lang, &source, &findings)?;
@@ -453,6 +524,7 @@ pub fn run_guard(args: &GuardArgs) -> Result<(), String> {
         elapsed_ms: elapsed_millis(started),
         duplicate_count,
         weaker_drift_count,
+        effect_leak_count,
         suppressed_count,
         findings,
         applied_fixes,
@@ -471,6 +543,9 @@ pub fn run_guard(args: &GuardArgs) -> Result<(), String> {
         failures.push(format!(
             "{remaining_weaker_drift} weaker semantic drift finding(s)"
         ));
+    }
+    if args.fail_on_effect_leaks && effect_leak_count > 0 {
+        failures.push(format!("{effect_leak_count} pure-scope effect leak(s)"));
     }
     if !failures.is_empty() {
         return Err(format!(
@@ -656,6 +731,44 @@ fn load_guard_fleet_index(explicit: Option<&Path>) -> Result<Option<FleetLeafInd
     Ok(None)
 }
 
+/// Default ambient path for the Valence verification proof cache (`~/.cache/vein/valence-proof-cache.json`).
+pub(crate) fn default_valence_cache_path() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(|h| PathBuf::from(h).join(".cache/vein/valence-proof-cache.json"))
+}
+
+/// Load a [`ValenceProofCache`] from an explicit path (failing closed on error), or fall back
+/// softly to `$VEIN_VALENCE_CACHE` and `~/.cache/vein/valence-proof-cache.json` when present.
+pub(crate) fn load_optional_valence_cache(
+    explicit: Option<&Path>,
+) -> Result<Option<(PathBuf, ValenceProofCache)>, String> {
+    if let Some(path) = explicit {
+        let raw = fs::read(path)
+            .map_err(|e| format!("failed to read Valence proof cache {}: {e}", path.display()))?;
+        let cache = ValenceProofCache::from_json_bytes(&raw)
+            .map_err(|e| format!("invalid Valence proof cache {}: {e}", path.display()))?;
+        return Ok(Some((path.to_path_buf(), cache)));
+    }
+
+    let ambient_candidates = [
+        std::env::var_os("VEIN_VALENCE_CACHE")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from),
+        default_valence_cache_path(),
+    ];
+    for path in ambient_candidates.into_iter().flatten() {
+        if path.is_file()
+            && let Ok(raw) = fs::read(&path)
+            && let Ok(cache) = ValenceProofCache::from_json_bytes(&raw)
+        {
+            return Ok(Some((path, cache)));
+        }
+    }
+
+    Ok(None)
+}
+
 fn canonicalize_logical_path(path: &Path) -> PathBuf {
     if let Ok(canon) = fs::canonicalize(path) {
         return canon;
@@ -768,14 +881,17 @@ fn canonical_import_for_leaf_entry(entry: &FleetLeafEntry) -> String {
     }
 }
 
-fn check_guard_duplicates(
+struct GuardDuplicateContext<'a> {
     lang: SourceLanguage,
-    repo_name: &str,
-    rel_path: &str,
-    source: &str,
-    index: &FleetLeafIndex,
-    decisions: Option<&MnemeDecisionFilter>,
-) -> (Vec<GuardFinding>, usize) {
+    repo_name: &'a str,
+    rel_path: &'a str,
+    source: &'a str,
+    index: &'a FleetLeafIndex,
+    decisions: Option<&'a MnemeDecisionFilter>,
+    valence_cache: Option<&'a ValenceProofCache>,
+}
+
+fn check_guard_duplicates(ctx: &GuardDuplicateContext<'_>) -> (Vec<GuardFinding>, usize) {
     let check_cfg = OctetSeamCheckConfig {
         analysis: AnalysisConfig {
             test_policy: TestPolicy::ExcludeTests,
@@ -784,17 +900,21 @@ fn check_guard_duplicates(
         include_type_shapes: true,
         ..OctetSeamCheckConfig::default()
     };
-    let sources = vec![(repo_name.to_owned(), rel_path.to_owned(), source.to_owned())];
-    let diagnostics = check_sources_against_fleet_index(&sources, index, &check_cfg);
+    let sources = vec![(
+        ctx.repo_name.to_owned(),
+        ctx.rel_path.to_owned(),
+        ctx.source.to_owned(),
+    )];
+    let diagnostics = check_sources_against_fleet_index(&sources, ctx.index, &check_cfg);
 
     let mut fn_lookup: BTreeMap<(&str, &str), &FleetLeafEntry> = BTreeMap::new();
-    for entry in &index.entries {
+    for entry in &ctx.index.entries {
         fn_lookup
             .entry((entry.package_name.as_str(), entry.qualified_path.as_str()))
             .or_insert(entry);
     }
     let mut type_lookup: BTreeMap<(&str, &str), &FleetTypeEntry> = BTreeMap::new();
-    for entry in &index.type_entries {
+    for entry in &ctx.index.type_entries {
         type_lookup
             .entry((entry.package_name.as_str(), entry.qualified_path.as_str()))
             .or_insert(entry);
@@ -807,7 +927,7 @@ fn check_guard_duplicates(
         let (crate_name, canonical_import, kamacite_addr) =
             resolve_fleet_entry_metadata(&diag, &fn_lookup, &type_lookup);
 
-        if let Some(filter) = decisions
+        if let Some(filter) = ctx.decisions
             && is_duplicate_suppressed(filter, &diag, kamacite_addr.as_deref())
         {
             suppressed += 1;
@@ -820,12 +940,25 @@ fn check_guard_duplicates(
                 diag.counterpart_symbol.as_str(),
             ))
             .copied();
-        let delegation_repair = if lang == SourceLanguage::Rust {
+        let delegation_repair = if ctx.lang == SourceLanguage::Rust {
             matched_entry.and_then(|entry| {
-                plan_fleet_primitive_delegation_repair(source, &diag.symbol, diag.start_line, entry)
+                plan_fleet_primitive_delegation_repair(
+                    ctx.source,
+                    &diag.symbol,
+                    diag.start_line,
+                    entry,
+                )
             })
         } else {
             None
+        };
+        let provenance_badges = matched_entry.and_then(|entry| {
+            ctx.valence_cache
+                .and_then(|cache| cache.lookup_for_fleet_entry(entry))
+        });
+        let message = match &provenance_badges {
+            Some(badges) => format!("{} [valence: {}]", diag.message, badges.summary_line),
+            None => diag.message,
         };
 
         findings.push(GuardFinding {
@@ -833,7 +966,7 @@ fn check_guard_duplicates(
             symbol: diag.symbol,
             line: diag.start_line,
             end_line: Some(diag.end_line),
-            message: diag.message,
+            message,
             canonical_import: Some(canonical_import),
             crate_name: Some(crate_name),
             package_name: Some(diag.counterpart_repo),
@@ -854,6 +987,104 @@ fn check_guard_duplicates(
                 description: r.description,
             }),
             lean_verified: None,
+            effect_mask: matched_entry.map(|entry| entry.effect_mask),
+            effect_names: matched_entry.map(|entry| {
+                effect_names(entry.effect_mask)
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect()
+            }),
+            effect_witness_chain: matched_entry.and_then(|entry| entry.effect_witness.clone()),
+            onix_replacement_hint: None,
+            provenance_badges,
+        });
+    }
+
+    (findings, suppressed)
+}
+
+fn check_guard_effect_leaks(
+    repo_name: &str,
+    rel_path: &str,
+    source: &str,
+    fleet_index: Option<&FleetLeafIndex>,
+    decisions: Option<&MnemeDecisionFilter>,
+) -> (Vec<GuardFinding>, usize) {
+    let Ok(summaries) = extract_file_effects(rel_path, source) else {
+        return (Vec::new(), 0);
+    };
+    let external_effects = fleet_index
+        .map(FleetLeafIndex::effect_map)
+        .unwrap_or_default();
+    let transitive = compute_transitive_effects(&summaries, &external_effects);
+
+    let mut leaks: Vec<_> = transitive
+        .into_values()
+        .filter(|res| (res.transitive_mask & EffectMask::CORE_LEAK_MASK) != 0)
+        .collect();
+    leaks.sort_by(|a, b| {
+        (a.start_line, a.end_line, a.symbol.as_str()).cmp(&(
+            b.start_line,
+            b.end_line,
+            b.symbol.as_str(),
+        ))
+    });
+
+    let mut findings = Vec::new();
+    let mut suppressed = 0usize;
+    for res in leaks {
+        if let Some(filter) = decisions
+            && filter.matches_site(repo_name, rel_path, &res.symbol)
+        {
+            suppressed += 1;
+            continue;
+        }
+        let leak_mask = res.transitive_mask & EffectMask::CORE_LEAK_MASK;
+        let names: Vec<String> = effect_names(leak_mask)
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let replacement_hint = suggest_onix_replacement(leak_mask).map(str::to_owned);
+        let is_transitive = (res.direct_mask & EffectMask::CORE_LEAK_MASK) == 0;
+        let origin = if is_transitive { "transitive" } else { "direct" };
+        let witness_note = res
+            .witness_chain
+            .as_deref()
+            .map(|w| format!(" via `{w}`"))
+            .unwrap_or_default();
+        let hint_note = replacement_hint
+            .as_deref()
+            .map(|h| format!("; {h}"))
+            .unwrap_or_default();
+
+        findings.push(GuardFinding {
+            kind: "effect-leak".to_owned(),
+            symbol: res.symbol.clone(),
+            line: res.start_line,
+            end_line: Some(res.end_line),
+            message: format!(
+                "{origin} effect leak [{}] in pure scope `{}`{witness_note}{hint_note}",
+                names.join(", "),
+                res.symbol
+            ),
+            canonical_import: None,
+            crate_name: None,
+            package_name: None,
+            canonical_symbol: None,
+            canonical_path: None,
+            kamacite_function_address: None,
+            mir_hash: None,
+            jaccard: None,
+            counterexample: None,
+            full_input_witness: None,
+            repair_kind: None,
+            suggested_repair: None,
+            lean_verified: None,
+            effect_mask: Some(leak_mask),
+            effect_names: Some(names),
+            effect_witness_chain: res.witness_chain,
+            onix_replacement_hint: replacement_hint,
+            provenance_badges: None,
         });
     }
 
@@ -922,6 +1153,7 @@ struct GuardDriftContext<'a> {
     verify_lean: bool,
     fleet_index: Option<&'a FleetLeafIndex>,
     decisions: Option<&'a MnemeDecisionFilter>,
+    valence_cache: Option<&'a ValenceProofCache>,
 }
 
 fn check_guard_weaker_drift(
@@ -1149,6 +1381,11 @@ fn check_guard_weaker_drift(
                             description: r.edit.description.clone(),
                         }),
                         lean_verified: *lean_verified,
+                        effect_mask: None,
+                        effect_names: None,
+                        effect_witness_chain: None,
+                        onix_replacement_hint: None,
+                        provenance_badges: None,
                     });
                 }
             }
@@ -1270,13 +1507,21 @@ fn check_guard_weaker_drift(
                 .map(|r| format!("; suggested repair: `{}`", r.replacement))
                 .unwrap_or_default();
 
+            let provenance_badges = ctx
+                .valence_cache
+                .and_then(|cache| cache.lookup_for_fleet_entry(&m.canonical_entry));
+            let valence_note = provenance_badges
+                .as_ref()
+                .map(|b| format!(" [valence: {}]", b.summary_line))
+                .unwrap_or_default();
+
             out.push(GuardFinding {
                 kind: "weaker-drift".to_owned(),
                 symbol: m.edited_site.symbol.clone(),
                 line: m.edited_site.line,
                 end_line: None,
                 message: format!(
-                    "function `{}` is strictly weaker than canonical `{}` ({}:{}){witness_note}{repair_note}",
+                    "function `{}` is strictly weaker than canonical `{}` ({}:{}){witness_note}{repair_note}{valence_note}",
                     m.edited_site.symbol,
                     m.canonical_entry.qualified_path,
                     m.canonical_entry.source_path,
@@ -1295,6 +1540,16 @@ fn check_guard_weaker_drift(
                 repair_kind,
                 suggested_repair,
                 lean_verified: None,
+                effect_mask: Some(m.canonical_entry.effect_mask),
+                effect_names: Some(
+                    effect_names(m.canonical_entry.effect_mask)
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect(),
+                ),
+                effect_witness_chain: m.canonical_entry.effect_witness.clone(),
+                onix_replacement_hint: None,
+                provenance_badges,
             });
         }
     }
@@ -1411,6 +1666,11 @@ fn check_guard_nickel_weaker_drift(
                     description: r.description,
                 }),
                 lean_verified: None,
+                effect_mask: None,
+                effect_names: None,
+                effect_witness_chain: None,
+                onix_replacement_hint: None,
+                provenance_badges: None,
             });
         }
     };
@@ -1649,11 +1909,12 @@ fn emit_guard_report(report: &GuardReport, json: bool) -> Result<(), String> {
     } else {
         writeln!(
             out,
-            "vein guard [{}]: {} finding(s) ({} duplicate, {} weaker-drift, {}ms)",
+            "vein guard [{}]: {} finding(s) ({} duplicate, {} weaker-drift, {} effect-leak, {}ms)",
             report.file,
             report.findings.len(),
             report.duplicate_count,
             report.weaker_drift_count,
+            report.effect_leak_count,
             report.elapsed_ms
         )
         .map_err(|e| format!("failed to write output: {e}"))?;
@@ -1666,6 +1927,20 @@ fn emit_guard_report(report: &GuardReport, json: bool) -> Result<(), String> {
             .map_err(|e| format!("failed to write output: {e}"))?;
             if let Some(import) = &f.canonical_import {
                 writeln!(out, "    reuse: {import}")
+                    .map_err(|e| format!("failed to write output: {e}"))?;
+            }
+            if let Some(badges) = &f.provenance_badges {
+                writeln!(out, "    valence: {}", badges.summary_line)
+                    .map_err(|e| format!("failed to write output: {e}"))?;
+            }
+            if let Some(chain) = &f.effect_witness_chain
+                && f.kind == "effect-leak"
+            {
+                writeln!(out, "    witness-chain: {chain}")
+                    .map_err(|e| format!("failed to write output: {e}"))?;
+            }
+            if let Some(hint) = &f.onix_replacement_hint {
+                writeln!(out, "    hint: {hint}")
                     .map_err(|e| format!("failed to write output: {e}"))?;
             }
             if let Some(witness) = &f.full_input_witness {

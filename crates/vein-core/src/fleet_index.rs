@@ -18,6 +18,7 @@ use quote::ToTokens;
 use syn::visit::Visit;
 
 use crate::cluster::type_kind_rank;
+use crate::effect_index::{FnEffectSummary, compute_transitive_effects, extract_syn_file_effects};
 use crate::index::{AnalysisConfig, ExactMatchKind, TestPolicy};
 use crate::intern::compute_shingles_tokens;
 use crate::lang::SourceLanguage;
@@ -168,6 +169,12 @@ pub struct FleetLeafEntry {
     /// Compact deterministic MIR signature + op summary when enriched from a MIR manifest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mir_summary: Option<String>,
+    /// Bitmask of direct and transitive effects (`EffectMask` flags; `0` = pure).
+    #[serde(default)]
+    pub effect_mask: u32,
+    /// Shortest deterministic transitive effect witness chain when `effect_mask != 0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effect_witness: Option<String>,
 }
 
 /// One indexed public structural type exported by an owned leaf crate.
@@ -632,6 +639,31 @@ impl FleetLeafIndex {
         matches.sort_by(|a, b| type_entry_sort_order(&a.entry, &b.entry));
         matches
     }
+
+    /// Build a deterministic callee -> `(effect_mask, effect_witness)` lookup table from all
+    /// indexed impure entries in this [`FleetLeafIndex`] for transitive effect propagation.
+    pub fn effect_map(&self) -> BTreeMap<String, (u32, Option<String>)> {
+        let mut fn_name_counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for entry in &self.entries {
+            *fn_name_counts.entry(entry.fn_name.as_str()).or_default() += 1;
+        }
+
+        let mut map: BTreeMap<String, (u32, Option<String>)> = BTreeMap::new();
+        for entry in &self.entries {
+            if entry.effect_mask == 0 {
+                continue;
+            }
+            let val = (entry.effect_mask, entry.effect_witness.clone());
+            map.entry(entry.qualified_path.clone())
+                .or_insert_with(|| val.clone());
+            let crate_short = format!("{}::{}", entry.crate_name, entry.fn_name);
+            map.entry(crate_short).or_insert_with(|| val.clone());
+            if fn_name_counts.get(entry.fn_name.as_str()).copied() == Some(1) {
+                map.entry(entry.fn_name.clone()).or_insert(val);
+            }
+        }
+        map
+    }
 }
 
 /// Extract a candidate Rust source file using the leaf-index token floor so tiny
@@ -889,6 +921,8 @@ pub struct PreindexedRustFile {
     type_decls: Vec<PreindexedTypeDecl>,
     pub_fns: Vec<PreindexedFn>,
     pub_types: Vec<PreindexedTypeShape>,
+    #[serde(default)]
+    fn_effects: Vec<FnEffectSummary>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1104,12 +1138,15 @@ pub fn preindex_rust_file(
         });
     }
 
+    let fn_effects = extract_syn_file_effects("", &file);
+
     Some(PreindexedRustFile {
         root_reexports,
         external_mod_decls,
         type_decls,
         pub_fns,
         pub_types,
+        fn_effects,
     })
 }
 
@@ -1237,6 +1274,51 @@ fn index_single_crate(
     let mut fn_entries = Vec::new();
     let mut type_entries = Vec::new();
 
+    // Compute crate-wide transitive effect summaries across all Rust files (including private
+    // helpers) so public leaf entries inherit effects from internal callees deterministically.
+    let mut crate_effect_summaries: Vec<FnEffectSummary> = Vec::new();
+    let mut crate_effect_key_to_sym: BTreeMap<(String, usize, usize, String), String> =
+        BTreeMap::new();
+    for (rf, _) in &file_states {
+        let mod_prefix = rf.mod_segments.join("::");
+        for ef in &rf.preindexed.fn_effects {
+            let crate_sym = if mod_prefix.is_empty() {
+                ef.symbol.clone()
+            } else {
+                format!("{mod_prefix}::{}", ef.symbol)
+            };
+            let mut callees = ef.direct_callees.clone();
+            if !mod_prefix.is_empty() {
+                for c in &ef.direct_callees {
+                    if !c.contains("::") {
+                        callees.insert(format!("{mod_prefix}::{c}"));
+                    }
+                }
+            }
+            crate_effect_key_to_sym.insert(
+                (
+                    rf.source_path.clone(),
+                    ef.start_line,
+                    ef.end_line,
+                    ef.fn_name.clone(),
+                ),
+                crate_sym.clone(),
+            );
+            crate_effect_summaries.push(FnEffectSummary {
+                file_path: rf.source_path.clone(),
+                symbol: crate_sym,
+                fn_name: ef.fn_name.clone(),
+                start_line: ef.start_line,
+                end_line: ef.end_line,
+                direct_mask: ef.direct_mask,
+                direct_witness: ef.direct_witness.clone(),
+                direct_callees: callees,
+            });
+        }
+    }
+    let crate_transitive_effects =
+        compute_transitive_effects(&crate_effect_summaries, &BTreeMap::new());
+
     for (rf, file_chain_pub) in file_states {
         for pfn in &rf.preindexed.pub_fns {
             let all_mods_pub = file_chain_pub && pfn.inline_mods_all_pub;
@@ -1251,6 +1333,21 @@ fn index_single_crate(
             ) else {
                 continue;
             };
+
+            let effect_res = crate_effect_key_to_sym
+                .get(&(
+                    rf.source_path.clone(),
+                    pfn.start_line,
+                    pfn.end_line,
+                    pfn.fn_name.clone(),
+                ))
+                .and_then(|sym| crate_transitive_effects.get(sym));
+            let effect_mask = effect_res.map_or(0, |r| r.transitive_mask);
+            let effect_witness = effect_res.and_then(|r| {
+                r.witness_chain
+                    .as_deref()
+                    .map(|chain| rewrite_witness_root(chain, &r.symbol, &qualified_path))
+            });
 
             fn_entries.push(FleetLeafEntry {
                 crate_name: input.crate_name.clone(),
@@ -1273,6 +1370,8 @@ fn index_single_crate(
                 signature_key: pfn.signature_key.clone(),
                 mir_hash: None,
                 mir_summary: None,
+                effect_mask,
+                effect_witness,
             });
         }
 
@@ -1374,6 +1473,8 @@ fn index_single_crate(
                 signature_key: None,
                 mir_hash: None,
                 mir_summary: None,
+                effect_mask: 0,
+                effect_witness: None,
             });
         }
         for shape in &extracted.type_shapes {
@@ -1475,6 +1576,8 @@ fn index_single_crate(
                 signature_key: None,
                 mir_hash: None,
                 mir_summary: None,
+                effect_mask: 0,
+                effect_witness: None,
             });
         }
         for shape in &extracted.type_shapes {
@@ -1499,6 +1602,18 @@ fn index_single_crate(
     fn_entries.sort_by(entry_sort_order);
     type_entries.sort_by(type_entry_sort_order);
     (fn_entries, type_entries)
+}
+
+fn rewrite_witness_root(chain: &str, local_root: &str, qualified_root: &str) -> String {
+    if chain == local_root {
+        return qualified_root.to_owned();
+    }
+    let prefix = format!("{local_root} -> ");
+    if let Some(rest) = chain.strip_prefix(&prefix) {
+        format!("{qualified_root} -> {rest}")
+    } else {
+        chain.to_owned()
+    }
 }
 
 /// Normalize a repo- or crate-relative path to forward slashes with no leading `./`.
@@ -3117,5 +3232,68 @@ pub fn impure_helper(x: u64) -> u64 {
             direct.to_json_bytes().expect("direct json"),
             from_cache.to_json_bytes().expect("cached json")
         );
+    }
+
+    #[test]
+    fn fleet_index_populates_transitive_effects_and_deserializes_legacy_entries() {
+        let src = r#"
+pub fn is_blake3_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+pub fn load_config_bytes(path: &str) -> Vec<u8> {
+    let raw = read_internal(path);
+    if raw.is_empty() { Vec::new() } else { raw }
+}
+
+fn read_internal(path: &str) -> Vec<u8> {
+    std::fs::read(path).unwrap_or_default()
+}
+"#;
+        let input = LeafCrateInput {
+            crate_name: "io_leaf".to_owned(),
+            package_name: "io-leaf".to_owned(),
+            repo: "io-leaf".to_owned(),
+            files: vec![("src/lib.rs".to_owned(), src.to_owned())],
+        };
+        let index = FleetLeafIndex::build(&[input], &AnalysisConfig::default());
+
+        let pure_entry = index
+            .entries
+            .iter()
+            .find(|e| e.fn_name == "is_blake3_hex")
+            .expect("pure entry");
+        assert_eq!(pure_entry.effect_mask, crate::effect_index::EffectMask::PURE);
+        assert_eq!(pure_entry.effect_witness, None);
+
+        let impure_entry = index
+            .entries
+            .iter()
+            .find(|e| e.fn_name == "load_config_bytes")
+            .expect("impure entry");
+        assert_ne!(
+            impure_entry.effect_mask & crate::effect_index::EffectMask::FS,
+            0
+        );
+        assert_eq!(
+            impure_entry.effect_witness.as_deref(),
+            Some("io_leaf::load_config_bytes -> read_internal -> std::fs::read")
+        );
+
+        let eff_map = index.effect_map();
+        assert!(eff_map.contains_key("io_leaf::load_config_bytes"));
+
+        // Verify backward compatibility: stripping `effect_mask` & `effect_witness` still loads cleanly.
+        let mut val: serde_json::Value =
+            serde_json::from_slice(&index.to_json_bytes().expect("json")).expect("parse");
+        for item in val["entries"].as_array_mut().expect("entries") {
+            let obj = item.as_object_mut().expect("object");
+            obj.remove("effect_mask");
+            obj.remove("effect_witness");
+        }
+        let legacy_bytes = serde_json::to_vec(&val).expect("legacy bytes");
+        let legacy = FleetLeafIndex::from_json_bytes(&legacy_bytes).expect("load legacy");
+        assert!(legacy.entries.iter().all(|e| e.effect_mask == 0));
+        assert!(legacy.entries.iter().all(|e| e.effect_witness.is_none()));
     }
 }

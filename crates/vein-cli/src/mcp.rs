@@ -25,17 +25,21 @@
 //! * `vein_preflight`: T-0 pre-implementation guardrail lookup (fleet primitives, Kamacite domain newtypes, Mneme playbook pitfalls).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::fs;
 use std::io::{BufRead, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use clap::Parser;
 use rayon::prelude::*;
 use serde_json::{Map, Value, json};
 use vein_core::algo_equiv::find_algorithmic_equivalences_from_groups;
+use vein_core::effect_index::effect_names;
 use vein_core::extract::check_lean_proof_soundness_tokens;
 use vein_core::fleet_index::{DEFAULT_MIN_LEAF_FN_TOKENS, FleetExtractionMatch, FleetLeafIndex};
+use vein_core::valence_cache::{ProvenanceBadges, ValenceProofCache};
 use vein_core::index::AnalysisConfig;
 use vein_core::intern::compute_shingles_tokens;
 use vein_core::lang::lean_elab::{
@@ -140,22 +144,49 @@ impl RpcError {
     }
 }
 
+/// Command-line arguments for `vein mcp`.
+#[derive(Debug, Clone, Default, Parser)]
+#[command(
+    name = "vein mcp",
+    about = "Read-only Model Context Protocol stdio server"
+)]
+pub struct McpArgs {
+    /// Path to a Valence proof-cache JSON (`valence.verification-cache.v1`;
+    /// defaults to `$VEIN_VALENCE_CACHE` or `~/.cache/vein/valence-proof-cache.json` if present).
+    #[arg(long, value_name = "PATH")]
+    pub valence_cache: Option<PathBuf>,
+
+    /// Path prefix or glob treated as a pure/core scope (repeatable; `*-core/src/` auto-detected).
+    #[arg(long, value_name = "GLOB_OR_PREFIX")]
+    pub pure_scope: Vec<String>,
+}
+
 /// Handle one request line with a fresh, empty index.
 #[cfg(test)]
 fn handle_rpc_line(line: &str) -> Option<String> {
     McpServer::new().handle_line(line)
 }
 
-/// Serve requests from stdin until EOF.
-pub fn run_mcp_stdio() -> Result<(), String> {
+#[cfg(test)]
+fn serve(reader: &mut impl BufRead, out: &mut impl Write) -> Result<(), String> {
+    serve_with_args(McpArgs::default(), reader, out)
+}
+
+/// Parse `vein mcp ...` arguments and serve requests from stdin until EOF.
+pub fn run_mcp_from_args(args: Vec<OsString>) -> Result<(), String> {
+    let parsed = McpArgs::parse_from(args);
     let _ = crate::configure_rayon_pool(None);
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
-    serve(&mut stdin.lock(), &mut stdout.lock())
+    serve_with_args(parsed, &mut stdin.lock(), &mut stdout.lock())
 }
 
-fn serve(reader: &mut impl BufRead, out: &mut impl Write) -> Result<(), String> {
-    let mut server = McpServer::new();
+fn serve_with_args(
+    args: McpArgs,
+    reader: &mut impl BufRead,
+    out: &mut impl Write,
+) -> Result<(), String> {
+    let mut server = McpServer::with_args(args);
     let mut buf = Vec::new();
     loop {
         buf.clear();
@@ -267,11 +298,22 @@ fn is_valid_rpc_id(id: &Value) -> bool {
 #[derive(Default)]
 pub struct McpServer {
     index: McpServerState,
+    valence_cache_path: Option<PathBuf>,
+    pure_scopes: Vec<String>,
 }
 
 impl McpServer {
+    #[cfg(test)]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_args(args: McpArgs) -> Self {
+        Self {
+            index: McpServerState::default(),
+            valence_cache_path: args.valence_cache,
+            pure_scopes: args.pure_scope,
+        }
     }
 
     /// Handle one request line; `None` for blank lines and notifications.
@@ -421,6 +463,7 @@ impl McpServer {
                 "language",
                 "repos",
                 "fleet_index",
+                "valence_cache",
                 "lean_elab_json",
                 "unit_filter",
                 "min_tokens",
@@ -434,6 +477,13 @@ impl McpServer {
         let unit_filter = optional_unit_filter_arg(args)?;
         let lean_elab_json_paths = optional_lean_elab_json_arg(args)?;
         let fleet_index_source = optional_fleet_index_arg(args, ambient_fleet_index)?;
+        let explicit_valence = optional_str_path_arg(args, "valence_cache")?;
+        let valence_cache = crate::guard::load_optional_valence_cache(
+            explicit_valence
+                .as_deref()
+                .or(self.valence_cache_path.as_deref()),
+        )?
+        .map(|(_, cache)| cache);
         let repos = if args.contains_key("repos") {
             repos_arg(args)?
         } else if fleet_index_source.is_some() || !lean_elab_json_paths.is_empty() {
@@ -506,8 +556,13 @@ impl McpServer {
                     .index
                     .load_fleet_index(index_path)
                     .map_err(FleetIndexLoadError::into_message)?;
-                fleet_results =
-                    query_fleet_index_for_candidate(fleet_index, &prepared, &config, unit_filter)?;
+                fleet_results = query_fleet_index_for_candidate(
+                    fleet_index,
+                    &prepared,
+                    &config,
+                    unit_filter,
+                    valence_cache.as_ref(),
+                )?;
             }
             Some(FleetIndexSource::AmbientEnv(index_path)) => {
                 match self.index.load_fleet_index(index_path) {
@@ -517,6 +572,7 @@ impl McpServer {
                             &prepared,
                             &config,
                             unit_filter,
+                            valence_cache.as_ref(),
                         )?;
                     }
                     Err(FleetIndexLoadError::NotFound(msg))
@@ -1270,6 +1326,7 @@ impl McpServer {
         const ALLOWED: &[&str] = &[
             "query",
             "fleet_index_path",
+            "valence_cache_path",
             "kamacite_receipt_path",
             "mneme_playbook_path",
             "limit",
@@ -1299,6 +1356,16 @@ impl McpServer {
             "fleet_index_path",
             "VEIN_FLEET_INDEX",
         )?;
+        let explicit_valence = optional_str_path_arg(args, "valence_cache_path")?;
+        let loaded_valence = crate::guard::load_optional_valence_cache(
+            explicit_valence
+                .as_deref()
+                .or(self.valence_cache_path.as_deref()),
+        )?;
+        let (valence_path, valence_cache) = match loaded_valence {
+            Some((p, c)) => (Some(p), Some(c)),
+            None => (None, None),
+        };
         let kamacite_path = resolve_optional_preflight_path(
             args.get("kamacite_receipt_path"),
             "kamacite_receipt_path",
@@ -1313,7 +1380,9 @@ impl McpServer {
         let tokens = tokenize_preflight_query(query);
 
         let fleet_primitives = match &fleet_path {
-            Some(path) => query_preflight_fleet_primitives(path, &tokens, limit)?,
+            Some(path) => {
+                query_preflight_fleet_primitives(path, &tokens, limit, valence_cache.as_ref())?
+            }
             None => Vec::new(),
         };
         let kamacite_newtypes = match &kamacite_path {
@@ -1334,6 +1403,8 @@ impl McpServer {
             "mneme_pitfalls": mneme_pitfalls,
             "sources": {
                 "fleet_index_path": fleet_path.as_ref().map(|p| p.display().to_string()),
+                "valence_cache_path": valence_path.as_ref().map(|p| p.display().to_string()),
+                "pure_scopes": self.pure_scopes,
                 "kamacite_receipt_path": kamacite_path.as_ref().map(|p| p.display().to_string()),
                 "mneme_playbook_path": playbook_path.as_ref().map(|p| p.display().to_string()),
             },
@@ -1432,10 +1503,27 @@ fn score_preflight_fields(tokens: &BTreeSet<String>, fields: &[&str]) -> usize {
     score
 }
 
+fn optional_str_path_arg(args: &Args, key: &str) -> Result<Option<PathBuf>, String> {
+    let Some(val) = args.get(key) else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let s = val
+        .as_str()
+        .ok_or_else(|| format!("`{key}` must be a string path"))?;
+    if s.trim().is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(PathBuf::from(s)))
+}
+
 fn query_preflight_fleet_primitives(
     path: &Path,
     tokens: &BTreeSet<String>,
     limit: usize,
+    valence_cache: Option<&ValenceProofCache>,
 ) -> Result<Vec<Value>, String> {
     let bytes =
         fs::read(path).map_err(|e| format!("failed to read fleet index {}: {e}", path.display()))?;
@@ -1483,6 +1571,17 @@ fn query_preflight_fleet_primitives(
         }
         if let Some(sk) = &entry.signature_key {
             obj.insert("signature_key".to_owned(), json!(sk));
+        }
+        obj.insert("effect_mask".to_owned(), json!(entry.effect_mask));
+        obj.insert(
+            "effect_names".to_owned(),
+            json!(effect_names(entry.effect_mask)),
+        );
+        if let Some(w) = &entry.effect_witness {
+            obj.insert("effect_witness".to_owned(), json!(w));
+        }
+        if let Some(badges) = valence_cache.and_then(|c| c.lookup_for_fleet_entry(entry)) {
+            obj.insert("valence_provenance".to_owned(), json!(badges));
         }
         obj.insert("source_path".to_owned(), json!(entry.source_path));
         obj.insert("start_line".to_owned(), json!(entry.start_line));
@@ -2804,6 +2903,10 @@ fn tool_definitions() -> Value {
                         "type": "string",
                         "description": "Optional path to a pre-built fleet leaf-crate index JSON (`vein --build-fleet-index`) for sub-50ms duplicate checks without walking leaf repos (defaults to $VEIN_FLEET_INDEX if set)."
                     },
+                    "valence_cache": {
+                        "type": "string",
+                        "description": "Optional path to a Valence proof-cache JSON (`valence.verification-cache.v1`, defaults to CLI `--valence-cache`, $VEIN_VALENCE_CACHE, or ~/.cache/vein/valence-proof-cache.json if present)."
+                    },
                     "lean_elab_json": {
                         "type": "array",
                         "items": { "type": "string" },
@@ -2991,6 +3094,10 @@ fn tool_definitions() -> Value {
                     "fleet_index_path": {
                         "type": "string",
                         "description": "Optional path to a pre-built FleetLeafIndex JSON (defaults to $VEIN_FLEET_INDEX if set)."
+                    },
+                    "valence_cache_path": {
+                        "type": "string",
+                        "description": "Optional path to a Valence proof-cache JSON (`valence.verification-cache.v1`, defaults to CLI `--valence-cache`, $VEIN_VALENCE_CACHE, or ~/.cache/vein/valence-proof-cache.json if present)."
                     },
                     "kamacite_receipt_path": {
                         "type": "string",
@@ -3439,13 +3546,16 @@ impl ProofGuidance {
 }
 
 /// One `vein_find_similar` result: an [`OctetSeamDiagnostic`] plus an optional bounded
-/// verified `proof_template` and `proof_guidance` for matched Lean `#statement` / elaborated
-/// theorems and Verus `#spec`s.
+/// verified `proof_template`, `proof_guidance`, effect summary metadata, and Valence provenance.
 #[derive(Debug, Clone)]
 struct McpSimilarResult {
     diagnostic: OctetSeamDiagnostic,
     proof_template: Option<String>,
     proof_guidance: Option<ProofGuidance>,
+    effect_mask: Option<u32>,
+    effect_names: Option<Vec<&'static str>>,
+    effect_witness: Option<String>,
+    valence_provenance: Option<ProvenanceBadges>,
 }
 
 impl McpSimilarResult {
@@ -3455,7 +3565,23 @@ impl McpSimilarResult {
             diagnostic,
             proof_template,
             proof_guidance,
+            effect_mask: None,
+            effect_names: None,
+            effect_witness: None,
+            valence_provenance: None,
         }
+    }
+
+    fn attach_fleet_metadata(
+        mut self,
+        entry: &vein_core::fleet_index::FleetLeafEntry,
+        valence_cache: Option<&ValenceProofCache>,
+    ) -> Self {
+        self.effect_mask = Some(entry.effect_mask);
+        self.effect_names = Some(effect_names(entry.effect_mask));
+        self.effect_witness = entry.effect_witness.clone();
+        self.valence_provenance = valence_cache.and_then(|c| c.lookup_for_fleet_entry(entry));
+        self
     }
 
     fn attach_proof_template(&mut self, proof_template: Option<String>) {
@@ -3473,6 +3599,18 @@ impl McpSimilarResult {
             }
             if let Some(guidance) = &self.proof_guidance {
                 obj.insert("proof_guidance".to_owned(), guidance.to_json());
+            }
+            if let Some(mask) = self.effect_mask {
+                obj.insert("effect_mask".to_owned(), json!(mask));
+            }
+            if let Some(names) = &self.effect_names {
+                obj.insert("effect_names".to_owned(), json!(names));
+            }
+            if let Some(witness) = &self.effect_witness {
+                obj.insert("effect_witness".to_owned(), json!(witness));
+            }
+            if let Some(badges) = &self.valence_provenance {
+                obj.insert("valence_provenance".to_owned(), json!(badges));
             }
         }
         Ok(val)
@@ -3988,6 +4126,7 @@ fn query_fleet_index_for_candidate(
     prepared: &PreparedCandidate,
     config: &OctetSeamCheckConfig,
     unit_filter: UnitFilter,
+    valence_cache: Option<&ValenceProofCache>,
 ) -> Result<Vec<McpSimilarResult>, String> {
     if let Some(elab_json) = &prepared.elab_json {
         let min_leaf_tokens = config
@@ -4005,7 +4144,8 @@ fn query_fleet_index_for_candidate(
                 let proof_template = extract_fleet_entry_proof_template(&m.best_match.entry);
                 ranked.push((
                     m.best_match.match_kind,
-                    McpSimilarResult::new(diagnostic, proof_template),
+                    McpSimilarResult::new(diagnostic, proof_template)
+                        .attach_fleet_metadata(&m.best_match.entry, valence_cache),
                 ));
             }
         }
@@ -4050,17 +4190,18 @@ fn query_fleet_index_for_candidate(
         .into_iter()
         .filter(|d| unit_filter.matches_diagnostic(d))
         .map(|diagnostic| {
-            let proof_template = fleet_index
-                .entries
-                .iter()
-                .find(|e| {
-                    e.package_name == diagnostic.counterpart_repo
-                        && e.source_path == diagnostic.counterpart_path
-                        && e.qualified_path == diagnostic.counterpart_symbol
-                        && e.start_line == diagnostic.counterpart_start_line
-                })
-                .and_then(extract_fleet_entry_proof_template);
-            McpSimilarResult::new(diagnostic, proof_template)
+            let matched_entry = fleet_index.entries.iter().find(|e| {
+                e.package_name == diagnostic.counterpart_repo
+                    && e.source_path == diagnostic.counterpart_path
+                    && e.qualified_path == diagnostic.counterpart_symbol
+                    && e.start_line == diagnostic.counterpart_start_line
+            });
+            let proof_template = matched_entry.and_then(extract_fleet_entry_proof_template);
+            let item = McpSimilarResult::new(diagnostic, proof_template);
+            match matched_entry {
+                Some(entry) => item.attach_fleet_metadata(entry, valence_cache),
+                None => item,
+            }
         })
         .collect())
 }

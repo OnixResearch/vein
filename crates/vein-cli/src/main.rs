@@ -121,8 +121,16 @@ use crate::walk::{
 
 fn main() -> ExitCode {
     let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
-    if raw_args.len() == 2 && raw_args[1] == "mcp" {
-        return match mcp::run_mcp_stdio() {
+    if raw_args.get(1).is_some_and(|a| a == "mcp")
+        && (raw_args.len() == 2
+            || raw_args
+                .get(2)
+                .is_some_and(|a| a.to_string_lossy().starts_with('-')))
+    {
+        let mut mcp_argv = Vec::with_capacity(raw_args.len().saturating_sub(1));
+        mcp_argv.push(std::ffi::OsString::from("vein mcp"));
+        mcp_argv.extend(raw_args.into_iter().skip(2));
+        return match mcp::run_mcp_from_args(mcp_argv) {
             Ok(()) => ExitCode::SUCCESS,
             Err(msg) => {
                 eprintln!("vein mcp: {msg}");
@@ -1437,6 +1445,8 @@ fn run_build_fleet_index(cli: &CliArgs, out_path: &Path) -> Result<(), String> {
                         signature_key: None,
                         mir_hash: None,
                         mir_summary: None,
+                        effect_mask: 0,
+                        effect_witness: None,
                     });
                     added += 1;
                 }
