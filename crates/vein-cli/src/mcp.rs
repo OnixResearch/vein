@@ -1510,7 +1510,21 @@ fn query_preflight_kamacite_newtypes(
     let val: Value = serde_json::from_str(&text)
         .map_err(|e| format!("invalid Kamacite receipt JSON {}: {e}", path.display()))?;
 
-    if let Some(schema) = val
+    let root_obj = val.as_object();
+    if let Some(passed) = root_obj.and_then(|o| o.get("passed")).and_then(Value::as_bool)
+        && !passed
+    {
+        return Err(format!(
+            "Kamacite receipt {} reports passed=false",
+            path.display()
+        ));
+    }
+    let receipt_val = root_obj
+        .and_then(|o| o.get("receipt"))
+        .filter(|r| r.is_object())
+        .unwrap_or(&val);
+
+    if let Some(schema) = receipt_val
         .as_object()
         .and_then(|o| first_str_field(o, &["schema_version", "schema"]))
         && schema != "kamacite.domain-types-codegen.v1"
@@ -1520,10 +1534,10 @@ fn query_preflight_kamacite_newtypes(
         ));
     }
 
-    let items: &[Value] = if let Some(arr) = val.as_array() {
+    let items: &[Value] = if let Some(arr) = receipt_val.as_array() {
         arr.as_slice()
-    } else if let Some(obj) = val.as_object() {
-        ["newtypes", "types", "domain_types", "generated_types"]
+    } else if let Some(obj) = receipt_val.as_object() {
+        ["contracts", "newtypes", "types", "domain_types", "generated_types"]
             .iter()
             .find_map(|k| obj.get(*k).and_then(Value::as_array))
             .map(Vec::as_slice)
@@ -1532,10 +1546,10 @@ fn query_preflight_kamacite_newtypes(
         &[]
     };
 
-    let root_crate = val
+    let root_crate = receipt_val
         .as_object()
         .and_then(|o| first_str_field(o, &["crate_name", "crate", "target_crate"]));
-    let root_path = val
+    let root_path = receipt_val
         .as_object()
         .and_then(|o| first_str_field(o, &["output_path", "generated_path", "file"]));
 
@@ -1556,7 +1570,10 @@ fn query_preflight_kamacite_newtypes(
                 None => name.to_owned(),
             });
         let inner_type = first_str_field(obj, &["inner_type", "underlying_type", "repr"]);
-        let validator = first_str_field(obj, &["validator", "contract", "predicate", "invariant"]);
+        let validator = first_str_field(
+            obj,
+            &["validator", "pattern", "contract", "predicate", "invariant"],
+        );
         let source_path =
             first_str_field(obj, &["source_path", "generated_path", "file"]).or(root_path);
 

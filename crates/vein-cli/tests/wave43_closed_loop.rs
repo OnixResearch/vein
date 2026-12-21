@@ -467,6 +467,64 @@ fn mcp_vein_preflight_returns_primitives_kamacite_newtypes_and_mneme_pitfalls() 
         .expect("mneme_pitfalls");
     assert_eq!(pitfalls.len(), 1, "{payload:#}");
     assert_eq!(pitfalls[0]["id"], "pb-blake3-lowercase-hex");
+
+    // Also verify real wrapped Kamacite CLI output (`{ "passed": true, "receipt": { "contracts": [...] } }`).
+    let wrapped_kamacite = tmp.path().join("kamacite-wrapped.json");
+    fs::write(
+        &wrapped_kamacite,
+        serde_json::json!({
+            "passed": true,
+            "receipt": {
+                "schema_version": "kamacite.domain-types-codegen.v1",
+                "contracts": [
+                    {
+                        "type_name": "Blake3Hex",
+                        "binding_name": "Blake3Hex",
+                        "source_path": "contracts.ncl",
+                        "pattern": "^[0-9a-f]{64}$"
+                    }
+                ]
+            }
+        })
+        .to_string(),
+    )
+    .expect("write wrapped kamacite receipt");
+
+    let req2 = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "vein_preflight",
+            "arguments": {
+                "query": "blake3",
+                "kamacite_receipt_path": wrapped_kamacite.to_str().expect("utf8")
+            }
+        }
+    });
+    let mut child2 = Command::new(vein_bin())
+        .arg("mcp")
+        .env_remove("VEIN_FLEET_INDEX")
+        .env_remove("KAMACITE_DOMAIN_TYPES_RECEIPT")
+        .env_remove("MNEME_PLAYBOOK_PATH")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn vein mcp");
+    {
+        let stdin = child2.stdin.as_mut().expect("mcp stdin");
+        writeln!(stdin, "{req2}").expect("write jsonrpc request");
+    }
+    let out2 = child2.wait_with_output().expect("wait on vein mcp");
+    assert!(out2.status.success());
+    let resp2: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out2.stdout).trim()).expect("resp2 json");
+    let p2: serde_json::Value =
+        serde_json::from_str(resp2["result"]["content"][0]["text"].as_str().expect("text"))
+            .expect("payload2");
+    assert_eq!(p2["kamacite_newtypes"][0]["name"], "Blake3Hex");
+    assert_eq!(p2["kamacite_newtypes"][0]["validator"], "^[0-9a-f]{64}$");
 }
 
 #[test]
