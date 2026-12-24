@@ -13,7 +13,7 @@ use vein_core::diff_explain::{DivergenceKind, explain_divergence};
 use vein_core::extract::{ExtractionActionKind, ExtractionPlan, ManualPlanReason, SourceKey};
 use vein_core::extract_dag::ExtractDagPlan;
 use vein_core::index::AnalysisReport;
-use vein_core::ratchet::{BaselineSnapshot, RatchetDiff};
+use vein_core::ratchet::{BaselineSnapshot, RatchetDiff, SubtractiveScorecard};
 use vein_core::unit_graph::{
     ResolvedExternalDep, SharedLibBundle, UnitId, UnitPlacementRecommendation,
 };
@@ -121,6 +121,66 @@ pub fn human_ratchet(out: &mut impl Write, diff: &RatchetDiff) -> Result<(), Str
         .map_err(io_err)?;
     }
     Ok(())
+}
+
+/// Concise JSON output for `--scorecard`.
+pub fn scorecard_json(
+    out: &mut impl Write,
+    scorecard: &SubtractiveScorecard,
+) -> Result<(), String> {
+    write_json(out, serde_json::to_string_pretty(scorecard))
+}
+
+/// Concise JSON output for `--next-target`.
+pub fn next_target_json(
+    out: &mut impl Write,
+    scorecard: &SubtractiveScorecard,
+) -> Result<(), String> {
+    write_json(out, serde_json::to_string_pretty(&scorecard.next_target))
+}
+
+/// Concise human output for `--scorecard`.
+pub fn human_scorecard(
+    out: &mut impl Write,
+    scorecard: &SubtractiveScorecard,
+) -> Result<(), String> {
+    writeln!(out, "=== VEIN SUBTRACTIVE SCORECARD ===").map_err(io_err)?;
+    writeln!(
+        out,
+        "  matches={} clusters={} type_clusters={}",
+        scorecard.total_matches, scorecard.total_clusters, scorecard.total_type_clusters
+    )
+    .map_err(io_err)?;
+    if let Some(passed) = scorecard.ratchet_passed {
+        writeln!(
+            out,
+            "  ratchet={} resolved_matches={} resolved_clusters={} shrunk_clusters={} resolved_type_clusters={} unclaimed_headroom={}",
+            if passed { "PASS" } else { "FAIL" },
+            scorecard.resolved_matches,
+            scorecard.resolved_clusters,
+            scorecard.shrunk_clusters,
+            scorecard.resolved_type_clusters,
+            scorecard.unclaimed_headroom
+        )
+        .map_err(io_err)?;
+    }
+    human_next_target(out, scorecard)
+}
+
+/// Single-line machine-friendly human output for `--next-target`.
+pub fn human_next_target(
+    out: &mut impl Write,
+    scorecard: &SubtractiveScorecard,
+) -> Result<(), String> {
+    match &scorecard.next_target {
+        Some(t) => writeln!(
+            out,
+            "NEXT_TARGET {} members={} repos={} est_removable_lines={} rep={}",
+            t.cluster_id, t.member_count, t.repo_count, t.estimated_removable_lines, t.representative
+        )
+        .map_err(io_err),
+        None => writeln!(out, "NEXT_TARGET none (0 duplication clusters)").map_err(io_err),
+    }
 }
 
 fn reject_symlink(path: &Path) -> Result<(), String> {

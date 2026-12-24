@@ -82,7 +82,9 @@ use vein_core::nickel_rust_equiv::{
 use vein_core::octet_api::{
     OctetSeamCheckConfig, OctetSeamDiagnostic, check_sources_against_fleet_index,
 };
-use vein_core::ratchet::{BaselineSnapshot, diff_against_baseline};
+use vein_core::ratchet::{
+    BaselineSnapshot, build_subtractive_scorecard, diff_against_baseline,
+};
 use vein_core::sarif::{
     render_algo_equiv_sarif, render_rust_nickel_drift_sarif, render_semantic_drift_sarif,
 };
@@ -5419,6 +5421,30 @@ fn run(cli: &CliArgs) -> Result<(), String> {
 
     let mut out = std::io::stdout().lock();
     if cli.extract_mode == ExtractMode::Off {
+        if cli.next_target {
+            let scorecard = build_subtractive_scorecard(&report, ratchet.as_ref());
+            match cli.format {
+                OutputFormat::Json => render::next_target_json(&mut out, &scorecard)?,
+                OutputFormat::Human | OutputFormat::Sarif => {
+                    render::human_next_target(&mut out, &scorecard)?
+                }
+            }
+            out.flush()
+                .map_err(|e| format!("failed to flush output: {e}"))?;
+            return check_ratchet_passed(ratchet.as_ref());
+        }
+        if cli.scorecard {
+            let scorecard = build_subtractive_scorecard(&report, ratchet.as_ref());
+            match cli.format {
+                OutputFormat::Json => render::scorecard_json(&mut out, &scorecard)?,
+                OutputFormat::Human | OutputFormat::Sarif => {
+                    render::human_scorecard(&mut out, &scorecard)?
+                }
+            }
+            out.flush()
+                .map_err(|e| format!("failed to flush output: {e}"))?;
+            return check_ratchet_passed(ratchet.as_ref());
+        }
         match cli.format {
             OutputFormat::Sarif => render::sarif_json(&mut out, &report)?,
             OutputFormat::Json => {

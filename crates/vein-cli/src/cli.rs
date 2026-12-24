@@ -543,6 +543,12 @@ struct RawArgs {
     /// Compare scan results against a baseline snapshot JSON and exit non-zero on regression.
     #[arg(long, value_name = "PATH")]
     baseline: Option<PathBuf>,
+    /// Print a concise Subtractive Hardening scorecard (totals, headroom, and next target).
+    #[arg(long)]
+    scorecard: bool,
+    /// Print only the single highest-leverage duplication cluster for the next subtractive pass.
+    #[arg(long)]
+    next_target: bool,
     /// Emit ready-to-claim `.cairn/changes/` proposals under DIR.
     #[arg(long, value_name = "DIR")]
     emit_cairn: Option<PathBuf>,
@@ -785,6 +791,8 @@ pub struct CliArgs {
     pub config: Option<PathBuf>,
     pub save_baseline: Option<PathBuf>,
     pub baseline: Option<PathBuf>,
+    pub scorecard: bool,
+    pub next_target: bool,
     pub emit_cairn: Option<PathBuf>,
     pub max_cairn_proposals: usize,
     /// Output directory for synthesized shared-lib crates, patches, and `extract-plan.ncl`.
@@ -1110,6 +1118,36 @@ pub fn validate_mode_flags(cli: &CliArgs) -> Result<(), String> {
             | CliMode::VerifyTripleKernel => {
                 return Err(format!(
                     "--save-baseline is only supported in default scan mode, not with {}",
+                    mode.flag_name()
+                ));
+            }
+        }
+    }
+
+    if cli.scorecard || cli.next_target {
+        let flag = if cli.next_target {
+            "--next-target"
+        } else {
+            "--scorecard"
+        };
+        match mode {
+            CliMode::Scan => {}
+            CliMode::EmitLeanDumper
+            | CliMode::ApplyEdits
+            | CliMode::BuildFleetIndex
+            | CliMode::FleetIndex
+            | CliMode::EmitNickelContracts
+            | CliMode::CheckSchemaDrift
+            | CliMode::AuditArch
+            | CliMode::FixAllDrift
+            | CliMode::CheckRustNickelDrift
+            | CliMode::FindAlgoEquiv
+            | CliMode::FindSemanticDrift
+            | CliMode::FindNickelDrift
+            | CliMode::ConsolidateAlgoEquiv
+            | CliMode::VerifyTripleKernel => {
+                return Err(format!(
+                    "{flag} is only supported in default scan mode, not with {}",
                     mode.flag_name()
                 ));
             }
@@ -1465,6 +1503,8 @@ impl From<RawArgs> for CliArgs {
             config: raw.config,
             save_baseline: raw.save_baseline,
             baseline: raw.baseline,
+            scorecard: raw.scorecard,
+            next_target: raw.next_target,
             emit_cairn: raw.emit_cairn,
             max_cairn_proposals: usize::from(raw.max_cairn_proposals),
             emit_extract_dag: raw.emit_extract_dag,
@@ -2664,6 +2704,16 @@ mod tests {
                 "unexpected error for {args:?}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn scorecard_and_next_target_flags_only_allowed_in_scan_mode() {
+        assert!(parse(&["--scorecard", "/tmp/r"]).scorecard);
+        assert!(parse(&["--next-target", "/tmp/r"]).next_target);
+        let err = parse_err(&["--audit-arch", "--scorecard", "/tmp/r"]);
+        assert!(err.contains("--scorecard is only supported in default scan mode"), "{err}");
+        let err2 = parse_err(&["--audit-arch", "--next-target", "/tmp/r"]);
+        assert!(err2.contains("--next-target is only supported in default scan mode"), "{err2}");
     }
 
     #[test]

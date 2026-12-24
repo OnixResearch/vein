@@ -66,11 +66,41 @@ pub struct RatchetDiff {
     pub resolved_match_count: usize,
     pub new_clusters: Vec<SeamCluster>,
     pub grown_clusters: Vec<ClusterGrowth>,
+    #[serde(default)]
+    pub shrunk_cluster_count: usize,
     pub resolved_cluster_count: usize,
     pub new_type_clusters: Vec<StructuralTypeCluster>,
     pub resolved_type_cluster_count: usize,
+    #[serde(default)]
+    pub unclaimed_headroom: bool,
     pub passed: bool,
     pub summary: String,
+}
+
+/// Single highest-leverage duplication cluster nominated for the next subtractive pass.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct NextSubtractionTarget {
+    pub cluster_id: String,
+    pub canonical_hash: String,
+    pub representative: String,
+    pub member_count: usize,
+    pub repo_count: usize,
+    pub estimated_removable_lines: usize,
+}
+
+/// Concise subtractive-hardening scorecard emitted by `--scorecard` / `--next-target`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SubtractiveScorecard {
+    pub total_matches: usize,
+    pub total_clusters: usize,
+    pub total_type_clusters: usize,
+    pub resolved_matches: usize,
+    pub resolved_clusters: usize,
+    pub shrunk_clusters: usize,
+    pub resolved_type_clusters: usize,
+    pub unclaimed_headroom: bool,
+    pub ratchet_passed: Option<bool>,
+    pub next_target: Option<NextSubtractionTarget>,
 }
 
 impl BaselineSnapshot {
@@ -295,6 +325,7 @@ pub fn diff_against_baseline(
     }
     let mut new_clusters = Vec::new();
     let mut grown_clusters = Vec::new();
+    let mut shrunk_cluster_count = 0usize;
     for ((_, cluster), hit) in keyed_clusters.into_iter().zip(claimed) {
         match hit {
             Some((k, baseline_members)) => {
@@ -305,6 +336,8 @@ pub fn diff_against_baseline(
                         baseline_members,
                         current_members: cluster.member_count,
                     });
+                } else if cluster.member_count < baseline_members {
+                    shrunk_cluster_count += 1;
                 }
             }
             None => new_clusters.push(cluster.clone()),
@@ -343,12 +376,22 @@ pub fn diff_against_baseline(
         .filter(|k| !current_shapes.contains(k.as_str()))
         .count();
 
+    let unclaimed_headroom = resolved_match_count > 0
+        || resolved_cluster_count > 0
+        || shrunk_cluster_count > 0
+        || resolved_type_cluster_count > 0;
     let passed = new_matches.len() <= policy.max_new_seams
         && new_clusters.len() <= policy.max_new_clusters
         && (!policy.fail_on_cluster_growth || grown_clusters.is_empty())
-        && new_type_clusters.len() <= policy.max_new_type_clusters;
+        && new_type_clusters.len() <= policy.max_new_type_clusters
+        && (!policy.fail_on_unclaimed_headroom || !unclaimed_headroom);
+    let headroom_note = if policy.fail_on_unclaimed_headroom && unclaimed_headroom {
+        "; UNCLAIMED HEADROOM (tighten baseline with --save-baseline)"
+    } else {
+        ""
+    };
     let summary = format!(
-        "ratchet {}: {} new seam(s) (budget {}), {} new cluster(s) (budget {}), {} grown cluster(s) ({}), {} new type cluster(s) (budget {}); resolved {} seam(s), {} cluster(s), {} type cluster(s)",
+        "ratchet {}: {} new seam(s) (budget {}), {} new cluster(s) (budget {}), {} grown cluster(s) ({}), {} new type cluster(s) (budget {}); resolved {} seam(s), {} cluster(s) ({} shrunk), {} type cluster(s){}",
         if passed { "passed" } else { "FAILED" },
         new_matches.len(),
         policy.max_new_seams,
@@ -364,7 +407,9 @@ pub fn diff_against_baseline(
         policy.max_new_type_clusters,
         resolved_match_count,
         resolved_cluster_count,
+        shrunk_cluster_count,
         resolved_type_cluster_count,
+        headroom_note,
     );
 
     RatchetDiff {
@@ -372,11 +417,95 @@ pub fn diff_against_baseline(
         resolved_match_count,
         new_clusters,
         grown_clusters,
+        shrunk_cluster_count,
         resolved_cluster_count,
         new_type_clusters,
         resolved_type_cluster_count,
+        unclaimed_headroom,
         passed,
         summary,
+    }
+}
+
+/// Verify that `next` baseline snapshot is strictly monotone non-loosening relative to `previous`.
+///
+/// Rejects any newly added match fingerprint, newly added seam or type cluster, or increased
+/// cluster member count so a baseline update in git history can only tighten.
+pub fn check_baseline_monotonic(
+    previous: &BaselineSnapshot,
+    next: &BaselineSnapshot,
+) -> Result<(), Vec<String>> {
+    let mut errors = Vec::new();
+    for fp in &next.match_fingerprints {
+        if !previous.match_fingerprints.contains(fp) {
+            errors.push(format!(
+                "baseline loosened: new match fingerprint added ({fp})"
+            ));
+        }
+    }
+    for (key, &next_count) in &next.cluster_member_counts {
+        match previous.cluster_member_counts.get(key) {
+            None => errors.push(format!(
+                "baseline loosened: new cluster `{key}` added (members={next_count})"
+            )),
+            Some(&prev_count) if next_count > prev_count => errors.push(format!(
+                "baseline loosened: cluster `{key}` grew ({prev_count} -> {next_count})"
+            )),
+            _ => {}
+        }
+    }
+    for (shape, &next_count) in &next.type_cluster_member_counts {
+        match previous.type_cluster_member_counts.get(shape) {
+            None => errors.push(format!(
+                "baseline loosened: new type cluster `{shape}` added (members={next_count})"
+            )),
+            Some(&prev_count) if next_count > prev_count => errors.push(format!(
+                "baseline loosened: type cluster `{shape}` grew ({prev_count} -> {next_count})"
+            )),
+            _ => {}
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
+/// Build a deterministic [`SubtractiveScorecard`] nominating the single highest-leverage
+/// duplication cluster (`estimated_removable_lines` desc, `member_count` desc, `canonical_hash` asc).
+pub fn build_subtractive_scorecard(
+    report: &AnalysisReport,
+    diff: Option<&RatchetDiff>,
+) -> SubtractiveScorecard {
+    let next_target = report
+        .clusters
+        .iter()
+        .map(|cluster| NextSubtractionTarget {
+            cluster_id: cluster.id.clone(),
+            canonical_hash: cluster_canonical_hash(cluster),
+            representative: representative(cluster),
+            member_count: cluster.member_count,
+            repo_count: cluster.repo_count,
+            estimated_removable_lines: cluster.duplicated_lines,
+        })
+        .min_by(|a, b| {
+            b.estimated_removable_lines
+                .cmp(&a.estimated_removable_lines)
+                .then_with(|| b.member_count.cmp(&a.member_count))
+                .then_with(|| a.canonical_hash.cmp(&b.canonical_hash))
+        });
+    SubtractiveScorecard {
+        total_matches: report.matches.len(),
+        total_clusters: report.clusters.len(),
+        total_type_clusters: report.structural_type_clusters.len(),
+        resolved_matches: diff.map_or(0, |d| d.resolved_match_count),
+        resolved_clusters: diff.map_or(0, |d| d.resolved_cluster_count),
+        shrunk_clusters: diff.map_or(0, |d| d.shrunk_cluster_count),
+        resolved_type_clusters: diff.map_or(0, |d| d.resolved_type_cluster_count),
+        unclaimed_headroom: diff.is_some_and(|d| d.unclaimed_headroom),
+        ratchet_passed: diff.map(|d| d.passed),
+        next_target,
     }
 }
 
@@ -728,5 +857,55 @@ pub fn tally(words: &[&str]) -> usize {
         assert_eq!(diff_fb.new_clusters.len(), 1, "{}", diff_fb.summary);
         assert_eq!(diff_fb.resolved_cluster_count, 0);
         assert!(!diff_fb.passed);
+    }
+
+    #[test]
+    fn zero_headroom_policy_fails_until_baseline_is_tightened() {
+        let base_three = BaselineSnapshot::from_report(&three_repo());
+        let shrunk_report = two_repo();
+
+        // Default policy allows unclaimed headroom.
+        let lenient = diff_against_baseline(&base_three, &shrunk_report, &RatchetPolicy::default());
+        assert!(lenient.passed, "{}", lenient.summary);
+        assert!(lenient.unclaimed_headroom);
+        assert_eq!(lenient.shrunk_cluster_count, 1);
+
+        // Zero-headroom policy fails closed until the baseline is tightened.
+        let strict_zero = RatchetPolicy {
+            fail_on_unclaimed_headroom: true,
+            ..RatchetPolicy::default()
+        };
+        let blocked = diff_against_baseline(&base_three, &shrunk_report, &strict_zero);
+        assert!(!blocked.passed, "{}", blocked.summary);
+        assert!(blocked.unclaimed_headroom);
+        assert!(blocked.summary.contains("UNCLAIMED HEADROOM"));
+
+        // Tightening the baseline passes both zero-headroom and monotonicity checks.
+        let tightened = BaselineSnapshot::from_report(&shrunk_report);
+        assert!(check_baseline_monotonic(&base_three, &tightened).is_ok());
+        let clean = diff_against_baseline(&tightened, &shrunk_report, &strict_zero);
+        assert!(clean.passed, "{}", clean.summary);
+        assert!(!clean.unclaimed_headroom);
+
+        // Loosening back to three_repo fails monotonicity.
+        let mono_errs = check_baseline_monotonic(&tightened, &base_three)
+            .expect_err("loosening baseline must fail");
+        assert!(mono_errs.iter().any(|e| e.contains("baseline loosened")));
+    }
+
+    #[test]
+    fn subtractive_scorecard_nominates_highest_leverage_cluster() {
+        let r = three_repo();
+        let snap = BaselineSnapshot::from_report(&r);
+        let shrunk = two_repo();
+        let diff = diff_against_baseline(&snap, &shrunk, &RatchetPolicy::default());
+        let card = build_subtractive_scorecard(&shrunk, Some(&diff));
+        assert_eq!(card.total_clusters, 1);
+        assert_eq!(card.shrunk_clusters, 1);
+        assert!(card.unclaimed_headroom);
+        assert_eq!(card.ratchet_passed, Some(true));
+        let target = card.next_target.expect("target nominated");
+        assert_eq!(target.member_count, 2);
+        assert_eq!(target.representative, "alpha/src/lib.rs::checksum");
     }
 }

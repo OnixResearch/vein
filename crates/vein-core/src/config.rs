@@ -103,6 +103,10 @@ pub struct RatchetPolicy {
     pub max_new_clusters: usize,
     pub fail_on_cluster_growth: bool,
     pub max_new_type_clusters: usize,
+    /// When `true`, fail closed if duplication shrank relative to the baseline (resolved seams,
+    /// resolved or shrunk clusters, or resolved type clusters) without tightening the baseline
+    /// via `--save-baseline` in the same change.
+    pub fail_on_unclaimed_headroom: bool,
 }
 
 impl Default for RatchetPolicy {
@@ -112,6 +116,7 @@ impl Default for RatchetPolicy {
             max_new_clusters: 0,
             fail_on_cluster_growth: true,
             max_new_type_clusters: 0,
+            fail_on_unclaimed_headroom: false,
         }
     }
 }
@@ -517,6 +522,7 @@ symbols = ["new"]
 [ratchet]
 max_new_seams = 2
 fail_on_cluster_growth = false
+fail_on_unclaimed_headroom = true
 "#,
         )
         .unwrap();
@@ -529,6 +535,7 @@ fail_on_cluster_growth = false
                 max_new_clusters: 0,
                 fail_on_cluster_growth: false,
                 max_new_type_clusters: 0,
+                fail_on_unclaimed_headroom: true,
             }
         );
 
