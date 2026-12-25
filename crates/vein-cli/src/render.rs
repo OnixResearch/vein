@@ -13,7 +13,9 @@ use vein_core::diff_explain::{DivergenceKind, explain_divergence};
 use vein_core::extract::{ExtractionActionKind, ExtractionPlan, ManualPlanReason, SourceKey};
 use vein_core::extract_dag::ExtractDagPlan;
 use vein_core::index::AnalysisReport;
-use vein_core::ratchet::{BaselineSnapshot, RatchetDiff, SubtractiveScorecard};
+use vein_core::ratchet::{
+    BaselineSnapshot, LineIntegrityReport, RatchetDiff, SubtractiveScorecard,
+};
 use vein_core::unit_graph::{
     ResolvedExternalDep, SharedLibBundle, UnitId, UnitPlacementRecommendation,
 };
@@ -123,6 +125,29 @@ pub fn human_ratchet(out: &mut impl Write, diff: &RatchetDiff) -> Result<(), Str
     Ok(())
 }
 
+/// Human summary for anti-line-packing and non-whitespace byte ceilings.
+pub fn human_line_integrity(
+    out: &mut impl Write,
+    integrity: &LineIntegrityReport,
+) -> Result<(), String> {
+    let status = if integrity.passed { "PASS" } else { "FAIL" };
+    writeln!(out, "\n=== LINE INTEGRITY RATCHET ({status}) ===").map_err(io_err)?;
+    writeln!(out, "  {}", integrity.summary).map_err(io_err)?;
+    for v in integrity.violations.iter().take(20) {
+        writeln!(
+            out,
+            "  [{}] {} (observed={} limit={}): {}",
+            v.code.as_str(),
+            v.location(),
+            v.observed,
+            v.limit,
+            v.detail,
+        )
+        .map_err(io_err)?;
+    }
+    Ok(())
+}
+
 /// Concise JSON output for `--scorecard`.
 pub fn scorecard_json(
     out: &mut impl Write,
@@ -151,6 +176,26 @@ pub fn human_scorecard(
         scorecard.total_matches, scorecard.total_clusters, scorecard.total_type_clusters
     )
     .map_err(io_err)?;
+    writeln!(
+        out,
+        "  non_ws_bytes={} max_code_line_length_observed={} line_packing_violations={}",
+        scorecard.non_ws_bytes,
+        scorecard.max_code_line_length_observed,
+        scorecard.line_packing_violations,
+    )
+    .map_err(io_err)?;
+    for v in scorecard.line_integrity_violations.iter().take(20) {
+        writeln!(
+            out,
+            "  [{}] {} (observed={} limit={}): {}",
+            v.code.as_str(),
+            v.location(),
+            v.observed,
+            v.limit,
+            v.detail,
+        )
+        .map_err(io_err)?;
+    }
     if let Some(passed) = scorecard.ratchet_passed {
         writeln!(
             out,
@@ -1311,6 +1356,63 @@ mod tests {
                 "[delegate-to-dep] dependency `dep-util` (dep:cargo:dep-util@0.1.0) left read-only"
             ),
             "{text}"
+        );
+    }
+
+    #[test]
+    fn scorecard_renders_line_integrity_metrics_in_human_and_json() {
+        use vein_core::ratchet::{
+            E_VEIN_MULTI_ITEM_LINE, LineIntegrityViolation, LineIntegrityViolationCode,
+        };
+
+        let card = SubtractiveScorecard {
+            total_matches: 0,
+            total_clusters: 0,
+            total_type_clusters: 0,
+            resolved_matches: 0,
+            resolved_clusters: 0,
+            shrunk_clusters: 0,
+            resolved_type_clusters: 0,
+            unclaimed_headroom: false,
+            ratchet_passed: Some(false),
+            non_ws_bytes: 420,
+            max_code_line_length_observed: 88,
+            line_packing_violations: 1,
+            line_integrity_violations: vec![LineIntegrityViolation {
+                code: LineIntegrityViolationCode::MultiItemLine,
+                repo: "demo".to_owned(),
+                path: "src/lib.rs".to_owned(),
+                line: 3,
+                observed: 2,
+                limit: 1,
+                detail: "2 top-level item declarations on one line exceeds max_items_per_line 1"
+                    .to_owned(),
+            }],
+            next_target: None,
+        };
+
+        let mut text_buf = Vec::new();
+        human_scorecard(&mut text_buf, &card).unwrap();
+        let text = String::from_utf8(text_buf).unwrap();
+        assert!(
+            text.contains(
+                "non_ws_bytes=420 max_code_line_length_observed=88 line_packing_violations=1"
+            ),
+            "{text}"
+        );
+        assert!(text.contains(E_VEIN_MULTI_ITEM_LINE), "{text}");
+        assert!(text.contains("ratchet=FAIL"), "{text}");
+
+        let mut json_buf = Vec::new();
+        scorecard_json(&mut json_buf, &card).unwrap();
+        let val: serde_json::Value = serde_json::from_slice(&json_buf).unwrap();
+        assert_eq!(val["non_ws_bytes"], 420);
+        assert_eq!(val["max_code_line_length_observed"], 88);
+        assert_eq!(val["line_packing_violations"], 1);
+        assert_eq!(val["ratchet_passed"], false);
+        assert_eq!(
+            val["line_integrity_violations"][0]["code"],
+            E_VEIN_MULTI_ITEM_LINE
         );
     }
 }

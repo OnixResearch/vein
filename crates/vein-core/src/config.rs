@@ -19,6 +19,9 @@
 //! max_new_clusters = 0
 //! fail_on_cluster_growth = true
 //! max_new_type_clusters = 0
+//! max_code_line_length = 120
+//! max_items_per_line = 1
+//! max_non_ws_bytes = 250000
 //!
 //! [consolidate]
 //! shared_crate_name = "crunch-digest-core"
@@ -95,7 +98,8 @@ pub struct AllowlistConfig {
     pub symbols: Vec<String>,
 }
 
-/// CI ratchet budgets for duplication introduced relative to a baseline.
+/// CI ratchet budgets for duplication introduced relative to a baseline, plus
+/// source-line honesty ceilings (anti-line-packing and non-whitespace byte ceilings).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RatchetPolicy {
@@ -107,6 +111,28 @@ pub struct RatchetPolicy {
     /// resolved or shrunk clusters, or resolved type clusters) without tightening the baseline
     /// via `--save-baseline` in the same change.
     pub fail_on_unclaimed_headroom: bool,
+    /// Optional maximum character length for any non-comment, non-`#[doc = ...]` source code
+    /// line (`E_VEIN_LINE_PACKING`).
+    #[serde(default)]
+    pub max_code_line_length: Option<usize>,
+    /// Optional maximum top-level item declarations (`pub fn`, `fn`, `pub struct`, `struct`,
+    /// `pub enum`, `enum`, `pub trait`, `trait`, `impl`) allowed on a single code line
+    /// (`E_VEIN_MULTI_ITEM_LINE`).
+    #[serde(default)]
+    pub max_items_per_line: Option<usize>,
+    /// Optional monotonic ceiling on total non-whitespace code bytes across scanned files
+    /// (`E_VEIN_NON_WS_BYTES_CEILING`).
+    #[serde(default)]
+    pub max_non_ws_bytes: Option<usize>,
+}
+
+impl RatchetPolicy {
+    /// Whether any anti-line-packing or non-whitespace byte ceiling is configured.
+    pub fn has_line_integrity_checks(&self) -> bool {
+        self.max_code_line_length.is_some()
+            || self.max_items_per_line.is_some()
+            || self.max_non_ws_bytes.is_some()
+    }
 }
 
 impl Default for RatchetPolicy {
@@ -117,6 +143,9 @@ impl Default for RatchetPolicy {
             fail_on_cluster_growth: true,
             max_new_type_clusters: 0,
             fail_on_unclaimed_headroom: false,
+            max_code_line_length: None,
+            max_items_per_line: None,
+            max_non_ws_bytes: None,
         }
     }
 }
@@ -523,6 +552,9 @@ symbols = ["new"]
 max_new_seams = 2
 fail_on_cluster_growth = false
 fail_on_unclaimed_headroom = true
+max_code_line_length = 120
+max_items_per_line = 1
+max_non_ws_bytes = 50000
 "#,
         )
         .unwrap();
@@ -536,8 +568,12 @@ fail_on_unclaimed_headroom = true
                 fail_on_cluster_growth: false,
                 max_new_type_clusters: 0,
                 fail_on_unclaimed_headroom: true,
+                max_code_line_length: Some(120),
+                max_items_per_line: Some(1),
+                max_non_ws_bytes: Some(50_000),
             }
         );
+        assert!(cfg.ratchet.has_line_integrity_checks());
 
         let applied = cfg.apply_to_analysis_config(AnalysisConfig::default());
         assert_eq!(applied.min_fn_tokens, 60);
@@ -1076,5 +1112,24 @@ is_sha1_hex = "valid_sha1"
                 "expected error for `{bad}`"
             );
         }
+    }
+
+    #[test]
+    fn legacy_ratchet_table_without_line_integrity_fields_remains_compatible() {
+        let cfg = VeinFileConfig::parse_toml(
+            r#"
+[ratchet]
+max_new_seams = 0
+max_new_clusters = 0
+fail_on_cluster_growth = true
+max_new_type_clusters = 0
+fail_on_unclaimed_headroom = true
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.ratchet.max_code_line_length, None);
+        assert_eq!(cfg.ratchet.max_items_per_line, None);
+        assert_eq!(cfg.ratchet.max_non_ws_bytes, None);
+        assert!(!cfg.ratchet.has_line_integrity_checks());
     }
 }

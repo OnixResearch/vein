@@ -552,3 +552,122 @@ fn ratchet_snapshot_and_verdict_satisfy_formal_determinism_and_monotonicity() {
     assert!(diff_resolved.grown_clusters.is_empty());
     assert!(diff_resolved.resolved_match_count > 0);
 }
+
+#[test]
+fn cli_scorecard_enforces_line_integrity_and_non_ws_bytes_ceilings() {
+    let vein = env!("CARGO_BIN_EXE_vein");
+    let scratch = ScratchDir::new("line-integrity");
+    let repo = scratch.path().join("demo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("Cargo.toml"), MINIMAL_CARGO_TOML).unwrap();
+
+    let clean_src = r#"/// Long doc comment over 120 characters explaining why this module exists and intentionally containing pub struct Fake1 {} pub struct Fake2 {}.
+#[doc = "```compile_fail\npub struct FakeA {} pub struct FakeB {}\n```"]
+pub fn add(a: u64, b: u64) -> u64 {
+    a.wrapping_add(b)
+}
+"#;
+    fs::write(repo.join("src/lib.rs"), clean_src).unwrap();
+    let cfg_path = scratch.path().join(".vein.toml");
+    fs::write(
+        &cfg_path,
+        r#"[ratchet]
+max_code_line_length = 100
+max_items_per_line = 1
+max_non_ws_bytes = 500
+"#,
+    )
+    .unwrap();
+
+    // 1. Clean code passes both JSON and human --scorecard.
+    let ok_json = Command::new(vein)
+        .args(["--no-cache", "--config"])
+        .arg(&cfg_path)
+        .args(["--scorecard", "--json"])
+        .arg(&repo)
+        .output()
+        .expect("run vein --scorecard --json");
+    assert!(
+        ok_json.status.success(),
+        "clean repo should pass: stdout={} stderr={}",
+        String::from_utf8_lossy(&ok_json.stdout),
+        String::from_utf8_lossy(&ok_json.stderr)
+    );
+    let card: Value = serde_json::from_slice(&ok_json.stdout).expect("valid scorecard JSON");
+    assert_eq!(card["ratchet_passed"], true);
+    assert_eq!(card["line_packing_violations"], 0);
+    assert!(card["non_ws_bytes"].as_u64().unwrap() > 0);
+    assert!(card["max_code_line_length_observed"].as_u64().unwrap() <= 100);
+
+    let ok_human = Command::new(vein)
+        .args(["--no-cache", "--config"])
+        .arg(&cfg_path)
+        .arg("--scorecard")
+        .arg(&repo)
+        .output()
+        .expect("run vein --scorecard");
+    assert!(ok_human.status.success());
+    let human_stdout = String::from_utf8_lossy(&ok_human.stdout);
+    assert!(human_stdout.contains("non_ws_bytes="), "{human_stdout}");
+    assert!(
+        human_stdout.contains("max_code_line_length_observed="),
+        "{human_stdout}"
+    );
+    assert!(
+        human_stdout.contains("line_packing_violations=0"),
+        "{human_stdout}"
+    );
+
+    // 2. Horizontally minified long code line fails with E_VEIN_LINE_PACKING.
+    let long_src = "pub fn compute(a: u64, b: u64, c: u64, d: u64) -> u64 { let x = a.wrapping_add(b); let y = c.wrapping_mul(d); x.wrapping_sub(y) }\n";
+    fs::write(repo.join("src/lib.rs"), long_src).unwrap();
+    let fail_long = Command::new(vein)
+        .args(["--no-cache", "--config"])
+        .arg(&cfg_path)
+        .args(["--scorecard", "--json"])
+        .arg(&repo)
+        .output()
+        .expect("run vein long line");
+    assert!(!fail_long.status.success(), "long code line must fail");
+    let stderr = String::from_utf8_lossy(&fail_long.stderr);
+    assert!(stderr.contains("E_VEIN_LINE_PACKING"), "{stderr}");
+    let long_card: Value = serde_json::from_slice(&fail_long.stdout).unwrap();
+    assert_eq!(long_card["ratchet_passed"], false);
+    assert_eq!(long_card["line_packing_violations"], 1);
+
+    // 3. Multi-item single line fails with E_VEIN_MULTI_ITEM_LINE.
+    fs::write(repo.join("src/lib.rs"), "pub struct A {} pub struct B {}\n").unwrap();
+    let fail_multi = Command::new(vein)
+        .args(["--no-cache", "--config"])
+        .arg(&cfg_path)
+        .args(["--scorecard", "--json"])
+        .arg(&repo)
+        .output()
+        .expect("run vein multi-item");
+    assert!(!fail_multi.status.success(), "multi-item line must fail");
+    let stderr_multi = String::from_utf8_lossy(&fail_multi.stderr);
+    assert!(
+        stderr_multi.contains("E_VEIN_MULTI_ITEM_LINE"),
+        "{stderr_multi}"
+    );
+
+    // 4. Exceeding max_non_ws_bytes fails with E_VEIN_NON_WS_BYTES_CEILING.
+    fs::write(repo.join("src/lib.rs"), clean_src).unwrap();
+    fs::write(&cfg_path, "[ratchet]\nmax_non_ws_bytes = 10\n").unwrap();
+    let fail_bytes = Command::new(vein)
+        .args(["--no-cache", "--config"])
+        .arg(&cfg_path)
+        .args(["--scorecard", "--json"])
+        .arg(&repo)
+        .output()
+        .expect("run vein max_non_ws_bytes");
+    assert!(
+        !fail_bytes.status.success(),
+        "exceeding max_non_ws_bytes must fail"
+    );
+    let stderr_bytes = String::from_utf8_lossy(&fail_bytes.stderr);
+    assert!(
+        stderr_bytes.contains("E_VEIN_NON_WS_BYTES_CEILING"),
+        "{stderr_bytes}"
+    );
+}

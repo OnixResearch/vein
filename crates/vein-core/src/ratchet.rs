@@ -34,6 +34,104 @@ use crate::normalize::UnitKind;
 /// Current [`BaselineSnapshot`] JSON schema version.
 pub const BASELINE_SCHEMA_VERSION: u32 = 1;
 
+/// Diagnostic code for a non-comment, non-`#[doc = ...]` code line exceeding
+/// [`RatchetPolicy::max_code_line_length`].
+pub const E_VEIN_LINE_PACKING: &str = "E_VEIN_LINE_PACKING";
+
+/// Diagnostic code for multiple top-level item declarations packed onto one code line,
+/// exceeding [`RatchetPolicy::max_items_per_line`].
+pub const E_VEIN_MULTI_ITEM_LINE: &str = "E_VEIN_MULTI_ITEM_LINE";
+
+/// Diagnostic code for total non-whitespace code bytes exceeding
+/// [`RatchetPolicy::max_non_ws_bytes`].
+pub const E_VEIN_NON_WS_BYTES_CEILING: &str = "E_VEIN_NON_WS_BYTES_CEILING";
+
+/// Machine-readable diagnostic code for a line-integrity or byte-ceiling violation.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+pub enum LineIntegrityViolationCode {
+    #[serde(rename = "E_VEIN_LINE_PACKING")]
+    LinePacking,
+    #[serde(rename = "E_VEIN_MULTI_ITEM_LINE")]
+    MultiItemLine,
+    #[serde(rename = "E_VEIN_NON_WS_BYTES_CEILING")]
+    NonWsBytesCeiling,
+}
+
+impl LineIntegrityViolationCode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::LinePacking => E_VEIN_LINE_PACKING,
+            Self::MultiItemLine => E_VEIN_MULTI_ITEM_LINE,
+            Self::NonWsBytesCeiling => E_VEIN_NON_WS_BYTES_CEILING,
+        }
+    }
+}
+
+impl std::fmt::Display for LineIntegrityViolationCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// One deterministic anti-line-packing or non-whitespace byte ceiling violation.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub struct LineIntegrityViolation {
+    pub code: LineIntegrityViolationCode,
+    pub repo: String,
+    pub path: String,
+    /// 1-based line number (`0` for corpus-wide ceilings such as `E_VEIN_NON_WS_BYTES_CEILING`).
+    pub line: usize,
+    pub observed: usize,
+    pub limit: usize,
+    pub detail: String,
+}
+
+impl LineIntegrityViolation {
+    /// Human-readable location (`repo/path:line` for per-line violations, `corpus` for aggregate).
+    pub fn location(&self) -> String {
+        if self.repo.is_empty() && self.path.is_empty() {
+            "corpus".to_owned()
+        } else if self.line == 0 {
+            format!("{}/{}", self.repo, self.path)
+        } else {
+            format!("{}/{}:{}", self.repo, self.path, self.line)
+        }
+    }
+}
+
+/// Deterministic line-integrity and non-whitespace byte report over scanned sources.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LineIntegrityReport {
+    /// Total non-whitespace code bytes across all scanned non-generated files (comments and
+    /// `#[doc ...]` attributes excluded, invariant to whitespace/minification).
+    pub non_ws_bytes: usize,
+    /// Maximum character length observed on any non-comment, non-`#[doc ...]` code line.
+    pub max_code_line_length_observed: usize,
+    /// Number of non-generated files included in line-integrity accounting.
+    pub files_scanned: usize,
+    /// Deterministic, sorted list of violations.
+    pub violations: Vec<LineIntegrityViolation>,
+    /// `true` iff `violations.is_empty()`.
+    pub passed: bool,
+    /// Concise human-readable summary.
+    pub summary: String,
+}
+
+impl Default for LineIntegrityReport {
+    fn default() -> Self {
+        Self {
+            non_ws_bytes: 0,
+            max_code_line_length_observed: 0,
+            files_scanned: 0,
+            violations: Vec::new(),
+            passed: true,
+            summary: "line integrity passed: 0 file(s), 0 non-ws byte(s), max code line 0 char(s), 0 violation(s)".to_owned(),
+        }
+    }
+}
+
 /// Order-independent record of the duplication in one [`AnalysisReport`].
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -100,6 +198,14 @@ pub struct SubtractiveScorecard {
     pub resolved_type_clusters: usize,
     pub unclaimed_headroom: bool,
     pub ratchet_passed: Option<bool>,
+    #[serde(default)]
+    pub non_ws_bytes: usize,
+    #[serde(default)]
+    pub max_code_line_length_observed: usize,
+    #[serde(default)]
+    pub line_packing_violations: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub line_integrity_violations: Vec<LineIntegrityViolation>,
     pub next_target: Option<NextSubtractionTarget>,
 }
 
@@ -472,11 +578,715 @@ pub fn check_baseline_monotonic(
     }
 }
 
+/// Deterministic, string/comment/doc-aware line-integrity and non-whitespace byte scanner.
+///
+/// Ignores `//`, `///`, `//!`, nested `/* ... */` block comments, string/raw-string/char literal
+/// interiors, and `#[doc ...]` / `#![doc ...]` attributes so legitimate docstrings and
+/// single-line `compile_fail` doctests are never falsely flagged, while catching:
+/// - `E_VEIN_LINE_PACKING`: non-comment, non-doc code lines exceeding `max_code_line_length`,
+/// - `E_VEIN_MULTI_ITEM_LINE`: multiple item declarations packed onto a single code line,
+/// - `E_VEIN_NON_WS_BYTES_CEILING`: total non-whitespace code bytes exceeding `max_non_ws_bytes`.
+pub struct LineIntegrityScanner<'a> {
+    policy: &'a RatchetPolicy,
+    non_ws_bytes: usize,
+    max_code_line_length_observed: usize,
+    files_scanned: usize,
+    violations: Vec<LineIntegrityViolation>,
+}
+
+#[derive(Debug)]
+struct FileLexState {
+    block_comment_depth: usize,
+    in_string: bool,
+    in_raw_string: Option<usize>,
+    doc_attr_depth: usize,
+    bracket_depth: usize,
+    restore_item_start_at_bracket: Option<usize>,
+    paren_depth: usize,
+    restore_item_start_at_paren: Option<usize>,
+    at_item_start: bool,
+    expect_vis_parens: bool,
+    expect_extern_abi: bool,
+    prev_was_continuation: bool,
+}
+
+impl Default for FileLexState {
+    fn default() -> Self {
+        Self {
+            block_comment_depth: 0,
+            in_string: false,
+            in_raw_string: None,
+            doc_attr_depth: 0,
+            bracket_depth: 0,
+            restore_item_start_at_bracket: None,
+            paren_depth: 0,
+            restore_item_start_at_paren: None,
+            at_item_start: true,
+            expect_vis_parens: false,
+            expect_extern_abi: false,
+            prev_was_continuation: false,
+        }
+    }
+}
+
+fn is_ident_start(ch: char) -> bool {
+    ch.is_ascii_alphabetic() || ch == '_'
+}
+
+fn is_ident_continue(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_'
+}
+
+fn match_doc_attr_open(chars: &[char], i: usize) -> Option<usize> {
+    if chars.get(i) != Some(&'#') {
+        return None;
+    }
+    let mut j = i + 1;
+    if chars.get(j) == Some(&'!') {
+        j += 1;
+    }
+    while matches!(chars.get(j), Some(' ' | '\t')) {
+        j += 1;
+    }
+    if chars.get(j) != Some(&'[') {
+        return None;
+    }
+    j += 1;
+    let after_open = j;
+    while matches!(chars.get(j), Some(' ' | '\t')) {
+        j += 1;
+    }
+    if chars.get(j..j + 3) != Some(&['d', 'o', 'c']) {
+        return None;
+    }
+    if chars.get(j + 3).is_some_and(|&c| is_ident_continue(c)) {
+        return None;
+    }
+    Some(after_open)
+}
+
+fn match_raw_string_open(chars: &[char], i: usize) -> Option<(usize, usize)> {
+    let mut j = i;
+    if matches!(chars.get(j), Some('b' | 'c')) {
+        j += 1;
+    }
+    if chars.get(j) != Some(&'r') {
+        return None;
+    }
+    j += 1;
+    let mut hashes = 0usize;
+    while chars.get(j) == Some(&'#') {
+        hashes += 1;
+        j += 1;
+    }
+    if chars.get(j) != Some(&'"') {
+        return None;
+    }
+    j += 1;
+    Some((j - i, hashes))
+}
+
+fn match_string_open(chars: &[char], i: usize) -> Option<usize> {
+    if chars.get(i) == Some(&'"') {
+        Some(1)
+    } else if matches!(chars.get(i), Some('b' | 'c')) && chars.get(i + 1) == Some(&'"') {
+        Some(2)
+    } else {
+        None
+    }
+}
+
+fn match_char_literal(chars: &[char], i: usize) -> Option<usize> {
+    let prefix = if chars.get(i) == Some(&'\'') {
+        1
+    } else if chars.get(i) == Some(&'b') && chars.get(i + 1) == Some(&'\'') {
+        2
+    } else {
+        return None;
+    };
+    let j = i + prefix;
+    let &ch = chars.get(j)?;
+    if ch == '\\' {
+        let &esc = chars.get(j + 1)?;
+        if esc == 'u' && chars.get(j + 2) == Some(&'{') {
+            let limit = chars.len().min(j + 11);
+            for (k, &c) in chars.iter().enumerate().take(limit).skip(j + 3) {
+                if c == '}' && chars.get(k + 1) == Some(&'\'') {
+                    return Some((k + 2) - i);
+                }
+                if !c.is_ascii_hexdigit() && c != '_' {
+                    return None;
+                }
+            }
+            return None;
+        }
+        if esc == 'x' {
+            if chars.get(j + 2).is_some_and(|c| c.is_ascii_hexdigit())
+                && chars.get(j + 3).is_some_and(|c| c.is_ascii_hexdigit())
+                && chars.get(j + 4) == Some(&'\'')
+            {
+                return Some((j + 5) - i);
+            }
+            return None;
+        }
+        if chars.get(j + 2) == Some(&'\'') {
+            return Some((j + 3) - i);
+        }
+        return None;
+    }
+    if ch != '\'' && chars.get(j + 1) == Some(&'\'') {
+        return Some((j + 2) - i);
+    }
+    None
+}
+
+fn next_non_ws_char(chars: &[char], from: usize) -> Option<char> {
+    chars[from..].iter().copied().find(|c| !c.is_whitespace())
+}
+
+impl<'a> LineIntegrityScanner<'a> {
+    /// Start an incremental line-integrity scan under `policy`.
+    pub fn new(policy: &'a RatchetPolicy) -> Self {
+        Self {
+            policy,
+            non_ws_bytes: 0,
+            max_code_line_length_observed: 0,
+            files_scanned: 0,
+            violations: Vec::new(),
+        }
+    }
+
+    /// Scan one source file `(repo, path, source)`. Generated sources are skipped.
+    pub fn scan_source(&mut self, repo: &str, path: &str, source: &str) {
+        if crate::is_generated_source(source) {
+            return;
+        }
+        self.files_scanned += 1;
+        let mut st = FileLexState::default();
+        let mut line_code_buf = String::new();
+
+        for (idx, line) in source.lines().enumerate() {
+            let line_no = idx + 1;
+            let chars: Vec<char> = line.chars().collect();
+            line_code_buf.clear();
+            let mut has_non_ws_code = false;
+            let mut items_on_line = 0usize;
+
+            if st.block_comment_depth == 0
+                && !st.in_string
+                && st.in_raw_string.is_none()
+                && st.doc_attr_depth == 0
+                && st.paren_depth == 0
+                && st.bracket_depth == 0
+                && !st.prev_was_continuation
+                && !st.expect_vis_parens
+                && !st.expect_extern_abi
+            {
+                st.at_item_start = true;
+            }
+
+            let mut i = 0usize;
+            while i < chars.len() {
+                if st.block_comment_depth > 0 {
+                    if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
+                        st.block_comment_depth += 1;
+                        i += 2;
+                    } else if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
+                        st.block_comment_depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                    continue;
+                }
+
+                if st.in_string {
+                    if chars[i] == '\\' {
+                        let step = if i + 1 < chars.len() { 2 } else { 1 };
+                        if st.doc_attr_depth == 0 {
+                            for &c in &chars[i..i + step] {
+                                if !c.is_whitespace() {
+                                    self.non_ws_bytes += c.len_utf8();
+                                }
+                            }
+                        }
+                        i += step;
+                    } else if chars[i] == '"' {
+                        st.in_string = false;
+                        if st.doc_attr_depth == 0 {
+                            self.non_ws_bytes += 1;
+                            line_code_buf.push('"');
+                            has_non_ws_code = true;
+                        }
+                        i += 1;
+                    } else {
+                        if st.doc_attr_depth == 0 && !chars[i].is_whitespace() {
+                            self.non_ws_bytes += chars[i].len_utf8();
+                        }
+                        i += 1;
+                    }
+                    continue;
+                }
+
+                if let Some(hashes) = st.in_raw_string {
+                    if chars[i] == '"'
+                        && i + 1 + hashes <= chars.len()
+                        && chars[i + 1..i + 1 + hashes].iter().all(|&c| c == '#')
+                    {
+                        st.in_raw_string = None;
+                        if st.doc_attr_depth == 0 {
+                            self.non_ws_bytes += 1 + hashes;
+                            line_code_buf.push('"');
+                            for _ in 0..hashes {
+                                line_code_buf.push('#');
+                            }
+                            has_non_ws_code = true;
+                        }
+                        i += 1 + hashes;
+                    } else {
+                        if st.doc_attr_depth == 0 && !chars[i].is_whitespace() {
+                            self.non_ws_bytes += chars[i].len_utf8();
+                        }
+                        i += 1;
+                    }
+                    continue;
+                }
+
+                // Line comment ignores the rest of the line.
+                if chars[i] == '/' && chars.get(i + 1) == Some(&'/') {
+                    break;
+                }
+                // Block comment open.
+                if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
+                    st.block_comment_depth = 1;
+                    i += 2;
+                    continue;
+                }
+
+                // Inside `#[doc ...]` / `#![doc ...]` attribute: track balanced brackets while
+                // honoring strings/comments, emitting zero code bytes or line length.
+                if st.doc_attr_depth > 0 {
+                    let prev_ident = i > 0 && is_ident_continue(chars[i - 1]);
+                    if !prev_ident
+                        && let Some((prefix_len, hashes)) = match_raw_string_open(&chars, i)
+                    {
+                        st.in_raw_string = Some(hashes);
+                        i += prefix_len;
+                        continue;
+                    }
+                    if !prev_ident && let Some(prefix_len) = match_string_open(&chars, i) {
+                        st.in_string = true;
+                        i += prefix_len;
+                        continue;
+                    }
+                    if !prev_ident && let Some(char_len) = match_char_literal(&chars, i) {
+                        i += char_len;
+                        continue;
+                    }
+                    if chars[i] == '[' {
+                        st.doc_attr_depth += 1;
+                    } else if chars[i] == ']' {
+                        st.doc_attr_depth -= 1;
+                    }
+                    i += 1;
+                    continue;
+                }
+
+                // Normal code outside comments, strings, and doc attributes.
+                let ch = chars[i];
+                if ch.is_whitespace() {
+                    line_code_buf.push(ch);
+                    i += 1;
+                    continue;
+                }
+
+                // `#[doc ...]` or `#![doc ...]`.
+                if ch == '#'
+                    && let Some(after_open) = match_doc_attr_open(&chars, i)
+                {
+                    st.doc_attr_depth = 1;
+                    i = after_open;
+                    continue;
+                }
+
+                // Raw string literal (`r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`).
+                if let Some((prefix_len, hashes)) = match_raw_string_open(&chars, i) {
+                    st.in_raw_string = Some(hashes);
+                    self.non_ws_bytes += prefix_len;
+                    for &c in &chars[i..i + prefix_len] {
+                        line_code_buf.push(c);
+                    }
+                    has_non_ws_code = true;
+                    if st.paren_depth == 0 && st.bracket_depth == 0 {
+                        if st.at_item_start && st.expect_extern_abi {
+                            st.expect_extern_abi = false;
+                        } else {
+                            st.at_item_start = false;
+                            st.expect_vis_parens = false;
+                            st.expect_extern_abi = false;
+                            st.prev_was_continuation = false;
+                        }
+                    }
+                    i += prefix_len;
+                    continue;
+                }
+
+                // Normal / byte / C string literal (`"..."`, `b"..."`, `c"..."`).
+                if let Some(prefix_len) = match_string_open(&chars, i) {
+                    st.in_string = true;
+                    self.non_ws_bytes += prefix_len;
+                    for &c in &chars[i..i + prefix_len] {
+                        line_code_buf.push(c);
+                    }
+                    has_non_ws_code = true;
+                    if st.paren_depth == 0 && st.bracket_depth == 0 {
+                        if st.at_item_start && st.expect_extern_abi {
+                            st.expect_extern_abi = false;
+                        } else {
+                            st.at_item_start = false;
+                            st.expect_vis_parens = false;
+                            st.expect_extern_abi = false;
+                            st.prev_was_continuation = false;
+                        }
+                    }
+                    i += prefix_len;
+                    continue;
+                }
+
+                // Char / byte-char literal (`'a'`, `'\''`, `b'"'`); lifetimes return `None`.
+                if let Some(char_len) = match_char_literal(&chars, i) {
+                    for &c in &chars[i..i + char_len] {
+                        if !c.is_whitespace() {
+                            self.non_ws_bytes += c.len_utf8();
+                        }
+                    }
+                    if ch == 'b' {
+                        line_code_buf.push_str("b''");
+                    } else {
+                        line_code_buf.push_str("''");
+                    }
+                    has_non_ws_code = true;
+                    if st.paren_depth == 0 && st.bracket_depth == 0 {
+                        st.at_item_start = false;
+                        st.expect_vis_parens = false;
+                        st.expect_extern_abi = false;
+                        st.prev_was_continuation = false;
+                    }
+                    i += char_len;
+                    continue;
+                }
+
+                // Raw identifier (`r#struct`, `r#fn`, etc.) — never a keyword.
+                if ch == 'r'
+                    && chars.get(i + 1) == Some(&'#')
+                    && chars.get(i + 2).is_some_and(|&c| is_ident_start(c))
+                {
+                    let mut end = i + 3;
+                    while end < chars.len() && is_ident_continue(chars[end]) {
+                        end += 1;
+                    }
+                    for &c in &chars[i..end] {
+                        line_code_buf.push(c);
+                        self.non_ws_bytes += c.len_utf8();
+                    }
+                    has_non_ws_code = true;
+                    if st.paren_depth == 0 && st.bracket_depth == 0 {
+                        st.at_item_start = false;
+                        st.expect_vis_parens = false;
+                        st.expect_extern_abi = false;
+                        st.prev_was_continuation = false;
+                    }
+                    i = end;
+                    continue;
+                }
+
+                // Identifier or keyword.
+                if is_ident_start(ch) {
+                    let mut end = i + 1;
+                    while end < chars.len() && is_ident_continue(chars[end]) {
+                        end += 1;
+                    }
+                    let ident: String = chars[i..end].iter().collect();
+                    line_code_buf.push_str(&ident);
+                    self.non_ws_bytes += ident.len();
+                    has_non_ws_code = true;
+                    if st.paren_depth == 0 && st.bracket_depth == 0 {
+                        if st.at_item_start {
+                            match ident.as_str() {
+                                "pub" => {
+                                    st.expect_vis_parens = true;
+                                    st.expect_extern_abi = false;
+                                }
+                                "async" | "unsafe" | "const" | "default" => {
+                                    st.expect_vis_parens = false;
+                                    st.expect_extern_abi = false;
+                                }
+                                "extern" => {
+                                    st.expect_vis_parens = false;
+                                    st.expect_extern_abi = true;
+                                }
+                                "fn" => {
+                                    if next_non_ws_char(&chars, end) != Some('(') {
+                                        items_on_line += 1;
+                                    }
+                                    st.at_item_start = false;
+                                    st.expect_vis_parens = false;
+                                    st.expect_extern_abi = false;
+                                }
+                                "struct" | "enum" | "trait" | "impl" => {
+                                    items_on_line += 1;
+                                    st.at_item_start = false;
+                                    st.expect_vis_parens = false;
+                                    st.expect_extern_abi = false;
+                                }
+                                _ => {
+                                    st.at_item_start = false;
+                                    st.expect_vis_parens = false;
+                                    st.expect_extern_abi = false;
+                                }
+                            }
+                        }
+                        st.prev_was_continuation = false;
+                    }
+                    i = end;
+                    continue;
+                }
+
+                // Two-character continuation operators `->` and `::`.
+                if (ch == '-' && chars.get(i + 1) == Some(&'>'))
+                    || (ch == ':' && chars.get(i + 1) == Some(&':'))
+                {
+                    let next_ch = chars[i + 1];
+                    line_code_buf.push(ch);
+                    line_code_buf.push(next_ch);
+                    self.non_ws_bytes += 2;
+                    has_non_ws_code = true;
+                    if st.paren_depth == 0 && st.bracket_depth == 0 {
+                        st.at_item_start = false;
+                        st.expect_vis_parens = false;
+                        st.expect_extern_abi = false;
+                        st.prev_was_continuation = true;
+                    }
+                    i += 2;
+                    continue;
+                }
+
+                // Single-character punctuation / delimiters.
+                line_code_buf.push(ch);
+                self.non_ws_bytes += ch.len_utf8();
+                has_non_ws_code = true;
+                match ch {
+                    '(' => {
+                        if st.paren_depth == 0
+                            && st.bracket_depth == 0
+                            && st.at_item_start
+                            && st.expect_vis_parens
+                        {
+                            st.restore_item_start_at_paren = Some(0);
+                        }
+                        st.paren_depth += 1;
+                        st.expect_vis_parens = false;
+                        st.expect_extern_abi = false;
+                    }
+                    ')' => {
+                        st.paren_depth = st.paren_depth.saturating_sub(1);
+                        if st.restore_item_start_at_paren == Some(st.paren_depth) {
+                            st.restore_item_start_at_paren = None;
+                            st.at_item_start = true;
+                            st.prev_was_continuation = false;
+                        } else if st.paren_depth == 0 && st.bracket_depth == 0 {
+                            st.at_item_start = false;
+                            st.prev_was_continuation = false;
+                        }
+                    }
+                    '[' => {
+                        if st.bracket_depth == 0 && st.paren_depth == 0 && st.at_item_start {
+                            st.restore_item_start_at_bracket = Some(0);
+                        }
+                        st.bracket_depth += 1;
+                        st.expect_vis_parens = false;
+                        st.expect_extern_abi = false;
+                    }
+                    ']' => {
+                        st.bracket_depth = st.bracket_depth.saturating_sub(1);
+                        if st.restore_item_start_at_bracket == Some(st.bracket_depth) {
+                            st.restore_item_start_at_bracket = None;
+                            st.at_item_start = true;
+                            st.prev_was_continuation = false;
+                        } else if st.paren_depth == 0 && st.bracket_depth == 0 {
+                            st.at_item_start = false;
+                            st.prev_was_continuation = false;
+                        }
+                    }
+                    '#' => {
+                        st.expect_vis_parens = false;
+                        st.expect_extern_abi = false;
+                    }
+                    '!' => {
+                        if !(st.at_item_start && chars.get(i + 1) == Some(&'['))
+                            && st.paren_depth == 0
+                            && st.bracket_depth == 0
+                        {
+                            st.at_item_start = false;
+                            st.prev_was_continuation = false;
+                        }
+                        st.expect_vis_parens = false;
+                        st.expect_extern_abi = false;
+                    }
+                    '{' | '}' | ';' => {
+                        if st.paren_depth == 0 && st.bracket_depth == 0 {
+                            st.at_item_start = true;
+                            st.expect_vis_parens = false;
+                            st.expect_extern_abi = false;
+                            st.prev_was_continuation = false;
+                        }
+                    }
+                    ':' | '=' | ',' | '+' | '&' | '.' => {
+                        if st.paren_depth == 0 && st.bracket_depth == 0 {
+                            st.at_item_start = false;
+                            st.expect_vis_parens = false;
+                            st.expect_extern_abi = false;
+                            st.prev_was_continuation = true;
+                        }
+                    }
+                    _ => {
+                        if st.paren_depth == 0 && st.bracket_depth == 0 {
+                            st.at_item_start = false;
+                            st.expect_vis_parens = false;
+                            st.expect_extern_abi = false;
+                            st.prev_was_continuation = false;
+                        }
+                    }
+                }
+                i += 1;
+            }
+
+            if has_non_ws_code {
+                let code_len = line_code_buf.trim_end().chars().count();
+                self.max_code_line_length_observed =
+                    self.max_code_line_length_observed.max(code_len);
+
+                if let Some(limit) = self.policy.max_code_line_length
+                    && code_len > limit
+                {
+                    self.violations.push(LineIntegrityViolation {
+                        code: LineIntegrityViolationCode::LinePacking,
+                        repo: repo.to_owned(),
+                        path: path.to_owned(),
+                        line: line_no,
+                        observed: code_len,
+                        limit,
+                        detail: format!(
+                            "code line length {code_len} exceeds max_code_line_length {limit}"
+                        ),
+                    });
+                }
+
+                if let Some(limit) = self.policy.max_items_per_line
+                    && items_on_line > limit
+                {
+                    self.violations.push(LineIntegrityViolation {
+                        code: LineIntegrityViolationCode::MultiItemLine,
+                        repo: repo.to_owned(),
+                        path: path.to_owned(),
+                        line: line_no,
+                        observed: items_on_line,
+                        limit,
+                        detail: format!(
+                            "{items_on_line} top-level item declarations on one line exceeds max_items_per_line {limit}"
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    /// Finalize the scan, evaluating corpus-wide ceilings such as `max_non_ws_bytes`.
+    pub fn finish(mut self) -> LineIntegrityReport {
+        if let Some(limit) = self.policy.max_non_ws_bytes
+            && self.non_ws_bytes > limit
+        {
+            self.violations.push(LineIntegrityViolation {
+                code: LineIntegrityViolationCode::NonWsBytesCeiling,
+                repo: String::new(),
+                path: String::new(),
+                line: 0,
+                observed: self.non_ws_bytes,
+                limit,
+                detail: format!(
+                    "total non-whitespace code bytes {} exceeds max_non_ws_bytes {limit}",
+                    self.non_ws_bytes
+                ),
+            });
+        }
+        self.violations.sort_by(|a, b| {
+            a.repo
+                .cmp(&b.repo)
+                .then_with(|| a.path.cmp(&b.path))
+                .then_with(|| a.line.cmp(&b.line))
+                .then_with(|| a.code.cmp(&b.code))
+        });
+        let passed = self.violations.is_empty();
+        let summary = if passed {
+            format!(
+                "line integrity passed: {} file(s), {} non-ws byte(s), max code line {} char(s), 0 violation(s)",
+                self.files_scanned, self.non_ws_bytes, self.max_code_line_length_observed
+            )
+        } else {
+            let mut counts: BTreeMap<LineIntegrityViolationCode, usize> = BTreeMap::new();
+            for v in &self.violations {
+                *counts.entry(v.code).or_insert(0) += 1;
+            }
+            let codes: Vec<String> = counts
+                .into_iter()
+                .map(|(code, count)| format!("{}={count}", code.as_str()))
+                .collect();
+            format!(
+                "line integrity FAILED: {} violation(s) [{}] ({} non-ws byte(s), max code line {} char(s))",
+                self.violations.len(),
+                codes.join(", "),
+                self.non_ws_bytes,
+                self.max_code_line_length_observed,
+            )
+        };
+        LineIntegrityReport {
+            non_ws_bytes: self.non_ws_bytes,
+            max_code_line_length_observed: self.max_code_line_length_observed,
+            files_scanned: self.files_scanned,
+            violations: self.violations,
+            passed,
+            summary,
+        }
+    }
+}
+
+/// Pure, one-shot line-integrity scan over `(repo, path, source)` tuples.
+pub fn scan_line_integrity<'a>(
+    files: impl IntoIterator<Item = (&'a str, &'a str, &'a str)>,
+    policy: &RatchetPolicy,
+) -> LineIntegrityReport {
+    let mut scanner = LineIntegrityScanner::new(policy);
+    for (repo, path, source) in files {
+        scanner.scan_source(repo, path, source);
+    }
+    scanner.finish()
+}
+
 /// Build a deterministic [`SubtractiveScorecard`] nominating the single highest-leverage
 /// duplication cluster (`estimated_removable_lines` desc, `member_count` desc, `canonical_hash` asc).
 pub fn build_subtractive_scorecard(
     report: &AnalysisReport,
     diff: Option<&RatchetDiff>,
+) -> SubtractiveScorecard {
+    build_subtractive_scorecard_with_integrity(report, diff, None, false)
+}
+
+/// Like [`build_subtractive_scorecard`], attaching line-integrity and non-whitespace byte metrics.
+pub fn build_subtractive_scorecard_with_integrity(
+    report: &AnalysisReport,
+    diff: Option<&RatchetDiff>,
+    line_integrity: Option<&LineIntegrityReport>,
+    line_integrity_enforced: bool,
 ) -> SubtractiveScorecard {
     let next_target = report
         .clusters
@@ -495,6 +1305,12 @@ pub fn build_subtractive_scorecard(
                 .then_with(|| b.member_count.cmp(&a.member_count))
                 .then_with(|| a.canonical_hash.cmp(&b.canonical_hash))
         });
+    let ratchet_passed = match (diff, line_integrity) {
+        (Some(d), Some(li)) => Some(d.passed && li.passed),
+        (Some(d), None) => Some(d.passed),
+        (None, Some(li)) if line_integrity_enforced || !li.passed => Some(li.passed),
+        (None, _) => None,
+    };
     SubtractiveScorecard {
         total_matches: report.matches.len(),
         total_clusters: report.clusters.len(),
@@ -504,7 +1320,12 @@ pub fn build_subtractive_scorecard(
         shrunk_clusters: diff.map_or(0, |d| d.shrunk_cluster_count),
         resolved_type_clusters: diff.map_or(0, |d| d.resolved_type_cluster_count),
         unclaimed_headroom: diff.is_some_and(|d| d.unclaimed_headroom),
-        ratchet_passed: diff.map(|d| d.passed),
+        ratchet_passed,
+        non_ws_bytes: line_integrity.map_or(0, |li| li.non_ws_bytes),
+        max_code_line_length_observed: line_integrity
+            .map_or(0, |li| li.max_code_line_length_observed),
+        line_packing_violations: line_integrity.map_or(0, |li| li.violations.len()),
+        line_integrity_violations: line_integrity.map_or_else(Vec::new, |li| li.violations.clone()),
         next_target,
     }
 }
@@ -907,5 +1728,178 @@ pub fn tally(words: &[&str]) -> usize {
         let target = card.next_target.expect("target nominated");
         assert_eq!(target.member_count, 2);
         assert_eq!(target.representative, "alpha/src/lib.rs::checksum");
+    }
+
+    #[test]
+    fn line_integrity_allows_clean_rustfmt_code_with_long_docs_and_compile_fail_doctests() {
+        let src = r##"//! Module doc line that intentionally exceeds 120 characters to verify inner module doc comments are never flagged by max_code_line_length or multi-item checks: pub struct A {} pub struct B {}
+/// Outer doc comment exceeding 120 characters with embedded item keywords pub fn foo() {} pub struct Bar {} impl Bar {} that must be ignored.
+/* Block comment /* nested */ spanning
+   a line well over 120 characters with pub struct FakeA {} pub struct FakeB {} pub fn fake_c() {} */
+#[doc = "```compile_fail\nuse my_crate::SecretWitness; let _ = SecretWitness { raw: 0 }; pub struct A {} pub struct B {}\n```"]
+#[doc = r#"
+This multiline raw-string doc attribute contains brackets [1, 2, 3] and fake items pub struct X {} pub struct Y {} and a very long explanation line exceeding 140 characters.
+"#]
+pub struct CleanRecord<'a> {
+    pub label: &'a str,
+    pub quote_char: char,
+}
+
+impl<'a> CleanRecord<'a> {
+    pub fn render(
+        &self,
+        out: &mut impl std::fmt::Write,
+        callback: fn(u32) -> u32,
+    ) -> impl std::fmt::Display {
+        let _ = (out, callback, '"', '\'', '\\', b'"');
+        let _long_msg = "a deliberately long string literal over 120 characters that rustfmt will never break and that contains pub struct Fake1 {} pub struct Fake2 {}";
+        let _raw = r#"
+            raw string interior exceeding 120 characters with pub struct Fake3 {} pub struct Fake4 {} and pub fn f1() {} pub fn f2() {}
+        "#;
+        self.label.len() // trailing comment that pushes raw line over 120 chars: pub struct Trail1 {} pub struct Trail2 {}
+    }
+}
+"##;
+        let policy = RatchetPolicy {
+            max_code_line_length: Some(100),
+            max_items_per_line: Some(1),
+            max_non_ws_bytes: Some(10_000),
+            ..RatchetPolicy::default()
+        };
+        let li = scan_line_integrity([("repo", "src/lib.rs", src)], &policy);
+        assert!(li.passed, "{:?} | {}", li.violations, li.summary);
+        assert!(li.violations.is_empty());
+        assert_eq!(li.files_scanned, 1);
+        assert!(li.max_code_line_length_observed <= 100);
+        assert!(li.non_ws_bytes > 0);
+    }
+
+    #[test]
+    fn line_integrity_rejects_horizontally_minified_long_code_line() {
+        let long_line = "pub fn compute(a: u64, b: u64, c: u64, d: u64) -> u64 { let x = a.wrapping_add(b); let y = c.wrapping_mul(d); let z = x.wrapping_sub(y); z.rotate_left(3) }";
+        assert!(long_line.len() > 120);
+        let policy = RatchetPolicy {
+            max_code_line_length: Some(120),
+            max_items_per_line: Some(1),
+            ..RatchetPolicy::default()
+        };
+        let li = scan_line_integrity([("repo", "src/packed.rs", long_line)], &policy);
+        assert!(!li.passed);
+        assert_eq!(li.max_code_line_length_observed, long_line.len());
+        assert_eq!(li.violations.len(), 1);
+        assert_eq!(
+            li.violations[0].code,
+            LineIntegrityViolationCode::LinePacking
+        );
+        assert_eq!(li.violations[0].code.as_str(), E_VEIN_LINE_PACKING);
+        assert_eq!(li.violations[0].line, 1);
+        assert_eq!(li.violations[0].observed, long_line.len());
+        assert_eq!(li.violations[0].limit, 120);
+        assert!(li.summary.contains(E_VEIN_LINE_PACKING), "{}", li.summary);
+    }
+
+    #[test]
+    fn line_integrity_rejects_multi_item_single_line_packing() {
+        let packed = "\
+pub struct A {} pub struct B {}
+pub fn one() {} fn two() {}
+pub enum Kind { X } impl Kind {}
+pub trait T {} struct S;
+#[inline] pub(crate) fn f() {} #[inline] pub(super) fn g() {}
+#[doc = \"ok\"] pub struct C {} pub struct D {}
+";
+        let policy = RatchetPolicy {
+            max_code_line_length: Some(200),
+            max_items_per_line: Some(1),
+            ..RatchetPolicy::default()
+        };
+        let li = scan_line_integrity([("repo", "src/multi.rs", packed)], &policy);
+        assert!(!li.passed);
+        assert_eq!(li.violations.len(), 6, "{:?}", li.violations);
+        for (idx, v) in li.violations.iter().enumerate() {
+            assert_eq!(v.code, LineIntegrityViolationCode::MultiItemLine);
+            assert_eq!(v.code.as_str(), E_VEIN_MULTI_ITEM_LINE);
+            assert_eq!(v.line, idx + 1);
+            assert_eq!(v.observed, 2);
+            assert_eq!(v.limit, 1);
+        }
+        assert!(
+            li.summary.contains(E_VEIN_MULTI_ITEM_LINE),
+            "{}",
+            li.summary
+        );
+    }
+
+    #[test]
+    fn line_integrity_enforces_non_ws_bytes_ceiling_and_is_invariant_to_minification() {
+        let pretty = r#"
+/// Doc comment ignored by non-whitespace code byte counter.
+#[doc = "```compile_fail\nlet _ = 1;\n```"]
+pub fn add(a: u64, b: u64) -> u64 {
+    a + b
+}
+"#;
+        let minified = "pub fn add(a:u64,b:u64)->u64{a+b}";
+        let expected_bytes = "pubfnadd(a:u64,b:u64)->u64{a+b}".len();
+
+        let exact_ceiling = RatchetPolicy {
+            max_non_ws_bytes: Some(expected_bytes),
+            ..RatchetPolicy::default()
+        };
+        let r_pretty = scan_line_integrity([("repo", "src/a.rs", pretty)], &exact_ceiling);
+        let r_min = scan_line_integrity([("repo", "src/a.rs", minified)], &exact_ceiling);
+        assert_eq!(r_pretty.non_ws_bytes, expected_bytes);
+        assert_eq!(r_min.non_ws_bytes, expected_bytes);
+        assert!(r_pretty.passed);
+        assert!(r_min.passed);
+
+        let tight_ceiling = RatchetPolicy {
+            max_non_ws_bytes: Some(expected_bytes - 1),
+            ..RatchetPolicy::default()
+        };
+        let failed = scan_line_integrity([("repo", "src/a.rs", minified)], &tight_ceiling);
+        assert!(!failed.passed);
+        assert_eq!(failed.violations.len(), 1);
+        assert_eq!(
+            failed.violations[0].code,
+            LineIntegrityViolationCode::NonWsBytesCeiling
+        );
+        assert_eq!(
+            failed.violations[0].code.as_str(),
+            E_VEIN_NON_WS_BYTES_CEILING
+        );
+        assert_eq!(failed.violations[0].observed, expected_bytes);
+        assert_eq!(failed.violations[0].limit, expected_bytes - 1);
+        assert!(
+            failed.summary.contains(E_VEIN_NON_WS_BYTES_CEILING),
+            "{}",
+            failed.summary
+        );
+    }
+
+    #[test]
+    fn scorecard_surfaces_line_integrity_metrics_and_fails_ratchet_on_violation() {
+        let shrunk = two_repo();
+        let policy = RatchetPolicy {
+            max_items_per_line: Some(1),
+            ..RatchetPolicy::default()
+        };
+        let li = scan_line_integrity(
+            [("alpha", "src/lib.rs", "pub struct A {} pub struct B {}")],
+            &policy,
+        );
+        let card = build_subtractive_scorecard_with_integrity(&shrunk, None, Some(&li), true);
+        assert_eq!(card.non_ws_bytes, li.non_ws_bytes);
+        assert_eq!(
+            card.max_code_line_length_observed,
+            "pub struct A {} pub struct B {}".len()
+        );
+        assert_eq!(card.line_packing_violations, 1);
+        assert_eq!(card.ratchet_passed, Some(false));
+        let json = serde_json::to_string(&card).unwrap();
+        assert!(json.contains("\"non_ws_bytes\""), "{json}");
+        assert!(json.contains("\"max_code_line_length_observed\""), "{json}");
+        assert!(json.contains("\"line_packing_violations\":1"), "{json}");
+        assert!(json.contains(E_VEIN_MULTI_ITEM_LINE), "{json}");
     }
 }

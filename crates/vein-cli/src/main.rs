@@ -83,7 +83,8 @@ use vein_core::octet_api::{
     OctetSeamCheckConfig, OctetSeamDiagnostic, check_sources_against_fleet_index,
 };
 use vein_core::ratchet::{
-    BaselineSnapshot, build_subtractive_scorecard, diff_against_baseline,
+    BaselineSnapshot, LineIntegrityReport, LineIntegrityScanner,
+    build_subtractive_scorecard_with_integrity, diff_against_baseline,
 };
 use vein_core::sarif::{
     render_algo_equiv_sarif, render_rust_nickel_drift_sarif, render_semantic_drift_sarif,
@@ -201,6 +202,8 @@ struct Scan {
     unit2nix_plans: Vec<(String, String)>,
     /// Canonicalized owned repository roots for `UnitGraph::from_cargo_metadata_json`.
     owned_repo_roots: BTreeMap<String, String>,
+    /// Line-integrity and non-whitespace byte report over scanned first-party sources.
+    line_integrity: LineIntegrityReport,
 }
 
 fn validate_unit_interval(name: &str, value: f64) -> Result<(), String> {
@@ -413,8 +416,12 @@ fn scan(cli: &CliArgs, file_cfg: &VeinFileConfig) -> Result<Scan, String> {
     let mut read_only_repos = BTreeSet::new();
     let mut sources = BTreeMap::new();
     let mut language_counts = LanguageCounts::new();
+    let mut line_scanner = LineIntegrityScanner::new(&file_cfg.ratchet);
     for (repo_name, repo_dir) in repos {
         let files = walk_source_files(repo_dir, &walk_opts, &cli.languages)?;
+        for (file, _) in &files {
+            line_scanner.scan_source(&repo_name, &file.rel_path, &file.source);
+        }
         cache.ingest_files(&mut analyzer, &repo_name, &files);
         tally_language_counts(&mut language_counts, &files);
         if capture_sources {
@@ -567,6 +574,7 @@ fn scan(cli: &CliArgs, file_cfg: &VeinFileConfig) -> Result<Scan, String> {
     }
     let report =
         file_cfg.filter_report_for_policies(analyzer.finish(), cross_repo, dep_match_scope);
+    let line_integrity = line_scanner.finish();
     Ok(Scan {
         report,
         cross_repo,
@@ -579,6 +587,7 @@ fn scan(cli: &CliArgs, file_cfg: &VeinFileConfig) -> Result<Scan, String> {
         cargo_metadata_json,
         unit2nix_plans,
         owned_repo_roots,
+        line_integrity,
     })
 }
 
@@ -5274,6 +5283,7 @@ fn run(cli: &CliArgs) -> Result<(), String> {
         cargo_metadata_json,
         unit2nix_plans,
         owned_repo_roots,
+        line_integrity,
     } = scan(cli, &file_cfg)?;
     if let Some(diff_ranges) = resolve_diff_ranges_by_repo(cli, &repo_roots)? {
         filter_report_by_diff(&mut report, &diff_ranges);
@@ -5389,12 +5399,23 @@ fn run(cli: &CliArgs) -> Result<(), String> {
         );
     }
 
+    let line_integrity_enforced = file_cfg.ratchet.has_line_integrity_checks();
     let check_ratchet_passed =
         |diff: Option<&vein_core::ratchet::RatchetDiff>| -> Result<(), String> {
+            let mut failures = Vec::new();
             if let Some(diff) = diff
                 && !diff.passed
             {
-                return Err(format!("baseline ratchet failed: {}", diff.summary));
+                failures.push(format!("baseline ratchet failed: {}", diff.summary));
+            }
+            if !line_integrity.passed {
+                failures.push(format!(
+                    "line-integrity ratchet failed: {}",
+                    line_integrity.summary
+                ));
+            }
+            if !failures.is_empty() {
+                return Err(failures.join("; "));
             }
             Ok(())
         };
@@ -5416,13 +5437,21 @@ fn run(cli: &CliArgs) -> Result<(), String> {
         if let Some(diff) = &ratchet {
             render::human_ratchet(out, diff)?;
         }
+        if line_integrity_enforced || !line_integrity.passed {
+            render::human_line_integrity(out, &line_integrity)?;
+        }
         Ok(())
     };
 
     let mut out = std::io::stdout().lock();
     if cli.extract_mode == ExtractMode::Off {
         if cli.next_target {
-            let scorecard = build_subtractive_scorecard(&report, ratchet.as_ref());
+            let scorecard = build_subtractive_scorecard_with_integrity(
+                &report,
+                ratchet.as_ref(),
+                Some(&line_integrity),
+                line_integrity_enforced,
+            );
             match cli.format {
                 OutputFormat::Json => render::next_target_json(&mut out, &scorecard)?,
                 OutputFormat::Human | OutputFormat::Sarif => {
@@ -5434,7 +5463,12 @@ fn run(cli: &CliArgs) -> Result<(), String> {
             return check_ratchet_passed(ratchet.as_ref());
         }
         if cli.scorecard {
-            let scorecard = build_subtractive_scorecard(&report, ratchet.as_ref());
+            let scorecard = build_subtractive_scorecard_with_integrity(
+                &report,
+                ratchet.as_ref(),
+                Some(&line_integrity),
+                line_integrity_enforced,
+            );
             match cli.format {
                 OutputFormat::Json => render::scorecard_json(&mut out, &scorecard)?,
                 OutputFormat::Human | OutputFormat::Sarif => {
