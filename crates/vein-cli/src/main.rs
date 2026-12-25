@@ -99,6 +99,7 @@ use vein_core::semantic_drift::{
     parse_bv_decide_counterexample, plan_semantic_drift_repairs, synthesize_full_input_witness,
     synthesize_rust_drift_repair_lean_probe,
 };
+use vein_core::store_promotions::build_store_promotion_manifest;
 use vein_core::unit_graph::{UnitGraph, plan_shared_lib_bundles};
 use vein_core::workspace::WorkspaceGraph;
 use vein_core::{Analyzer, CrossRepoPolicy, SourceLanguage, SourceRole, TestPolicy};
@@ -402,6 +403,7 @@ fn scan(cli: &CliArgs, file_cfg: &VeinFileConfig) -> Result<Scan, String> {
         || cli.features.explain_diffs == DiffExplanation::Hunks
         || cli.plan_shared_libs
         || cli.emit_extract_dag.is_some()
+        || cli.emit_store_promotions
         || (cli.emit_cairn.is_some() && cli.deps != DepsMode::None);
 
     let repos = resolve_repo_names(&cli.repos)?;
@@ -5445,6 +5447,13 @@ fn run(cli: &CliArgs) -> Result<(), String> {
 
     let mut out = std::io::stdout().lock();
     if cli.extract_mode == ExtractMode::Off {
+        if cli.emit_store_promotions {
+            let manifest = build_store_promotion_manifest(&report, &sources, &language_counts);
+            render::store_promotions_json(&mut out, &manifest)?;
+            out.flush()
+                .map_err(|e| format!("failed to flush output: {e}"))?;
+            return check_ratchet_passed(ratchet.as_ref());
+        }
         if cli.next_target {
             let scorecard = build_subtractive_scorecard_with_integrity(
                 &report,

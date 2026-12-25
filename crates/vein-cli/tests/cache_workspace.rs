@@ -216,6 +216,11 @@ pub fn process_left(items: &[u64], bias: u64) -> u64 {
     let mut sum = bias.wrapping_add(11);
     let mut extra = items.len() as u64;
     extra = extra.wrapping_mul(3).wrapping_add(7);
+    let salt = extra.rotate_right(5) ^ 0x55aa;
+    let guard = salt.saturating_sub(bias).wrapping_add(extra);
+    if guard > 1000 {
+        extra = extra.wrapping_add(salt ^ 13);
+    }
     for v in items {
         let step = v.wrapping_mul(31).wrapping_add(7);
         sum = sum.wrapping_add(step ^ (step >> 3));

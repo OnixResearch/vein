@@ -34,6 +34,7 @@ pub mod schema_drift;
 pub(crate) mod scope;
 pub mod semantic;
 pub mod semantic_drift;
+pub mod store_promotions;
 pub mod triple_kernel;
 pub mod types;
 pub mod unit_graph;
@@ -72,7 +73,7 @@ pub use crate::fleet_index::{
 };
 pub use crate::index::{
     BlockDetectionPolicy, CloneMatch, CrossRepoPolicy, DepMatchScope, ExactMatchKind,
-    REPORT_SCHEMA_VERSION, RepeatedType, SourceRole, TestPolicy,
+    REPORT_SCHEMA_VERSION, RepeatedType, SourceRole, TestPolicy, spans_overlap_same_file,
 };
 pub use crate::lang::SourceLanguage;
 pub use crate::nickel_drift::{
@@ -82,6 +83,10 @@ pub use crate::nickel_drift::{
 };
 pub use crate::normalize::{TypeDecl, TypeDeclKind, UnitKind, Visibility};
 pub use crate::sarif::render_rust_nickel_drift_sarif;
+pub use crate::store_promotions::{
+    RECOMMENDED_ACTION_PROMOTE_STORE_NODE, STORE_PROMOTIONS_SCHEMA_V1, StorePromotionCandidate,
+    StorePromotionManifest, StorePromotionSite, build_store_promotion_manifest,
+};
 pub use crate::triple_kernel::{
     PARANOID_ACCEPT_SENTINEL, TRIPLE_KERNEL_NANODA_STACK_BYTES, TRIPLE_KERNEL_PERMITTED_AXIOMS,
     TRIPLE_KERNEL_TRUST_MODEL, TripleKernelModuleReport, TripleKernelPolicy, TripleKernelReport,

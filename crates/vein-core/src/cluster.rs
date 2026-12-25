@@ -36,7 +36,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::index::{CodeUnitRef, CrossRepoPolicy, DepMatchScope, ExactMatchKind, SourceRole};
+use crate::index::{
+    CodeUnitRef, CrossRepoPolicy, DepMatchScope, ExactMatchKind, SourceRole,
+    spans_overlap_same_file,
+};
 use crate::lang::SourceLanguage;
 use crate::normalize::{TypeDeclKind, UnitKind};
 use crate::vein_shared::kind_strength;
@@ -355,7 +358,8 @@ pub(crate) fn canonical_unit_order(a: &CodeUnitRef, b: &CodeUnitRef) -> std::cmp
         .then_with(|| a.package_name.cmp(&b.package_name))
 }
 
-/// Group units into bounded-density seam communities (see module docs).
+/// Group units into bounded-density seam communities (see module docs), suppressing
+/// overlapping/nested same-file spans by default.
 ///
 /// `groups` are exact-equivalence buckets whose members are always merged;
 /// `edges` are verified pairs. Only communities containing at least one edge are emitted,
@@ -364,6 +368,17 @@ pub fn build_seam_clusters(
     units: &[CodeUnitRef],
     groups: &[Vec<usize>],
     edges: &[ClusterEdge],
+) -> Vec<SeamCluster> {
+    build_seam_clusters_with_policy(units, groups, edges, false)
+}
+
+/// Like [`build_seam_clusters`], with explicit control over whether overlapping or nested
+/// line spans in the same `(repo, path)` file may join the same community.
+pub fn build_seam_clusters_with_policy(
+    units: &[CodeUnitRef],
+    groups: &[Vec<usize>],
+    edges: &[ClusterEdge],
+    allow_nested_same_file_seams: bool,
 ) -> Vec<SeamCluster> {
     let n = units.len();
     // Canonical key of each unit: its rank in content order, so no stage below can
@@ -375,16 +390,29 @@ pub fn build_seam_clusters(
         rank[i] = r;
     }
 
+    let valid_edges: Vec<ClusterEdge> = if allow_nested_same_file_seams {
+        edges.to_vec()
+    } else {
+        edges
+            .iter()
+            .copied()
+            .filter(|e| !spans_overlap_same_file(&units[e.left], &units[e.right]))
+            .collect()
+    };
+
     // Tight cores: exact groups and exact-kind edges (hash identity is transitive).
     let mut cores = DisjointSet::new(n);
     for group in groups {
         if let Some((&first, rest)) = group.split_first() {
             for &m in rest {
-                cores.union(first, m);
+                if allow_nested_same_file_seams || !spans_overlap_same_file(&units[first], &units[m])
+                {
+                    cores.union(first, m);
+                }
             }
         }
     }
-    for e in edges
+    for e in valid_edges
         .iter()
         .filter(|e| e.exact_kind != ExactMatchKind::NearClone)
     {
@@ -393,7 +421,7 @@ pub fn build_seam_clusters(
 
     // Nodes are cores touched by an edge, identified by their minimum member rank.
     let mut node_of_root: BTreeMap<usize, usize> = BTreeMap::new();
-    for e in edges {
+    for e in &valid_edges {
         node_of_root.insert(cores.find(e.left), usize::MAX);
         node_of_root.insert(cores.find(e.right), usize::MAX);
     }
@@ -415,7 +443,7 @@ pub fn build_seam_clusters(
 
     // Strongest near-clone edge per node pair, plus a sorted adjacency list per node.
     let mut pair_jaccard: BTreeMap<(usize, usize), f64> = BTreeMap::new();
-    for e in edges {
+    for e in &valid_edges {
         let (Some(a), Some(b)) = (node_of(&mut cores, e.left), node_of(&mut cores, e.right)) else {
             continue;
         };
@@ -447,6 +475,12 @@ pub fn build_seam_clusters(
     let mut communities = DisjointSet::new(n);
     let mut community_nodes: BTreeMap<usize, Vec<usize>> =
         node_members.keys().map(|&k| (k, vec![k])).collect();
+    let merge_ctx = MergeCtx {
+        neighbors: &neighbors,
+        node_members: &node_members,
+        units,
+        allow_nested_same_file_seams,
+    };
     for (a, b, _) in candidates {
         let (ca, cb) = (communities.find(a), communities.find(b));
         if ca == cb {
@@ -461,7 +495,7 @@ pub fn build_seam_clusters(
         } else {
             ((cb, nb), (ca, na))
         };
-        if can_merge(&big, &small, big_root, &neighbors, &mut communities) {
+        if can_merge(&big, &small, big_root, &merge_ctx, &mut communities) {
             let root = communities.union(big_root, small_root);
             big.extend(small);
             community_nodes.insert(root, big);
@@ -473,7 +507,7 @@ pub fn build_seam_clusters(
 
     // Community -> (edge jaccards inside it, weakest kind).
     let mut stats: BTreeMap<usize, (Vec<f64>, ExactMatchKind)> = BTreeMap::new();
-    for e in edges {
+    for e in &valid_edges {
         let (Some(a), Some(b)) = (node_of(&mut cores, e.left), node_of(&mut cores, e.right)) else {
             continue;
         };
@@ -494,12 +528,34 @@ pub fn build_seam_clusters(
         .into_iter()
         .filter_map(|(root, nodes)| {
             let (jaccards, exact_kind) = stats.remove(&root)?;
-            let idxs: Vec<usize> = nodes
+            let mut idxs: Vec<usize> = nodes
                 .iter()
                 .filter_map(|k| node_members.get(k))
                 .flatten()
                 .copied()
                 .collect();
+            if !allow_nested_same_file_seams {
+                idxs.sort_by(|&a, &b| {
+                    units[b]
+                        .line_count
+                        .cmp(&units[a].line_count)
+                        .then_with(|| canonical_unit_order(&units[a], &units[b]))
+                        .then_with(|| a.cmp(&b))
+                });
+                let mut disjoint = Vec::with_capacity(idxs.len());
+                for idx in idxs {
+                    if disjoint
+                        .iter()
+                        .all(|&k| !spans_overlap_same_file(&units[k], &units[idx]))
+                    {
+                        disjoint.push(idx);
+                    }
+                }
+                if disjoint.len() < 2 {
+                    return None;
+                }
+                idxs = disjoint;
+            }
             Some(make_cluster(units, &idxs, &jaccards, exact_kind))
         })
         .collect();
@@ -512,20 +568,58 @@ pub fn build_seam_clusters(
     clusters
 }
 
+struct MergeCtx<'a> {
+    neighbors: &'a BTreeMap<usize, Vec<(usize, f64)>>,
+    node_members: &'a BTreeMap<usize, Vec<usize>>,
+    units: &'a [CodeUnitRef],
+    allow_nested_same_file_seams: bool,
+}
+
+fn communities_overlap_same_file(
+    big: &[usize],
+    small: &[usize],
+    node_members: &BTreeMap<usize, Vec<usize>>,
+    units: &[CodeUnitRef],
+) -> bool {
+    for bn in big {
+        let Some(b_idxs) = node_members.get(bn) else {
+            continue;
+        };
+        for sn in small {
+            let Some(s_idxs) = node_members.get(sn) else {
+                continue;
+            };
+            for &bi in b_idxs {
+                for &si in s_idxs {
+                    if spans_overlap_same_file(&units[bi], &units[si]) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Whether communities `big` and `small` (node keys; `big` rooted at `big_root`) may merge.
 fn can_merge(
     big: &[usize],
     small: &[usize],
     big_root: usize,
-    neighbors: &BTreeMap<usize, Vec<(usize, f64)>>,
+    ctx: &MergeCtx<'_>,
     communities: &mut DisjointSet,
 ) -> bool {
+    if !ctx.allow_nested_same_file_seams
+        && communities_overlap_same_file(big, small, ctx.node_members, ctx.units)
+    {
+        return false;
+    }
     if big.len() + small.len() <= 2 {
         return true;
     }
     let (mut cross, mut sum, mut min) = (0usize, 0.0f64, f64::INFINITY);
     for u in small {
-        for &(v, j) in neighbors.get(u).map_or(&[][..], Vec::as_slice) {
+        for &(v, j) in ctx.neighbors.get(u).map_or(&[][..], Vec::as_slice) {
             if communities.find(v) == big_root {
                 cross += 1;
                 sum += j;

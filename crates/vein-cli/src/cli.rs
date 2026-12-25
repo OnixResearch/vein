@@ -549,6 +549,10 @@ struct RawArgs {
     /// Print only the single highest-leverage duplication cluster for the next subtractive pass.
     #[arg(long)]
     next_target: bool,
+    /// Emit a deterministic JSON manifest (`vein-store-promotions/v1`) of disjoint-span
+    /// promotion candidates ranked by removable non-whitespace bytes and ROI to stdout.
+    #[arg(long)]
+    emit_store_promotions: bool,
     /// Emit ready-to-claim `.cairn/changes/` proposals under DIR.
     #[arg(long, value_name = "DIR")]
     emit_cairn: Option<PathBuf>,
@@ -793,6 +797,7 @@ pub struct CliArgs {
     pub baseline: Option<PathBuf>,
     pub scorecard: bool,
     pub next_target: bool,
+    pub emit_store_promotions: bool,
     pub emit_cairn: Option<PathBuf>,
     pub max_cairn_proposals: usize,
     /// Output directory for synthesized shared-lib crates, patches, and `extract-plan.ncl`.
@@ -1124,8 +1129,10 @@ pub fn validate_mode_flags(cli: &CliArgs) -> Result<(), String> {
         }
     }
 
-    if cli.scorecard || cli.next_target {
-        let flag = if cli.next_target {
+    if cli.scorecard || cli.next_target || cli.emit_store_promotions {
+        let flag = if cli.emit_store_promotions {
+            "--emit-store-promotions"
+        } else if cli.next_target {
             "--next-target"
         } else {
             "--scorecard"
@@ -1505,6 +1512,7 @@ impl From<RawArgs> for CliArgs {
             baseline: raw.baseline,
             scorecard: raw.scorecard,
             next_target: raw.next_target,
+            emit_store_promotions: raw.emit_store_promotions,
             emit_cairn: raw.emit_cairn,
             max_cairn_proposals: usize::from(raw.max_cairn_proposals),
             emit_extract_dag: raw.emit_extract_dag,
@@ -2710,10 +2718,16 @@ mod tests {
     fn scorecard_and_next_target_flags_only_allowed_in_scan_mode() {
         assert!(parse(&["--scorecard", "/tmp/r"]).scorecard);
         assert!(parse(&["--next-target", "/tmp/r"]).next_target);
+        assert!(parse(&["--emit-store-promotions", "/tmp/r"]).emit_store_promotions);
         let err = parse_err(&["--audit-arch", "--scorecard", "/tmp/r"]);
         assert!(err.contains("--scorecard is only supported in default scan mode"), "{err}");
         let err2 = parse_err(&["--audit-arch", "--next-target", "/tmp/r"]);
         assert!(err2.contains("--next-target is only supported in default scan mode"), "{err2}");
+        let err3 = parse_err(&["--audit-arch", "--emit-store-promotions", "/tmp/r"]);
+        assert!(
+            err3.contains("--emit-store-promotions is only supported in default scan mode"),
+            "{err3}"
+        );
     }
 
     #[test]

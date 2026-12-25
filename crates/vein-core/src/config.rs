@@ -66,6 +66,9 @@ pub struct VeinFileConfig {
     /// `true` -> [`CrossRepoPolicy::IncludeSameRepo`], `false` ->
     /// [`CrossRepoPolicy::CrossRepoOnly`].
     pub include_same_repo: Option<bool>,
+    /// When `true`, allow matches/clusters between overlapping or nested spans in the
+    /// same `(repo, path)` file (default `false`: disjoint-span matching only).
+    pub allow_nested_same_file_seams: Option<bool>,
     pub allowlist: AllowlistConfig,
     pub ratchet: RatchetPolicy,
     #[serde(default)]
@@ -124,6 +127,10 @@ pub struct RatchetPolicy {
     /// (`E_VEIN_NON_WS_BYTES_CEILING`).
     #[serde(default)]
     pub max_non_ws_bytes: Option<usize>,
+    /// When `true`, allow seams between overlapping or nested line spans within the same
+    /// file (default `false`: disjoint-span matching only).
+    #[serde(default)]
+    pub allow_nested_same_file_seams: bool,
 }
 
 impl RatchetPolicy {
@@ -146,6 +153,7 @@ impl Default for RatchetPolicy {
             max_code_line_length: None,
             max_items_per_line: None,
             max_non_ws_bytes: None,
+            allow_nested_same_file_seams: false,
         }
     }
 }
@@ -255,6 +263,11 @@ impl VeinFileConfig {
             } else {
                 CrossRepoPolicy::CrossRepoOnly
             };
+        }
+        if let Some(allow) = self.allow_nested_same_file_seams {
+            config.allow_nested_same_file_seams = allow;
+        } else if self.ratchet.allow_nested_same_file_seams {
+            config.allow_nested_same_file_seams = true;
         }
         config
     }
@@ -571,6 +584,7 @@ max_non_ws_bytes = 50000
                 max_code_line_length: Some(120),
                 max_items_per_line: Some(1),
                 max_non_ws_bytes: Some(50_000),
+                allow_nested_same_file_seams: false,
             }
         );
         assert!(cfg.ratchet.has_line_integrity_checks());
@@ -1130,6 +1144,37 @@ fail_on_unclaimed_headroom = true
         assert_eq!(cfg.ratchet.max_code_line_length, None);
         assert_eq!(cfg.ratchet.max_items_per_line, None);
         assert_eq!(cfg.ratchet.max_non_ws_bytes, None);
+        assert!(!cfg.ratchet.allow_nested_same_file_seams);
         assert!(!cfg.ratchet.has_line_integrity_checks());
+    }
+
+    #[test]
+    fn allow_nested_same_file_seams_parses_at_top_level_and_ratchet_table() {
+        let default_cfg = VeinFileConfig::parse_toml("").unwrap();
+        assert!(!default_cfg.apply_to_analysis_config(AnalysisConfig::default()).allow_nested_same_file_seams);
+
+        let ratchet_on = VeinFileConfig::parse_toml(
+            "[ratchet]\nallow_nested_same_file_seams = true\n",
+        )
+        .unwrap();
+        assert!(ratchet_on.ratchet.allow_nested_same_file_seams);
+        assert!(
+            ratchet_on
+                .apply_to_analysis_config(AnalysisConfig::default())
+                .allow_nested_same_file_seams
+        );
+
+        let top_off_overrides = VeinFileConfig::parse_toml(
+            "allow_nested_same_file_seams = false\n[ratchet]\nallow_nested_same_file_seams = true\n",
+        )
+        .unwrap();
+        assert!(
+            !top_off_overrides
+                .apply_to_analysis_config(AnalysisConfig {
+                    allow_nested_same_file_seams: true,
+                    ..AnalysisConfig::default()
+                })
+                .allow_nested_same_file_seams
+        );
     }
 }

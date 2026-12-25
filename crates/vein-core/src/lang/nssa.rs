@@ -185,8 +185,9 @@ pub fn extract_nssa_sub_blocks(source: &str, min_block_tokens: usize) -> Vec<Ext
                     }
                     inv_end = h;
                 }
-                let stream = emit_range(&ctx, inv_start..inv_end, &analysis);
+                let mut stream = emit_range(&ctx, inv_start..inv_end, &analysis);
                 if stream.literal.len() >= min_block_tokens.min(4) {
+                    renumber_block_stream(&mut stream);
                     let sl = toks[inv_start].line;
                     out.push(build_unit(
                         UnitSpec {
@@ -219,8 +220,9 @@ pub fn extract_nssa_sub_blocks(source: &str, min_block_tokens: usize) -> Vec<Ext
                     {
                         blk_end = skip_group(&m, blk_end + 1, body_end);
                     }
-                    let stream = emit_range(&ctx, i..blk_end, &analysis);
+                    let mut stream = emit_range(&ctx, i..blk_end, &analysis);
                     if stream.literal.len() >= min_block_tokens {
+                        renumber_block_stream(&mut stream);
                         let sl = toks[i].line;
                         let el = last_line(&toks, i..blk_end, sl);
                         out.push(build_unit(
@@ -240,6 +242,40 @@ pub fn extract_nssa_sub_blocks(source: &str, min_block_tokens: usize) -> Vec<Ext
         }
     }
     out
+}
+
+/// Renumber canonical SSA parameter/local bindings (`$pN`, `$lN`) to `$bN` by first
+/// appearance inside a sub-block, so identical sub-blocks match regardless of how many
+/// registers the enclosing function bound earlier.
+fn renumber_block_stream(stream: &mut super::NormStream) {
+    let mut renames: BTreeMap<String, String> = BTreeMap::new();
+    for tok in &mut stream.strict {
+        if is_canonical_binding(tok) {
+            let next = renames.len();
+            let mapped = renames
+                .entry(tok.clone())
+                .or_insert_with(|| format!("$b{next}"))
+                .clone();
+            *tok = mapped;
+        }
+    }
+    for tok in &mut stream.literal {
+        if is_canonical_binding(tok) {
+            let next = renames.len();
+            let mapped = renames
+                .entry(tok.clone())
+                .or_insert_with(|| format!("$b{next}"))
+                .clone();
+            *tok = mapped;
+        }
+    }
+}
+
+fn is_canonical_binding(token: &str) -> bool {
+    token
+        .strip_prefix("$p")
+        .or_else(|| token.strip_prefix("$l"))
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Extract `@struct` schemas and resolved `@type` aliases from `.nssa` source.

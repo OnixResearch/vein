@@ -18,8 +18,9 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::cluster::{
-    ClusterEdge, DisjointSet, SeamCluster, StructuralTypeCluster, TypeShape, build_seam_clusters,
-    build_structural_type_clusters_with_scope, canonical_unit_order,
+    ClusterEdge, DisjointSet, SeamCluster, StructuralTypeCluster, TypeShape,
+    build_seam_clusters_with_policy, build_structural_type_clusters_with_scope,
+    canonical_unit_order,
 };
 use crate::intern::{MinHashSignature, lsh_band_keys, sorted_intersection_count};
 use crate::normalize::{UnitKind, Visibility};
@@ -136,6 +137,11 @@ pub struct AnalysisConfig {
     /// When `true`, skip non-public items from dependency repositories.
     #[serde(default)]
     pub dep_public_only: bool,
+    /// When `true`, allow seams between overlapping or nested line spans within the same
+    /// `(repo, path)` file (e.g., an outer block matching its own nested child block).
+    /// Defaults to `false` so only disjoint-span seams are reported.
+    #[serde(default)]
+    pub allow_nested_same_file_seams: bool,
 }
 
 fn default_lsh_threshold_units() -> usize {
@@ -160,6 +166,7 @@ impl Default for AnalysisConfig {
             block_detection: BlockDetectionPolicy::Disabled,
             dep_match_scope: DepMatchScope::FirstPartyVsDeps,
             dep_public_only: false,
+            allow_nested_same_file_seams: false,
         }
     }
 }
@@ -310,6 +317,33 @@ pub fn compute_shingles(tokens: &[String], width: usize) -> HashSet<u64> {
     set
 }
 
+fn is_nested_symbol(a: &str, b: &str) -> bool {
+    a.strip_prefix(b).is_some_and(|rest| rest.starts_with("::"))
+        || b.strip_prefix(a).is_some_and(|rest| rest.starts_with("::"))
+}
+
+/// Returns `true` when `a` and `b` reside in the same `(repo, path)` file and their
+/// 1-based inclusive line spans `[start_line, end_line]` overlap or nest.
+///
+/// Distinct, non-nested sibling `Function`/`Method` declarations packed onto a single line
+/// (such as minified single-line files) are not treated as overlapping spans.
+pub fn spans_overlap_same_file(a: &CodeUnitRef, b: &CodeUnitRef) -> bool {
+    if a.repo != b.repo || a.path != b.path {
+        return false;
+    }
+    if !(a.start_line <= b.end_line && b.start_line <= a.end_line) {
+        return false;
+    }
+    let single_line_sibling_fns = a.start_line == a.end_line
+        && b.start_line == b.end_line
+        && a.start_line == b.start_line
+        && a.kind == b.kind
+        && matches!(a.kind, UnitKind::Function | UnitKind::Method)
+        && a.symbol != b.symbol
+        && !is_nested_symbol(&a.symbol, &b.symbol);
+    !single_line_sibling_fns
+}
+
 /// Classify the exact-identity level of a pair from its hashes.
 pub fn classify_exact(a: &CodeUnitRef, b: &CodeUnitRef) -> ExactMatchKind {
     if !a.strict_blake3.is_empty() && a.strict_blake3 == b.strict_blake3 {
@@ -435,14 +469,20 @@ pub(crate) fn score_index_with_input(input: ScoreInput<'_>) -> AnalysisReport {
     // order, so the input permutation of `units` cannot leak into the report.
     active.sort_by(|&a, &b| ctx.unit_order(a, b));
 
-    let groups = ctx.exact_groups(&active);
+    let raw_groups = ctx.exact_groups(&active);
+    let dedup_groups: Vec<Vec<usize>> = raw_groups
+        .iter()
+        .map(|group| ctx.deduplicate_overlapping_same_file(group))
+        .collect();
     let mut ranked: Vec<(usize, CloneMatch)> = Vec::new();
     let mut edges: Vec<ClusterEdge> = Vec::new();
-    for group in &groups {
-        ctx.emit_exact_group(group, &mut ranked, &mut edges);
+    for group in &dedup_groups {
+        if group.len() >= 2 {
+            ctx.emit_exact_group(group, &mut ranked, &mut edges);
+        }
     }
 
-    let nodes = ctx.tier2_nodes(&active, &groups);
+    let nodes = ctx.tier2_nodes(&active, &raw_groups, &dedup_groups);
     let candidates = if units.len() <= config.lsh_threshold_units {
         ctx.inverted_index_candidates(&nodes)
     } else {
@@ -466,6 +506,11 @@ pub(crate) fn score_index_with_input(input: ScoreInput<'_>) -> AnalysisReport {
     }
     matches.truncate(config.max_matches);
 
+    let cluster_groups: Vec<Vec<usize>> = dedup_groups
+        .into_iter()
+        .filter(|g| g.len() >= 2)
+        .collect();
+
     AnalysisReport {
         schema_version: REPORT_SCHEMA_VERSION,
         files_indexed,
@@ -473,7 +518,12 @@ pub(crate) fn score_index_with_input(input: ScoreInput<'_>) -> AnalysisReport {
         units_indexed: units.len(),
         matches,
         repeated_types: repeated_types(type_repos, dep_only_repos, config),
-        clusters: build_seam_clusters(ctx.units, &groups, &edges),
+        clusters: build_seam_clusters_with_policy(
+            ctx.units,
+            &cluster_groups,
+            &edges,
+            config.allow_nested_same_file_seams,
+        ),
         structural_type_clusters: build_structural_type_clusters_with_scope(
             type_shapes,
             config.cross_repo,
@@ -503,6 +553,9 @@ impl Ctx<'_> {
         let ua = &self.units[a];
         let ub = &self.units[b];
         if self.config.cross_repo == CrossRepoPolicy::CrossRepoOnly && ua.repo == ub.repo {
+            return false;
+        }
+        if !self.config.allow_nested_same_file_seams && spans_overlap_same_file(ua, ub) {
             return false;
         }
         // Suppress cross-repo self-clones between two discovered dependency checkouts
@@ -685,15 +738,47 @@ impl Ctx<'_> {
         }
     }
 
+    /// When nested same-file seams are disabled, collapse overlapping same-file spans within
+    /// one exact-hash group to the outermost/largest span so a nested child never inflates
+    /// exact cluster membership or self-matches its enclosing parent.
+    fn deduplicate_overlapping_same_file(&self, group: &[usize]) -> Vec<usize> {
+        if self.config.allow_nested_same_file_seams {
+            return group.to_vec();
+        }
+        let mut by_span = group.to_vec();
+        by_span.sort_by(|&a, &b| {
+            self.units[b]
+                .line_count
+                .cmp(&self.units[a].line_count)
+                .then_with(|| self.unit_order(a, b))
+        });
+        let mut kept: Vec<usize> = Vec::with_capacity(by_span.len());
+        for idx in by_span {
+            if kept
+                .iter()
+                .all(|&k| !spans_overlap_same_file(&self.units[k], &self.units[idx]))
+            {
+                kept.push(idx);
+            }
+        }
+        kept.sort_by(|&a, &b| self.unit_order(a, b));
+        kept
+    }
+
     /// Canonical members of exact groups plus ungrouped active units, in unit order.
-    fn tier2_nodes(&self, active: &[usize], groups: &[Vec<usize>]) -> Vec<Node> {
+    fn tier2_nodes(
+        &self,
+        active: &[usize],
+        raw_groups: &[Vec<usize>],
+        dedup_groups: &[Vec<usize>],
+    ) -> Vec<Node> {
         let mut group_of_rep: BTreeMap<usize, usize> = BTreeMap::new();
         let mut grouped = vec![false; self.units.len()];
-        for (gi, g) in groups.iter().enumerate() {
-            for &m in g {
+        for (gi, (raw, dedup)) in raw_groups.iter().zip(dedup_groups.iter()).enumerate() {
+            for &m in raw {
                 grouped[m] = true;
             }
-            if let Some(&canon) = g.first() {
+            if let Some(&canon) = dedup.first() {
                 group_of_rep.insert(canon, gi);
             }
         }
@@ -704,7 +789,7 @@ impl Ctx<'_> {
                     return None;
                 }
                 let members = match group_of_rep.get(&i) {
-                    Some(&gi) => groups[gi].clone(),
+                    Some(&gi) => dedup_groups[gi].clone(),
                     None if grouped[i] => return None,
                     None => vec![i],
                 };
@@ -1533,7 +1618,11 @@ mod tests {
         let mut active: Vec<usize> = (0..fx.units.len()).collect();
         active.sort_by(|&a, &b| ctx.unit_order(a, b));
         let groups = ctx.exact_groups(&active);
-        let nodes = ctx.tier2_nodes(&active, &groups);
+        let dedup_groups: Vec<Vec<usize>> = groups
+            .iter()
+            .map(|g| ctx.deduplicate_overlapping_same_file(g))
+            .collect();
+        let nodes = ctx.tier2_nodes(&active, &groups, &dedup_groups);
         let candidates = ctx.lsh_candidates(&nodes);
         assert!(!candidates.is_empty());
         // Every single LSH candidate pair must include a first-party node — zero (dep, dep) pairs!
@@ -1591,5 +1680,150 @@ mod tests {
             "every match must involve the CLI repo, not rev1 <-> rev2: {:?}",
             report_with_cli.matches
         );
+    }
+
+    fn span_unit(
+        repo: &str,
+        path: &str,
+        kind: UnitKind,
+        symbol: &str,
+        strict: &str,
+        start_line: usize,
+        end_line: usize,
+    ) -> CodeUnitRef {
+        CodeUnitRef {
+            repo: repo.to_owned(),
+            path: path.to_owned(),
+            kind,
+            symbol: symbol.to_owned(),
+            start_line,
+            end_line,
+            line_count: end_line - start_line + 1,
+            token_count: 100,
+            blake3: String::new(),
+            strict_blake3: strict.to_owned(),
+            literal_blake3: String::new(),
+            is_test: false,
+            role: SourceRole::FirstParty,
+            visibility: Visibility::Public,
+            package_name: None,
+        }
+    }
+
+    #[test]
+    fn nested_same_file_spans_suppressed_by_default_while_disjoint_same_file_spans_match() {
+        let mut fx = Fixture::default();
+        let outer_toks = tokens(301, 140);
+        let mut nested_toks = outer_toks.clone();
+        nested_toks[70] = "INNER_DIFF".to_owned();
+
+        // Nested pair in the same file: L10-L50 encloses L12-L48 -> must be rejected by default.
+        fx.add(
+            span_unit(
+                "noble",
+                "kernels/os/suspend.nssa",
+                UnitKind::Block,
+                "suspend#if@L10-L50",
+                "nested-outer",
+                10,
+                50,
+            ),
+            &outer_toks,
+        );
+        fx.add(
+            span_unit(
+                "noble",
+                "kernels/os/suspend.nssa",
+                UnitKind::Block,
+                "suspend#if@L12-L48",
+                "nested-inner",
+                12,
+                48,
+            ),
+            &nested_toks,
+        );
+
+        // Disjoint pair in the same file: L10-L25 vs L30-L45 -> must be detected!
+        let disjoint_toks = tokens(302, 120);
+        fx.add(
+            span_unit(
+                "noble",
+                "kernels/os/pure.nssa",
+                UnitKind::Block,
+                "pure#if@L10-L25",
+                "disjoint-exact",
+                10,
+                25,
+            ),
+            &disjoint_toks,
+        );
+        fx.add(
+            span_unit(
+                "noble",
+                "kernels/os/pure.nssa",
+                UnitKind::Block,
+                "pure#if@L30-L45",
+                "disjoint-exact",
+                30,
+                45,
+            ),
+            &disjoint_toks,
+        );
+
+        // Default config (`allow_nested_same_file_seams: false`) suppresses L10-L50 <-> L12-L48
+        // and keeps L10-L25 <-> L30-L45.
+        let default_cfg = AnalysisConfig {
+            cross_repo: CrossRepoPolicy::IncludeSameRepo,
+            ..Default::default()
+        };
+        assert!(!default_cfg.allow_nested_same_file_seams);
+        let report = fx.score(&default_cfg);
+        assert_eq!(report.matches.len(), 1, "{:?}", report.matches);
+        assert_eq!(report.matches[0].left.symbol, "pure#if@L10-L25");
+        assert_eq!(report.matches[0].right.symbol, "pure#if@L30-L45");
+        assert_eq!(report.clusters.len(), 1, "{:?}", report.clusters);
+        assert_eq!(report.clusters[0].member_count, 2);
+
+        // Explicit opt-in (`allow_nested_same_file_seams: true`) restores legacy nested matching.
+        let opt_in_cfg = AnalysisConfig {
+            cross_repo: CrossRepoPolicy::IncludeSameRepo,
+            allow_nested_same_file_seams: true,
+            ..Default::default()
+        };
+        let opt_in_report = fx.score(&opt_in_cfg);
+        assert_eq!(opt_in_report.matches.len(), 2, "{:?}", opt_in_report.matches);
+        assert!(opt_in_report.matches.iter().any(|m| {
+            m.left.symbol == "suspend#if@L10-L50" && m.right.symbol == "suspend#if@L12-L48"
+        }));
+    }
+
+    #[test]
+    fn exact_group_with_nested_same_file_child_never_inflates_cross_file_cluster() {
+        let mut fx = Fixture::default();
+        let toks = tokens(303, 120);
+        // Same-file outer + nested child sharing an exact hash, plus one disjoint file copy.
+        fx.add(
+            span_unit("r", "a.nssa", UnitKind::Block, "f#body", "h", 10, 50),
+            &toks,
+        );
+        fx.add(
+            span_unit("r", "a.nssa", UnitKind::Block, "f#if@L12-L48", "h", 12, 48),
+            &toks,
+        );
+        fx.add(
+            span_unit("r", "b.nssa", UnitKind::Block, "g#body", "h", 10, 50),
+            &toks,
+        );
+
+        let report = fx.score(&AnalysisConfig {
+            cross_repo: CrossRepoPolicy::IncludeSameRepo,
+            ..Default::default()
+        });
+        assert_eq!(report.matches.len(), 1, "{:?}", report.matches);
+        assert_eq!(report.clusters.len(), 1, "{:?}", report.clusters);
+        assert_eq!(report.clusters[0].member_count, 2);
+        assert_eq!(report.clusters[0].members[0].path, "a.nssa");
+        assert_eq!(report.clusters[0].members[0].symbol, "f#body");
+        assert_eq!(report.clusters[0].members[1].path, "b.nssa");
     }
 }

@@ -16,6 +16,7 @@ use vein_core::index::AnalysisReport;
 use vein_core::ratchet::{
     BaselineSnapshot, LineIntegrityReport, RatchetDiff, SubtractiveScorecard,
 };
+use vein_core::store_promotions::StorePromotionManifest;
 use vein_core::unit_graph::{
     ResolvedExternalDep, SharedLibBundle, UnitId, UnitPlacementRecommendation,
 };
@@ -162,6 +163,14 @@ pub fn next_target_json(
     scorecard: &SubtractiveScorecard,
 ) -> Result<(), String> {
     write_json(out, serde_json::to_string_pretty(&scorecard.next_target))
+}
+
+/// Pretty JSON output for `--emit-store-promotions`.
+pub fn store_promotions_json(
+    out: &mut impl Write,
+    manifest: &StorePromotionManifest,
+) -> Result<(), String> {
+    write_json(out, serde_json::to_string_pretty(manifest))
 }
 
 /// Concise human output for `--scorecard`.
