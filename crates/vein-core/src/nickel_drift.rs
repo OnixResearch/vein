@@ -1122,11 +1122,7 @@ fn extract_single_is_match_regex(
             } else {
                 None
             };
-            if let Some(p) = pat {
-                found.push(p);
-            } else {
-                return None;
-            }
+            found.push(pat?);
             i += 6;
             continue;
         }

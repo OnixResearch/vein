@@ -10,6 +10,7 @@
 pub mod algo_equiv;
 pub mod arch_seams;
 pub mod blocks;
+pub mod ca_store;
 pub mod cairn;
 pub mod cluster;
 pub mod config;
@@ -50,6 +51,10 @@ use crate::index::{
 use crate::intern::compute_shingles_tokens;
 use crate::normalize::{FileExtraction, extract_syn_file};
 
+pub use crate::ca_store::{
+    CA_STORE_MANIFEST_SCHEMA_V1, CaArtifactKind, CaBlobDigest, CaStoreRef, extraction_cache_key,
+    verify_blob_bytes,
+};
 pub use crate::cluster::{SeamCategory, SeamCluster, StructuralTypeCluster, TypeMemberRef};
 pub use crate::derive_convergence::{
     AntiUnifyMode, AntiUnifyParameterizeRecipeV1, BisectHunksResult, CairnEvidenceTransferWitness,

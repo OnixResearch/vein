@@ -23,6 +23,7 @@
 //! (repository traversal), [`cache`] (incremental extraction cache), [`runner`]
 //! (apply/verify/rollback), [`render`] (human & JSON output), [`mcp`] (MCP server).
 
+mod ca_store;
 mod cache;
 mod cli;
 mod daemon;
@@ -434,7 +435,8 @@ fn scan_with_cache(
 
     let repos = resolve_repo_names(&cli.repos)?;
     let cache_key = CacheKey::with_blocks(cfg.min_fn_tokens, cfg.min_file_tokens, min_block_tokens);
-    let mut cache = ScanCache::open(&cache_opts, cache_key)?;
+    let ca_store_dir = ca_store::resolve_ca_store_dir(cli.ca_store.as_deref());
+    let mut cache = ScanCache::open_with_ca_store(&cache_opts, cache_key, ca_store_dir.as_deref())?;
     let cross_repo = cfg.cross_repo;
     let dep_match_scope = cfg.dep_match_scope;
     let mut analyzer = Analyzer::new(cfg);
@@ -584,7 +586,7 @@ fn scan_with_cache(
         *language_counts.entry(SourceLanguage::Lean).or_default() += count;
     }
 
-    let (stats, save_error) = cache.finish();
+    let (stats, save_error) = cache.finish_checked()?;
     if let Some(e) = save_error {
         eprintln!("vein: warning: extraction cache not saved: {e}");
     }
@@ -1595,6 +1597,14 @@ fn run_build_fleet_index(cli: &CliArgs, out_path: &Path) -> Result<(), String> {
     }
     let bytes = index.to_json_bytes()?;
     write_bytes_atomically(out_path, &bytes)?;
+    if let Some(ca_dir) = ca_store::resolve_ca_store_dir(cli.ca_store.as_deref()) {
+        let store = ca_store::CaDiskStore::open(ca_dir)?;
+        store.put_artifact_ref(
+            vein_core::CaArtifactKind::FleetIndex,
+            vein_core::CaArtifactKind::FleetIndex.default_artifact_schema(),
+            &bytes,
+        )?;
+    }
     if cli.emit_mneme.is_some() || cli.emit_mneme_miner.is_some() {
         render::emit_mneme_epistemic_outputs(
             cli,
@@ -5653,8 +5663,10 @@ fn run_fixpoint_extraction(
                 cli.max_cairn_proposals,
             )
         } else {
-            let all_repos: BTreeSet<&str> = post_scan.repo_roots.keys().map(String::as_str).collect();
-            let graph = build_workspace_graph(&all_repos, &post_scan.repo_roots, &post_scan.excludes)?;
+            let all_repos: BTreeSet<&str> =
+                post_scan.repo_roots.keys().map(String::as_str).collect();
+            let graph =
+                build_workspace_graph(&all_repos, &post_scan.repo_roots, &post_scan.excludes)?;
             emit_cairn_proposals(&post_scan.report, Some(&graph), cli.max_cairn_proposals)
         };
         render::emit_cairn_dir(cairn_dir, &proposals)?;
@@ -5728,7 +5740,11 @@ fn run_fixpoint_extraction(
         )?,
         OutputFormat::Human => {
             if !(cli.languages.len() == 1 && cli.languages.contains(&SourceLanguage::Rust)) {
-                render::human_language_summary(&mut out, &cli.languages, &post_scan.language_counts)?;
+                render::human_language_summary(
+                    &mut out,
+                    &cli.languages,
+                    &post_scan.language_counts,
+                )?;
             }
             render::human_scan(&mut out, &post_scan.report, post_scan.cross_repo)?;
             if cli.features.explain_diffs == DiffExplanation::Hunks {
@@ -5736,7 +5752,11 @@ fn run_fixpoint_extraction(
             }
             render::human_workspace_placement(
                 &mut out,
-                &crate_placements(&post_scan.report, &post_scan.repo_roots, &post_scan.excludes)?,
+                &crate_placements(
+                    &post_scan.report,
+                    &post_scan.repo_roots,
+                    &post_scan.excludes,
+                )?,
             )?;
             if let Some(bundles) = output_bundles {
                 render::human_shared_lib_bundles(&mut out, bundles)?;
@@ -6012,7 +6032,20 @@ fn run(cli: &CliArgs) -> Result<(), String> {
     if cli.extract_mode == ExtractMode::Off {
         if cli.emit_store_promotions {
             let manifest = build_store_promotion_manifest(&report, &sources, &language_counts);
-            render::store_promotions_json(&mut out, &manifest)?;
+            if let Some(ca_dir) = ca_store::resolve_ca_store_dir(cli.ca_store.as_deref()) {
+                let mut buf = Vec::new();
+                render::store_promotions_json(&mut buf, &manifest)?;
+                let store = ca_store::CaDiskStore::open(ca_dir)?;
+                store.put_artifact_ref(
+                    vein_core::CaArtifactKind::StorePromotions,
+                    vein_core::STORE_PROMOTIONS_SCHEMA_V1,
+                    &buf,
+                )?;
+                out.write_all(&buf)
+                    .map_err(|e| format!("failed to write output: {e}"))?;
+            } else {
+                render::store_promotions_json(&mut out, &manifest)?;
+            }
             out.flush()
                 .map_err(|e| format!("failed to flush output: {e}"))?;
             return check_ratchet_passed(ratchet.as_ref());

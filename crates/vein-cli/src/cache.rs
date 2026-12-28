@@ -40,9 +40,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use rayon::prelude::*;
+use vein_core::ca_store::{CaBlobDigest, extraction_cache_key};
 use vein_core::normalize::{ExtractedUnit, FileExtraction, TypeDecl};
 use vein_core::{Analyzer, SourceLanguage, TypeDeclKind, TypeShape, UnitKind, Visibility};
 
+use crate::ca_store::{CaDiskStore, MAX_CA_EXTRACTION_BLOB_BYTES, is_symlink_error};
 use crate::cli::{CacheMode, CacheOptions};
 use crate::walk::SourceFile;
 
@@ -56,6 +58,7 @@ const CACHE_FILE_NAME: &str = "extract-cache-v2.bin";
 pub const MAX_CACHE_ENTRIES: usize = 50_000;
 
 const CACHE_MAGIC: [u8; 8] = *b"VEINCAC2";
+const SINGLE_EXTRACTION_MAGIC: [u8; 8] = *b"VEINEXT1";
 /// Larger cache files are neither read nor written.
 const MAX_CACHE_FILE_BYTES: u64 = 256 * 1024 * 1024;
 const CHECKSUM_BYTES: usize = 32;
@@ -382,13 +385,13 @@ fn read_cache_file(path: &Path) -> CacheRead {
 }
 
 #[cfg(unix)]
-fn same_file(checked: &fs::Metadata, opened: &fs::Metadata) -> bool {
+pub(crate) fn same_file(checked: &fs::Metadata, opened: &fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
     checked.dev() == opened.dev() && checked.ino() == opened.ino()
 }
 
 #[cfg(not(unix))]
-fn same_file(_checked: &fs::Metadata, opened: &fs::Metadata) -> bool {
+pub(crate) fn same_file(_checked: &fs::Metadata, opened: &fs::Metadata) -> bool {
     opened.file_type().is_file()
 }
 
@@ -402,7 +405,7 @@ fn should_refuse_symlink(is_leaf: bool, root_owned: bool) -> bool {
 /// Refuse `path` when it or any existing ancestor is a symlink. Root-owned ancestor links
 /// (such as macOS `/var` -> `/private/var`) are system layout only root could have planted;
 /// the leaf `path` itself is always refused when it is a symlink.
-fn reject_symlinks(path: &Path) -> Result<(), String> {
+pub(crate) fn reject_symlinks(path: &Path) -> Result<(), String> {
     for candidate in path.ancestors().filter(|p| !p.as_os_str().is_empty()) {
         if let Ok(meta) = fs::symlink_metadata(candidate)
             && meta.file_type().is_symlink()
@@ -509,6 +512,10 @@ impl<'a> EntryEncoder<'a, '_> {
     fn entry(&mut self, fingerprint: &'a str, hash: &'a str, extraction: &'a FileExtraction) {
         self.string(fingerprint);
         self.hash(hash);
+        self.extraction(extraction);
+    }
+
+    fn extraction(&mut self, extraction: &'a FileExtraction) {
         put_len(&mut self.out, extraction.units.len());
         for unit in &extraction.units {
             self.unit(unit);
@@ -962,6 +969,14 @@ impl<'a> EntryDecoder<'a, '_> {
         })
     }
 
+    fn extraction(&mut self) -> Option<FileExtraction> {
+        Some(FileExtraction {
+            units: self.vec(Self::unit)?,
+            type_decls: self.vec(Self::type_decl)?,
+            type_shapes: self.vec(Self::type_shape)?,
+        })
+    }
+
     fn entry(mut self) -> Option<CacheEntry> {
         let locals = self.r.count()?;
         self.charge(locals.checked_mul(size_of::<&str>())?)?;
@@ -972,11 +987,7 @@ impl<'a> EntryDecoder<'a, '_> {
         self.table = table;
         let fingerprint = self.string()?;
         let hash = self.hash()?;
-        let extraction = FileExtraction {
-            units: self.vec(Self::unit)?,
-            type_decls: self.vec(Self::type_decl)?,
-            type_shapes: self.vec(Self::type_shape)?,
-        };
+        let extraction = self.extraction()?;
         // Every entry must consume exactly its recorded length.
         if !self.r.is_at_end() {
             return None;
@@ -1044,6 +1055,81 @@ fn decode_cache_within(bytes: &[u8], build_id: &str, budget: &Budget) -> Option<
             .entry()
         })
         .collect()
+}
+
+/// Encode a single [`FileExtraction`] into a compact, deterministic binary blob suitable
+/// for content-addressed storage.
+///
+/// Omits the source path and file hash so identical extractions from distinct files or
+/// repositories deduplicate to the exact same BLAKE3 blob while still pinning
+/// [`CACHE_SCHEMA_VERSION`] and `build_id`.
+pub(crate) fn encode_single_extraction(
+    build_id: &str,
+    extraction: &FileExtraction,
+) -> Result<Vec<u8>, String> {
+    let mut table = StringTable::default();
+    let mut encoder = EntryEncoder {
+        out: Vec::new(),
+        table: &mut table,
+    };
+    encoder.extraction(extraction);
+    let body = encoder.out;
+
+    let table_bytes: usize = table.strings.iter().map(|s| s.len() + 2).sum();
+    let mut out = Vec::with_capacity(32 + build_id.len() + table_bytes + body.len());
+    out.extend_from_slice(&SINGLE_EXTRACTION_MAGIC);
+    out.extend_from_slice(&CACHE_SCHEMA_VERSION.to_le_bytes());
+    put_u32(&mut out, build_id.len(), "build id length")?;
+    out.extend_from_slice(build_id.as_bytes());
+    put_len(&mut out, table.strings.len());
+    for s in &table.strings {
+        put_len(&mut out, s.len());
+        out.extend_from_slice(s.as_bytes());
+    }
+    out.extend_from_slice(&body);
+    if out.len() > MAX_CA_EXTRACTION_BLOB_BYTES {
+        return Err(format!(
+            "CA extraction blob would be {} bytes, over the {MAX_CA_EXTRACTION_BLOB_BYTES}-byte limit",
+            out.len()
+        ));
+    }
+    Ok(out)
+}
+
+/// Decode a single [`FileExtraction`] blob written by [`encode_single_extraction`],
+/// validating magic, [`CACHE_SCHEMA_VERSION`], `build_id`, and decode memory budget.
+pub(crate) fn decode_single_extraction(bytes: &[u8], build_id: &str) -> Option<FileExtraction> {
+    let budget = Budget::for_file(bytes.len());
+    let mut r = Reader::new(bytes);
+    if r.take(SINGLE_EXTRACTION_MAGIC.len())? != SINGLE_EXTRACTION_MAGIC
+        || r.u32()? != CACHE_SCHEMA_VERSION
+    {
+        return None;
+    }
+    let build_len = r.u32_usize()?;
+    if r.take(build_len)? != build_id.as_bytes() {
+        return None;
+    }
+    let string_count = r.count()?;
+    budget.draw((string_count as u64).checked_mul(size_of::<&str>() as u64)?)?;
+    let mut table: Vec<&str> = Vec::with_capacity(string_count);
+    for _ in 0..string_count {
+        let len = r.usize()?;
+        table.push(std::str::from_utf8(r.take(len)?).ok()?);
+    }
+    let mut decoder = EntryDecoder {
+        r,
+        global: &[],
+        table,
+        budget: &budget,
+        reserve: 0,
+    };
+    let extraction = decoder.extraction()?;
+    if !decoder.r.is_at_end() {
+        return None;
+    }
+    decoder.budget.refund(decoder.reserve);
+    Some(extraction)
 }
 
 /// `$XDG_CACHE_HOME/vein`, else `$HOME/.cache/vein`; relative or empty values are
@@ -1132,13 +1218,202 @@ impl LanguageFingerprints {
     }
 }
 
+/// Per-file content-addressed extraction cache backend backed by [`CaDiskStore`].
+struct CaScanBackend {
+    store: CaDiskStore,
+    build_id: String,
+    loaded: HashMap<CaBlobDigest, FileExtraction>,
+    hits: usize,
+    misses: usize,
+    save_error: Option<String>,
+    security_error: Option<String>,
+}
+
+enum CaProbe {
+    InMemoryHit(CaBlobDigest),
+    DiskHit(CaBlobDigest, FileExtraction),
+    CorruptAndExtracted {
+        key: CaBlobDigest,
+        reason: String,
+        fresh: Option<FileExtraction>,
+    },
+    Miss {
+        key: CaBlobDigest,
+        fresh: Option<FileExtraction>,
+    },
+    SecurityError(String),
+}
+
+impl CaScanBackend {
+    fn new(store: CaDiskStore, build_id: String) -> Self {
+        Self {
+            store,
+            build_id,
+            loaded: HashMap::new(),
+            hits: 0,
+            misses: 0,
+            save_error: None,
+            security_error: None,
+        }
+    }
+
+    fn ingest_files(
+        &mut self,
+        fingerprints: &LanguageFingerprints,
+        analyzer: &mut Analyzer,
+        repo: &str,
+        files: &[(SourceFile, SourceLanguage)],
+    ) {
+        if self.security_error.is_some() {
+            return;
+        }
+        let probes: Vec<CaProbe> = {
+            let (store_ref, build_id, loaded_ref, analyzer_ref) = (
+                &self.store,
+                self.build_id.as_str(),
+                &self.loaded,
+                &*analyzer,
+            );
+            files
+                .par_iter()
+                .map(|(file, lang)| {
+                    let file_hash = file_blake3(&file.source);
+                    let fp = fingerprints.get(*lang);
+                    let key = extraction_cache_key(build_id, fp, &file_hash);
+                    if loaded_ref.contains_key(&key) {
+                        return CaProbe::InMemoryHit(key);
+                    }
+                    match store_ref.get_extraction(&key) {
+                        Ok(Some(bytes)) => match decode_single_extraction(&bytes, build_id) {
+                            Some(extraction) => CaProbe::DiskHit(key, extraction),
+                            None => CaProbe::CorruptAndExtracted {
+                                key,
+                                reason: "invalid or build-mismatched extraction payload".to_owned(),
+                                fresh: analyzer_ref
+                                    .extract_source_for_language(*lang, &file.source),
+                            },
+                        },
+                        Ok(None) => CaProbe::Miss {
+                            key,
+                            fresh: analyzer_ref.extract_source_for_language(*lang, &file.source),
+                        },
+                        Err(err) if is_symlink_error(&err) => CaProbe::SecurityError(err),
+                        Err(err) => CaProbe::CorruptAndExtracted {
+                            key,
+                            reason: err,
+                            fresh: analyzer_ref.extract_source_for_language(*lang, &file.source),
+                        },
+                    }
+                })
+                .collect()
+        };
+
+        for ((file, lang), probe) in files.iter().zip(probes) {
+            match probe {
+                CaProbe::SecurityError(err) => {
+                    if self.security_error.is_none() {
+                        self.security_error = Some(err);
+                    }
+                    return;
+                }
+                CaProbe::InMemoryHit(key) => {
+                    if let Some(cached) = self.loaded.get(&key) {
+                        self.hits += 1;
+                        ingest_for_path(analyzer, repo, file, *lang, cached);
+                    }
+                }
+                CaProbe::DiskHit(key, extraction) => {
+                    self.hits += 1;
+                    ingest_for_path(analyzer, repo, file, *lang, &extraction);
+                    self.loaded.entry(key).or_insert(extraction);
+                }
+                CaProbe::CorruptAndExtracted { key, reason, fresh } => {
+                    if let Some(cached) = self.loaded.get(&key) {
+                        self.hits += 1;
+                        ingest_for_path(analyzer, repo, file, *lang, cached);
+                        continue;
+                    }
+                    eprintln!(
+                        "vein: warning: CA extraction entry {key} rejected ({reason}); re-extracting"
+                    );
+                    self.record_fresh(analyzer, repo, file, *lang, key, fresh);
+                    if self.security_error.is_some() {
+                        return;
+                    }
+                }
+                CaProbe::Miss { key, fresh } => {
+                    if let Some(cached) = self.loaded.get(&key) {
+                        self.hits += 1;
+                        ingest_for_path(analyzer, repo, file, *lang, cached);
+                        continue;
+                    }
+                    self.record_fresh(analyzer, repo, file, *lang, key, fresh);
+                    if self.security_error.is_some() {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    fn record_fresh(
+        &mut self,
+        analyzer: &mut Analyzer,
+        repo: &str,
+        file: &SourceFile,
+        lang: SourceLanguage,
+        key: CaBlobDigest,
+        fresh: Option<FileExtraction>,
+    ) {
+        self.misses += 1;
+        match fresh {
+            Some(extraction) => {
+                ingest_for_path(analyzer, repo, file, lang, &extraction);
+                match encode_single_extraction(&self.build_id, &extraction)
+                    .and_then(|encoded| self.store.put_extraction(&key, &encoded))
+                {
+                    Ok(_) => {}
+                    Err(err) if is_symlink_error(&err) => {
+                        if self.security_error.is_none() {
+                            self.security_error = Some(err);
+                        }
+                    }
+                    Err(err) => {
+                        if self.save_error.is_none() {
+                            self.save_error = Some(err);
+                        }
+                    }
+                }
+                self.loaded.insert(key, extraction);
+            }
+            None => analyzer.record_parse_error(),
+        }
+    }
+
+    fn stats(&self) -> CacheStats {
+        let disk_entries = self.store.count_extraction_refs();
+        CacheStats {
+            entries: disk_entries.max(self.loaded.len()),
+            hits: self.hits,
+            misses: self.misses,
+        }
+    }
+}
+
+enum ScanCacheBackend {
+    Monolithic {
+        cache: ExtractionCache,
+        /// `None` when persistence is disabled (`--no-cache` or no usable cache location).
+        path: Option<PathBuf>,
+    },
+    CaStore(CaScanBackend),
+}
+
 /// Cache state for one scan: loaded entries, their persistence target, and the
 /// per-language fingerprints of the active extraction settings.
 pub struct ScanCache {
-    cache: ExtractionCache,
+    backend: ScanCacheBackend,
     fingerprints: LanguageFingerprints,
-    /// `None` when persistence is disabled (`--no-cache` or no usable cache location).
-    path: Option<PathBuf>,
 }
 
 /// Ingest one extraction, marking every unit of a non-Rust test path as test code.
@@ -1203,9 +1478,42 @@ fn ingest_files_with_cache(
 }
 
 impl ScanCache {
-    /// Honor `--clear-cache`, then load the persistent cache unless disabled.
-    pub fn open(opts: &CacheOptions, key: CacheKey) -> Result<Self, String> {
-        Self::open_at(opts, key, default_cache_path(), current_build_id())
+    /// Open a scan cache backed by `ca_store_dir` when provided, or fall back to the
+    /// default monolithic extraction cache.
+    pub fn open_with_ca_store(
+        opts: &CacheOptions,
+        key: CacheKey,
+        ca_store_dir: Option<&Path>,
+    ) -> Result<Self, String> {
+        let Some(dir) = ca_store_dir else {
+            return Self::open_at(opts, key, default_cache_path(), current_build_id());
+        };
+        Self::open_ca_at(opts, key, dir.to_path_buf(), current_build_id())
+    }
+
+    fn open_ca_at(
+        opts: &CacheOptions,
+        key: CacheKey,
+        ca_store_dir: PathBuf,
+        build_id: Option<String>,
+    ) -> Result<Self, String> {
+        let store = CaDiskStore::open(ca_store_dir)?;
+        if opts.clear_first {
+            store.clear_extractions()?;
+        }
+        let backend = match (opts.mode, build_id) {
+            (CacheMode::Enabled, Some(build_id)) => {
+                ScanCacheBackend::CaStore(CaScanBackend::new(store, build_id))
+            }
+            _ => ScanCacheBackend::Monolithic {
+                cache: ExtractionCache::empty(""),
+                path: None,
+            },
+        };
+        Ok(Self {
+            backend,
+            fingerprints: LanguageFingerprints::new(key),
+        })
     }
 
     fn open_at(
@@ -1232,9 +1540,8 @@ impl ScanCache {
             None => (ExtractionCache::empty(""), None),
         };
         Ok(Self {
-            cache,
+            backend: ScanCacheBackend::Monolithic { cache, path },
             fingerprints: LanguageFingerprints::new(key),
-            path,
         })
     }
 
@@ -1246,25 +1553,61 @@ impl ScanCache {
         repo: &str,
         files: &[(SourceFile, SourceLanguage)],
     ) {
-        ingest_files_with_cache(
-            &mut self.cache,
-            &self.fingerprints,
-            self.path.is_some(),
-            analyzer,
-            repo,
-            files,
-        );
+        match &mut self.backend {
+            ScanCacheBackend::Monolithic { cache, path } => {
+                ingest_files_with_cache(
+                    cache,
+                    &self.fingerprints,
+                    path.is_some(),
+                    analyzer,
+                    repo,
+                    files,
+                );
+            }
+            ScanCacheBackend::CaStore(ca) => {
+                ca.ingest_files(&self.fingerprints, analyzer, repo, files);
+            }
+        }
     }
 
     /// Persist the cache if enabled and changed. Returns statistics and any save failure,
     /// which callers report as a warning rather than failing the scan.
+    #[cfg(test)]
     pub fn finish(self) -> (CacheStats, Option<String>) {
-        let save_error = self
-            .path
-            .as_deref()
-            .filter(|_| self.cache.is_dirty())
-            .and_then(|path| self.cache.save_atomic(path).err());
-        (self.cache.stats(), save_error)
+        match self.backend {
+            ScanCacheBackend::Monolithic { cache, path } => {
+                let save_error = path
+                    .as_deref()
+                    .filter(|_| cache.is_dirty())
+                    .and_then(|path| cache.save_atomic(path).err());
+                (cache.stats(), save_error)
+            }
+            ScanCacheBackend::CaStore(ca) => {
+                let stats = ca.stats();
+                (stats, ca.security_error.or(ca.save_error))
+            }
+        }
+    }
+
+    /// Persist the cache if enabled and changed, failing closed (`Err`) if a symlink
+    /// security violation was encountered in the CA store.
+    pub fn finish_checked(self) -> Result<(CacheStats, Option<String>), String> {
+        match self.backend {
+            ScanCacheBackend::Monolithic { cache, path } => {
+                let save_error = path
+                    .as_deref()
+                    .filter(|_| cache.is_dirty())
+                    .and_then(|path| cache.save_atomic(path).err());
+                Ok((cache.stats(), save_error))
+            }
+            ScanCacheBackend::CaStore(ca) => {
+                if let Some(err) = ca.security_error {
+                    return Err(err);
+                }
+                let stats = ca.stats();
+                Ok((stats, ca.save_error))
+            }
+        }
     }
 }
 
@@ -1596,6 +1939,38 @@ impl DriftProbeCache {
         self.entries.len()
     }
 
+    /// Parse a [`DriftProbeCache`] strictly from verified JSON bytes (used by both
+    /// [`Self::load_strict`] and `--ca-store` verified blob loading).
+    pub fn from_json_bytes(bytes: &[u8], source_label: &str) -> Result<Self, String> {
+        if bytes.len() as u64 > MAX_DRIFT_CACHE_BYTES {
+            return Err(format!(
+                "drift probe cache {source_label} exceeds {MAX_DRIFT_CACHE_BYTES}-byte limit"
+            ));
+        }
+        let root: serde_json::Value = serde_json::from_slice(bytes)
+            .map_err(|e| format!("invalid drift probe cache JSON {source_label}: {e}"))?;
+        let obj = root.as_object().ok_or_else(|| {
+            format!("invalid drift probe cache {source_label}: expected JSON object")
+        })?;
+        if obj.len() > MAX_DRIFT_CACHE_ENTRIES {
+            return Err(format!(
+                "drift probe cache {source_label} exceeds {MAX_DRIFT_CACHE_ENTRIES}-entry limit"
+            ));
+        }
+        let mut entries = BTreeMap::new();
+        for (k, v) in obj {
+            let verdict = CachedDriftVerdict::from_json_value(v).ok_or_else(|| {
+                format!("invalid drift probe verdict for key `{k}` in {source_label}")
+            })?;
+            entries.insert(k.clone(), verdict);
+        }
+        Ok(Self {
+            path: None,
+            entries,
+            dirty: false,
+        })
+    }
+
     /// Load a [`DriftProbeCache`] strictly from `path` (failing closed on missing, symlinked,
     /// oversized, or malformed JSON), used by `vein daemon --drift-probes`.
     pub fn load_strict(path: &Path) -> Result<Self, String> {
@@ -1616,35 +1991,10 @@ impl DriftProbeCache {
         }
         let bytes = fs::read(path)
             .map_err(|e| format!("failed to read drift probe cache {}: {e}", path.display()))?;
-        let root: serde_json::Value = serde_json::from_slice(&bytes)
-            .map_err(|e| format!("invalid drift probe cache JSON {}: {e}", path.display()))?;
-        let obj = root.as_object().ok_or_else(|| {
-            format!(
-                "invalid drift probe cache {}: expected JSON object",
-                path.display()
-            )
-        })?;
-        if obj.len() > MAX_DRIFT_CACHE_ENTRIES {
-            return Err(format!(
-                "drift probe cache {} exceeds {MAX_DRIFT_CACHE_ENTRIES}-entry limit",
-                path.display()
-            ));
-        }
-        let mut entries = BTreeMap::new();
-        for (k, v) in obj {
-            let verdict = CachedDriftVerdict::from_json_value(v).ok_or_else(|| {
-                format!(
-                    "invalid drift probe verdict for key `{k}` in {}",
-                    path.display()
-                )
-            })?;
-            entries.insert(k.clone(), verdict);
-        }
-        Ok(Self {
-            path: Some(path.to_path_buf()),
-            entries,
-            dirty: false,
-        })
+        let label = path.display().to_string();
+        let mut parsed = Self::from_json_bytes(&bytes, &label)?;
+        parsed.path = Some(path.to_path_buf());
+        Ok(parsed)
     }
 
     pub fn insert(&mut self, fingerprint: String, verdict: CachedDriftVerdict) {

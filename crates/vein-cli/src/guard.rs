@@ -24,6 +24,7 @@ use clap::Parser;
 use rayon::prelude::*;
 use vein_core::SourceLanguage;
 use vein_core::algo_equiv::{group_indexed_algo_functions, index_algo_functions_in_file};
+use vein_core::ca_store::CaArtifactKind;
 use vein_core::effect_index::{
     EffectMask, compute_transitive_effects, effect_names, extract_file_effects, is_pure_scope_path,
     suggest_onix_replacement,
@@ -51,6 +52,10 @@ use vein_core::semantic_drift::{
 };
 use vein_core::valence_cache::{ProvenanceBadges, ValenceProofCache};
 
+use crate::ca_store::{
+    CaDiskStore, MAX_CA_DRIFT_PROBES_BYTES, MAX_CA_FLEET_INDEX_BYTES, MAX_CA_VALENCE_CACHE_BYTES,
+    resolve_ca_store_dir,
+};
 use crate::cache::DriftProbeCache;
 use crate::walk::{WalkOptions, canonical_or_self, resolve_repo_name, walk_source_files};
 
@@ -126,6 +131,12 @@ pub struct GuardArgs {
     #[arg(long, value_name = "PATH")]
     pub daemon_socket: Option<PathBuf>,
 
+    /// Content-addressed object store directory (`<DIR>/blobs/<blake3>.blob`;
+    /// falls back to `$VEIN_CA_STORE` when unset) used as a BLAKE3-verified fallback
+    /// for `--fleet-index`, `--valence-cache`, and drift probes when not passed explicitly.
+    #[arg(long, value_name = "DIR")]
+    pub ca_store: Option<PathBuf>,
+
     /// Emit structured JSON output.
     #[arg(long)]
     pub json: bool,
@@ -167,7 +178,10 @@ impl GuardRepairSpan {
     }
 }
 
-fn json_usize(obj: &serde_json::Map<String, serde_json::Value>, key: &str) -> Result<usize, String> {
+fn json_usize(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Result<usize, String> {
     let raw = obj
         .get(key)
         .and_then(serde_json::Value::as_u64)
@@ -335,7 +349,9 @@ impl GuardFinding {
             full_input_witness: json_opt_str(obj, "full_input_witness"),
             repair_kind: json_opt_str(obj, "repair_kind"),
             suggested_repair,
-            lean_verified: obj.get("lean_verified").and_then(serde_json::Value::as_bool),
+            lean_verified: obj
+                .get("lean_verified")
+                .and_then(serde_json::Value::as_bool),
             effect_mask: obj
                 .get("effect_mask")
                 .and_then(serde_json::Value::as_u64)
@@ -721,10 +737,17 @@ pub fn run_guard(args: &GuardArgs) -> Result<(), String> {
     };
 
     if report.is_none() {
+        let ca_store = match resolve_ca_store_dir(args.ca_store.as_deref()) {
+            Some(dir) => Some(CaDiskStore::open(dir)?),
+            None => None,
+        };
         let decisions = load_guard_mneme_decisions(args.mneme_decisions.as_deref())?;
-        let fleet_index = load_guard_fleet_index(args.fleet_index.as_deref())?;
+        let fleet_index =
+            load_guard_fleet_index_with_ca(args.fleet_index.as_deref(), ca_store.as_ref())?;
         let valence_cache =
-            load_optional_valence_cache(args.valence_cache.as_deref())?.map(|(_, cache)| cache);
+            load_optional_valence_cache_with_ca(args.valence_cache.as_deref(), ca_store.as_ref())?
+                .map(|(_, cache)| cache);
+        let drift_probes = load_guard_drift_probes_from_ca(ca_store.as_ref())?;
         let eval_input = GuardEvalInput {
             file: &args.file,
             repo: args.repo.as_deref(),
@@ -734,7 +757,7 @@ pub fn run_guard(args: &GuardArgs) -> Result<(), String> {
             fleet_index: fleet_index.as_ref(),
             external_effects: None,
             valence_cache: valence_cache.as_ref(),
-            drift_probes: None,
+            drift_probes: drift_probes.as_ref(),
             decisions: decisions.as_ref(),
         };
         report = Some(evaluate_guard_in_memory(&eval_input)?);
@@ -970,11 +993,27 @@ pub(crate) fn load_guard_mneme_decisions(
 pub(crate) fn load_guard_fleet_index(
     explicit: Option<&Path>,
 ) -> Result<Option<FleetLeafIndex>, String> {
+    load_guard_fleet_index_with_ca(explicit, None)
+}
+
+fn load_guard_fleet_index_with_ca(
+    explicit: Option<&Path>,
+    ca_store: Option<&CaDiskStore>,
+) -> Result<Option<FleetLeafIndex>, String> {
     if let Some(path) = explicit {
         let raw = fs::read(path)
             .map_err(|e| format!("failed to read fleet index {}: {e}", path.display()))?;
         let index = FleetLeafIndex::from_json_bytes(&raw)
             .map_err(|e| format!("invalid fleet index {}: {e}", path.display()))?;
+        return Ok(Some(index));
+    }
+
+    if let Some(store) = ca_store
+        && let Some(raw) =
+            store.get_artifact_bytes(CaArtifactKind::FleetIndex, MAX_CA_FLEET_INDEX_BYTES)?
+    {
+        let index = FleetLeafIndex::from_json_bytes(&raw)
+            .map_err(|e| format!("invalid CA fleet index: {e}"))?;
         return Ok(Some(index));
     }
 
@@ -1005,12 +1044,31 @@ pub(crate) fn default_valence_cache_path() -> Option<PathBuf> {
 pub(crate) fn load_optional_valence_cache(
     explicit: Option<&Path>,
 ) -> Result<Option<(PathBuf, ValenceProofCache)>, String> {
+    load_optional_valence_cache_with_ca(explicit, None)
+}
+
+fn load_optional_valence_cache_with_ca(
+    explicit: Option<&Path>,
+    ca_store: Option<&CaDiskStore>,
+) -> Result<Option<(PathBuf, ValenceProofCache)>, String> {
     if let Some(path) = explicit {
         let raw = fs::read(path)
             .map_err(|e| format!("failed to read Valence proof cache {}: {e}", path.display()))?;
         let cache = ValenceProofCache::from_json_bytes(&raw)
             .map_err(|e| format!("invalid Valence proof cache {}: {e}", path.display()))?;
         return Ok(Some((path.to_path_buf(), cache)));
+    }
+
+    if let Some(store) = ca_store
+        && let Some(raw) =
+            store.get_artifact_bytes(CaArtifactKind::ValenceCache, MAX_CA_VALENCE_CACHE_BYTES)?
+    {
+        let cache = ValenceProofCache::from_json_bytes(&raw)
+            .map_err(|e| format!("invalid CA Valence proof cache: {e}"))?;
+        return Ok(Some((
+            store.artifact_ref_path(CaArtifactKind::ValenceCache),
+            cache,
+        )));
     }
 
     let ambient_candidates = [
@@ -1029,6 +1087,24 @@ pub(crate) fn load_optional_valence_cache(
     }
 
     Ok(None)
+}
+
+fn load_guard_drift_probes_from_ca(
+    ca_store: Option<&CaDiskStore>,
+) -> Result<Option<DriftProbeCache>, String> {
+    let Some(store) = ca_store else {
+        return Ok(None);
+    };
+    let Some(raw) =
+        store.get_artifact_bytes(CaArtifactKind::DriftProbes, MAX_CA_DRIFT_PROBES_BYTES)?
+    else {
+        return Ok(None);
+    };
+    let label = store
+        .artifact_ref_path(CaArtifactKind::DriftProbes)
+        .display()
+        .to_string();
+    DriftProbeCache::from_json_bytes(&raw, &label).map(Some)
 }
 
 fn canonicalize_logical_path(path: &Path) -> PathBuf {
@@ -1315,7 +1391,11 @@ fn check_guard_effect_leaks(
             .collect();
         let replacement_hint = suggest_onix_replacement(leak_mask).map(str::to_owned);
         let is_transitive = (res.direct_mask & EffectMask::CORE_LEAK_MASK) == 0;
-        let origin = if is_transitive { "transitive" } else { "direct" };
+        let origin = if is_transitive {
+            "transitive"
+        } else {
+            "direct"
+        };
         let witness_note = res
             .witness_chain
             .as_deref()

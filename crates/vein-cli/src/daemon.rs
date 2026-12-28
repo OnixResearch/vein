@@ -17,10 +17,15 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use clap::Parser;
+use vein_core::ca_store::CaArtifactKind;
 use vein_core::fleet_index::FleetLeafIndex;
 use vein_core::mneme::{MnemeDecisionFilter, parse_mneme_decisions_json};
 use vein_core::valence_cache::ValenceProofCache;
 
+use crate::ca_store::{
+    CaDiskStore, MAX_CA_DRIFT_PROBES_BYTES, MAX_CA_FLEET_INDEX_BYTES, MAX_CA_VALENCE_CACHE_BYTES,
+    resolve_ca_store_dir,
+};
 use crate::cache::{DriftProbeCache, default_drift_cache_path};
 use crate::guard::{GuardEvalInput, default_valence_cache_path, evaluate_guard_in_memory};
 
@@ -67,6 +72,12 @@ pub struct DaemonArgs {
     /// (repeatable; `*-core/src/` paths are auto-detected).
     #[arg(long, value_name = "GLOB_OR_PREFIX")]
     pub pure_scope: Vec<String>,
+
+    /// Content-addressed object store directory (`<DIR>/blobs/<blake3>.blob`;
+    /// falls back to `$VEIN_CA_STORE` when unset). Watches `vein/refs/<kind>.json`
+    /// `(mtime, len)` for hot-reload when explicit asset paths are not provided.
+    #[arg(long, value_name = "DIR")]
+    pub ca_store: Option<PathBuf>,
 }
 
 /// Lightweight `(mtime, len)` file stamp used to avoid disk reads when assets are unchanged.
@@ -74,6 +85,8 @@ pub struct DaemonArgs {
 struct FileStamp {
     modified: Option<SystemTime>,
     len: u64,
+    #[cfg(unix)]
+    ino: u64,
 }
 
 impl FileStamp {
@@ -82,9 +95,16 @@ impl FileStamp {
         if !meta.is_file() {
             return None;
         }
+        #[cfg(unix)]
+        let ino = {
+            use std::os::unix::fs::MetadataExt;
+            meta.ino()
+        };
         Some(Self {
             modified: meta.modified().ok(),
             len: meta.len(),
+            #[cfg(unix)]
+            ino,
         })
     }
 }
@@ -140,6 +160,38 @@ impl<T> WatchedAsset<T> {
         Ok(Self::empty(Some(path)))
     }
 
+    /// Load an artifact backed by a CA store ref (`vein/refs/<kind>.json`).
+    ///
+    /// If the ref is absent at startup, returns an empty watcher that hot-reloads as soon as
+    /// the ref appears on disk. If the ref is present, verifies and loads it fail-closed.
+    fn load_initial_ca(
+        ref_path: PathBuf,
+        loader: impl Fn() -> Result<Option<T>, String>,
+    ) -> Result<Self, String> {
+        match fs::symlink_metadata(&ref_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::empty(Some(ref_path))),
+            Err(e) => Err(format!(
+                "failed to stat CA artifact ref {}: {e}",
+                ref_path.display()
+            )),
+            Ok(_) => {
+                let value = loader()?.ok_or_else(|| {
+                    format!(
+                        "CA artifact ref {} disappeared during load",
+                        ref_path.display()
+                    )
+                })?;
+                let stamp = FileStamp::of(&ref_path);
+                Ok(Self {
+                    path: Some(ref_path),
+                    stamp,
+                    value: Some(value),
+                    reloads: 1,
+                })
+            }
+        }
+    }
+
     /// Check `stat()` on the watched path and reload ONLY if `(mtime, len)` changed.
     fn refresh_if_changed(&mut self, loader: impl Fn(&Path) -> Result<T, String>) {
         let Some(path) = self.path.as_deref() else {
@@ -181,10 +233,27 @@ impl HotFleetIndex {
     fn load(path: &Path) -> Result<Self, String> {
         let raw = fs::read(path)
             .map_err(|e| format!("failed to read fleet index {}: {e}", path.display()))?;
-        let index = FleetLeafIndex::from_json_bytes(&raw)
-            .map_err(|e| format!("invalid fleet index {}: {e}", path.display()))?;
+        Self::from_json_bytes(&raw, &path.display().to_string())
+    }
+
+    fn from_json_bytes(raw: &[u8], source_label: &str) -> Result<Self, String> {
+        let index = FleetLeafIndex::from_json_bytes(raw)
+            .map_err(|e| format!("invalid fleet index {source_label}: {e}"))?;
         let effect_map = index.effect_map();
         Ok(Self { index, effect_map })
+    }
+
+    fn load_from_ca(store: &CaDiskStore) -> Result<Option<Self>, String> {
+        let Some(raw) =
+            store.get_artifact_bytes(CaArtifactKind::FleetIndex, MAX_CA_FLEET_INDEX_BYTES)?
+        else {
+            return Ok(None);
+        };
+        let label = store
+            .artifact_ref_path(CaArtifactKind::FleetIndex)
+            .display()
+            .to_string();
+        Self::from_json_bytes(&raw, &label).map(Some)
     }
 }
 
@@ -193,6 +262,30 @@ fn load_valence_file(path: &Path) -> Result<ValenceProofCache, String> {
         .map_err(|e| format!("failed to read Valence proof cache {}: {e}", path.display()))?;
     ValenceProofCache::from_json_bytes(&raw)
         .map_err(|e| format!("invalid Valence proof cache {}: {e}", path.display()))
+}
+
+fn load_valence_from_ca(store: &CaDiskStore) -> Result<Option<ValenceProofCache>, String> {
+    let Some(raw) =
+        store.get_artifact_bytes(CaArtifactKind::ValenceCache, MAX_CA_VALENCE_CACHE_BYTES)?
+    else {
+        return Ok(None);
+    };
+    ValenceProofCache::from_json_bytes(&raw)
+        .map(Some)
+        .map_err(|e| format!("invalid CA Valence proof cache: {e}"))
+}
+
+fn load_drift_probes_from_ca(store: &CaDiskStore) -> Result<Option<DriftProbeCache>, String> {
+    let Some(raw) =
+        store.get_artifact_bytes(CaArtifactKind::DriftProbes, MAX_CA_DRIFT_PROBES_BYTES)?
+    else {
+        return Ok(None);
+    };
+    let label = store
+        .artifact_ref_path(CaArtifactKind::DriftProbes)
+        .display()
+        .to_string();
+    DriftProbeCache::from_json_bytes(&raw, &label).map(Some)
 }
 
 fn load_mneme_file(path: &Path) -> Result<MnemeDecisionFilter, String> {
@@ -217,6 +310,10 @@ fn ambient_valence_cache_path() -> Option<PathBuf> {
 
 /// Hot resident state shared across every RPC request handled by `vein daemon`.
 struct DaemonState {
+    ca_store: Option<CaDiskStore>,
+    fleet_from_ca: bool,
+    valence_from_ca: bool,
+    drift_from_ca: bool,
     fleet_index: WatchedAsset<HotFleetIndex>,
     valence_cache: WatchedAsset<ValenceProofCache>,
     drift_probes: WatchedAsset<DriftProbeCache>,
@@ -226,24 +323,59 @@ struct DaemonState {
 
 impl DaemonState {
     fn from_args(args: &DaemonArgs) -> Result<Self, String> {
-        let fleet_index = WatchedAsset::load_initial(
-            args.fleet_index.as_deref(),
-            ambient_fleet_index_path(),
-            HotFleetIndex::load,
-        )?;
-        let valence_cache = WatchedAsset::load_initial(
-            args.valence_cache.as_deref(),
-            ambient_valence_cache_path(),
-            load_valence_file,
-        )?;
-        let drift_probes = WatchedAsset::load_initial(
-            args.drift_probes.as_deref(),
-            default_drift_cache_path(),
-            DriftProbeCache::load_strict,
-        )?;
+        let ca_store = match resolve_ca_store_dir(args.ca_store.as_deref()) {
+            Some(dir) => Some(CaDiskStore::open(dir)?),
+            None => None,
+        };
+        let fleet_from_ca = args.fleet_index.is_none() && ca_store.is_some();
+        let fleet_index = if let Some(store) = ca_store.as_ref().filter(|_| fleet_from_ca) {
+            WatchedAsset::load_initial_ca(
+                store.artifact_ref_path(CaArtifactKind::FleetIndex),
+                || HotFleetIndex::load_from_ca(store),
+            )?
+        } else {
+            WatchedAsset::load_initial(
+                args.fleet_index.as_deref(),
+                ambient_fleet_index_path(),
+                HotFleetIndex::load,
+            )?
+        };
+
+        let valence_from_ca = args.valence_cache.is_none() && ca_store.is_some();
+        let valence_cache = if let Some(store) = ca_store.as_ref().filter(|_| valence_from_ca) {
+            WatchedAsset::load_initial_ca(
+                store.artifact_ref_path(CaArtifactKind::ValenceCache),
+                || load_valence_from_ca(store),
+            )?
+        } else {
+            WatchedAsset::load_initial(
+                args.valence_cache.as_deref(),
+                ambient_valence_cache_path(),
+                load_valence_file,
+            )?
+        };
+
+        let drift_from_ca = args.drift_probes.is_none() && ca_store.is_some();
+        let drift_probes = if let Some(store) = ca_store.as_ref().filter(|_| drift_from_ca) {
+            WatchedAsset::load_initial_ca(
+                store.artifact_ref_path(CaArtifactKind::DriftProbes),
+                || load_drift_probes_from_ca(store),
+            )?
+        } else {
+            WatchedAsset::load_initial(
+                args.drift_probes.as_deref(),
+                default_drift_cache_path(),
+                DriftProbeCache::load_strict,
+            )?
+        };
+
         let mneme_decisions =
             WatchedAsset::load_initial(args.mneme_decisions.as_deref(), None, load_mneme_file)?;
         Ok(Self {
+            ca_store,
+            fleet_from_ca,
+            valence_from_ca,
+            drift_from_ca,
             fleet_index,
             valence_cache,
             drift_probes,
@@ -253,10 +385,29 @@ impl DaemonState {
     }
 
     fn refresh_watched(&mut self) {
-        self.fleet_index.refresh_if_changed(HotFleetIndex::load);
-        self.valence_cache.refresh_if_changed(load_valence_file);
-        self.drift_probes
-            .refresh_if_changed(DriftProbeCache::load_strict);
+        if let Some(store) = self.ca_store.as_ref().filter(|_| self.fleet_from_ca) {
+            self.fleet_index.refresh_if_changed(|_| {
+                HotFleetIndex::load_from_ca(store)?
+                    .ok_or_else(|| "CA fleet index absent".to_owned())
+            });
+        } else {
+            self.fleet_index.refresh_if_changed(HotFleetIndex::load);
+        }
+        if let Some(store) = self.ca_store.as_ref().filter(|_| self.valence_from_ca) {
+            self.valence_cache.refresh_if_changed(|_| {
+                load_valence_from_ca(store)?.ok_or_else(|| "CA valence cache absent".to_owned())
+            });
+        } else {
+            self.valence_cache.refresh_if_changed(load_valence_file);
+        }
+        if let Some(store) = self.ca_store.as_ref().filter(|_| self.drift_from_ca) {
+            self.drift_probes.refresh_if_changed(|_| {
+                load_drift_probes_from_ca(store)?.ok_or_else(|| "CA drift probes absent".to_owned())
+            });
+        } else {
+            self.drift_probes
+                .refresh_if_changed(DriftProbeCache::load_strict);
+        }
         self.mneme_decisions.refresh_if_changed(load_mneme_file);
     }
 
@@ -659,6 +810,7 @@ mod tests {
             drift_probes: None,
             mneme_decisions: None,
             pure_scope: Vec::new(),
+            ca_store: None,
         };
         let mut state = DaemonState::from_args(&args).expect("state");
 

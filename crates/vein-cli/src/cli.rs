@@ -554,6 +554,10 @@ struct RawArgs {
     /// Delete the extraction cache file before scanning.
     #[arg(long)]
     clear_cache: bool,
+    /// Content-addressed object store directory (`<DIR>/blobs/<blake3>.blob`, compatible
+    /// with Noble's `DiskBlobStore`; falls back to `$VEIN_CA_STORE` when unset).
+    #[arg(long, value_name = "DIR")]
+    ca_store: Option<PathBuf>,
     /// Load repository configuration from a `.vein.toml` file.
     #[arg(long, value_name = "PATH")]
     config: Option<PathBuf>,
@@ -814,6 +818,8 @@ pub struct CliArgs {
     pub idempotency_key: String,
     pub features: FeatureRequests,
     pub cache: CacheOptions,
+    /// Explicit `--ca-store <DIR>` directory (runtime also falls back to `$VEIN_CA_STORE`).
+    pub ca_store: Option<PathBuf>,
     pub config: Option<PathBuf>,
     pub save_baseline: Option<PathBuf>,
     pub baseline: Option<PathBuf>,
@@ -1555,6 +1561,7 @@ impl From<RawArgs> for CliArgs {
                 print_stats: raw.cache_stats,
                 clear_first: raw.clear_cache,
             },
+            ca_store: raw.ca_store,
             config: raw.config,
             save_baseline: raw.save_baseline,
             baseline: raw.baseline,
@@ -2768,9 +2775,15 @@ mod tests {
         assert!(parse(&["--next-target", "/tmp/r"]).next_target);
         assert!(parse(&["--emit-store-promotions", "/tmp/r"]).emit_store_promotions);
         let err = parse_err(&["--audit-arch", "--scorecard", "/tmp/r"]);
-        assert!(err.contains("--scorecard is only supported in default scan mode"), "{err}");
+        assert!(
+            err.contains("--scorecard is only supported in default scan mode"),
+            "{err}"
+        );
         let err2 = parse_err(&["--audit-arch", "--next-target", "/tmp/r"]);
-        assert!(err2.contains("--next-target is only supported in default scan mode"), "{err2}");
+        assert!(
+            err2.contains("--next-target is only supported in default scan mode"),
+            "{err2}"
+        );
         let err3 = parse_err(&["--audit-arch", "--emit-store-promotions", "/tmp/r"]);
         assert!(
             err3.contains("--emit-store-promotions is only supported in default scan mode"),
@@ -3091,7 +3104,10 @@ mod tests {
     #[test]
     fn fixpoint_and_max_passes_flags_parse_and_validate_fail_closed() {
         let default_fp = parse(&["--extract", "--apply", "--fixpoint", "/tmp/r"]);
-        assert_eq!(default_fp.fixpoint, FixpointMode::Enabled { max_passes: 16 });
+        assert_eq!(
+            default_fp.fixpoint,
+            FixpointMode::Enabled { max_passes: 16 }
+        );
         assert_eq!(default_fp.extract_mode, ExtractMode::Apply);
 
         let custom_fp = parse(&[
