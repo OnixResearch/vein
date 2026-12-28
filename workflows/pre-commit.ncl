@@ -1,4 +1,4 @@
-# OnixResearch/vein diff-routed concurrent pre-commit verification DAG (Lattice V2).
+# OnixResearch/vein diff-routed concurrent pre-commit verification DAG (Lattice V3).
 #
 # Auto-discovered and executed by `lattice pre-commit` with per-subtree content-addressed
 # caching (`LATTICE_CACHE_SCOPE`) under `.git/lattice-precommit-store`.
@@ -152,35 +152,30 @@ let classify = 1 in
 let hygiene = 2 in
 let route_pre_commit = 3 in
 let route_guard = 4 in
+let route_octet = 5 in
+let route_mneme = 6 in
 let check_pre_commit = 10 in
 let check_guard = 11 in
+let check_octet = 12 in
+let check_mneme = 13 in
 let merge_settled = 20 in
 
 let shared_deps_paths = [
   "crates/vein-core/",
   "crates/vein-cli/Cargo.toml",
-  "crates/vein-cli/src/lib.rs",
-  "crates/vein-cli/src/main.rs",
-  "crates/vein-cli/src/ca_store.rs",
-  "crates/vein-cli/src/cache.rs",
-  "crates/vein-cli/src/walk.rs",
+  "crates/vein-cli/src/",
   "Cargo.toml",
   "Cargo.lock",
 ] in
 let pre_commit_paths =
   [
-    "crates/vein-cli/src/pre_commit.rs",
     "crates/vein-cli/tests/pre_commit_hook.rs",
-    "crates/vein-cli/src/guard.rs",
-    "crates/vein-cli/src/daemon.rs",
   ]
   @ shared_deps_paths
 in
 let guard_paths =
   [
-    "crates/vein-cli/src/guard.rs",
     "crates/vein-cli/tests/wave42_guard.rs",
-    "crates/vein-cli/src/daemon.rs",
   ]
   @ shared_deps_paths
 in
@@ -193,26 +188,32 @@ let guard_git_paths = std.string.join " " guard_paths in
   {
     meta = {
       name = "vein-pre-commit",
-      description = "Diff-routed concurrent pre-commit DAG for OnixResearch/vein: native staged hygiene & pure-core ratchet shield plus per-subtree cached pre_commit_hook and wave42_guard integration gates.",
+      description = "Diff-routed concurrent pre-commit DAG for OnixResearch/vein: native staged hygiene & pure-core ratchet shield, diff-routed octet-guard and mneme-check nodes, plus per-subtree cached pre_commit_hook and wave42_guard integration gates.",
       created = "2026-12-27T00:00:00Z",
       modified = "2026-12-28T00:00:00Z",
     },
     nodes = [
-      root_shell_node classify "classify-staged" 0 120,
+      root_shell_node classify "classify-staged" 0 180,
       shell_node hygiene "hygiene-shield" 260 0,
       route_node route_pre_commit "route-pre-commit" 220 120 "run_pre_commit",
       route_node route_guard "route-guard" 220 240 "run_guard",
+      route_node route_octet "route-octet-guard" 220 360 "run_octet_guard",
+      route_node route_mneme "route-mneme-check" 220 480 "run_mneme_check",
       shell_node check_pre_commit "pre-commit-hook-gate" 480 120,
       shell_node check_guard "guard-test-gate" 480 240,
+      shell_node check_octet "octet-guard" 480 360,
+      shell_node check_mneme "mneme-check" 480 480,
       {
         id = merge_settled,
         label = "merge-pre-commit-settled",
         x = 760,
-        y = 120,
+        y = 180,
         input_ports = [
           { id = 200, label = "hygiene", type_tag = "string" },
           { id = 201, label = "pre_commit", type_tag = "string" },
           { id = 202, label = "guard", type_tag = "string" },
+          { id = 203, label = "octet_guard", type_tag = "string" },
+          { id = 204, label = "mneme_check", type_tag = "string" },
         ],
         output_ports = [
           { id = 209, label = "merged", type_tag = "string" },
@@ -223,18 +224,26 @@ let guard_git_paths = std.string.join " " guard_paths in
       { source = classify * 10 + 1, target = hygiene * 10 },
       { source = classify * 10 + 1, target = route_pre_commit * 10 },
       { source = classify * 10 + 1, target = route_guard * 10 },
+      { source = classify * 10 + 1, target = route_octet * 10 },
+      { source = classify * 10 + 1, target = route_mneme * 10 },
       { source = route_pre_commit * 10 + 1, target = check_pre_commit * 10 },
       { source = route_guard * 10 + 1, target = check_guard * 10 },
+      { source = route_octet * 10 + 1, target = check_octet * 10 },
+      { source = route_mneme * 10 + 1, target = check_mneme * 10 },
       { source = hygiene * 10 + 1, target = 200 },
       { source = check_pre_commit * 10 + 1, target = 201 },
       { source = check_guard * 10 + 1, target = 202 },
+      { source = check_octet * 10 + 1, target = 203 },
+      { source = check_mneme * 10 + 1, target = 204 },
     ],
     configs = [
       shell_config classify 30 [] m%"
         set -eu
         lattice pre-commit classify \
-          --rule pre_commit=%{pre_commit_scope} \
-          --rule guard=%{guard_scope}
+          --rule "pre_commit=%{pre_commit_scope}" \
+          --rule "guard=%{guard_scope}" \
+          --rule 'octet_core=crates/vein-core/src/:.rs' \
+          --rule 'mneme_docs=*.mneme,*.adoc'
       "%,
       shell_config hygiene 30 [] m%"
         set -eu
@@ -242,11 +251,14 @@ let guard_git_paths = std.string.join " " guard_paths in
           --ban-host-paths \
           --ban-lock-ssh \
           --ban-secrets \
+          --check-vault-policy \
           --ratchet-allow-clippy crates/vein-core/src \
           --ratchet-unsafe crates/vein-core/src
       "%,
       route_config route_pre_commit "run_pre_commit" "json_eq:/has_pre_commit=true",
       route_config route_guard "run_guard" "json_eq:/has_guard=true",
+      route_config route_octet "run_octet_guard" "json_eq:/has_octet_core=true",
+      route_config route_mneme "run_mneme_check" "json_eq:/has_mneme_docs=true",
       shell_config
         check_pre_commit
         300
@@ -260,6 +272,10 @@ let guard_git_paths = std.string.join " " guard_paths in
           set -eu
           if ! git diff --quiet -- %{pre_commit_git_paths}; then
             echo "pre-commit-hook-gate: unstaged working-tree edits detected in tested scope (stage or stash before committing)" >&2
+            exit 1
+          fi
+          if [ -n "$(git ls-files --others --exclude-standard -- %{pre_commit_git_paths})" ]; then
+            echo "pre-commit-hook-gate: untracked files detected in tested scope (stage or remove before committing)" >&2
             exit 1
           fi
           export CARGO_INCREMENTAL=0
@@ -280,9 +296,75 @@ let guard_git_paths = std.string.join " " guard_paths in
             echo "guard-test-gate: unstaged working-tree edits detected in tested scope (stage or stash before committing)" >&2
             exit 1
           fi
+          if [ -n "$(git ls-files --others --exclude-standard -- %{guard_git_paths})" ]; then
+            echo "guard-test-gate: untracked files detected in tested scope (stage or remove before committing)" >&2
+            exit 1
+          fi
           export CARGO_INCREMENTAL=0
           cargo test --locked -j 4 -p vein-cli --test wave42_guard
         "%,
+      shell_config check_octet 60 [] m%"
+        set -eu
+        if ! command -v cargo-octet >/dev/null 2>&1; then
+          echo "octet-guard: cargo-octet not found on PATH" >&2
+          exit 1
+        fi
+        SOCK="/run/user/$(id -u)/octet-guardd.sock"
+        tmp_dir="$(mktemp -d)"
+        trap 'rm -rf "$tmp_dir"' EXIT
+        git -c diff.renames=false diff --cached --name-only --no-renames --diff-filter=ACMT -- crates/vein-core/src > "$tmp_dir/files"
+        checked=0
+        while IFS= read -r rel; do
+          [ -n "$rel" ] || continue
+          case "$rel" in
+            *.rs)
+              blob="$tmp_dir/blob.rs"
+              git show ":$rel" > "$blob"
+              if [ -S "$SOCK" ]; then
+                cargo-octet guard "$rel" --stdin --pure-core --daemon-socket "$SOCK" --fail-on-findings < "$blob"
+              else
+                cargo-octet guard "$rel" --stdin --pure-core --fail-on-findings < "$blob"
+              fi
+              checked=$((checked + 1))
+              ;;
+          esac
+        done < "$tmp_dir/files"
+        echo "octet-guard: PASS ($checked file(s) checked)"
+      "%,
+      shell_config check_mneme 60 [] m%"
+        set -eu
+        if ! command -v mneme >/dev/null 2>&1; then
+          echo "mneme-check: mneme not found on PATH" >&2
+          exit 1
+        fi
+        tmp_dir="$(mktemp -d)"
+        trap 'rm -rf "$tmp_dir"' EXIT
+        git -c diff.renames=false diff --cached --name-only --no-renames --diff-filter=ACMT > "$tmp_dir/files"
+        staged_list="$tmp_dir/mneme_files"
+        : > "$staged_list"
+        while IFS= read -r rel; do
+          [ -n "$rel" ] || continue
+          case "$rel" in
+            *.mneme|*.adoc)
+              dest="$tmp_dir/staged/$rel"
+              mkdir -p "$(dirname "$dest")"
+              git show ":$rel" > "$dest"
+              printf '%s\n' "$dest" >> "$staged_list"
+              ;;
+          esac
+        done < "$tmp_dir/files"
+        checked=0
+        while IFS= read -r dest; do
+          [ -n "$dest" ] || continue
+          if [ -n "${MNEME_VAULT:-}" ] && [ -d "$MNEME_VAULT" ]; then
+            mneme check --strict --json --vault "$MNEME_VAULT" "$dest"
+          else
+            mneme check --strict --json "$dest"
+          fi
+          checked=$((checked + 1))
+        done < "$staged_list"
+        echo "mneme-check: PASS ($checked file(s) checked)"
+      "%,
       {
         node_id = merge_settled,
         kind = "merge",
@@ -307,6 +389,8 @@ let guard_git_paths = std.string.join " " guard_paths in
           "hygiene",
           "pre_commit",
           "guard",
+          "octet_guard",
+          "mneme_check",
         ],
       },
     ],
