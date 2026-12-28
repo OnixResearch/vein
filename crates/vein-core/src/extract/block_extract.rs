@@ -33,12 +33,14 @@ use syn::ext::IdentExt;
 use syn::visit::Visit;
 
 use super::anti_unify::{
-    Pos, apply_byte_edits, direct_ident, idents_in, is_compound_assign, node_byte_span,
-    node_pos_span, path_ident, pos_byte, primitive_type_name,
+    AntiUnification, LiteralSpanKey, Pos, anti_unify_expr_with_inferred, apply_byte_edits,
+    direct_ident, idents_in, is_compound_assign, node_byte_span, node_pos_span, path_ident,
+    pos_byte, primitive_type_name,
 };
 use super::edits::{fn_item_start_byte, line_indent_at_offset};
 use super::equivalence::{EquivalenceCheck, attr_name, check_strict_alpha_equivalence};
 use super::resolve::{FileImportEnv, file_idents};
+use crate::normalize::is_int_type;
 
 /// `(first token start, last token end)` of a syntax node.
 type PosSpan = (Pos, Pos);
@@ -180,6 +182,8 @@ pub struct BlockExtraction {
     pub right_call: String,
     /// Captures of the canonical block (the helper's parameters).
     pub captures: Vec<CapturedVar>,
+    /// Number of differing literals parameterized onto the helper (0 for exact blocks).
+    pub literal_param_count: usize,
     /// `(start_byte, end_byte, replacement)` edits of the file source.
     pub edits: Vec<(usize, usize, String)>,
     /// The file source with `edits` applied (verified to parse).
@@ -682,6 +686,67 @@ fn literal_type(expr: &syn::Expr) -> Option<String> {
     }
 }
 
+/// Primitive numeric methods that preserve the receiver's primitive scalar type.
+const PRIM_SELF_METHODS: &[&str] = &[
+    "wrapping_add",
+    "wrapping_sub",
+    "wrapping_mul",
+    "saturating_add",
+    "saturating_sub",
+    "saturating_mul",
+    "min",
+    "max",
+];
+
+fn is_float_prim(ty: &str) -> bool {
+    matches!(ty, "f32" | "f64")
+}
+
+fn is_numeric_prim(ty: &str) -> bool {
+    is_int_type(ty) || is_float_prim(ty)
+}
+
+fn is_unsuffixed_int_lit(expr: &syn::Expr) -> bool {
+    match expr {
+        syn::Expr::Lit(l) => matches!(&l.lit, syn::Lit::Int(i) if i.suffix().is_empty()),
+        syn::Expr::Paren(p) => is_unsuffixed_int_lit(&p.expr),
+        syn::Expr::Group(g) => is_unsuffixed_int_lit(&g.expr),
+        syn::Expr::Unary(u) if matches!(u.op, syn::UnOp::Neg(_)) => is_unsuffixed_int_lit(&u.expr),
+        _ => false,
+    }
+}
+
+fn is_unsuffixed_float_lit(expr: &syn::Expr) -> bool {
+    match expr {
+        syn::Expr::Lit(l) => matches!(&l.lit, syn::Lit::Float(f) if f.suffix().is_empty()),
+        syn::Expr::Paren(p) => is_unsuffixed_float_lit(&p.expr),
+        syn::Expr::Group(g) => is_unsuffixed_float_lit(&g.expr),
+        syn::Expr::Unary(u) if matches!(u.op, syn::UnOp::Neg(_)) => {
+            is_unsuffixed_float_lit(&u.expr)
+        }
+        _ => false,
+    }
+}
+
+fn is_str_or_string_canon(canon: &str) -> bool {
+    matches!(canon, "String" | "& str" | "& 'static str" | "&str" | "&'static str")
+}
+
+fn is_len_container_canon(canon: &str, kind: &TypeKind) -> bool {
+    *kind == TypeKind::OwnedStd
+        || is_str_or_string_canon(canon)
+        || canon.starts_with("& [")
+        || canon.starts_with("&[")
+}
+
+fn copy_prim_binding(canon: String) -> BindingType {
+    BindingType {
+        canon,
+        span: None,
+        kind: TypeKind::Copy,
+    }
+}
+
 /// Every binding of the enclosing function outside the target block.
 struct OuterBindings<'t> {
     target: &'t syn::Expr,
@@ -709,6 +774,184 @@ impl OuterBindings<'_> {
         self.pending_from = after.map(|(_, end)| end);
         self.visit_pat(pat);
         self.pending_from = None;
+    }
+
+    /// Innermost binding named `name` visible at `at`, if any.
+    fn active_binding(&self, name: &str, at: Pos) -> Option<&Binding> {
+        self.bindings
+            .iter()
+            .rev()
+            .find(|b| b.name == name && contains(b.scope, (at, at)) && b.visible_from <= at)
+    }
+
+    /// Conservatively infer the exact type of an untyped `let` initializer from literals,
+    /// primitive casts, already-known visible bindings, primitive arithmetic, and explicit
+    /// stdlib constructors.
+    fn infer_expr_type(&self, expr: &syn::Expr, at: Pos) -> Option<BindingType> {
+        if let Some(canon) = literal_type(expr) {
+            return Some(copy_prim_binding(canon));
+        }
+        match expr {
+            syn::Expr::Paren(p) => self.infer_expr_type(&p.expr, at),
+            syn::Expr::Group(g) => self.infer_expr_type(&g.expr, at),
+            syn::Expr::Unary(u) => {
+                let inner = self.infer_expr_type(&u.expr, at)?;
+                match u.op {
+                    syn::UnOp::Neg(_) if is_numeric_prim(&inner.canon) => Some(inner),
+                    syn::UnOp::Not(_)
+                        if inner.canon == "bool" || is_int_type(&inner.canon) =>
+                    {
+                        Some(inner)
+                    }
+                    _ => None,
+                }
+            }
+            syn::Expr::Cast(c) => primitive_type_name(&c.ty).map(copy_prim_binding),
+            syn::Expr::Path(_) => {
+                let name = direct_ident(expr)?.unraw().to_string();
+                let bt = self.active_binding(&name, at)?.ty.as_ref()?;
+                (bt.kind == TypeKind::Copy).then(|| bt.clone())
+            }
+            syn::Expr::Binary(b) => {
+                use syn::BinOp as O;
+                match b.op {
+                    O::Eq(_)
+                    | O::Ne(_)
+                    | O::Lt(_)
+                    | O::Le(_)
+                    | O::Gt(_)
+                    | O::Ge(_)
+                    | O::And(_)
+                    | O::Or(_) => Some(copy_prim_binding("bool".to_owned())),
+                    O::Shl(_) | O::Shr(_) => {
+                        let lhs = self.infer_expr_type(&b.left, at)?;
+                        is_int_type(&lhs.canon).then_some(lhs)
+                    }
+                    O::Add(_)
+                    | O::Sub(_)
+                    | O::Mul(_)
+                    | O::Div(_)
+                    | O::Rem(_)
+                    | O::BitAnd(_)
+                    | O::BitOr(_)
+                    | O::BitXor(_) => {
+                        let lhs = self.infer_expr_type(&b.left, at);
+                        let rhs = self.infer_expr_type(&b.right, at);
+                        match (lhs, rhs) {
+                            (Some(l), Some(r))
+                                if l.canon == r.canon && is_numeric_prim(&l.canon) =>
+                            {
+                                Some(l)
+                            }
+                            (Some(t), None)
+                                if (is_int_type(&t.canon) && is_unsuffixed_int_lit(&b.right))
+                                    || (is_float_prim(&t.canon)
+                                        && is_unsuffixed_float_lit(&b.right)) =>
+                            {
+                                Some(t)
+                            }
+                            (None, Some(t))
+                                if (is_int_type(&t.canon) && is_unsuffixed_int_lit(&b.left))
+                                    || (is_float_prim(&t.canon)
+                                        && is_unsuffixed_float_lit(&b.left)) =>
+                            {
+                                Some(t)
+                            }
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                }
+            }
+            syn::Expr::Call(call) => self.infer_std_ctor_type(call),
+            syn::Expr::MethodCall(mc) if mc.turbofish.is_none() => {
+                let method = mc.method.unraw().to_string();
+                let recv = self.infer_expr_type(&mc.receiver, at)?;
+                if mc.args.is_empty() {
+                    match method.as_str() {
+                        "len" if is_len_container_canon(&recv.canon, &recv.kind) => {
+                            Some(copy_prim_binding("usize".to_owned()))
+                        }
+                        "is_empty" if is_len_container_canon(&recv.canon, &recv.kind) => {
+                            Some(copy_prim_binding("bool".to_owned()))
+                        }
+                        "as_bytes" if is_str_or_string_canon(&recv.canon) => {
+                            Some(copy_prim_binding("& [u8]".to_owned()))
+                        }
+                        "to_owned" | "to_string"
+                            if is_str_or_string_canon(&recv.canon)
+                                || is_numeric_prim(&recv.canon)
+                                || matches!(recv.canon.as_str(), "bool" | "char") =>
+                        {
+                            Some(BindingType {
+                                canon: "String".to_owned(),
+                                span: None,
+                                kind: TypeKind::OwnedStd,
+                            })
+                        }
+                        _ => None,
+                    }
+                } else if mc.args.len() == 1
+                    && PRIM_SELF_METHODS.contains(&method.as_str())
+                    && is_numeric_prim(&recv.canon)
+                {
+                    Some(recv)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Infer `String` or an explicitly turbofished std owned container (`Vec::<u64>::new()`).
+    fn infer_std_ctor_type(&self, call: &syn::ExprCall) -> Option<BindingType> {
+        let syn::Expr::Path(ep) = call.func.as_ref() else {
+            return None;
+        };
+        if ep.qself.is_some() || ep.path.segments.len() < 2 {
+            return None;
+        }
+        let segs: Vec<&syn::PathSegment> = ep.path.segments.iter().collect();
+        let method = segs.last()?.ident.unraw().to_string();
+        if !matches!(method.as_str(), "new" | "with_capacity" | "from") {
+            return None;
+        }
+        let ty_seg = segs[segs.len() - 2];
+        let ty_name = ty_seg.ident.unraw().to_string();
+        if !STD_OWNED_CONTAINERS.contains(&ty_name.as_str()) {
+            return None;
+        }
+        // Only allow bare `Container::ctor` or `std`/`core`/`alloc` qualified paths.
+        if segs.len() > 2
+            && !matches!(
+                segs[0].ident.unraw().to_string().as_str(),
+                "std" | "core" | "alloc"
+            )
+        {
+            return None;
+        }
+        if ty_name == "String" && matches!(ty_seg.arguments, syn::PathArguments::None) {
+            return Some(BindingType {
+                canon: "String".to_owned(),
+                span: None,
+                kind: TypeKind::OwnedStd,
+            });
+        }
+        // Generic containers require explicit turbofish type arguments (`Vec::<u64>::new()`).
+        let syn::PathArguments::AngleBracketed(ab) = &ty_seg.arguments else {
+            return None;
+        };
+        let mut clean_ab = ab.clone();
+        clean_ab.colon2_token = None;
+        let ty_str = format!("{ty_name}{}", clean_ab.to_token_stream());
+        let parsed_ty: syn::Type = syn::parse_str(&ty_str).ok()?;
+        let kind = classify_type(&parsed_ty, self.forbidden);
+        (kind == TypeKind::OwnedStd).then(|| BindingType {
+            canon: parsed_ty.to_token_stream().to_string(),
+            span: None,
+            kind,
+        })
     }
 }
 
@@ -772,17 +1015,11 @@ impl<'ast> Visit<'ast> for OuterBindings<'_> {
                 .init
                 .as_ref()
                 .filter(|init| init.diverge.is_none())
-                .and_then(|init| literal_type(&init.expr))
-                .map(|canon| {
-                    (
-                        ident_pos(&pi.ident),
-                        BindingType {
-                            canon,
-                            span: None,
-                            kind: TypeKind::Copy,
-                        },
-                    )
-                }),
+                .and_then(|init| {
+                    let at = node_pos_span(node).map_or_else(|| ident_pos(&pi.ident), |(s, _)| s);
+                    self.infer_expr_type(&init.expr, at)
+                })
+                .map(|bt| (ident_pos(&pi.ident), bt)),
             _ => None,
         };
         if let Some((pos, ty)) = typed {
@@ -1220,13 +1457,14 @@ fn cfg_attrs(src: &str, func: &syn::ItemFn) -> Result<Vec<(String, String)>, Str
         .collect()
 }
 
-/// The block's source with the dataflow rewrites applied.
+/// The block's source with the dataflow and optional literal-hole rewrites applied.
 fn helper_body(
     src: &str,
     block: (usize, usize),
     dataflow: &BlockDataflow,
+    literal_au: Option<&AntiUnification>,
 ) -> Result<String, String> {
-    let edits = dataflow
+    let mut edits = dataflow
         .rewrites
         .iter()
         .map(|(span, text)| {
@@ -1237,6 +1475,14 @@ fn helper_body(
             Ok((s - block.0, e - block.0, text.clone()))
         })
         .collect::<Result<Vec<_>, String>>()?;
+    if let Some(au) = literal_au {
+        for (s, e, text) in au.site_edits()? {
+            if s < block.0 || e > block.1 {
+                return Err("literal hole rewrite leaves the block".to_owned());
+            }
+            edits.push((s - block.0, e - block.0, text));
+        }
+    }
     apply_byte_edits(slice(src, block.0, block.1)?, edits)
 }
 
@@ -1268,6 +1514,13 @@ fn probe_fn(
 /// trailing `;`). On success the helper `fn <left_fn>_block_shared(<captures>)` is
 /// inserted before `left_fn`, both blocks become calls, and the rewritten file is verified
 /// to parse. Anything not provably safe is rejected with a descriptive reason.
+/// Optional literal anti-unification settings for block extraction.
+pub(super) struct BlockLiteralParams<'a> {
+    pub(super) max_params: Option<usize>,
+    pub(super) inferred_left: &'a BTreeMap<LiteralSpanKey, String>,
+    pub(super) inferred_right: &'a BTreeMap<LiteralSpanKey, String>,
+}
+
 pub fn plan_same_file_block_extraction(
     src: &str,
     file: &syn::File,
@@ -1276,6 +1529,38 @@ pub fn plan_same_file_block_extraction(
     right_fn: &syn::ItemFn,
     right_block_span: (usize, usize),
 ) -> Result<BlockExtraction, String> {
+    let empty = BTreeMap::new();
+    let params = BlockLiteralParams {
+        max_params: None,
+        inferred_left: &empty,
+        inferred_right: &empty,
+    };
+    plan_same_file_block_extraction_with_params(
+        src,
+        file,
+        left_fn,
+        left_block_span,
+        right_fn,
+        right_block_span,
+        &params,
+    )
+}
+
+/// [`plan_same_file_block_extraction`] with optional literal anti-unification (when both
+/// `--extract-blocks` and `--parameterize` are enabled) and optional `--semantic`-inferred
+/// numeric literal types for each enclosing function.
+pub(super) fn plan_same_file_block_extraction_with_params(
+    src: &str,
+    file: &syn::File,
+    left_fn: &syn::ItemFn,
+    left_block_span: (usize, usize),
+    right_fn: &syn::ItemFn,
+    right_block_span: (usize, usize),
+    literal_params: &BlockLiteralParams<'_>,
+) -> Result<BlockExtraction, String> {
+    let max_literal_params = literal_params.max_params;
+    let inferred_left = literal_params.inferred_left;
+    let inferred_right = literal_params.inferred_right;
     let (l, r) = (left_block_span, right_block_span);
     if l.0 < r.1 && r.0 < l.1 {
         return Err("the two blocks overlap".to_owned());
@@ -1335,20 +1620,37 @@ pub fn plan_same_file_block_extraction(
         }
     }
     let env = FileImportEnv::from_file(file).pattern_env();
-    match check_strict_alpha_equivalence(
+    let literal_au = match check_strict_alpha_equivalence(
         &probe_fn(src, l, &left_df)?,
         &env,
         &probe_fn(src, r, &right_df)?,
         &env,
     ) {
-        EquivalenceCheck::StrictMatch => {}
+        EquivalenceCheck::StrictMatch => None,
         EquivalenceCheck::LiteralOnlyDivergence(_) => {
-            return Err("blocks differ in literals".to_owned());
+            let Some(max_params) = max_literal_params else {
+                return Err("blocks differ in literals".to_owned());
+            };
+            let extra_taken: BTreeSet<String> = left_df
+                .captures
+                .iter()
+                .chain(&right_df.captures)
+                .map(|c| c.name.clone())
+                .collect();
+            Some(anti_unify_expr_with_inferred(
+                src,
+                left.expr,
+                right.expr,
+                max_params,
+                inferred_left,
+                inferred_right,
+                &extra_taken,
+            )?)
         }
         EquivalenceCheck::NotEquivalent(reason) => {
             return Err(format!("blocks are not alpha-equivalent: {reason}"));
         }
-    }
+    };
 
     let (left_cfg, right_cfg) = (cfg_attrs(src, left_fn)?, cfg_attrs(src, right_fn)?);
     let cfg_keys =
@@ -1370,13 +1672,12 @@ pub fn plan_same_file_block_extraction(
 
     let insert_at = fn_item_start_byte(src, &left_fn.attrs, &left_fn.vis, &left_fn.sig)?;
     let indent = line_indent_at_offset(src, insert_at);
-    let params = left_df
-        .captures
-        .iter()
-        .map(|c| c.param(src))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let body = helper_body(src, l, &left_df)?;
+    let mut param_parts: Vec<String> = left_df.captures.iter().map(|c| c.param(src)).collect();
+    if let Some(au) = &literal_au {
+        param_parts.extend(au.holes.iter().map(|h| format!("{}: {}", h.name, h.ty)));
+    }
+    let params = param_parts.join(", ");
+    let body = helper_body(src, l, &left_df, literal_au.as_ref())?;
     let semi = if left.has_semi { ";" } else { "" };
     let attrs: String = left_cfg
         .iter()
@@ -1387,16 +1688,21 @@ pub fn plan_same_file_block_extraction(
     syn::parse_str::<syn::ItemFn>(&helper)
         .map_err(|e| format!("synthesized helper `{helper_name}` does not parse: {e}"))?;
 
-    let call = |df: &BlockDataflow| {
+    let call = |df: &BlockDataflow, extra_args: Vec<String>| {
         let args = df
             .captures
             .iter()
             .map(CapturedVar::arg)
+            .chain(extra_args)
             .collect::<Vec<_>>()
             .join(", ");
         format!("{helper_name}({args})")
     };
-    let (left_call, right_call) = (call(&left_df), call(&right_df));
+    let (left_extra, right_extra) = match &literal_au {
+        Some(au) => (au.left_args(), au.right_args()),
+        None => (Vec::new(), Vec::new()),
+    };
+    let (left_call, right_call) = (call(&left_df, left_extra), call(&right_df, right_extra));
     let replacement = |call: &str, has_semi: bool| {
         if has_semi {
             call.to_owned()
@@ -1418,6 +1724,7 @@ pub fn plan_same_file_block_extraction(
         left_call,
         right_call,
         captures: left_df.captures,
+        literal_param_count: literal_au.as_ref().map_or(0, |au| au.holes.len()),
         edits,
         rewritten,
     })
@@ -1744,6 +2051,172 @@ fn count_all(v: &Vec<String>) -> usize { v.len() }
                 .contains("    fn total_block_shared_1(xs: &[u64], s: &mut u64) {\n"),
             "{}",
             ex.rewritten
+        );
+    }
+
+    #[test]
+    fn derived_local_types_extract_repeated_loops_in_same_function() {
+        let src = "\
+fn scan_spans(tokens: &[u8]) -> usize {
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        if tokens[idx] == b',' {
+            break;
+        }
+        idx += 1;
+    }
+    let body_start = idx + 1;
+    let mut body_end = body_start;
+    while body_end < tokens.len() {
+        if tokens[body_end] == b',' {
+            break;
+        }
+        body_end += 1;
+    }
+    body_end
+}
+";
+        let ex = plan(src, "scan_spans", "scan_spans", "while ").unwrap();
+        assert_eq!(ex.literal_param_count, 0);
+        assert!(
+            ex.helper
+                .starts_with("fn scan_spans_block_shared(idx: &mut usize, tokens: &[u8]) {"),
+            "{}",
+            ex.helper
+        );
+        assert_eq!(ex.left_call, "scan_spans_block_shared(&mut idx, tokens)");
+        assert_eq!(
+            ex.right_call,
+            "scan_spans_block_shared(&mut body_end, tokens)"
+        );
+    }
+
+    #[test]
+    fn shadowed_unknown_local_does_not_leak_outer_type() {
+        let src = "\
+fn a(xs: &[u64]) -> u64 {
+    let x = 0usize;
+    let x = unknown_call();
+    let mut y = x;
+    for v in xs {
+        y += *v;
+    }
+    0
+}
+
+fn b(ys: &[u64]) -> u64 {
+    let x = 0usize;
+    let x = unknown_call();
+    let mut z = x;
+    for w in ys {
+        z += *w;
+    }
+    0
+}
+";
+        reject(src, "a", "b", "for ", "cannot be proven");
+    }
+
+    #[test]
+    fn literal_divergent_blocks_parameterize_when_enabled() {
+        let src = "\
+fn log_alpha(items: &[&str]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for item in items {
+        if item.starts_with(\"alpha:\") {
+            out.push(item.to_owned());
+        }
+    }
+    out
+}
+
+fn log_beta(entries: &[&str]) -> Vec<String> {
+    let mut buf: Vec<String> = Vec::new();
+    for entry in entries {
+        if entry.starts_with(\"beta:\") {
+            buf.push(entry.to_owned());
+        }
+    }
+    buf
+}
+";
+        // Without literal parameterization, rejected cleanly.
+        reject(src, "log_alpha", "log_beta", "for ", "blocks differ in literals");
+
+        // With literal parameterization enabled, extracts a helper taking `param_0: &'static str`.
+        let file = syn::parse_file(src).unwrap();
+        let empty = BTreeMap::new();
+        let params = BlockLiteralParams {
+            max_params: Some(4),
+            inferred_left: &empty,
+            inferred_right: &empty,
+        };
+        let ex = plan_same_file_block_extraction_with_params(
+            src,
+            &file,
+            fn_named(&file, "log_alpha"),
+            block_span(src, "for item", 0),
+            fn_named(&file, "log_beta"),
+            block_span(src, "for entry", 0),
+            &params,
+        )
+        .unwrap();
+        assert_eq!(ex.literal_param_count, 1);
+        assert!(
+            ex.helper.starts_with(
+                "fn log_alpha_block_shared(items: &[&str], out: &mut Vec<String>, param_0: &'static str) {"
+            ),
+            "{}",
+            ex.helper
+        );
+        assert!(ex.helper.contains("item.starts_with(param_0)"), "{}", ex.helper);
+        assert_eq!(
+            ex.left_call,
+            "log_alpha_block_shared(items, &mut out, \"alpha:\")"
+        );
+        assert_eq!(
+            ex.right_call,
+            "log_alpha_block_shared(entries, &mut buf, \"beta:\")"
+        );
+
+        // Negative control: literal in match LHS pattern inside a block MUST stay rejected.
+        let pat_src = "\
+fn pat_alpha(items: &[u8]) -> usize {
+    let mut hits: usize = 0;
+    for b in items {
+        match *b {
+            1u8 => hits += 1,
+            _ => {}
+        }
+    }
+    hits
+}
+
+fn pat_beta(bytes: &[u8]) -> usize {
+    let mut count: usize = 0;
+    for c in bytes {
+        match *c {
+            2u8 => count += 1,
+            _ => {}
+        }
+    }
+    count
+}
+";
+        let pat_file = syn::parse_file(pat_src).unwrap();
+        let err = plan_same_file_block_extraction_with_params(
+            pat_src,
+            &pat_file,
+            fn_named(&pat_file, "pat_alpha"),
+            block_span(pat_src, "for b", 0),
+            fn_named(&pat_file, "pat_beta"),
+            block_span(pat_src, "for c", 0),
+            &params,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("not in a plain expression position"),
+            "expected pattern literal rejection, got: {err}"
         );
     }
 }

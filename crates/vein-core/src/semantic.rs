@@ -700,52 +700,166 @@ pub(crate) fn pat_idents(pat: &syn::Pat, out: &mut Vec<String>) {
     }
 }
 
+/// Element primitive type of a slice/Vec/array (`&[T]`, `Vec<T>`, `[T; N]`).
+fn slice_elem_prim(ty: &syn::Type) -> Option<String> {
+    match ty {
+        syn::Type::Paren(p) => slice_elem_prim(&p.elem),
+        syn::Type::Group(g) => slice_elem_prim(&g.elem),
+        syn::Type::Reference(r) => match r.elem.as_ref() {
+            syn::Type::Slice(s) => prim_type(&s.elem),
+            syn::Type::Array(a) => prim_type(&a.elem),
+            _ => slice_elem_prim(&r.elem),
+        },
+        syn::Type::Array(a) => prim_type(&a.elem),
+        syn::Type::Path(tp) if tp.qself.is_none() => {
+            let last = tp.path.segments.last()?;
+            if last.ident != "Vec" {
+                return None;
+            }
+            let syn::PathArguments::AngleBracketed(ab) = &last.arguments else {
+                return None;
+            };
+            match ab.args.first()? {
+                syn::GenericArgument::Type(elem) => prim_type(elem),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Element primitive type of `Option<T>`.
+fn option_elem_prim(ty: &syn::Type) -> Option<String> {
+    match ty {
+        syn::Type::Paren(p) => option_elem_prim(&p.elem),
+        syn::Type::Group(g) => option_elem_prim(&g.elem),
+        syn::Type::Path(tp) if tp.qself.is_none() => {
+            let last = tp.path.segments.last()?;
+            if last.ident != "Option" {
+                return None;
+            }
+            let syn::PathArguments::AngleBracketed(ab) = &last.arguments else {
+                return None;
+            };
+            match ab.args.first()? {
+                syn::GenericArgument::Type(elem) => prim_type(elem),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Expected closure parameter and return primitive types from `impl Fn(T1, ...) -> R`
+/// (or `FnMut`/`FnOnce`).
+fn impl_fn_closure_sig(ty: &syn::Type) -> Option<(Vec<Option<String>>, Option<String>)> {
+    let syn::Type::ImplTrait(it) = ty else {
+        return None;
+    };
+    for bound in &it.bounds {
+        let syn::TypeParamBound::Trait(tb) = bound else {
+            continue;
+        };
+        let Some(last) = tb.path.segments.last() else {
+            continue;
+        };
+        if !matches!(
+            last.ident.to_string().as_str(),
+            "Fn" | "FnMut" | "FnOnce"
+        ) {
+            continue;
+        }
+        if let syn::PathArguments::Parenthesized(args) = &last.arguments {
+            let inputs = args.inputs.iter().map(env_type).collect();
+            let output = match &args.output {
+                syn::ReturnType::Type(_, ret_ty) => prim_type(ret_ty),
+                syn::ReturnType::Default => None,
+            };
+            return Some((inputs, output));
+        }
+    }
+    None
+}
+
 /// Infer the exact primitive type of unsuffixed numeric literals in `func` whose type is
 /// fixed by local context: typed `let`s, binary operators and same-type primitive methods
-/// against an operand of known primitive type, ranges, assignments, and `return`/tail
-/// expressions of a primitive-returning function. Only literals that fit the inferred
-/// type are reported (`usize`/`isize` assume a 64-bit target); a literal that two contexts
-/// type differently is dropped.
+/// against an operand of known primitive type, ranges, assignments, closure parameters/returns,
+/// and `return`/tail expressions of a primitive-returning function. Only literals that fit the
+/// inferred type are reported (`usize`/`isize` assume a 64-bit target); a literal that two
+/// contexts type differently is dropped.
 pub fn infer_literal_types(func: &syn::ItemFn) -> BTreeMap<LiteralSpan, String> {
     let mut env = BTreeMap::new();
+    let mut slice_elems = BTreeMap::new();
+    let mut option_elems = BTreeMap::new();
     for input in &func.sig.inputs {
         if let syn::FnArg::Typed(pt) = input
             && let syn::Pat::Ident(pi) = pt.pat.as_ref()
             && pi.by_ref.is_none()
             && pi.subpat.is_none()
-            && let Some(ty) = env_type(&pt.ty)
         {
-            env.insert(pi.ident.to_string(), ty);
+            let name = pi.ident.to_string();
+            if let Some(ty) = env_type(&pt.ty) {
+                env.insert(name.clone(), ty);
+            }
+            if let Some(elem) = slice_elem_prim(&pt.ty) {
+                slice_elems.insert(name.clone(), elem);
+            }
+            if let Some(elem) = option_elem_prim(&pt.ty) {
+                option_elems.insert(name, elem);
+            }
         }
     }
     let ret = match &func.sig.output {
         syn::ReturnType::Type(_, ty) => prim_type(ty),
         syn::ReturnType::Default => None,
     };
+    let ret_closure = match &func.sig.output {
+        syn::ReturnType::Type(_, ty) => impl_fn_closure_sig(ty),
+        syn::ReturnType::Default => None,
+    };
     let mut infer = LiteralInference {
         env,
+        slice_elems,
+        option_elems,
         ret: ret.clone(),
+        ret_closure,
         nested_fn_depth: 0,
         expected_tails: BTreeMap::new(),
+        expected_closures: BTreeMap::new(),
         out: BTreeMap::new(),
         conflicts: BTreeSet::new(),
     };
     if let Some(ret) = ret {
         infer.expect_block(&func.block, ret);
     }
+    if let Some(sig) = infer.ret_closure.clone()
+        && let Some(syn::Stmt::Expr(tail, None)) = func.block.stmts.last()
+    {
+        infer.expect_closure_expr(tail, sig);
+    }
     infer.visit_block(&func.block);
     infer.out
 }
 
+type ExpectedClosureSig = (Vec<Option<String>>, Option<String>);
+
 struct LiteralInference {
     /// Binding name -> `T` or `&T` for primitive `T`.
     env: BTreeMap<String, String>,
+    /// Binding name -> primitive element type `T` for `&[T]` / `Vec<T>` / `[T; N]`.
+    slice_elems: BTreeMap<String, String>,
+    /// Binding name -> primitive element type `T` for `Option<T>`.
+    option_elems: BTreeMap<String, String>,
     /// Primitive return type of the analyzed function.
     ret: Option<String>,
+    /// Expected closure signature when the function returns `impl Fn(..) -> ..`.
+    ret_closure: Option<ExpectedClosureSig>,
     /// Closures and async blocks entered (their `return` is not the function's).
     nested_fn_depth: usize,
     /// Block address -> type its tail expression must have.
     expected_tails: BTreeMap<usize, String>,
+    /// Closure address -> expected parameter/return primitive types from surrounding context.
+    expected_closures: BTreeMap<usize, ExpectedClosureSig>,
     out: BTreeMap<LiteralSpan, String>,
     conflicts: BTreeSet<LiteralSpan>,
 }
@@ -754,9 +868,54 @@ fn block_key(block: &syn::Block) -> usize {
     std::ptr::from_ref(block) as usize
 }
 
+fn closure_key(closure: &syn::ExprClosure) -> usize {
+    std::ptr::from_ref(closure) as usize
+}
+
 impl LiteralInference {
     fn expect_block(&mut self, block: &syn::Block, ty: String) {
         self.expected_tails.insert(block_key(block), ty);
+    }
+
+    fn expect_closure_expr(&mut self, expr: &syn::Expr, sig: ExpectedClosureSig) {
+        match expr {
+            syn::Expr::Closure(cl) => {
+                self.expected_closures.insert(closure_key(cl), sig);
+            }
+            syn::Expr::Paren(p) => self.expect_closure_expr(&p.expr, sig),
+            syn::Expr::Group(g) => self.expect_closure_expr(&g.expr, sig),
+            _ => {}
+        }
+    }
+
+    /// Element type produced by an iterator / `Option` receiver expression (as `T` or `&T`).
+    fn iter_or_option_elem(&self, expr: &syn::Expr) -> Option<String> {
+        match expr {
+            syn::Expr::Paren(p) => self.iter_or_option_elem(&p.expr),
+            syn::Expr::Group(g) => self.iter_or_option_elem(&g.expr),
+            syn::Expr::Path(_) => {
+                let name = single_ident(expr)?;
+                self.option_elems.get(&name).cloned()
+            }
+            syn::Expr::MethodCall(m) if m.args.is_empty() && m.turbofish.is_none() => {
+                let method = m.method.to_string();
+                match method.as_str() {
+                    "iter" => {
+                        let name = single_ident(&m.receiver)?;
+                        self.slice_elems.get(&name).map(|t| format!("&{t}"))
+                    }
+                    "copied" | "cloned" => self
+                        .iter_or_option_elem(&m.receiver)
+                        .and_then(|t| t.strip_prefix('&').map(ToOwned::to_owned)),
+                    "as_ref" => {
+                        let name = single_ident(&m.receiver)?;
+                        self.option_elems.get(&name).map(|t| format!("&{t}"))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
     }
 
     fn unbind(&mut self, pat: &syn::Pat) {
@@ -764,6 +923,8 @@ impl LiteralInference {
         pat_idents(pat, &mut names);
         for name in names {
             self.env.remove(&name);
+            self.slice_elems.remove(&name);
+            self.option_elems.remove(&name);
         }
     }
 
@@ -835,6 +996,11 @@ impl LiteralInference {
                 if let Some((_, else_branch)) = &i.else_branch {
                     self.expect_block(&i.then_branch, ty.to_owned());
                     self.record(else_branch, ty);
+                }
+            }
+            syn::Expr::Match(m) => {
+                for arm in &m.arms {
+                    self.record(&arm.body, ty);
                 }
             }
             _ => {}
@@ -946,7 +1112,9 @@ fn float_fits(lit: &syn::LitFloat, ty: &str) -> bool {
 
 impl<'ast> Visit<'ast> for LiteralInference {
     fn visit_block(&mut self, block: &'ast syn::Block) {
-        let saved = self.env.clone();
+        let saved_env = self.env.clone();
+        let saved_slices = self.slice_elems.clone();
+        let saved_options = self.option_elems.clone();
         let expected = self.expected_tails.remove(&block_key(block));
         let last = block.stmts.len().checked_sub(1);
         for (idx, stmt) in block.stmts.iter().enumerate() {
@@ -957,7 +1125,9 @@ impl<'ast> Visit<'ast> for LiteralInference {
             }
             self.visit_stmt(stmt);
         }
-        self.env = saved;
+        self.env = saved_env;
+        self.slice_elems = saved_slices;
+        self.option_elems = saved_options;
     }
 
     fn visit_local(&mut self, local: &'ast syn::Local) {
@@ -1004,13 +1174,24 @@ impl<'ast> Visit<'ast> for LiteralInference {
     }
 
     fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+        let method = node.method.to_string();
         if node.turbofish.is_none()
-            && SAME_TYPE_ARG_METHODS.contains(&node.method.to_string().as_str())
+            && SAME_TYPE_ARG_METHODS.contains(&method.as_str())
             && let Some(t) = self.expr_type(&node.receiver)
         {
             for arg in &node.args {
                 self.record(arg, &t);
             }
+        }
+        if node.turbofish.is_none()
+            && node.args.len() == 1
+            && matches!(
+                method.as_str(),
+                "map" | "and_then" | "is_some_and" | "any" | "all"
+            )
+            && let Some(elem_ty) = self.iter_or_option_elem(&node.receiver)
+        {
+            self.expect_closure_expr(&node.args[0], (vec![Some(elem_ty)], None));
         }
         syn::visit::visit_expr_method_call(self, node);
     }
@@ -1023,23 +1204,58 @@ impl<'ast> Visit<'ast> for LiteralInference {
     }
 
     fn visit_expr_return(&mut self, node: &'ast syn::ExprReturn) {
-        if self.nested_fn_depth == 0
-            && let (Some(ret), Some(expr)) = (self.ret.clone(), &node.expr)
-        {
-            self.record(expr, &ret);
+        if self.nested_fn_depth == 0 {
+            if let (Some(ret), Some(expr)) = (self.ret.clone(), &node.expr) {
+                self.record(expr, &ret);
+            }
+            if let (Some(sig), Some(expr)) = (self.ret_closure.clone(), &node.expr) {
+                self.expect_closure_expr(expr, sig);
+            }
         }
         syn::visit::visit_expr_return(self, node);
     }
 
     fn visit_expr_closure(&mut self, node: &'ast syn::ExprClosure) {
-        let saved = self.env.clone();
+        let saved_env = self.env.clone();
+        let saved_slices = self.slice_elems.clone();
+        let saved_options = self.option_elems.clone();
+        let expected = self.expected_closures.remove(&closure_key(node));
         self.nested_fn_depth += 1;
-        for input in &node.inputs {
+        for (idx, input) in node.inputs.iter().enumerate() {
             self.unbind(input);
+            match input {
+                syn::Pat::Type(pt) => {
+                    if let syn::Pat::Ident(pi) = pt.pat.as_ref()
+                        && pi.by_ref.is_none()
+                        && pi.subpat.is_none()
+                        && let Some(ty) = env_type(&pt.ty)
+                    {
+                        self.env.insert(pi.ident.to_string(), ty);
+                    }
+                }
+                syn::Pat::Ident(pi) if pi.by_ref.is_none() && pi.subpat.is_none() => {
+                    if let Some((ref inputs, _)) = expected
+                        && let Some(Some(ty)) = inputs.get(idx)
+                    {
+                        self.env.insert(pi.ident.to_string(), ty.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        let explicit_ret = match &node.output {
+            syn::ReturnType::Type(_, ty) => prim_type(ty),
+            syn::ReturnType::Default => None,
+        };
+        let body_ret = explicit_ret.or_else(|| expected.and_then(|(_, r)| r));
+        if let Some(ret_ty) = body_ret {
+            self.record(&node.body, &ret_ty);
         }
         self.visit_expr(&node.body);
         self.nested_fn_depth -= 1;
-        self.env = saved;
+        self.env = saved_env;
+        self.slice_elems = saved_slices;
+        self.option_elems = saved_options;
     }
 
     fn visit_expr_async(&mut self, node: &'ast syn::ExprAsync) {
@@ -1050,10 +1266,14 @@ impl<'ast> Visit<'ast> for LiteralInference {
 
     fn visit_expr_for_loop(&mut self, node: &'ast syn::ExprForLoop) {
         self.visit_expr(&node.expr);
-        let saved = self.env.clone();
+        let saved_env = self.env.clone();
+        let saved_slices = self.slice_elems.clone();
+        let saved_options = self.option_elems.clone();
         self.unbind(&node.pat);
         self.visit_block(&node.body);
-        self.env = saved;
+        self.env = saved_env;
+        self.slice_elems = saved_slices;
+        self.option_elems = saved_options;
     }
 
     fn visit_expr_let(&mut self, node: &'ast syn::ExprLet) {
@@ -1303,5 +1523,26 @@ mod tests {
         // Unsigned negation and shifts are not inferred.
         let src = "fn f(x: u32) -> u32 {\n    let y: u32 = -1;\n    x << 3\n}";
         assert!(inferred(src).is_empty(), "{:?}", inferred(src));
+    }
+
+    #[test]
+    fn infers_literals_inside_closures_and_match_arms() {
+        let typed_param = "fn f(x: u64) -> u64 {\n    (move |v: u64| v + 10)(x)\n}";
+        assert_eq!(inferred(typed_param), [("10".to_owned(), "u64".to_owned())]);
+
+        let iter_map = "fn f(xs: &[i32]) -> Vec<i32> {\n    xs.iter().copied().map(move |x| x + 10).collect()\n}";
+        assert_eq!(inferred(iter_map), [("10".to_owned(), "i32".to_owned())]);
+
+        let impl_fn = "fn f() -> impl Fn(i32) -> i32 {\n    move |x| x + 10\n}";
+        assert_eq!(inferred(impl_fn), [("10".to_owned(), "i32".to_owned())]);
+
+        let match_arms = "fn f(k: bool) -> u32 {\n    match k { true => 10, false => 20 }\n}";
+        assert_eq!(
+            inferred(match_arms),
+            [
+                ("10".to_owned(), "u32".to_owned()),
+                ("20".to_owned(), "u32".to_owned()),
+            ]
+        );
     }
 }

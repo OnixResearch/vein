@@ -526,3 +526,312 @@ fn fixpoint_cascading_converges_with_cache_enabled_no_stale_reads() {
     assert_eq!(payload["total_plans_applied"], 2);
     assert_eq!(payload["final_clusters"], 0);
 }
+
+#[test]
+fn fixpoint_parameterizes_copy_static_str_literal_inside_closure_and_converges_in_two_passes() {
+    let src = r#"use std::path::Path;
+
+pub fn has_unpkg_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("unpkg"))
+}
+
+pub fn has_npkg_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("npkg"))
+}
+"#;
+    let repo = TempRepo::new("closure-str-lit", src);
+    let repo_s = repo.path().to_str().expect("utf8 path");
+
+    let out = run_vein(&[
+        "--min-tokens",
+        "10",
+        "--extract",
+        "--apply",
+        "--fixpoint",
+        "--parameterize",
+        "--verify",
+        "--json",
+        repo_s,
+    ]);
+    assert!(out.status.success(), "{}", describe(&out));
+
+    let payload: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("parse closure literal JSON");
+    assert_eq!(payload["fixpoint_status"], "converged", "{payload}");
+    assert_eq!(payload["passes_executed"], 2, "{payload}");
+    assert_eq!(payload["total_plans_applied"], 1, "{payload}");
+    assert_eq!(payload["total_plans_rolled_back"], 0, "{payload}");
+
+    let final_src = repo.read_lib();
+    assert!(
+        final_src.contains("param_0: &'static str"),
+        "expected shared helper with param_0: &'static str:\n{final_src}"
+    );
+    assert!(
+        final_src.contains("ext.eq_ignore_ascii_case(param_0)"),
+        "expected closure body to reference param_0:\n{final_src}"
+    );
+    assert!(
+        final_src.contains("(\"unpkg\")") || final_src.contains(", \"unpkg\")"),
+        "expected has_unpkg_extension call with \"unpkg\":\n{final_src}"
+    );
+    assert!(
+        final_src.contains("(\"npkg\")") || final_src.contains(", \"npkg\")"),
+        "expected has_npkg_extension call with \"npkg\":\n{final_src}"
+    );
+}
+
+#[test]
+fn fixpoint_parameterizes_move_closure_int_literals_with_and_without_semantic_and_compiles() {
+    let src = r#"pub fn shift_suffixed_a(xs: &[u64]) -> Vec<u64> {
+    xs.iter().copied().map(move |x| x + 10u64).collect()
+}
+
+pub fn shift_suffixed_b(ys: &[u64]) -> Vec<u64> {
+    ys.iter().copied().map(move |y| y + 20u64).collect()
+}
+
+pub fn shift_inferred_a(xs: &[i32]) -> Vec<i32> {
+    xs.iter().copied().map(move |x| x + 10).collect()
+}
+
+pub fn shift_inferred_b(ys: &[i32]) -> Vec<i32> {
+    ys.iter().copied().map(move |y| y + 20).collect()
+}
+"#;
+    let repo = TempRepo::new("move-closure-int", src);
+    let repo_s = repo.path().to_str().expect("utf8 path");
+
+    let out = run_vein(&[
+        "--min-tokens",
+        "10",
+        "--extract",
+        "--apply",
+        "--fixpoint",
+        "--parameterize",
+        "--semantic",
+        "--verify",
+        "--json",
+        repo_s,
+    ]);
+    assert!(out.status.success(), "{}", describe(&out));
+
+    let payload: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("parse move closure JSON");
+    assert_eq!(payload["fixpoint_status"], "converged", "{payload}");
+    assert_eq!(payload["total_plans_applied"], 2, "{payload}");
+    assert_eq!(payload["total_plans_rolled_back"], 0, "{payload}");
+
+    let final_src = repo.read_lib();
+    assert!(
+        final_src.contains("param_0: u64") && final_src.contains("move |x| x + param_0"),
+        "expected suffixed move closure helper:\n{final_src}"
+    );
+    assert!(
+        final_src.contains("param_0: i32"),
+        "expected --semantic-inferred move closure helper:\n{final_src}"
+    );
+}
+
+#[test]
+fn fixpoint_negative_controls_keep_pattern_array_len_const_macro_and_bare_fn_unrewritten() {
+    let src = r#"pub fn match_pat_a(x: u32) -> u32 {
+    match x {
+        1 => x.wrapping_mul(3).wrapping_add(7),
+        _ => x.wrapping_mul(5).wrapping_add(9),
+    }
+}
+
+pub fn match_pat_b(y: u32) -> u32 {
+    match y {
+        2 => y.wrapping_mul(3).wrapping_add(7),
+        _ => y.wrapping_mul(5).wrapping_add(9),
+    }
+}
+
+pub fn array_len_a(fill: u8) -> usize {
+    let buf = [fill; 4];
+    buf.iter().map(|b| *b as usize).sum::<usize>()
+}
+
+pub fn array_len_b(fill: u8) -> usize {
+    let buf = [fill; 8];
+    buf.iter().map(|b| *b as usize).sum::<usize>()
+}
+
+pub fn const_item_a(x: u64) -> u64 {
+    const TAG: u64 = 11u64;
+    x.wrapping_mul(31).wrapping_add(TAG)
+}
+
+pub fn const_item_b(y: u64) -> u64 {
+    const TAG: u64 = 22u64;
+    y.wrapping_mul(31).wrapping_add(TAG)
+}
+
+pub fn macro_lit_a(x: usize) -> String {
+    let n = x.wrapping_mul(3).wrapping_add(1);
+    format!("foo-{n}")
+}
+
+pub fn macro_lit_b(y: usize) -> String {
+    let m = y.wrapping_mul(3).wrapping_add(1);
+    format!("bar-{m}")
+}
+
+pub fn bare_fn_a(flag: bool) -> fn() -> u8 {
+    if flag {
+        return move || 1u8;
+    }
+    move || 1u8
+}
+
+pub fn bare_fn_b(enabled: bool) -> fn() -> u8 {
+    if enabled {
+        return move || 2u8;
+    }
+    move || 2u8
+}
+"#;
+    let repo = TempRepo::new("neg-controls", src);
+    let repo_s = repo.path().to_str().expect("utf8 path");
+    let before = repo.read_lib();
+
+    let out = run_vein(&[
+        "--min-tokens",
+        "10",
+        "--extract",
+        "--apply",
+        "--fixpoint",
+        "--parameterize",
+        "--semantic",
+        "--verify",
+        "--json",
+        repo_s,
+    ]);
+    assert!(out.status.success(), "{}", describe(&out));
+
+    let payload: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("parse negative controls JSON");
+    assert_eq!(payload["total_plans_applied"], 0, "{payload}");
+    assert_eq!(payload["total_plans_rolled_back"], 0, "{payload}");
+    assert_eq!(
+        before,
+        repo.read_lib(),
+        "negative controls must not be rewritten"
+    );
+}
+
+#[test]
+fn fixpoint_extract_blocks_widens_derived_locals_and_literal_divergent_blocks_with_verify() {
+    let src = r#"pub fn scan_two_segments(tokens: &[u8]) -> usize {
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        if tokens[idx] == b',' || tokens[idx] == b';' {
+            break;
+        }
+        idx += 1;
+    }
+    let body_start = idx + 1;
+    let mut body_end = body_start;
+    while body_end < tokens.len() {
+        if tokens[body_end] == b',' || tokens[body_end] == b';' {
+            break;
+        }
+        body_end += 1;
+    }
+    body_end
+}
+
+pub fn collect_alpha_lines(items: &[&str], header: &str) -> Vec<String> {
+    let mut out = Vec::<String>::new();
+    if !header.is_empty() {
+        out.push(header.to_ascii_uppercase());
+    }
+    for item in items {
+        if item.starts_with("alpha:") && item.len() > 6 {
+            out.push(item.to_owned());
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+pub fn count_beta_lines(entries: &[&str], bonus: usize, scale: usize) -> usize {
+    let mut buf = Vec::<String>::new();
+    let baseline = bonus.wrapping_mul(scale).wrapping_add(13);
+    for entry in entries {
+        if entry.starts_with("beta:") && entry.len() > 6 {
+            buf.push(entry.to_owned());
+        }
+    }
+    let chars: usize = buf.iter().map(|s| s.len()).sum();
+    baseline.saturating_add(chars).saturating_add(buf.len())
+}
+
+pub fn macro_block_a(items: &[u64]) -> usize {
+    let mut sum: usize = 0;
+    for v in items {
+        let _ = format!("a:{v}");
+        sum += *v as usize;
+    }
+    sum
+}
+
+pub fn macro_block_b(vals: &[u64]) -> usize {
+    let mut total: usize = 0;
+    for w in vals {
+        let _ = format!("b:{w}");
+        total += *w as usize;
+    }
+    total
+}
+"#;
+    let repo = TempRepo::new("extract-blocks-widened", src);
+    let repo_s = repo.path().to_str().expect("utf8 path");
+
+    let out = run_vein(&[
+        "--min-tokens",
+        "10",
+        "--extract",
+        "--extract-blocks",
+        "--parameterize",
+        "--apply",
+        "--fixpoint",
+        "--verify",
+        "--json",
+        repo_s,
+    ]);
+    assert!(out.status.success(), "{}", describe(&out));
+
+    let payload: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("parse extract-blocks JSON");
+    assert_eq!(payload["fixpoint_status"], "converged", "{payload}");
+    assert_eq!(payload["total_plans_rolled_back"], 0, "{payload}");
+    assert!(
+        payload["total_plans_applied"].as_u64().unwrap() >= 2,
+        "expected both derived-local and literal-divergent blocks to extract: {payload}"
+    );
+
+    let final_src = repo.read_lib();
+    assert!(
+        final_src.contains("fn scan_two_segments_block_shared(idx: &mut usize, tokens: &[u8])"),
+        "expected derived-local while loop helper:\n{final_src}"
+    );
+    assert!(
+        final_src.contains("fn collect_alpha_lines_block_shared(")
+            && final_src.contains("param_0: &'static str")
+            && final_src.contains("item.starts_with(param_0)"),
+        "expected literal-parameterized sub-block helper:\n{final_src}"
+    );
+    // Negative control: macro-containing block must stay untouched.
+    assert!(
+        final_src.contains("format!(\"a:{v}\")") && final_src.contains("format!(\"b:{w}\")"),
+        "macro-containing blocks must not be unsafely extracted:\n{final_src}"
+    );
+}

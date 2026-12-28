@@ -11,7 +11,9 @@ use super::anti_unify::{
     AntiUnification, anti_unify, anti_unify_with_closures, anti_unify_with_inferred, helper_name,
     idents_in, node_byte_span, node_pos_span, render_helper,
 };
-use super::block_extract::plan_same_file_block_extraction;
+use super::block_extract::{
+    BlockLiteralParams, plan_same_file_block_extraction_with_params,
+};
 use super::cluster_plan::{GroupMode, GroupTarget, PlannedHelper};
 use super::cross_crate::{CrossCrateOutcome, PlannedSharedCrate};
 use super::cross_struct::{
@@ -504,8 +506,10 @@ impl<'a> Planner<'a> {
             }
             UnitKind::Block => {
                 if self.config.block_extraction == BlockExtractionPolicy::Enabled
-                    && m.exact_ast_match == ExactMatchKind::ExactNormalizedAst
                     && same_file(&m.left, &m.right)
+                    && (m.exact_ast_match == ExactMatchKind::ExactNormalizedAst
+                        || (m.exact_ast_match == ExactMatchKind::LiteralParameterized
+                            && self.config.auto_parameterize.literal_max_params().is_some()))
                 {
                     if let Err(detail) = self.plan_block_match(m) {
                         self.not_auto(m, detail, None);
@@ -1019,8 +1023,29 @@ impl<'a> Planner<'a> {
         };
         let (left_fn, left_span) = locate_block(file, src, left)?;
         let (right_fn, right_span) = locate_block(file, src, right)?;
-        let ex =
-            plan_same_file_block_extraction(src, file, left_fn, left_span, right_fn, right_span)?;
+        let (inferred_left, inferred_right) =
+            if self.config.semantic_inference == SemanticInferencePolicy::Enabled {
+                (
+                    semantic::infer_literal_types(left_fn),
+                    semantic::infer_literal_types(right_fn),
+                )
+            } else {
+                (BTreeMap::new(), BTreeMap::new())
+            };
+        let literal_params = BlockLiteralParams {
+            max_params: self.config.auto_parameterize.literal_max_params(),
+            inferred_left: &inferred_left,
+            inferred_right: &inferred_right,
+        };
+        let ex = plan_same_file_block_extraction_with_params(
+            src,
+            file,
+            left_fn,
+            left_span,
+            right_fn,
+            right_span,
+            &literal_params,
+        )?;
         self.check_helper_name(&key, &ex.helper_name)?;
         let edits = span_edits(
             left,
@@ -1028,12 +1053,19 @@ impl<'a> Planner<'a> {
             &format!("Extract shared block into helper `{}`", ex.helper_name),
         );
         let preview_diff = checked_preview(&left.path, src, &edits)?;
-        let action = ExtractionAction {
-            id: format!("extract-{}", self.next_seq()),
-            kind: ExtractionActionKind::SubBlockExtract,
-            canonical: left.clone(),
-            duplicate: right.clone(),
-            summary: format!(
+        let summary = if ex.literal_param_count > 0 {
+            format!(
+                "Extract block {}/{}::{} & {} -> {}({} capture(s), {} literal param(s))",
+                left.repo,
+                left.path,
+                left.symbol,
+                right.symbol,
+                ex.helper_name,
+                ex.captures.len(),
+                ex.literal_param_count,
+            )
+        } else {
+            format!(
                 "Extract block {}/{}::{} & {} -> {}({} capture(s))",
                 left.repo,
                 left.path,
@@ -1041,7 +1073,14 @@ impl<'a> Planner<'a> {
                 right.symbol,
                 ex.helper_name,
                 ex.captures.len()
-            ),
+            )
+        };
+        let action = ExtractionAction {
+            id: format!("extract-{}", self.next_seq()),
+            kind: ExtractionActionKind::SubBlockExtract,
+            canonical: left.clone(),
+            duplicate: right.clone(),
+            summary,
             edits,
             preview_diff,
         };

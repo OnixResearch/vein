@@ -6,13 +6,16 @@
 //! behavior-preserving:
 //!
 //! - it sits in a plain runtime expression position (never in a pattern, type, array
-//!   length, generic argument, `const` block, nested item, attribute, or macro input);
-//! - both sides have the same literal kind and an exactly known type (`&'static str`,
-//!   `&'static [u8; N]`, `u8`, `char`, `bool`, matching explicit numeric suffixes, or —
-//!   via [`anti_unify_with_inferred`] — matching caller-inferred primitive types for
-//!   unsuffixed numeric literals whose values fit);
-//! - it is not captured by a closure or non-`move` `async` block, and it is not borrowed
-//!   (which could rely on `'static` rvalue promotion);
+//!   length, generic argument, `const` block, nested item, attribute, macro input, or
+//!   non-`move` `async` block/closure);
+//! - both sides have the same literal kind and an exactly known `Copy + 'static` type
+//!   (`&'static str`, `&'static [u8; N]`, `u8`, `char`, `bool`, matching explicit numeric
+//!   suffixes, or — via [`anti_unify_with_inferred`] — matching caller-inferred primitive
+//!   types for unsuffixed numeric literals whose values fit);
+//! - if it sits inside a closure body, capturing a `Copy + 'static` parameter cannot break
+//!   coercion to a bare `fn(...)` pointer (`E0308`) or escape as a non-`move` borrow of the
+//!   helper's stack frame (`E0373`);
+//! - it is not borrowed (which could rely on `'static` rvalue promotion);
 //! - adding a reference-typed hole does not invalidate elided lifetimes in the return type.
 //!
 //! [`anti_unify_with_closures`] additionally lifts differing eagerly evaluated primitive
@@ -71,6 +74,20 @@ impl AntiUnification {
     pub(super) fn right_args(&self) -> Vec<String> {
         self.holes.iter().map(|h| h.right.clone()).collect()
     }
+
+    /// Byte-span edits replacing each canonical differing literal with its parameter name.
+    pub(super) fn site_edits(&self) -> Result<Vec<(usize, usize, String)>, String> {
+        self.left_sites
+            .iter()
+            .map(|&(start, end, idx)| {
+                let hole = self
+                    .holes
+                    .get(idx)
+                    .ok_or_else(|| "hole index out of range".to_owned())?;
+                Ok((start, end, hole.name.clone()))
+            })
+            .collect()
+    }
 }
 
 type SpanKey = (usize, usize);
@@ -79,19 +96,105 @@ fn key(lc: LineColumn) -> SpanKey {
     (lc.line, lc.column)
 }
 
-/// Positions of `ExprLit`s that may be replaced by a runtime parameter, mapped to whether
-/// the literal is (transitively) borrowed by a `&`/`&mut` expression.
+/// Per-site context flags for a candidate `ExprLit` in plain expression position.
+#[derive(Debug, Clone, Copy, Default)]
+struct SiteFlags {
+    /// Literal is (transitively) borrowed by `&`/`&mut` or a `ref` pattern.
+    borrowed: bool,
+    /// Literal occurs inside a closure body (`move` or non-`move`).
+    in_closure: bool,
+    /// Literal occurs inside at least one non-`move` closure body.
+    in_non_move_closure: bool,
+    /// Literal occurs inside a bare `fn(...)` pointer coercion context (`let _: fn(...) = ...`
+    /// or `... as fn(...)`).
+    in_bare_fn_context: bool,
+}
+
+/// Whether `ty` contains any bare function pointer type `fn(...) -> ...`.
+fn type_contains_bare_fn(ty: &syn::Type) -> bool {
+    #[derive(Default)]
+    struct BareFnScan {
+        found: bool,
+    }
+    impl<'ast> Visit<'ast> for BareFnScan {
+        fn visit_type_bare_fn(&mut self, node: &'ast syn::TypeBareFn) {
+            self.found = true;
+            syn::visit::visit_type_bare_fn(self, node);
+        }
+    }
+    let mut scan = BareFnScan::default();
+    scan.visit_type(ty);
+    scan.found
+}
+
+/// Whether `ty` contains `impl Trait` or `dyn Trait`, which could return a closure that
+/// would fail borrow-checking (`E0373`) if a non-`move` closure began borrowing a helper
+/// parameter.
+fn type_may_capture_closure(ty: &syn::Type) -> bool {
+    #[derive(Default)]
+    struct ClosureRetScan {
+        found: bool,
+    }
+    impl<'ast> Visit<'ast> for ClosureRetScan {
+        fn visit_type_impl_trait(&mut self, node: &'ast syn::TypeImplTrait) {
+            self.found = true;
+            syn::visit::visit_type_impl_trait(self, node);
+        }
+
+        fn visit_type_trait_object(&mut self, node: &'ast syn::TypeTraitObject) {
+            self.found = true;
+            syn::visit::visit_type_trait_object(self, node);
+        }
+    }
+    let mut scan = ClosureRetScan::default();
+    scan.visit_type(ty);
+    scan.found
+}
+
+/// Restrictions derived from the enclosing function signature(s) for closure captures.
+#[derive(Debug, Clone, Copy, Default)]
+struct ClosureReturnContext {
+    ret_has_bare_fn: bool,
+    ret_may_capture_closure: bool,
+}
+
+impl ClosureReturnContext {
+    fn of_sigs(left: &syn::Signature, right: &syn::Signature) -> Self {
+        let check = |sig: &syn::Signature, pred: fn(&syn::Type) -> bool| match &sig.output {
+            syn::ReturnType::Type(_, ty) => pred(ty),
+            syn::ReturnType::Default => false,
+        };
+        Self {
+            ret_has_bare_fn: check(left, type_contains_bare_fn)
+                || check(right, type_contains_bare_fn),
+            ret_may_capture_closure: check(left, type_may_capture_closure)
+                || check(right, type_may_capture_closure),
+        }
+    }
+}
+
+/// Positions of `ExprLit`s that may be replaced by a runtime parameter, mapped to their
+/// borrow and closure-capture context flags.
 #[derive(Default)]
 struct HoleSites {
     forbidden: usize,
     borrowed: usize,
-    sites: BTreeMap<SpanKey, bool>,
+    in_closure: usize,
+    in_non_move_closure: usize,
+    in_bare_fn_context: usize,
+    sites: BTreeMap<SpanKey, SiteFlags>,
 }
 
 impl HoleSites {
-    fn of(block: &syn::Block) -> BTreeMap<SpanKey, bool> {
+    fn of_block(block: &syn::Block) -> BTreeMap<SpanKey, SiteFlags> {
         let mut scan = Self::default();
         scan.visit_block(block);
+        scan.sites
+    }
+
+    fn of_expr(expr: &syn::Expr) -> BTreeMap<SpanKey, SiteFlags> {
+        let mut scan = Self::default();
+        scan.visit_expr(expr);
         scan.sites
     }
 
@@ -134,8 +237,15 @@ fn pat_has_by_ref(pat: &syn::Pat) -> bool {
 impl<'ast> Visit<'ast> for HoleSites {
     fn visit_expr_lit(&mut self, node: &'ast syn::ExprLit) {
         if self.forbidden == 0 {
-            self.sites
-                .insert(key(node.lit.span().start()), self.borrowed > 0);
+            self.sites.insert(
+                key(node.lit.span().start()),
+                SiteFlags {
+                    borrowed: self.borrowed > 0,
+                    in_closure: self.in_closure > 0,
+                    in_non_move_closure: self.in_non_move_closure > 0,
+                    in_bare_fn_context: self.in_bare_fn_context > 0,
+                },
+            );
         }
     }
 
@@ -175,16 +285,38 @@ impl<'ast> Visit<'ast> for HoleSites {
         self.borrow(|s| syn::visit::visit_expr_reference(s, node));
     }
 
+    fn visit_expr_cast(&mut self, node: &'ast syn::ExprCast) {
+        for attr in &node.attrs {
+            self.visit_attribute(attr);
+        }
+        let bare_fn = type_contains_bare_fn(&node.ty);
+        if bare_fn {
+            self.in_bare_fn_context += 1;
+            self.visit_expr(&node.expr);
+            self.in_bare_fn_context -= 1;
+        } else {
+            self.visit_expr(&node.expr);
+        }
+        self.visit_type(&node.ty);
+    }
+
     fn visit_local(&mut self, node: &'ast syn::Local) {
         for attr in &node.attrs {
             self.visit_attribute(attr);
         }
         self.visit_pat(&node.pat);
+        let bare_fn = matches!(&node.pat, syn::Pat::Type(pt) if type_contains_bare_fn(&pt.ty));
         if let Some(init) = &node.init {
+            if bare_fn {
+                self.in_bare_fn_context += 1;
+            }
             if pat_has_by_ref(&node.pat) {
                 self.borrow(|s| s.visit_expr(&init.expr));
             } else {
                 self.visit_expr(&init.expr);
+            }
+            if bare_fn {
+                self.in_bare_fn_context -= 1;
             }
             if let Some((_, diverge)) = &init.diverge {
                 self.visit_expr(diverge);
@@ -219,7 +351,22 @@ impl<'ast> Visit<'ast> for HoleSites {
     }
 
     fn visit_expr_closure(&mut self, node: &'ast syn::ExprClosure) {
-        self.forbid(|s| syn::visit::visit_expr_closure(s, node));
+        // Non-`move` `async` closures return a Future borrowing their captures,
+        // mirroring non-`move` `async` blocks: forbid them conservatively.
+        if node.asyncness.is_some() && node.capture.is_none() {
+            self.forbid(|s| syn::visit::visit_expr_closure(s, node));
+            return;
+        }
+        let non_move = node.capture.is_none();
+        self.in_closure += 1;
+        if non_move {
+            self.in_non_move_closure += 1;
+        }
+        syn::visit::visit_expr_closure(self, node);
+        if non_move {
+            self.in_non_move_closure -= 1;
+        }
+        self.in_closure -= 1;
     }
 
     fn visit_expr_async(&mut self, node: &'ast syn::ExprAsync) {
@@ -581,38 +728,40 @@ pub(super) fn anti_unify(
     )
 }
 
-/// [`anti_unify`] with optional inferred primitive types for literal tokens, keyed by
-/// [`LiteralSpanKey`] in each function's own source.
-///
-/// An unsuffixed numeric literal pair becomes a hole only when both sides carry the same
-/// inferred primitive type (or a suffix equal to the other side's inferred type) and both
-/// values fit that type; otherwise the pair is rejected exactly as without inference.
-pub(super) fn anti_unify_with_inferred(
-    left_src: &str,
-    left: &syn::ItemFn,
-    right: &syn::ItemFn,
+/// Input bundle for [`collect_literal_holes`].
+struct LiteralHoleInput<'a> {
+    left_src: &'a str,
+    left_stream: TokenStream,
+    right_stream: TokenStream,
+    left_sites: &'a BTreeMap<SpanKey, SiteFlags>,
+    right_sites: &'a BTreeMap<SpanKey, SiteFlags>,
     max_params: usize,
-    inferred_left: &BTreeMap<LiteralSpanKey, String>,
-    inferred_right: &BTreeMap<LiteralSpanKey, String>,
-) -> Result<AntiUnification, String> {
-    if left.sig.variadic.is_some() {
-        return Err("variadic functions cannot gain parameters".to_owned());
-    }
-    if self_references(left) || self_references(right) {
-        return Err(
-            "a function refers to itself, so recursion would lose the duplicate's literals"
-                .to_owned(),
-        );
-    }
+    inferred_left: &'a BTreeMap<LiteralSpanKey, String>,
+    inferred_right: &'a BTreeMap<LiteralSpanKey, String>,
+    closure_ctx: ClosureReturnContext,
+    taken: &'a BTreeSet<String>,
+}
 
+/// Shared literal hole discovery over two aligned token streams and their [`HoleSites`].
+fn collect_literal_holes(input: LiteralHoleInput<'_>) -> Result<AntiUnification, String> {
+    let LiteralHoleInput {
+        left_src,
+        left_stream,
+        right_stream,
+        left_sites,
+        right_sites,
+        max_params,
+        inferred_left,
+        inferred_right,
+        closure_ctx,
+        taken,
+    } = input;
     let (mut left_lits, mut right_lits) = (Vec::new(), Vec::new());
-    literal_tokens(left.block.to_token_stream(), &mut left_lits);
-    literal_tokens(right.block.to_token_stream(), &mut right_lits);
+    literal_tokens(left_stream, &mut left_lits);
+    literal_tokens(right_stream, &mut right_lits);
     if left_lits.len() != right_lits.len() {
         return Err("literal token sequences are misaligned".to_owned());
     }
-    let left_sites = HoleSites::of(&left.block);
-    let right_sites = HoleSites::of(&right.block);
 
     let mut holes: Vec<Hole> = Vec::new();
     let mut by_pair: BTreeMap<(String, String, String), usize> = BTreeMap::new();
@@ -624,13 +773,13 @@ pub(super) fn anti_unify_with_inferred(
         }
         let position_err = || {
             format!(
-                "differing literal `{lt}` vs `{rt}` is not in a plain expression position (pattern, macro input, type, array length, const context, nested item, closure, or non-`move` async block)"
+                "differing literal `{lt}` vs `{rt}` is not in a plain expression position (pattern, macro input, type, array length, const context, nested item, or non-`move` async block/closure)"
             )
         };
-        let l_borrowed = *left_sites
+        let l_flags = *left_sites
             .get(&key(l.span().start()))
             .ok_or_else(position_err)?;
-        let r_borrowed = *right_sites
+        let r_flags = *right_sites
             .get(&key(r.span().start()))
             .ok_or_else(position_err)?;
         let ty = hole_type(
@@ -639,9 +788,25 @@ pub(super) fn anti_unify_with_inferred(
             inferred_left.get(&literal_span_key(l)).map(String::as_str),
             inferred_right.get(&literal_span_key(r)).map(String::as_str),
         )?;
-        if l_borrowed || r_borrowed {
+        if l_flags.borrowed || r_flags.borrowed {
             return Err(format!(
                 "borrowed literal `{lt}` vs `{rt}` may rely on `'static` promotion"
+            ));
+        }
+        if (l_flags.in_closure || r_flags.in_closure)
+            && (l_flags.in_bare_fn_context
+                || r_flags.in_bare_fn_context
+                || closure_ctx.ret_has_bare_fn)
+        {
+            return Err(format!(
+                "differing literal `{lt}` vs `{rt}` inside a closure may coerce to a bare `fn(...)` pointer"
+            ));
+        }
+        if (l_flags.in_non_move_closure || r_flags.in_non_move_closure)
+            && closure_ctx.ret_may_capture_closure
+        {
+            return Err(format!(
+                "differing literal `{lt}` vs `{rt}` inside a non-`move` closure may outlive the helper function"
             ));
         }
         let pair = (lt.clone(), rt.clone(), ty.clone());
@@ -676,18 +841,7 @@ pub(super) fn anti_unify_with_inferred(
             holes.len()
         ));
     }
-    if holes.iter().any(|h| is_reference_type(&h.ty))
-        && (!sig_safe_for_ref_hole(&left.sig) || !sig_safe_for_ref_hole(&right.sig))
-    {
-        return Err(
-            "adding a reference parameter would break elided lifetimes in the return type"
-                .to_owned(),
-        );
-    }
 
-    let mut taken = BTreeSet::new();
-    idents_in(left.to_token_stream(), &mut taken);
-    idents_in(right.to_token_stream(), &mut taken);
     let mut prefix = "param".to_owned();
     while (0..holes.len()).any(|i| taken.contains(&format!("{prefix}_{i}"))) {
         prefix.push('_');
@@ -699,6 +853,90 @@ pub(super) fn anti_unify_with_inferred(
     Ok(AntiUnification {
         holes,
         left_sites: sites,
+    })
+}
+
+/// [`anti_unify`] with optional inferred primitive types for literal tokens, keyed by
+/// [`LiteralSpanKey`] in each function's own source.
+///
+/// An unsuffixed numeric literal pair becomes a hole only when both sides carry the same
+/// inferred primitive type (or a suffix equal to the other side's inferred type) and both
+/// values fit that type; otherwise the pair is rejected exactly as without inference.
+pub(super) fn anti_unify_with_inferred(
+    left_src: &str,
+    left: &syn::ItemFn,
+    right: &syn::ItemFn,
+    max_params: usize,
+    inferred_left: &BTreeMap<LiteralSpanKey, String>,
+    inferred_right: &BTreeMap<LiteralSpanKey, String>,
+) -> Result<AntiUnification, String> {
+    if left.sig.variadic.is_some() {
+        return Err("variadic functions cannot gain parameters".to_owned());
+    }
+    if self_references(left) || self_references(right) {
+        return Err(
+            "a function refers to itself, so recursion would lose the duplicate's literals"
+                .to_owned(),
+        );
+    }
+
+    let left_sites = HoleSites::of_block(&left.block);
+    let right_sites = HoleSites::of_block(&right.block);
+    let mut taken = BTreeSet::new();
+    idents_in(left.to_token_stream(), &mut taken);
+    idents_in(right.to_token_stream(), &mut taken);
+    let au = collect_literal_holes(LiteralHoleInput {
+        left_src,
+        left_stream: left.block.to_token_stream(),
+        right_stream: right.block.to_token_stream(),
+        left_sites: &left_sites,
+        right_sites: &right_sites,
+        max_params,
+        inferred_left,
+        inferred_right,
+        closure_ctx: ClosureReturnContext::of_sigs(&left.sig, &right.sig),
+        taken: &taken,
+    })?;
+
+    if au.holes.iter().any(|h| is_reference_type(&h.ty))
+        && (!sig_safe_for_ref_hole(&left.sig) || !sig_safe_for_ref_hole(&right.sig))
+    {
+        return Err(
+            "adding a reference parameter would break elided lifetimes in the return type"
+                .to_owned(),
+        );
+    }
+
+    Ok(au)
+}
+
+/// Anti-unify the differing literals of two alpha-equivalent block expressions (for
+/// `--extract-blocks --parameterize`), avoiding `extra_taken` parameter names.
+pub(super) fn anti_unify_expr_with_inferred(
+    left_src: &str,
+    left: &syn::Expr,
+    right: &syn::Expr,
+    max_params: usize,
+    inferred_left: &BTreeMap<LiteralSpanKey, String>,
+    inferred_right: &BTreeMap<LiteralSpanKey, String>,
+    extra_taken: &BTreeSet<String>,
+) -> Result<AntiUnification, String> {
+    let left_sites = HoleSites::of_expr(left);
+    let right_sites = HoleSites::of_expr(right);
+    let mut taken = extra_taken.clone();
+    idents_in(left.to_token_stream(), &mut taken);
+    idents_in(right.to_token_stream(), &mut taken);
+    collect_literal_holes(LiteralHoleInput {
+        left_src,
+        left_stream: left.to_token_stream(),
+        right_stream: right.to_token_stream(),
+        left_sites: &left_sites,
+        right_sites: &right_sites,
+        max_params,
+        inferred_left,
+        inferred_right,
+        closure_ctx: ClosureReturnContext::default(),
+        taken: &taken,
     })
 }
 
@@ -755,14 +993,7 @@ pub(super) fn render_helper_with_vis(
         .map(|h| format!("{}: {}", h.name, h.ty))
         .collect::<Vec<_>>()
         .join(", ");
-    let mut site_edits = Vec::with_capacity(au.left_sites.len() + extra_edits.len());
-    for &(start, end, idx) in &au.left_sites {
-        let hole = au
-            .holes
-            .get(idx)
-            .ok_or_else(|| "hole index out of range".to_owned())?;
-        site_edits.push((start, end, hole.name.clone()));
-    }
+    let mut site_edits = au.site_edits()?;
     site_edits.extend(extra_edits.iter().cloned());
     render_rewritten_fn(
         src,
@@ -1917,9 +2148,18 @@ mod tests {
             "fn a() -> &'static &'static str { match \"alpha\" { ref s => s } }\nfn b() -> &'static &'static str { match \"beta\" { ref s => s } }\n",
             "fn a() -> &'static &'static str { if let ref s = \"alpha\" { return s; } unreachable!() }\nfn b() -> &'static &'static str { if let ref s = \"beta\" { return s; } unreachable!() }\n",
             "fn a() -> &'static &'static str { let (ref s, _) = (\"alpha\", 1u8); s }\nfn b() -> &'static &'static str { let (ref s, _) = (\"beta\", 1u8); s }\n",
-            // closure capture (non-`move` and `move` closures that may coerce to `fn(...)`)
-            "fn a() -> u8 { (|| 1u8)() }\nfn b() -> u8 { (|| 2u8)() }\n",
+            // closure capture that breaks bare `fn(...)` coercion or escapes as a non-`move` borrow
             "fn a() -> fn() -> u8 { move || 1u8 }\nfn b() -> fn() -> u8 { move || 2u8 }\n",
+            "fn a() -> Option<fn() -> u8> { Some(|| 1u8) }\nfn b() -> Option<fn() -> u8> { Some(|| 2u8) }\n",
+            "fn a() -> u8 { let f: fn() -> u8 = || 1u8; f() }\nfn b() -> u8 { let g: fn() -> u8 = || 2u8; g() }\n",
+            "fn a() -> u8 { ((|| 1u8) as fn() -> u8)() }\nfn b() -> u8 { ((|| 2u8) as fn() -> u8)() }\n",
+            "fn a() -> impl Fn() -> u8 { || 1u8 }\nfn b() -> impl Fn() -> u8 { || 2u8 }\n",
+            "fn a() -> Box<dyn Fn() -> u8> { Box::new(|| 1u8) }\nfn b() -> Box<dyn Fn() -> u8> { Box::new(|| 2u8) }\n",
+            // literal inside const item / const block / pattern inside closure
+            "fn a() -> u8 { const K: u8 = 1u8; K }\nfn b() -> u8 { const K: u8 = 2u8; K }\n",
+            "fn a() -> u8 { const { 1u8 } }\nfn b() -> u8 { const { 2u8 } }\n",
+            "fn a(x: u8) -> u8 { (|v: u8| match v { 1u8 => 0u8, _ => 1u8 })(x) }\nfn b(y: u8) -> u8 { (|w: u8| match w { 2u8 => 0u8, _ => 1u8 })(y) }\n",
+            "fn a() -> String { (|| format!(\"foo\"))() }\nfn b() -> String { (|| format!(\"bar\"))() }\n",
             // reference hole invalidating elided lifetime in return type (references, `'_`, `impl Trait`, and nominal paths)
             "fn a(input: &str) -> &str { if input.is_empty() { \"empty\" } else { input } }\nfn b(raw: &str) -> &str { if raw.is_empty() { \"missing\" } else { raw } }\n",
             "fn a(input: &str) -> Option<&str> { if input.is_empty() { Some(\"empty\") } else { Some(input) } }\nfn b(raw: &str) -> Option<&str> { if raw.is_empty() { Some(\"missing\") } else { Some(raw) } }\n",
@@ -1941,6 +2181,38 @@ mod tests {
         let src = "fn a() -> u8 { 1u8 + 2u8 + 3u8 }\nfn b() -> u8 { 4u8 + 5u8 + 6u8 }\n";
         assert!(unify(src, 2).is_err());
         assert!(unify(src, 3).is_ok());
+    }
+
+    #[test]
+    fn copy_static_literals_inside_closures_and_match_arms_parameterize() {
+        let ext_src = "pub fn has_unpkg_extension(path: &std::path::Path) -> bool {\n    path.extension().and_then(|s| s.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case(\"unpkg\"))\n}\npub fn has_npkg_extension(path: &std::path::Path) -> bool {\n    path.extension().and_then(|s| s.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case(\"npkg\"))\n}\n";
+        let au = unify(ext_src, 4).unwrap();
+        assert_eq!(au.holes.len(), 1);
+        assert_eq!(au.holes[0].ty, "&'static str");
+        assert_eq!(au.left_args(), vec!["\"unpkg\""]);
+        assert_eq!(au.right_args(), vec!["\"npkg\""]);
+        let (l, _) = fns(ext_src);
+        let helper = render_helper(ext_src, &l, "has_unpkg_extension_shared", &au, "").unwrap();
+        assert!(
+            helper.contains("param_0: &'static str")
+                && helper.contains("ext.eq_ignore_ascii_case(param_0)"),
+            "{helper}"
+        );
+
+        let move_closure_src = "fn a(x: u64) -> u64 { (move |v: u64| v + 10u64)(x) }\nfn b(y: u64) -> u64 { (move |w: u64| w + 20u64)(y) }\n";
+        let au = unify(move_closure_src, 4).unwrap();
+        assert_eq!(au.holes.len(), 1);
+        assert_eq!(au.holes[0].ty, "u64");
+
+        let returning_move_src = "fn a() -> impl Fn(u64) -> u64 { move |x| x + 10u64 }\nfn b() -> impl Fn(u64) -> u64 { move |y| y + 20u64 }\n";
+        let au = unify(returning_move_src, 4).unwrap();
+        assert_eq!(au.holes.len(), 1);
+        assert_eq!(au.holes[0].ty, "u64");
+
+        let match_rhs_src = "fn a(x: u8) -> &'static str { match x { 0 => \"zero_a\", _ => \"other\" } }\nfn b(y: u8) -> &'static str { match y { 0 => \"zero_b\", _ => \"other\" } }\n";
+        let au = unify(match_rhs_src, 4).unwrap();
+        assert_eq!(au.holes.len(), 1);
+        assert_eq!(au.holes[0].ty, "&'static str");
     }
 
     #[test]
