@@ -155,6 +155,7 @@ let route_pre_commit = 3 in
 let route_guard = 4 in
 let route_octet = 5 in
 let route_mneme = 6 in
+let claim_fence = 7 in
 let check_pre_commit = 10 in
 let check_guard = 11 in
 let check_octet = 12 in
@@ -187,13 +188,14 @@ let guard_scope = std.string.join "," guard_paths in
   {
     meta = {
       name = "vein-pre-commit",
-      description = "V4 diff-routed concurrent pre-commit DAG for OnixResearch/vein: zero-fork in-process classify, native staged hygiene + vault policy + claim-fence + pure-core ratchet shield, diff-routed octet-guard and mneme-check nodes, plus staged-index shadow worktree (LATTICE_STAGED_WORKTREE=1) pre_commit_hook and wave42_guard integration gates.",
+      description = "V4 diff-routed concurrent pre-commit DAG for OnixResearch/vein: zero-fork in-process classify/hygiene/claim-fence, plus staged-index shadow worktree (LATTICE_STAGED_WORKTREE=1) isolation on octet-guard, mneme-check, pre_commit_hook, and wave42_guard gates.",
       created = "2026-12-27T00:00:00Z",
       modified = "2026-12-28T00:00:00Z",
     },
     nodes = [
       root_shell_node classify "classify-staged" 0 180,
-      shell_node hygiene "hygiene-shield" 260 0,
+      root_shell_node hygiene "hygiene-shield" 0 0,
+      root_shell_node claim_fence "claim-fence-guard" 0 80,
       route_node route_pre_commit "route-pre-commit" 220 120 "run_pre_commit",
       route_node route_guard "route-guard" 220 240 "run_guard",
       route_node route_octet "route-octet-guard" 220 360 "run_octet_guard",
@@ -213,6 +215,7 @@ let guard_scope = std.string.join "," guard_paths in
           { id = 202, label = "guard", type_tag = "string" },
           { id = 203, label = "octet_guard", type_tag = "string" },
           { id = 204, label = "mneme_check", type_tag = "string" },
+          { id = 205, label = "claim_fence", type_tag = "string" },
         ],
         output_ports = [
           { id = 209, label = "merged", type_tag = "string" },
@@ -220,7 +223,6 @@ let guard_scope = std.string.join "," guard_paths in
       },
     ],
     edges = [
-      { source = classify * 10 + 1, target = hygiene * 10 },
       { source = classify * 10 + 1, target = route_pre_commit * 10 },
       { source = classify * 10 + 1, target = route_guard * 10 },
       { source = classify * 10 + 1, target = route_octet * 10 },
@@ -234,6 +236,7 @@ let guard_scope = std.string.join "," guard_paths in
       { source = check_guard * 10 + 1, target = 202 },
       { source = check_octet * 10 + 1, target = 203 },
       { source = check_mneme * 10 + 1, target = 204 },
+      { source = claim_fence * 10 + 1, target = 205 },
     ],
     configs = [
       shell_config
@@ -241,17 +244,16 @@ let guard_scope = std.string.join "," guard_paths in
         30
         []
         "lattice pre-commit classify --rule pre_commit=%{pre_commit_scope} --rule guard=%{guard_scope} --rule octet_core=crates/vein-core/src/:.rs --rule mneme_docs=*.mneme,*.adoc",
-      shell_config hygiene 30 [] m%"
-        set -eu
-        lattice pre-commit hygiene \
-          --ban-host-paths \
-          --ban-lock-ssh \
-          --ban-secrets \
-          --check-vault-policy \
-          --ratchet-allow-clippy crates/vein-core/src \
-          --ratchet-unsafe crates/vein-core/src
-        lattice pre-commit claim-fence
-      "%,
+      shell_config
+        hygiene
+        30
+        []
+        "lattice pre-commit hygiene --ban-host-paths --ban-lock-ssh --ban-secrets --check-vault-policy --ratchet-allow-clippy crates/vein-core/src --ratchet-unsafe crates/vein-core/src",
+      shell_config
+        claim_fence
+        30
+        []
+        "lattice pre-commit claim-fence",
       route_config route_pre_commit "run_pre_commit" "json_eq:/has_pre_commit=true",
       route_config route_guard "run_guard" "json_eq:/has_guard=true",
       route_config route_octet "run_octet_guard" "json_eq:/has_octet_core=true",
@@ -290,7 +292,16 @@ let guard_scope = std.string.join "," guard_paths in
           set -eu
           env -u LATTICE_PRE_COMMIT_ACTIVE -u LATTICE_PRE_COMMIT_FIX -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES CARGO_INCREMENTAL=0 cargo test --locked -j 4 -p vein-cli --test wave42_guard
         "%,
-      shell_config check_octet 60 [] m%"
+      shell_config
+        check_octet
+        60
+        [
+          {
+            key = "LATTICE_STAGED_WORKTREE",
+            value = "1",
+          },
+        ]
+        m%"
         set -eu
         if ! command -v cargo-octet >/dev/null 2>&1; then
           echo "octet-guard: cargo-octet not found on PATH" >&2
@@ -318,7 +329,16 @@ let guard_scope = std.string.join "," guard_paths in
         done < "$tmp_dir/files"
         echo "octet-guard: PASS ($checked file(s) checked)"
       "%,
-      shell_config check_mneme 60 [] m%"
+      shell_config
+        check_mneme
+        60
+        [
+          {
+            key = "LATTICE_STAGED_WORKTREE",
+            value = "1",
+          },
+        ]
+        m%"
         set -eu
         if ! command -v mneme >/dev/null 2>&1; then
           echo "mneme-check: mneme not found on PATH" >&2
@@ -374,6 +394,7 @@ let guard_scope = std.string.join "," guard_paths in
         merge_policy = "settled",
         merge_required_inputs = [
           "hygiene",
+          "claim_fence",
           "pre_commit",
           "guard",
           "octet_guard",

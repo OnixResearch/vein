@@ -24,7 +24,7 @@ use vein_core::valence_cache::ValenceProofCache;
 use crate::guard::{
     GuardEvalInput, GuardFinding, GuardReport, apply_guard_fixes, evaluate_guard_in_memory,
     guard_supported_language, load_guard_fleet_index, load_guard_mneme_decisions,
-    load_mneme_compiled_guards_strict, load_optional_valence_cache,
+    load_guard_mneme_guards_with_env, load_optional_valence_cache,
 };
 
 /// Wire schema identifier for `vein pre-commit --json`.
@@ -500,27 +500,12 @@ fn load_pre_commit_mneme_guards_with_env(
     env_mneme_guards: Option<&OsStr>,
     home: Option<&OsStr>,
 ) -> Result<Option<CompiledMnemeGuardPack>, String> {
-    if args.no_mneme_guards {
-        return Ok(None);
-    }
-    if let Some(path) = args.mneme_guards.as_deref() {
-        return load_mneme_compiled_guards_strict(path).map(Some);
-    }
-    if let Some(env_path) = env_mneme_guards.filter(|v| !v.is_empty()) {
-        let path = PathBuf::from(env_path);
-        if path.is_file() {
-            return load_mneme_compiled_guards_strict(&path).map(Some);
-        }
-    }
-    if let Some(home_dir) = home.filter(|h| !h.is_empty()) {
-        let ambient = PathBuf::from(home_dir).join(".cache/vein/mneme-compiled-guards.json");
-        if ambient.is_file()
-            && let Ok(pack) = load_mneme_compiled_guards_strict(&ambient)
-        {
-            return Ok(Some(pack));
-        }
-    }
-    Ok(None)
+    load_guard_mneme_guards_with_env(
+        args.mneme_guards.as_deref(),
+        args.no_mneme_guards,
+        env_mneme_guards,
+        home,
+    )
 }
 
 fn load_pre_commit_mneme_guards(
@@ -587,8 +572,14 @@ fn active_cache_override_flags(args: &PreCommitArgs) -> Vec<&'static str> {
     flags
 }
 
-fn validate_daemon_flag_compatibility(args: &PreCommitArgs) -> Result<(), String> {
-    let overrides = active_cache_override_flags(args);
+fn validate_daemon_flag_compatibility_with_env(
+    args: &PreCommitArgs,
+    env_mneme_guards: Option<&OsStr>,
+) -> Result<(), String> {
+    let mut overrides = active_cache_override_flags(args);
+    if env_mneme_guards.is_some_and(|v| !v.is_empty()) {
+        overrides.push("VEIN_MNEME_GUARDS");
+    }
     if args.daemon_socket.is_some() && !overrides.is_empty() {
         return Err(format!(
             "vein pre-commit: --daemon-socket cannot be combined with {} (the resident daemon uses its own pre-loaded caches; omit --daemon-socket to evaluate locally with explicit overrides)",
@@ -596,6 +587,11 @@ fn validate_daemon_flag_compatibility(args: &PreCommitArgs) -> Result<(), String
         ));
     }
     Ok(())
+}
+
+fn validate_daemon_flag_compatibility(args: &PreCommitArgs) -> Result<(), String> {
+    let env_mneme_guards = std::env::var_os("VEIN_MNEME_GUARDS");
+    validate_daemon_flag_compatibility_with_env(args, env_mneme_guards.as_deref())
 }
 
 fn resolve_fix_enabled_with_env(cli_fix: bool, env_val: Option<&OsStr>) -> bool {
@@ -1352,14 +1348,34 @@ mod tests {
     #[test]
     fn daemon_flag_compatibility_rejects_explicit_socket_with_cache_overrides() {
         let base = PreCommitArgs::parse_from(["vein pre-commit"]);
-        assert!(validate_daemon_flag_compatibility(&base).is_ok());
+        assert!(validate_daemon_flag_compatibility_with_env(&base, None).is_ok());
+        assert!(
+            validate_daemon_flag_compatibility_with_env(&base, Some(OsStr::new("/tmp/g.json")))
+                .is_ok()
+        );
         assert!(active_cache_override_flags(&base).is_empty());
 
         let ambient_override = PreCommitArgs::parse_from(["vein pre-commit", "--no-fleet-index"]);
-        assert!(validate_daemon_flag_compatibility(&ambient_override).is_ok());
+        assert!(validate_daemon_flag_compatibility_with_env(&ambient_override, None).is_ok());
         assert_eq!(
             active_cache_override_flags(&ambient_override),
             vec!["--no-fleet-index"]
+        );
+
+        let socket_only =
+            PreCommitArgs::parse_from(["vein pre-commit", "--daemon-socket", "/tmp/v.sock"]);
+        assert!(validate_daemon_flag_compatibility_with_env(&socket_only, None).is_ok());
+        assert!(
+            validate_daemon_flag_compatibility_with_env(&socket_only, Some(OsStr::new(""))).is_ok()
+        );
+        let env_conflict = validate_daemon_flag_compatibility_with_env(
+            &socket_only,
+            Some(OsStr::new("/tmp/env-guards.json")),
+        )
+        .expect_err("explicit --daemon-socket with non-empty VEIN_MNEME_GUARDS must fail closed");
+        assert!(
+            env_conflict.contains("--daemon-socket") && env_conflict.contains("VEIN_MNEME_GUARDS"),
+            "expected clear diagnostic naming --daemon-socket and VEIN_MNEME_GUARDS, got: {env_conflict}"
         );
 
         for flag_args in [
@@ -1371,7 +1387,7 @@ mod tests {
             vec!["vein pre-commit", "--daemon-socket", "/tmp/v.sock", "--valence-cache", "/tmp/vc.json"],
         ] {
             let parsed = PreCommitArgs::parse_from(flag_args);
-            let err = validate_daemon_flag_compatibility(&parsed)
+            let err = validate_daemon_flag_compatibility_with_env(&parsed, None)
                 .expect_err("explicit --daemon-socket with cache override must fail closed");
             assert!(
                 err.contains("--daemon-socket"),
@@ -1461,6 +1477,19 @@ mod tests {
         ]);
         assert!(
             load_pre_commit_mneme_guards_with_env(&missing, None, Some(home.as_os_str())).is_err()
+        );
+
+        // 6. Missing VEIN_MNEME_GUARDS fails closed instead of falling through to ambient pack.
+        let missing_env_path = dir.0.join("missing-env.json");
+        let env_err = load_pre_commit_mneme_guards_with_env(
+            &base,
+            Some(missing_env_path.as_os_str()),
+            Some(home.as_os_str()),
+        )
+        .expect_err("nonexistent VEIN_MNEME_GUARDS must fail closed rather than falling through to ambient");
+        assert!(
+            env_err.contains("VEIN_MNEME_GUARDS"),
+            "expected VEIN_MNEME_GUARDS in error message, got: {env_err}"
         );
     }
 

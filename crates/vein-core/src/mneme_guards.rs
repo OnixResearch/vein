@@ -102,7 +102,9 @@ struct LazyViews<'a> {
     is_rs: bool,
     is_ncl: bool,
     rust_no_tests: Option<String>,
+    rust_no_tests_blank_strings: Option<String>,
     rust_with_tests: Option<String>,
+    rust_with_tests_blank_strings: Option<String>,
     nickel: Option<String>,
 }
 
@@ -113,7 +115,9 @@ impl<'a> LazyViews<'a> {
             is_rs: has_ascii_ext(file_path, ".rs"),
             is_ncl: has_ascii_ext(file_path, ".ncl"),
             rust_no_tests: None,
+            rust_no_tests_blank_strings: None,
             rust_with_tests: None,
+            rust_with_tests_blank_strings: None,
             nickel: None,
         }
     }
@@ -124,10 +128,30 @@ impl<'a> LazyViews<'a> {
             .as_str()
     }
 
+    fn rust_no_tests_blank_strings(&mut self) -> &str {
+        if self.rust_no_tests_blank_strings.is_none() {
+            let base = self.rust_no_tests().to_owned();
+            self.rust_no_tests_blank_strings = Some(blank_rust_string_interiors(&base));
+        }
+        self.rust_no_tests_blank_strings
+            .as_deref()
+            .unwrap_or(self.source)
+    }
+
     fn rust_with_tests(&mut self) -> &str {
         self.rust_with_tests
             .get_or_insert_with(|| sanitize_rust_source(self.source, false))
             .as_str()
+    }
+
+    fn rust_with_tests_blank_strings(&mut self) -> &str {
+        if self.rust_with_tests_blank_strings.is_none() {
+            let base = self.rust_with_tests().to_owned();
+            self.rust_with_tests_blank_strings = Some(blank_rust_string_interiors(&base));
+        }
+        self.rust_with_tests_blank_strings
+            .as_deref()
+            .unwrap_or(self.source)
     }
 
     fn nickel(&mut self) -> &str {
@@ -208,10 +232,12 @@ fn eval_pattern_rule(
             .scope_glob
             .as_deref()
             .is_some_and(|glob| glob.contains("test"));
-        if keep_tests {
-            views.rust_with_tests()
-        } else {
-            views.rust_no_tests()
+        let blank_strings = !rule.match_pattern.contains('"');
+        match (keep_tests, blank_strings) {
+            (true, true) => views.rust_with_tests_blank_strings(),
+            (true, false) => views.rust_with_tests(),
+            (false, true) => views.rust_no_tests_blank_strings(),
+            (false, false) => views.rust_no_tests(),
         }
     } else if views.is_ncl {
         views.nickel()
@@ -475,6 +501,264 @@ fn match_single_segment(text: &[u8], pattern: &[u8]) -> bool {
     pi == pattern.len()
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RustTokenKind {
+    Code,
+    Comment,
+    StringLiteral,
+    CharLiteral,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct RustToken {
+    kind: RustTokenKind,
+    start: usize,
+    end: usize,
+}
+
+struct RustLexer<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> RustLexer<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+
+    fn new_from(bytes: &'a [u8], start: usize) -> Self {
+        Self {
+            bytes,
+            pos: start.min(bytes.len()),
+        }
+    }
+}
+
+impl Iterator for RustLexer<'_> {
+    type Item = RustToken;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.pos >= self.bytes.len() {
+            return None;
+        }
+        if let Some((kind, end)) = scan_rust_non_code(self.bytes, self.pos) {
+            let start = self.pos;
+            self.pos = end;
+            return Some(RustToken { kind, start, end });
+        }
+        let start = self.pos;
+        self.pos = self.pos.saturating_add(1);
+        while self.pos < self.bytes.len() && scan_rust_non_code(self.bytes, self.pos).is_none() {
+            self.pos = self.pos.saturating_add(1);
+        }
+        Some(RustToken {
+            kind: RustTokenKind::Code,
+            start,
+            end: self.pos,
+        })
+    }
+}
+
+fn is_rust_ident_boundary(bytes: &[u8], idx: usize) -> bool {
+    idx == 0
+        || bytes
+            .get(idx.saturating_sub(1))
+            .is_none_or(|prev| !(prev.is_ascii_alphanumeric() || *prev == b'_' || *prev >= 0x80))
+}
+
+fn has_consecutive_bytes(bytes: &[u8], start: usize, target: u8, count: usize) -> bool {
+    let end = start.saturating_add(count);
+    let Some(slice) = bytes.get(start..end) else {
+        return false;
+    };
+    slice.iter().all(|byte| *byte == target)
+}
+
+fn scan_rust_non_code(bytes: &[u8], start: usize) -> Option<(RustTokenKind, usize)> {
+    let b = bytes.get(start).copied()?;
+    let next = bytes.get(start.saturating_add(1)).copied();
+    match b {
+        b'/' if next == Some(b'/') => Some((
+            RustTokenKind::Comment,
+            scan_line_comment_end(bytes, start.saturating_add(2)),
+        )),
+        b'/' if next == Some(b'*') => Some((
+            RustTokenKind::Comment,
+            scan_rust_block_comment_end(bytes, start),
+        )),
+        b'"' => Some((
+            RustTokenKind::StringLiteral,
+            scan_quoted_string_end(bytes, start),
+        )),
+        b'\'' => scan_rust_char_literal_end(bytes, start)
+            .map(|end| (RustTokenKind::CharLiteral, end)),
+        b'r' if is_rust_ident_boundary(bytes, start) => {
+            scan_rust_raw_string_end(bytes, start.saturating_add(1))
+                .map(|end| (RustTokenKind::StringLiteral, end))
+        }
+        b'b' if is_rust_ident_boundary(bytes, start) => scan_rust_b_prefixed(bytes, start, next),
+        b'c' if is_rust_ident_boundary(bytes, start) => scan_rust_c_prefixed(bytes, start, next),
+        _ => None,
+    }
+}
+
+fn scan_rust_b_prefixed(
+    bytes: &[u8],
+    start: usize,
+    next: Option<u8>,
+) -> Option<(RustTokenKind, usize)> {
+    match next {
+        Some(b'"') => Some((
+            RustTokenKind::StringLiteral,
+            scan_quoted_string_end(bytes, start.saturating_add(1)),
+        )),
+        Some(b'\'') => scan_rust_char_literal_end(bytes, start.saturating_add(1))
+            .map(|end| (RustTokenKind::CharLiteral, end)),
+        Some(b'r') => scan_rust_raw_string_end(bytes, start.saturating_add(2))
+            .map(|end| (RustTokenKind::StringLiteral, end)),
+        _ => None,
+    }
+}
+
+fn scan_rust_c_prefixed(
+    bytes: &[u8],
+    start: usize,
+    next: Option<u8>,
+) -> Option<(RustTokenKind, usize)> {
+    match next {
+        Some(b'"') => Some((
+            RustTokenKind::StringLiteral,
+            scan_quoted_string_end(bytes, start.saturating_add(1)),
+        )),
+        Some(b'r') => scan_rust_raw_string_end(bytes, start.saturating_add(2))
+            .map(|end| (RustTokenKind::StringLiteral, end)),
+        _ => None,
+    }
+}
+
+fn scan_line_comment_end(bytes: &[u8], mut pos: usize) -> usize {
+    while let Some(&b) = bytes.get(pos) {
+        if b == b'\n' {
+            break;
+        }
+        pos = pos.saturating_add(1);
+    }
+    pos
+}
+
+fn scan_rust_block_comment_end(bytes: &[u8], start: usize) -> usize {
+    let mut depth = 1usize;
+    let mut pos = start.saturating_add(2);
+    while pos < bytes.len() && depth > 0 {
+        let cur = bytes.get(pos).copied();
+        let next = bytes.get(pos.saturating_add(1)).copied();
+        if cur == Some(b'/') && next == Some(b'*') {
+            depth = depth.saturating_add(1);
+            pos = pos.saturating_add(2);
+        } else if cur == Some(b'*') && next == Some(b'/') {
+            depth = depth.saturating_sub(1);
+            pos = pos.saturating_add(2);
+        } else {
+            pos = pos.saturating_add(1);
+        }
+    }
+    pos
+}
+
+fn scan_quoted_string_end(bytes: &[u8], quote_pos: usize) -> usize {
+    let mut pos = quote_pos.saturating_add(1);
+    while let Some(&b) = bytes.get(pos) {
+        if b == b'\\' {
+            pos = pos.saturating_add(2).min(bytes.len());
+        } else if b == b'"' {
+            return pos.saturating_add(1);
+        } else {
+            pos = pos.saturating_add(1);
+        }
+    }
+    bytes.len()
+}
+
+fn scan_rust_raw_string_end(bytes: &[u8], after_r: usize) -> Option<usize> {
+    let mut hashes = 0usize;
+    let mut pos = after_r;
+    while bytes.get(pos).copied() == Some(b'#') {
+        hashes = hashes.saturating_add(1);
+        pos = pos.saturating_add(1);
+    }
+    if bytes.get(pos).copied() != Some(b'"') {
+        return None;
+    }
+    pos = pos.saturating_add(1);
+    while pos < bytes.len() {
+        if bytes.get(pos).copied() == Some(b'"')
+            && has_consecutive_bytes(bytes, pos.saturating_add(1), b'#', hashes)
+        {
+            return Some(pos.saturating_add(1).saturating_add(hashes));
+        }
+        pos = pos.saturating_add(1);
+    }
+    Some(bytes.len())
+}
+
+fn utf8_char_width(first: u8) -> Option<usize> {
+    if first < 0x80 {
+        Some(1)
+    } else if (0xC2..=0xDF).contains(&first) {
+        Some(2)
+    } else if (0xE0..=0xEF).contains(&first) {
+        Some(3)
+    } else if (0xF0..=0xF4).contains(&first) {
+        Some(4)
+    } else {
+        None
+    }
+}
+
+fn scan_rust_char_literal_end(bytes: &[u8], quote_pos: usize) -> Option<usize> {
+    let first = bytes.get(quote_pos.saturating_add(1)).copied()?;
+    if first == b'\'' || first == b'\n' || first == b'\r' {
+        return None;
+    }
+    if first == b'\\' {
+        let escaped = bytes.get(quote_pos.saturating_add(2)).copied()?;
+        if escaped == b'\n' || escaped == b'\r' {
+            return None;
+        }
+        if escaped == b'u' {
+            let mut pos = quote_pos.saturating_add(3);
+            let limit = quote_pos.saturating_add(32).min(bytes.len());
+            while pos < limit {
+                let cur = bytes.get(pos).copied()?;
+                if cur == b'\'' {
+                    return Some(pos.saturating_add(1));
+                }
+                if cur == b'\n' || cur == b'\r' {
+                    return None;
+                }
+                pos = pos.saturating_add(1);
+            }
+            return None;
+        }
+        let close_pos = if escaped == b'x' {
+            quote_pos.saturating_add(5)
+        } else {
+            quote_pos.saturating_add(3)
+        };
+        return (bytes.get(close_pos).copied() == Some(b'\''))
+            .then_some(close_pos.saturating_add(1));
+    }
+    let width = utf8_char_width(first)?;
+    let close_pos = quote_pos.saturating_add(1).saturating_add(width);
+    (bytes.get(close_pos).copied() == Some(b'\'')).then_some(close_pos.saturating_add(1))
+}
+
+fn push_blanked_preserving_newlines(slice: &[u8], out: &mut Vec<u8>) {
+    for &b in slice {
+        out.push(if b == b'\n' { b'\n' } else { b' ' });
+    }
+}
+
 fn sanitize_rust_source(source: &str, strip_cfg_test: bool) -> String {
     let no_comments = strip_rust_comments(source);
     if strip_cfg_test {
@@ -484,151 +768,95 @@ fn sanitize_rust_source(source: &str, strip_cfg_test: bool) -> String {
     }
 }
 
-fn try_copy_char_literal(bytes: &[u8], idx: usize, out: &mut Vec<u8>) -> Option<usize> {
-    let next = bytes.get(idx.saturating_add(1)).copied();
-    if next == Some(b'\\') {
-        let mut end = idx.saturating_add(2);
-        while end < bytes.len()
-            && end < idx.saturating_add(12)
-            && bytes.get(end).copied() != Some(b'\'')
-            && bytes.get(end).copied() != Some(b'\n')
-        {
-            end = end.saturating_add(1);
-        }
-        if bytes.get(end).copied() == Some(b'\'')
-            && let Some(slice) = bytes.get(idx..=end)
-        {
-            out.extend_from_slice(slice);
-            return Some(end.saturating_add(1));
-        }
-    } else if bytes.get(idx.saturating_add(2)).copied() == Some(b'\'')
-        && next != Some(b'\n')
-        && let Some(slice) = bytes.get(idx..=idx.saturating_add(2))
-    {
-        out.extend_from_slice(slice);
-        return Some(idx.saturating_add(3));
-    }
-    None
-}
-
-fn step_block_comment(
-    bytes: &[u8],
-    idx: usize,
-    block_depth: &mut usize,
-    out: &mut Vec<u8>,
-) -> usize {
-    let b = bytes.get(idx).copied().unwrap_or(b' ');
-    let next = bytes.get(idx.saturating_add(1)).copied();
-    if b == b'/' && next == Some(b'*') {
-        *block_depth = block_depth.saturating_add(1);
-        out.extend_from_slice(b"  ");
-        return idx.saturating_add(2);
-    }
-    if b == b'*' && next == Some(b'/') {
-        *block_depth = block_depth.saturating_sub(1);
-        out.extend_from_slice(b"  ");
-        return idx.saturating_add(2);
-    }
-    out.push(if b == b'\n' { b'\n' } else { b' ' });
-    idx.saturating_add(1)
-}
-
 fn strip_rust_comments(source: &str) -> String {
     let bytes = source.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
-    let mut idx = 0usize;
-    let mut block_depth = 0usize;
-    let mut in_line_comment = false;
-    let mut in_string = false;
-    let mut escape_next = false;
-
-    while let Some(&b) = bytes.get(idx) {
-        if in_line_comment {
-            if b == b'\n' {
-                in_line_comment = false;
-                out.push(b'\n');
-            } else {
-                out.push(b' ');
-            }
-            idx = idx.saturating_add(1);
+    for token in RustLexer::new(bytes) {
+        let Some(slice) = bytes.get(token.start..token.end) else {
             continue;
-        }
-        if block_depth > 0 {
-            idx = step_block_comment(bytes, idx, &mut block_depth, &mut out);
-            continue;
-        }
-        if in_string {
-            out.push(b);
-            advance_string_state(b, &mut in_string, &mut escape_next);
-            idx = idx.saturating_add(1);
-            continue;
-        }
-        let next = bytes.get(idx.saturating_add(1)).copied();
-        if b == b'/' && next == Some(b'/') {
-            in_line_comment = true;
-            out.extend_from_slice(b"  ");
-            idx = idx.saturating_add(2);
-        } else if b == b'/' && next == Some(b'*') {
-            block_depth = 1;
-            out.extend_from_slice(b"  ");
-            idx = idx.saturating_add(2);
-        } else if b == b'"' {
-            in_string = true;
-            out.push(b);
-            idx = idx.saturating_add(1);
-        } else if b == b'\''
-            && let Some(next_idx) = try_copy_char_literal(bytes, idx, &mut out)
-        {
-            idx = next_idx;
+        };
+        if token.kind == RustTokenKind::Comment {
+            push_blanked_preserving_newlines(slice, &mut out);
         } else {
-            out.push(b);
-            idx = idx.saturating_add(1);
+            out.extend_from_slice(slice);
         }
     }
     String::from_utf8(out).unwrap_or_else(|_| source.to_owned())
 }
 
-fn advance_string_state(b: u8, in_string: &mut bool, escape_next: &mut bool) {
-    if *escape_next {
-        *escape_next = false;
-    } else if b == b'\\' {
-        *escape_next = true;
-    } else if b == b'"' {
-        *in_string = false;
+fn blank_rust_string_interiors(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    for token in RustLexer::new(bytes) {
+        if token.kind == RustTokenKind::StringLiteral {
+            blank_rust_string_interior(bytes, token.start, token.end, &mut out);
+        } else if let Some(slice) = bytes.get(token.start..token.end) {
+            out.extend_from_slice(slice);
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| source.to_owned())
+}
+
+fn blank_rust_string_interior(bytes: &[u8], start: usize, end: usize, out: &mut Vec<u8>) {
+    let Some(token_slice) = bytes.get(start..end) else {
+        return;
+    };
+    let Some(open_rel) = token_slice.iter().position(|byte| *byte == b'"') else {
+        out.extend_from_slice(token_slice);
+        return;
+    };
+    let open_quote = start.saturating_add(open_rel);
+    let mut close_idx = end;
+    while close_idx > open_quote.saturating_add(1)
+        && bytes.get(close_idx.saturating_sub(1)).copied() == Some(b'#')
+    {
+        close_idx = close_idx.saturating_sub(1);
+    }
+    let has_close_quote = close_idx > open_quote.saturating_add(1)
+        && bytes.get(close_idx.saturating_sub(1)).copied() == Some(b'"');
+    let interior_start = open_quote.saturating_add(1);
+    let interior_end = if has_close_quote {
+        close_idx.saturating_sub(1)
+    } else {
+        end
+    };
+    if let Some(prefix) = bytes.get(start..interior_start) {
+        out.extend_from_slice(prefix);
+    }
+    if let Some(interior) = bytes.get(interior_start..interior_end) {
+        push_blanked_preserving_newlines(interior, out);
+    }
+    if let Some(suffix) = bytes.get(interior_end..end) {
+        out.extend_from_slice(suffix);
     }
 }
 
 fn strip_rust_cfg_test_blocks(source: &str) -> String {
     let bytes = source.as_bytes();
     let mut out = bytes.to_vec();
-    let mut idx = 0usize;
-    let mut in_string = false;
-    let mut escape_next = false;
+    let mut skip_until = 0usize;
 
-    while let Some(&b) = bytes.get(idx) {
-        if in_string {
-            advance_string_state(b, &mut in_string, &mut escape_next);
-            idx = idx.saturating_add(1);
+    for token in RustLexer::new(bytes) {
+        if token.kind != RustTokenKind::Code || token.end <= skip_until {
             continue;
         }
-        if b == b'"' {
-            in_string = true;
-            idx = idx.saturating_add(1);
-            continue;
-        }
-        if b == b'#'
-            && let Some(attr_end) = match_cfg_test_attr(bytes, idx)
-        {
-            let block_end = find_item_end(bytes, attr_end);
-            for slot in out.iter_mut().take(block_end).skip(idx) {
-                if *slot != b'\n' {
-                    *slot = b' ';
+        let mut idx = token.start.max(skip_until);
+        while idx < token.end {
+            if bytes.get(idx).copied() == Some(b'#')
+                && let Some(attr_end) = match_cfg_test_attr(bytes, idx)
+            {
+                let block_end = find_item_end(bytes, attr_end);
+                for slot in out.iter_mut().take(block_end).skip(idx) {
+                    if *slot != b'\n' {
+                        *slot = b' ';
+                    }
                 }
+                skip_until = block_end;
+                idx = block_end;
+                continue;
             }
-            idx = block_end;
-            continue;
+            idx = idx.saturating_add(1);
         }
-        idx = idx.saturating_add(1);
     }
     String::from_utf8(out).unwrap_or_else(|_| source.to_owned())
 }
@@ -667,65 +895,151 @@ fn match_cfg_test_attr(bytes: &[u8], start: usize) -> Option<usize> {
 }
 
 fn find_item_end(bytes: &[u8], start: usize) -> usize {
-    let mut idx = start;
-    let mut in_string = false;
-    let mut escape_next = false;
     let mut brace_depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
     let mut saw_brace = false;
 
-    while let Some(&b) = bytes.get(idx) {
-        if in_string {
-            advance_string_state(b, &mut in_string, &mut escape_next);
-            idx = idx.saturating_add(1);
+    for token in RustLexer::new_from(bytes, start) {
+        if token.kind != RustTokenKind::Code {
             continue;
         }
-        if b == b'"' {
-            in_string = true;
-        } else if b == b'{' {
-            brace_depth = brace_depth.saturating_add(1);
-            saw_brace = true;
-        } else if b == b'}' && saw_brace {
-            brace_depth = brace_depth.saturating_sub(1);
-            if brace_depth == 0 {
-                return idx.saturating_add(1);
+        for pos in token.start..token.end {
+            match bytes.get(pos).copied() {
+                Some(b'{') => {
+                    brace_depth = brace_depth.saturating_add(1);
+                    saw_brace = true;
+                }
+                Some(b'}') if saw_brace => {
+                    brace_depth = brace_depth.saturating_sub(1);
+                    if brace_depth == 0 {
+                        return pos.saturating_add(1);
+                    }
+                }
+                Some(b'(') => paren_depth = paren_depth.saturating_add(1),
+                Some(b')') => paren_depth = paren_depth.saturating_sub(1),
+                Some(b'[') => bracket_depth = bracket_depth.saturating_add(1),
+                Some(b']') => bracket_depth = bracket_depth.saturating_sub(1),
+                Some(b';') if !saw_brace && paren_depth == 0 && bracket_depth == 0 => {
+                    return pos.saturating_add(1);
+                }
+                _ => {}
             }
-        } else if b == b';' && !saw_brace {
-            return idx.saturating_add(1);
         }
-        idx = idx.saturating_add(1);
     }
     bytes.len()
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum NickelTokenKind {
+    Code,
+    Comment,
+    StringLiteral,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct NickelToken {
+    kind: NickelTokenKind,
+    start: usize,
+    end: usize,
+}
+
+struct NickelLexer<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> NickelLexer<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+}
+
+impl Iterator for NickelLexer<'_> {
+    type Item = NickelToken;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.pos >= self.bytes.len() {
+            return None;
+        }
+        if let Some((kind, end)) = scan_nickel_non_code(self.bytes, self.pos) {
+            let start = self.pos;
+            self.pos = end;
+            return Some(NickelToken { kind, start, end });
+        }
+        let start = self.pos;
+        self.pos = self.pos.saturating_add(1);
+        while self.pos < self.bytes.len() && scan_nickel_non_code(self.bytes, self.pos).is_none() {
+            self.pos = self.pos.saturating_add(1);
+        }
+        Some(NickelToken {
+            kind: NickelTokenKind::Code,
+            start,
+            end: self.pos,
+        })
+    }
+}
+
+fn is_nickel_ident_boundary(bytes: &[u8], idx: usize) -> bool {
+    idx == 0
+        || bytes.get(idx.saturating_sub(1)).is_none_or(|prev| {
+            !(prev.is_ascii_alphanumeric() || *prev == b'_' || *prev == b'-' || *prev == b'\'')
+        })
+}
+
+fn scan_nickel_non_code(bytes: &[u8], start: usize) -> Option<(NickelTokenKind, usize)> {
+    let b = bytes.get(start).copied()?;
+    match b {
+        b'#' => Some((
+            NickelTokenKind::Comment,
+            scan_line_comment_end(bytes, start.saturating_add(1)),
+        )),
+        b'"' => Some((
+            NickelTokenKind::StringLiteral,
+            scan_quoted_string_end(bytes, start),
+        )),
+        b'm' if is_nickel_ident_boundary(bytes, start) => {
+            scan_nickel_multiline_string_end(bytes, start.saturating_add(1))
+                .map(|end| (NickelTokenKind::StringLiteral, end))
+        }
+        _ => None,
+    }
+}
+
+fn scan_nickel_multiline_string_end(bytes: &[u8], after_m: usize) -> Option<usize> {
+    let mut percents = 0usize;
+    let mut pos = after_m;
+    while bytes.get(pos).copied() == Some(b'%') {
+        percents = percents.saturating_add(1);
+        pos = pos.saturating_add(1);
+    }
+    if percents == 0 || bytes.get(pos).copied() != Some(b'"') {
+        return None;
+    }
+    pos = pos.saturating_add(1);
+    while pos < bytes.len() {
+        if bytes.get(pos).copied() == Some(b'"')
+            && has_consecutive_bytes(bytes, pos.saturating_add(1), b'%', percents)
+        {
+            return Some(pos.saturating_add(1).saturating_add(percents));
+        }
+        pos = pos.saturating_add(1);
+    }
+    Some(bytes.len())
 }
 
 fn sanitize_nickel_source(source: &str) -> String {
     let bytes = source.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
-    let mut idx = 0usize;
-    let mut in_comment = false;
-    let mut in_string = false;
-    let mut escape_next = false;
-
-    while let Some(&b) = bytes.get(idx) {
-        if in_comment {
-            if b == b'\n' {
-                in_comment = false;
-                out.push(b'\n');
-            } else {
-                out.push(b' ');
-            }
-        } else if in_string {
-            out.push(b);
-            advance_string_state(b, &mut in_string, &mut escape_next);
-        } else if b == b'"' {
-            in_string = true;
-            out.push(b);
-        } else if b == b'#' {
-            in_comment = true;
-            out.push(b' ');
+    for token in NickelLexer::new(bytes) {
+        let Some(slice) = bytes.get(token.start..token.end) else {
+            continue;
+        };
+        if token.kind == NickelTokenKind::Comment {
+            push_blanked_preserving_newlines(slice, &mut out);
         } else {
-            out.push(b);
+            out.extend_from_slice(slice);
         }
-        idx = idx.saturating_add(1);
     }
     String::from_utf8(out).unwrap_or_else(|_| source.to_owned())
 }
@@ -734,29 +1048,24 @@ fn find_rust_fn_bodies<'a>(source: &'a str, canonical_fn: &str) -> Vec<(usize, &
     let bytes = source.as_bytes();
     let needle = canonical_fn.as_bytes();
     let mut results = Vec::new();
-    let mut idx = 0usize;
     let mut line_no = 1usize;
-    let mut in_string = false;
-    let mut escape_next = false;
 
-    while let Some(&b) = bytes.get(idx) {
-        if b == b'\n' {
-            line_no = line_no.saturating_add(1);
-        }
-        if in_string {
-            advance_string_state(b, &mut in_string, &mut escape_next);
-            idx = idx.saturating_add(1);
+    for token in RustLexer::new(bytes) {
+        if token.kind != RustTokenKind::Code {
+            if let Some(slice) = bytes.get(token.start..token.end) {
+                let newlines = slice.iter().filter(|byte| **byte == b'\n').count();
+                line_no = line_no.saturating_add(newlines);
+            }
             continue;
         }
-        if b == b'"' {
-            in_string = true;
-            idx = idx.saturating_add(1);
-            continue;
+        for idx in token.start..token.end {
+            if bytes.get(idx).copied() == Some(b'\n') {
+                line_no = line_no.saturating_add(1);
+            }
+            if let Some(body) = match_rust_fn_at(source, bytes, idx, needle) {
+                results.push((line_no, body));
+            }
         }
-        if let Some(body) = match_rust_fn_at(source, bytes, idx, needle) {
-            results.push((line_no, body));
-        }
-        idx = idx.saturating_add(1);
     }
     results
 }
@@ -891,18 +1200,20 @@ fn leading_spaces(line: &str) -> usize {
 }
 
 fn count_net_delims(line: &str, open: u8, close: u8) -> isize {
+    let bytes = line.as_bytes();
     let mut net = 0isize;
-    let mut in_string = false;
-    let mut escape_next = false;
-    for b in line.bytes() {
-        if in_string {
-            advance_string_state(b, &mut in_string, &mut escape_next);
-        } else if b == b'"' {
-            in_string = true;
-        } else if b == open {
-            net = net.saturating_add(1);
-        } else if b == close {
-            net = net.saturating_sub(1);
+    for token in NickelLexer::new(bytes) {
+        if token.kind != NickelTokenKind::Code {
+            continue;
+        }
+        if let Some(slice) = bytes.get(token.start..token.end) {
+            for &b in slice {
+                if b == open {
+                    net = net.saturating_add(1);
+                } else if b == close {
+                    net = net.saturating_sub(1);
+                }
+            }
         }
     }
     net
@@ -971,41 +1282,37 @@ fn evaluate_nickel_contract_constraints(
 fn extract_numeric_comparisons(text: &str) -> Vec<(BoundOp, usize)> {
     let bytes = text.as_bytes();
     let mut out = Vec::new();
-    let mut idx = 0usize;
-    let mut in_string = false;
-    let mut escape_next = false;
 
-    while let Some(&b) = bytes.get(idx) {
-        if in_string {
-            advance_string_state(b, &mut in_string, &mut escape_next);
-            idx = idx.saturating_add(1);
+    for token in NickelLexer::new(bytes) {
+        if token.kind != NickelTokenKind::Code {
             continue;
         }
-        if b == b'"' {
-            in_string = true;
-            idx = idx.saturating_add(1);
-            continue;
+        let mut idx = token.start;
+        while idx < token.end {
+            let Some(&b) = bytes.get(idx) else {
+                break;
+            };
+            let (op, step) = match_bound_op(bytes, idx, b);
+            if let Some(bound_op) = op {
+                let mut cursor = idx.saturating_add(step);
+                while cursor < token.end && bytes.get(cursor).is_some_and(u8::is_ascii_whitespace) {
+                    cursor = cursor.saturating_add(1);
+                }
+                let num_start = cursor;
+                while cursor < token.end && bytes.get(cursor).is_some_and(u8::is_ascii_digit) {
+                    cursor = cursor.saturating_add(1);
+                }
+                if cursor > num_start
+                    && let Some(num_str) = text.get(num_start..cursor)
+                    && let Ok(val) = num_str.parse::<usize>()
+                {
+                    out.push((bound_op, val));
+                    idx = cursor;
+                    continue;
+                }
+            }
+            idx = idx.saturating_add(step);
         }
-        let (op, step) = match_bound_op(bytes, idx, b);
-        if let Some(bound_op) = op {
-            let mut cursor = idx.saturating_add(step);
-            while bytes.get(cursor).is_some_and(u8::is_ascii_whitespace) {
-                cursor = cursor.saturating_add(1);
-            }
-            let num_start = cursor;
-            while bytes.get(cursor).is_some_and(u8::is_ascii_digit) {
-                cursor = cursor.saturating_add(1);
-            }
-            if cursor > num_start
-                && let Some(num_str) = text.get(num_start..cursor)
-                && let Ok(val) = num_str.parse::<usize>()
-            {
-                out.push((bound_op, val));
-                idx = cursor;
-                continue;
-            }
-        }
-        idx = idx.saturating_add(step);
     }
     out
 }
@@ -1156,5 +1463,248 @@ mod tests {
         assert!(matches_scope_glob("./src/lib.rs", "**/*.rs"));
         assert!(matches_scope_glob("src/lib.rs", "*.rs"));
         assert!(!matches_scope_glob("src/lib.ncl", "**/*.rs"));
+    }
+
+    #[test]
+    fn rust_lexer_handles_char_literals_lifetimes_and_cfg_test_boundaries() {
+        let pack = parse_mneme_compiled_guards_json(
+            r#"{
+                "schema": "mneme-compiled-guards.v1",
+                "rules": [
+                    {
+                        "rule_id": "ban.unwrap",
+                        "rule_blake3": "u001",
+                        "kind": "octet_tier0_pattern",
+                        "match_pattern": ".unwrap()",
+                        "severity": "error",
+                        "rationale": "Avoid panicking unwrap in production code"
+                    }
+                ]
+            }"#,
+        )
+        .expect("parse pack");
+
+        let src = r#"pub fn parse<'a>(input: &'a str) -> &'static str {
+    let q: u8 = b'"';
+    let open: char = '{';
+    let close: char = '}';
+    let esc_q: char = '\'';
+    let uni: char = '\u{1F600}';
+    let _ = (q, open, close, esc_q, uni, input);
+    "ok"
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn uses_braces_and_unwrap_in_test() {
+        let brace = '}';
+        let open = '{';
+        let quote = b'"';
+        let _ = (brace, open, quote);
+        let _ = Some(1).unwrap();
+    }
+}
+"#;
+        let hits = evaluate_compiled_mneme_guards(&pack, "src/parser.rs", src);
+        assert!(
+            hits.is_empty(),
+            "char literals/lifetimes before and inside #[cfg(test)] must not desync stripping: {hits:?}"
+        );
+    }
+
+    #[test]
+    fn rust_lexer_handles_raw_strings_trailing_backslash_and_nested_block_comments() {
+        let pack = parse_mneme_compiled_guards_json(
+            r#"{
+                "schema": "mneme-compiled-guards.v1",
+                "rules": [
+                    {
+                        "rule_id": "ban.unwrap",
+                        "rule_blake3": "u002",
+                        "kind": "octet_tier0_pattern",
+                        "match_pattern": ".unwrap()",
+                        "severity": "error",
+                        "rationale": "No unwrap"
+                    }
+                ]
+            }"#,
+        )
+        .expect("parse pack");
+
+        let src = concat!(
+            "pub fn paths() {\n",
+            "    let a = r#\"foo \"bar\" // baz .unwrap()\"#;\n",
+            "    let b = r\"C:\\\"; // .unwrap() in trailing line comment\n",
+            "    let c = br#\"bytes \"x\" .unwrap()\"#;\n",
+            "    let d = cr#\"cstr \"y\" .unwrap()\"#;\n",
+            "    /* outer /* nested .unwrap() */ still comment .unwrap() */\n",
+            "    let _ = (a, b, c, d);\n",
+            "    let live = Some(42).unwrap();\n",
+            "    let _ = live;\n",
+            "}\n",
+            "#[cfg(test)]\n",
+            "mod tests {\n",
+            "    fn t() { let _ = r\"C:\\\"; let _ = Some(1).unwrap(); }\n",
+            "}\n",
+        );
+
+        // Verify comment stripping preserved raw string contents verbatim.
+        let no_comments = strip_rust_comments(src);
+        assert!(
+            no_comments.contains("r#\"foo \"bar\" // baz .unwrap()\"#"),
+            "raw string interior must not be corrupted by comment stripper:\n{no_comments}"
+        );
+        assert!(
+            !no_comments.contains("trailing line comment"),
+            "comment after r\"C:\\\" must be stripped:\n{no_comments}"
+        );
+        assert!(
+            !no_comments.contains("still comment"),
+            "nested block comment must be stripped completely:\n{no_comments}"
+        );
+
+        let hits = evaluate_compiled_mneme_guards(&pack, "src/paths.rs", src);
+        assert_eq!(
+            hits.len(),
+            1,
+            "only the live production .unwrap() on line 8 should fire: {hits:?}"
+        );
+        assert_eq!(hits[0].line, 8);
+    }
+
+    #[test]
+    fn pattern_rule_skips_log_string_interiors_without_false_positives() {
+        let pack = parse_mneme_compiled_guards_json(
+            r#"{
+                "schema": "mneme-compiled-guards.v1",
+                "rules": [
+                    {
+                        "rule_id": "ban.unwrap",
+                        "rule_blake3": "u003",
+                        "kind": "octet_tier0_pattern",
+                        "match_pattern": ".unwrap()",
+                        "severity": "error",
+                        "rationale": "No unwrap"
+                    }
+                ]
+            }"#,
+        )
+        .expect("parse pack");
+
+        let src = "\
+pub fn warn_user() {
+    eprintln!(\"do not call .unwrap()\");
+    let raw_msg = r#\"never write foo.unwrap() in core\"#;
+    let _ = raw_msg;
+}
+";
+        let hits = evaluate_compiled_mneme_guards(&pack, "src/log.rs", src);
+        assert!(
+            hits.is_empty(),
+            "string literals mentioning .unwrap() must not false-positive: {hits:?}"
+        );
+
+        let with_live = format!("{src}pub fn bad() {{ let _ = Some(1).unwrap(); }}\n");
+        let live_hits = evaluate_compiled_mneme_guards(&pack, "src/log.rs", &with_live);
+        assert_eq!(live_hits.len(), 1, "{live_hits:?}");
+        assert_eq!(live_hits[0].line, 6);
+    }
+
+    #[test]
+    fn rust_fn_body_finder_survives_char_and_raw_string_literals() {
+        let pack = parse_mneme_compiled_guards_json(
+            r#"{
+                "schema": "mneme-compiled-guards.v1",
+                "rules": [
+                    {
+                        "rule_id": "drift.blake3",
+                        "rule_blake3": "d001",
+                        "kind": "vein_weaker_drift_rule",
+                        "canonical_fn": "is_blake3_hex",
+                        "required_guard_tokens": ["64", "is_ascii_lowercase"],
+                        "severity": "error",
+                        "rationale": "Require lowercase 64-hex"
+                    }
+                ]
+            }"#,
+        )
+        .expect("parse pack");
+
+        let src = concat!(
+            "pub const Q: u8 = b'\"';\n",
+            "pub const DOC: &str = r#\"fn is_blake3_hex(s: &str) -> bool { true }\"#;\n",
+            "pub fn is_blake3_hex<'a>(s: &'a str) -> bool {\n",
+            "    let _ = ('{', '}', b'\"');\n",
+            "    s.len() == 64\n",
+            "}\n",
+        );
+        let hits = evaluate_compiled_mneme_guards(&pack, "src/digest.rs", src);
+        assert_eq!(hits.len(), 1, "should find real fn on line 3 only: {hits:?}");
+        assert_eq!(hits[0].line, 3);
+    }
+
+    #[test]
+    fn sanitize_nickel_source_preserves_multiline_strings_and_strips_real_comments() {
+        let ncl = concat!(
+            "let script = m%\"\n",
+            "# not a comment\n",
+            "\"quoted\"\n",
+            "\"% in\n",
+            "# real comment with bad_fn()\n",
+            "let script2 = m%%\"\n",
+            "inner \"% still inside\n",
+            "# also not a comment\n",
+            "\"%% in\n",
+            "let live = bad_fn() # trailing real comment\n",
+            "in live\n",
+        );
+
+        let sanitized = sanitize_nickel_source(ncl);
+        assert!(
+            sanitized.contains("# not a comment"),
+            "hash inside m%\"...\"% must be preserved:\n{sanitized}"
+        );
+        assert!(
+            sanitized.contains("\"quoted\""),
+            "embedded quotes inside m%\"...\"% must be preserved:\n{sanitized}"
+        );
+        assert!(
+            sanitized.contains("# also not a comment"),
+            "hash inside m%%\"...\"%% must be preserved:\n{sanitized}"
+        );
+        assert!(
+            !sanitized.contains("real comment with bad_fn()"),
+            "real comment after m%\"...\"% must be stripped:\n{sanitized}"
+        );
+        assert!(
+            !sanitized.contains("trailing real comment"),
+            "trailing real comment after m%%\"...\"%% must be stripped:\n{sanitized}"
+        );
+
+        let pack = parse_mneme_compiled_guards_json(
+            r#"{
+                "schema": "mneme-compiled-guards.v1",
+                "rules": [
+                    {
+                        "rule_id": "ban.bad_fn",
+                        "rule_blake3": "n001",
+                        "kind": "forbidden_call_pattern",
+                        "match_pattern": "bad_fn()",
+                        "scope_glob": "**/*.ncl",
+                        "severity": "error",
+                        "rationale": "Disallow bad_fn in Nickel"
+                    }
+                ]
+            }"#,
+        )
+        .expect("parse pack");
+        let hits = evaluate_compiled_mneme_guards(&pack, "workflows/demo.ncl", ncl);
+        assert_eq!(
+            hits.len(),
+            1,
+            "only live bad_fn() on line 10 should fire (comment on line 5 stripped): {hits:?}"
+        );
+        assert_eq!(hits[0].line, 10);
     }
 }

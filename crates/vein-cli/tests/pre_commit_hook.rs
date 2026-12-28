@@ -1085,3 +1085,244 @@ fn pre_commit_emits_structured_remediation_hints_for_auto_fixable_and_manual_fin
     assert_eq!(leak_file["findings"][0]["auto_fixable"], false);
     assert!(leak_file["findings"][0].get("fix_command").is_none());
 }
+
+#[test]
+fn pre_commit_fails_closed_on_missing_env_mneme_guards_and_daemon_conflict() {
+    let temp = TempDir::new("env-mneme-fail-closed");
+    let repo = temp.path().join("repo");
+    let env_dir = temp.path().join("env");
+    fs::create_dir_all(repo.join("src")).expect("mkdir src");
+    fs::create_dir_all(env_dir.join(".cache/vein")).expect("mkdir .cache/vein");
+    git(&repo, &["init", "-q"]);
+
+    fs::write(
+        repo.join("src/clean.rs"),
+        "pub fn add(a: u32, b: u32) -> u32 { a.wrapping_add(b) }\n",
+    )
+    .expect("write clean.rs");
+    git(&repo, &["add", "src/clean.rs"]);
+
+    // Seed a valid ambient pack so a buggy fallthrough would silently succeed.
+    fs::write(
+        env_dir.join(".cache/vein/mneme-compiled-guards.json"),
+        serde_json::json!({
+            "schema": "mneme-compiled-guards.v1",
+            "compiled_blake3": "0000",
+            "source_playbook_entries": 0,
+            "rules": []
+        })
+        .to_string(),
+    )
+    .expect("write ambient pack");
+
+    let missing_pack = temp.path().join("does-not-exist-guards.json");
+
+    // 1. VEIN_MNEME_GUARDS pointing to a nonexistent file MUST fail closed instead of falling back to ambient.
+    let missing_out = vein_isolated_cmd(&env_dir)
+        .env("VEIN_MNEME_GUARDS", &missing_pack)
+        .args(["pre-commit", "--repo"])
+        .arg(&repo)
+        .args(["--no-fleet-index", "--json"])
+        .output()
+        .expect("run pre-commit with missing VEIN_MNEME_GUARDS");
+    assert!(
+        !missing_out.status.success(),
+        "missing VEIN_MNEME_GUARDS must fail closed: stdout={} stderr={}",
+        String::from_utf8_lossy(&missing_out.stdout),
+        String::from_utf8_lossy(&missing_out.stderr),
+    );
+    let missing_stderr = String::from_utf8_lossy(&missing_out.stderr);
+    assert!(
+        missing_stderr.contains("VEIN_MNEME_GUARDS"),
+        "expected VEIN_MNEME_GUARDS in error output, got: {missing_stderr}"
+    );
+
+    // 2. Non-empty VEIN_MNEME_GUARDS combined with explicit --daemon-socket MUST fail closed.
+    let sock_path = temp.path().join("explicit.sock");
+    let conflict_out = vein_isolated_cmd(&env_dir)
+        .env("VEIN_MNEME_GUARDS", &missing_pack)
+        .args(["pre-commit", "--repo"])
+        .arg(&repo)
+        .arg("--daemon-socket")
+        .arg(&sock_path)
+        .arg("--json")
+        .output()
+        .expect("run pre-commit with --daemon-socket and VEIN_MNEME_GUARDS");
+    assert!(
+        !conflict_out.status.success(),
+        "explicit --daemon-socket + VEIN_MNEME_GUARDS must fail closed"
+    );
+    let conflict_stderr = String::from_utf8_lossy(&conflict_out.stderr);
+    assert!(
+        conflict_stderr.contains("--daemon-socket") && conflict_stderr.contains("VEIN_MNEME_GUARDS"),
+        "expected conflict diagnostic naming --daemon-socket and VEIN_MNEME_GUARDS, got: {conflict_stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn guard_cli_matches_daemon_on_ambient_mneme_guards_and_honors_override_flags() {
+    let temp = TempDir::new("guard-mneme-parity");
+    let repo = temp.path().join("repo");
+    let env_dir = temp.path().join("env");
+    fs::create_dir_all(repo.join("src")).expect("mkdir src");
+    fs::create_dir_all(env_dir.join(".cache/vein")).expect("mkdir .cache/vein");
+    git(&repo, &["init", "-q"]);
+
+    let target_file = repo.join("src/exec.rs");
+    fs::write(
+        &target_file,
+        "pub fn run() { let _ = legacy_exec_call(\"id\"); }\n",
+    )
+    .expect("write exec.rs");
+
+    let ambient_guards = env_dir.join(".cache/vein/mneme-compiled-guards.json");
+    fs::write(
+        &ambient_guards,
+        serde_json::json!({
+            "schema": "mneme-compiled-guards.v1",
+            "compiled_blake3": "aaaa",
+            "source_playbook_entries": 1,
+            "rules": [{
+                "rule_id": "ban.legacy_exec_call",
+                "rule_blake3": "9999",
+                "kind": "forbidden_call_pattern",
+                "match_pattern": "legacy_exec_call(",
+                "scope_glob": "src/**/*.rs",
+                "replacement_hint": "Use SafeExecutable",
+                "severity": "error",
+                "rationale": "Disallow legacy_exec_call"
+            }]
+        })
+        .to_string(),
+    )
+    .expect("write ambient mneme guards");
+
+    // 1. Local `vein guard` auto-discovers ambient ~/.cache/vein/mneme-compiled-guards.json.
+    let local_out = vein_isolated_cmd(&env_dir)
+        .args(["guard"])
+        .arg(&target_file)
+        .args(["--repo"])
+        .arg(&repo)
+        .arg("--json")
+        .output()
+        .expect("run local vein guard");
+    assert!(
+        local_out.status.success(),
+        "local vein guard failed: stderr={}",
+        String::from_utf8_lossy(&local_out.stderr)
+    );
+    let local_json: serde_json::Value =
+        serde_json::from_slice(&local_out.stdout).expect("valid local guard json");
+    assert_eq!(local_json["mneme_guard_count"], 1, "{local_json:#}");
+    assert_eq!(
+        local_json["findings"][0]["mneme_rule_id"],
+        "ban.legacy_exec_call"
+    );
+
+    // 2. Resident `vein daemon` returns the exact same mneme_guard_count and rule_id.
+    let sock_path = temp.path().join("guard-parity.sock");
+    let child = vein_isolated_cmd(&env_dir)
+        .args(["daemon", "--socket"])
+        .arg(&sock_path)
+        .spawn()
+        .expect("spawn vein daemon");
+    let mut daemon_guard = ChildGuard(Some(child));
+    wait_for_daemon_ready(&sock_path);
+
+    let daemon_out = vein_isolated_cmd(&env_dir)
+        .args(["guard"])
+        .arg(&target_file)
+        .args(["--repo"])
+        .arg(&repo)
+        .args(["--daemon-socket"])
+        .arg(&sock_path)
+        .arg("--json")
+        .output()
+        .expect("run daemon vein guard");
+    assert!(
+        daemon_out.status.success(),
+        "daemon vein guard failed: stderr={}",
+        String::from_utf8_lossy(&daemon_out.stderr)
+    );
+    let daemon_json: serde_json::Value =
+        serde_json::from_slice(&daemon_out.stdout).expect("valid daemon guard json");
+    assert_eq!(
+        daemon_json["mneme_guard_count"], local_json["mneme_guard_count"],
+        "local and daemon vein guard must agree: local={local_json:#} daemon={daemon_json:#}"
+    );
+    assert_eq!(
+        daemon_json["findings"][0]["mneme_rule_id"],
+        local_json["findings"][0]["mneme_rule_id"]
+    );
+
+    // 3. `--no-mneme-guards` disables ambient discovery cleanly.
+    let no_guards_out = vein_isolated_cmd(&env_dir)
+        .args(["guard"])
+        .arg(&target_file)
+        .args(["--repo"])
+        .arg(&repo)
+        .args(["--no-mneme-guards", "--json"])
+        .output()
+        .expect("run vein guard --no-mneme-guards");
+    assert!(no_guards_out.status.success());
+    let no_guards_json: serde_json::Value =
+        serde_json::from_slice(&no_guards_out.stdout).expect("valid json");
+    assert_eq!(no_guards_json["mneme_guard_count"], 0, "{no_guards_json:#}");
+
+    // 4. Explicit `--mneme-guards` overrides ambient pack; missing VEIN_MNEME_GUARDS fails closed.
+    let custom_guards = temp.path().join("custom-guards.json");
+    fs::write(
+        &custom_guards,
+        serde_json::json!({
+            "schema": "mneme-compiled-guards.v1",
+            "compiled_blake3": "bbbb",
+            "source_playbook_entries": 1,
+            "rules": [{
+                "rule_id": "custom.rule",
+                "rule_blake3": "7777",
+                "kind": "forbidden_call_pattern",
+                "match_pattern": "legacy_exec_call(",
+                "severity": "warning",
+                "rationale": "Custom pack override"
+            }]
+        })
+        .to_string(),
+    )
+    .expect("write custom guards");
+    let custom_out = vein_isolated_cmd(&env_dir)
+        .args(["guard"])
+        .arg(&target_file)
+        .args(["--repo"])
+        .arg(&repo)
+        .args(["--mneme-guards"])
+        .arg(&custom_guards)
+        .arg("--json")
+        .output()
+        .expect("run vein guard --mneme-guards");
+    assert!(custom_out.status.success());
+    let custom_json: serde_json::Value =
+        serde_json::from_slice(&custom_out.stdout).expect("valid json");
+    assert_eq!(custom_json["mneme_guard_count"], 1, "{custom_json:#}");
+    assert_eq!(custom_json["findings"][0]["mneme_rule_id"], "custom.rule");
+
+    let missing_env = temp.path().join("nonexistent-env-guards.json");
+    let missing_guard_out = vein_isolated_cmd(&env_dir)
+        .env("VEIN_MNEME_GUARDS", &missing_env)
+        .args(["guard"])
+        .arg(&target_file)
+        .args(["--repo"])
+        .arg(&repo)
+        .arg("--json")
+        .output()
+        .expect("run vein guard with missing VEIN_MNEME_GUARDS");
+    assert!(
+        !missing_guard_out.status.success(),
+        "vein guard must fail closed when VEIN_MNEME_GUARDS points to nonexistent file"
+    );
+
+    let _ = send_unix_rpc(&sock_path, &serde_json::json!({"op": "shutdown"}));
+    if let Some(mut c) = daemon_guard.0.take() {
+        let _ = c.wait();
+    }
+}

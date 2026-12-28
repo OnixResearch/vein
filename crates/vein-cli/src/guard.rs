@@ -93,6 +93,15 @@ pub struct GuardArgs {
     #[arg(long, value_name = "PATH")]
     pub mneme_decisions: Option<PathBuf>,
 
+    /// Optional Mneme compiled guards JSON (`mneme-compiled-guards.v1`).
+    /// Falls back to `$VEIN_MNEME_GUARDS` or `~/.cache/vein/mneme-compiled-guards.json` if present.
+    #[arg(long, value_name = "PATH")]
+    pub mneme_guards: Option<PathBuf>,
+
+    /// Disable automatic ambient Mneme compiled guards discovery (`~/.cache/vein/mneme-compiled-guards.json`).
+    #[arg(long)]
+    pub no_mneme_guards: bool,
+
     /// Optional Valence proof-cache JSON (`valence.verification-cache.v1`;
     /// defaults to `$VEIN_VALENCE_CACHE` or `~/.cache/vein/valence-proof-cache.json` if present).
     #[arg(long, value_name = "PATH")]
@@ -741,8 +750,16 @@ pub fn run_guard(args: &GuardArgs) -> Result<(), String> {
     };
 
     // Fast path: forward to resident `vein daemon` over Unix socket when `--daemon-socket` is
-    // provided, falling back gracefully to local in-process evaluation on connection failure.
-    let mut report = if let Some(sock_path) = args.daemon_socket.as_deref() {
+    // provided and no local Mneme compiled-guard override is active, falling back gracefully
+    // to local in-process evaluation on connection failure.
+    let has_mneme_guard_override = args.no_mneme_guards
+        || args.mneme_guards.is_some()
+        || std::env::var_os("VEIN_MNEME_GUARDS").is_some_and(|v| !v.is_empty());
+    let mut report = if let Some(sock_path) = args
+        .daemon_socket
+        .as_deref()
+        .filter(|_| !has_mneme_guard_override)
+    {
         let abs_file = absolutize_for_daemon(&args.file);
         let mut req = serde_json::Map::new();
         req.insert("op".to_owned(), serde_json::json!("guard"));
@@ -785,6 +802,8 @@ pub fn run_guard(args: &GuardArgs) -> Result<(), String> {
             None => None,
         };
         let decisions = load_guard_mneme_decisions(args.mneme_decisions.as_deref())?;
+        let mneme_guards =
+            load_guard_mneme_guards(args.mneme_guards.as_deref(), args.no_mneme_guards)?;
         let fleet_index =
             load_guard_fleet_index_with_ca(args.fleet_index.as_deref(), ca_store.as_ref())?;
         let valence_cache =
@@ -802,7 +821,7 @@ pub fn run_guard(args: &GuardArgs) -> Result<(), String> {
             valence_cache: valence_cache.as_ref(),
             drift_probes: drift_probes.as_ref(),
             decisions: decisions.as_ref(),
-            mneme_guards: None,
+            mneme_guards: mneme_guards.as_ref(),
         };
         report = Some(evaluate_guard_in_memory(&eval_input)?);
     }
@@ -1066,6 +1085,49 @@ pub(crate) fn load_mneme_compiled_guards_strict(
         .map_err(|e| format!("failed to read Mneme compiled guards {}: {e}", path.display()))?;
     parse_mneme_compiled_guards_json(&text)
         .map_err(|e| format!("invalid Mneme compiled guards {}: {e}", path.display()))
+}
+
+pub(crate) fn load_guard_mneme_guards_with_env(
+    explicit: Option<&Path>,
+    no_mneme_guards: bool,
+    env_mneme_guards: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> Result<Option<CompiledMnemeGuardPack>, String> {
+    if no_mneme_guards {
+        return Ok(None);
+    }
+    if let Some(path) = explicit {
+        return load_mneme_compiled_guards_strict(path).map(Some);
+    }
+    if let Some(env_path) = env_mneme_guards.filter(|v| !v.is_empty()) {
+        let path = PathBuf::from(env_path);
+        return load_mneme_compiled_guards_strict(&path)
+            .map(Some)
+            .map_err(|e| format!("VEIN_MNEME_GUARDS: {e}"));
+    }
+    if let Some(home_dir) = home.filter(|h| !h.is_empty()) {
+        let ambient = PathBuf::from(home_dir).join(".cache/vein/mneme-compiled-guards.json");
+        if ambient.is_file()
+            && let Ok(pack) = load_mneme_compiled_guards_strict(&ambient)
+        {
+            return Ok(Some(pack));
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) fn load_guard_mneme_guards(
+    explicit: Option<&Path>,
+    no_mneme_guards: bool,
+) -> Result<Option<CompiledMnemeGuardPack>, String> {
+    let env_val = std::env::var_os("VEIN_MNEME_GUARDS");
+    let home = std::env::var_os("HOME");
+    load_guard_mneme_guards_with_env(
+        explicit,
+        no_mneme_guards,
+        env_val.as_deref(),
+        home.as_deref(),
+    )
 }
 
 fn check_guard_mneme_compiled(
@@ -2454,12 +2516,13 @@ fn emit_guard_report(report: &GuardReport, json: bool) -> Result<(), String> {
     } else {
         writeln!(
             out,
-            "vein guard [{}]: {} finding(s) ({} duplicate, {} weaker-drift, {} effect-leak, {}ms)",
+            "vein guard [{}]: {} finding(s) ({} duplicate, {} weaker-drift, {} effect-leak, {} mneme-guard, {}ms)",
             report.file,
             report.findings.len(),
             report.duplicate_count,
             report.weaker_drift_count,
             report.effect_leak_count,
+            report.mneme_guard_count,
             report.elapsed_ms
         )
         .map_err(|e| format!("failed to write output: {e}"))?;
@@ -2485,6 +2548,10 @@ fn emit_guard_report(report: &GuardReport, json: bool) -> Result<(), String> {
                     .map_err(|e| format!("failed to write output: {e}"))?;
             }
             if let Some(hint) = &f.onix_replacement_hint {
+                writeln!(out, "    hint: {hint}")
+                    .map_err(|e| format!("failed to write output: {e}"))?;
+            }
+            if let Some(hint) = &f.mneme_replacement_hint {
                 writeln!(out, "    hint: {hint}")
                     .map_err(|e| format!("failed to write output: {e}"))?;
             }
