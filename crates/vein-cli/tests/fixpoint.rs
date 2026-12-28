@@ -162,7 +162,11 @@ impl TempRepo {
         ));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(path.join("src")).expect("create src dir");
-        fs::write(path.join("Cargo.toml"), MINIMAL_CARGO_TOML).expect("write Cargo.toml");
+        let cargo_toml = MINIMAL_CARGO_TOML.replace(
+            "vein-fixpoint-fixture",
+            &format!("vein-fixpoint-fixture-{}-{id}", std::process::id()),
+        );
+        fs::write(path.join("Cargo.toml"), cargo_toml).expect("write Cargo.toml");
         fs::write(path.join("src/lib.rs"), lib_rs).expect("write src/lib.rs");
         Self(path)
     }
@@ -754,7 +758,7 @@ pub fn collect_alpha_lines(items: &[&str], header: &str) -> Vec<String> {
     }
     for item in items {
         if item.starts_with("alpha:") && item.len() > 6 {
-            out.push(item.to_owned());
+            out.push((*item).to_owned());
         }
     }
     out.sort();
@@ -767,7 +771,7 @@ pub fn count_beta_lines(entries: &[&str], bonus: usize, scale: usize) -> usize {
     let baseline = bonus.wrapping_mul(scale).wrapping_add(13);
     for entry in entries {
         if entry.starts_with("beta:") && entry.len() > 6 {
-            buf.push(entry.to_owned());
+            buf.push((*entry).to_owned());
         }
     }
     let chars: usize = buf.iter().map(|s| s.len()).sum();
@@ -824,6 +828,12 @@ pub fn macro_block_b(vals: &[u64]) -> usize {
         "expected derived-local while loop helper:\n{final_src}"
     );
     assert!(
+        final_src.contains("while *idx < tokens.len()")
+            && final_src.contains("tokens[*idx] == b','")
+            && !final_src.contains("(*idx)"),
+        "expected clean `*idx` derefs with zero unused_parens:\n{final_src}"
+    );
+    assert!(
         final_src.contains("fn collect_alpha_lines_block_shared(")
             && final_src.contains("param_0: &'static str")
             && final_src.contains("item.starts_with(param_0)"),
@@ -833,5 +843,139 @@ pub fn macro_block_b(vals: &[u64]) -> usize {
     assert!(
         final_src.contains("format!(\"a:{v}\")") && final_src.contains("format!(\"b:{w}\")"),
         "macro-containing blocks must not be unsafely extracted:\n{final_src}"
+    );
+
+    // Real compiler gate under `-D warnings` must pass with 0 warnings (including unused_parens).
+    let check = Command::new("cargo")
+        .args(["check", "--manifest-path"])
+        .arg(repo.path().join("Cargo.toml"))
+        .env("RUSTFLAGS", "-D warnings")
+        .output()
+        .expect("run cargo check -D warnings");
+    assert!(
+        check.status.success(),
+        "extracted crate must compile cleanly under -D warnings:\n{}\n--- src/lib.rs ---\n{final_src}",
+        describe(&check)
+    );
+}
+
+#[test]
+fn fixpoint_extract_blocks_mut_ref_and_slice_vec_inference_compile_with_deny_warnings() {
+    let src = r#"#![deny(warnings)]
+
+pub fn scan_str_delimited(text: &str, pos: usize) -> usize {
+    let bytes = text.as_bytes();
+    let delim = bytes[pos];
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if bytes[idx] == delim || bytes[idx] == b';' {
+            break;
+        }
+        idx += 1;
+    }
+    let next_start = idx + 1;
+    let mut end = next_start;
+    while end < bytes.len() {
+        if bytes[end] == delim || bytes[end] == b';' {
+            break;
+        }
+        end += 1;
+    }
+    end
+}
+
+pub fn count_vec_head_owned(buf: Vec<u8>, tag: &str) -> Vec<u64> {
+    let slice = buf.as_slice();
+    let head = buf[0];
+    let mut hits = 0usize;
+    let mut sum = 0u64;
+    for b in slice {
+        if *b == head {
+            hits += 1;
+            sum = sum.wrapping_add((*b as u64).wrapping_add(hits as u64));
+        }
+    }
+    let mut result = Vec::new();
+    if !tag.is_empty() {
+        result.push(tag.len() as u64);
+    }
+    result.push(hits as u64);
+    result.push(sum);
+    result.sort();
+    result.dedup();
+    result
+}
+
+pub fn count_vec_head_ref(data: &Vec<u8>, bonus: usize, scale: usize) -> usize {
+    let view = data.as_slice();
+    let first = data.as_slice()[0];
+    let mut total = 0usize;
+    let mut acc = 0u64;
+    let baseline = bonus.wrapping_mul(scale).wrapping_add(17);
+    for byte in view {
+        if *byte == first {
+            total += 1;
+            acc = acc.wrapping_add((*byte as u64).wrapping_add(total as u64));
+        }
+    }
+    let adjusted = baseline.saturating_add(total).saturating_add(data.len());
+    adjusted ^ (acc as usize)
+}
+"#;
+    let repo = TempRepo::new("extract-blocks-deny-warnings", src);
+    let repo_s = repo.path().to_str().expect("utf8 path");
+
+    let out = run_vein(&[
+        "--min-tokens",
+        "10",
+        "--extract",
+        "--extract-blocks",
+        "--parameterize",
+        "--apply",
+        "--fixpoint",
+        "--verify",
+        "--json",
+        repo_s,
+    ]);
+    assert!(out.status.success(), "{}", describe(&out));
+
+    let payload: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("parse deny-warnings JSON");
+    assert_eq!(payload["fixpoint_status"], "converged", "{payload}");
+    assert_eq!(payload["total_plans_rolled_back"], 0, "{payload}");
+    assert!(
+        payload["total_plans_applied"].as_u64().unwrap() >= 2,
+        "expected both as_bytes/index and as_slice/Vec-index block pairs to extract: {payload}"
+    );
+
+    let final_src = repo.read_lib();
+    assert!(
+        final_src.contains("fn scan_str_delimited_block_shared("),
+        "expected str::as_bytes + bytes[pos] helper:\n{final_src}"
+    );
+    assert!(
+        final_src.contains("fn count_vec_head_owned_block_shared("),
+        "expected Vec::as_slice + buf[0] helper:\n{final_src}"
+    );
+    assert!(
+        final_src.contains("while *idx < bytes.len()")
+            && final_src.contains("bytes[*idx] == delim")
+            && final_src.contains("*hits as u64")
+            && final_src.contains("*sum = (*sum).wrapping_add(")
+            && !final_src.contains("(*idx)")
+            && !final_src.contains("(*hits)"),
+        "expected context-aware deref rewriting with zero unused_parens:\n{final_src}"
+    );
+
+    let check = Command::new("cargo")
+        .args(["check", "--manifest-path"])
+        .arg(repo.path().join("Cargo.toml"))
+        .env("RUSTFLAGS", "-D warnings")
+        .output()
+        .expect("run cargo check -D warnings");
+    assert!(
+        check.status.success(),
+        "extracted crate with #![deny(warnings)] must compile cleanly under -D warnings:\n{}\n--- src/lib.rs ---\n{final_src}",
+        describe(&check)
     );
 }

@@ -165,8 +165,9 @@ impl CapturedVar {
 pub struct BlockDataflow {
     /// Captured free variables in first-use order.
     pub captures: Vec<CapturedVar>,
-    /// Source rewrites turning the block into the helper body (`x` -> `(*x)` for `&mut`
-    /// captures, `&x` -> `x` for `&T` captures).
+    /// Source rewrites turning the block into the helper body (`x` -> `*x` or `(*x)` for
+    /// `&mut` captures depending on enclosing operator precedence, `&x` -> `x` for `&T`
+    /// captures).
     rewrites: Vec<(PosSpan, String)>,
 }
 
@@ -204,12 +205,34 @@ enum UseCtx {
     OtherMethod,
     IndexBase,
     FieldBase,
+    /// Callee expression of a function call `x(args)`.
+    CallFunc,
+    /// Operand of the postfix `?` operator `x?` (inside a closure).
+    TryExpr,
     RefShared,
     RefMut,
     /// Direct left-hand side of `=` or a compound assignment.
     AssignTarget,
     /// Struct literal field shorthand `S { x }`.
     Shorthand,
+}
+
+impl UseCtx {
+    /// Whether dereferencing a `&mut` capture in this syntactic position requires
+    /// parentheses (`(*x)`) because the enclosing postfix operator binds tighter than
+    /// prefix `*`.
+    fn needs_deref_parens(self) -> bool {
+        matches!(
+            self,
+            Self::ReadMethod
+                | Self::MutMethod
+                | Self::OtherMethod
+                | Self::IndexBase
+                | Self::FieldBase
+                | Self::CallFunc
+                | Self::TryExpr
+        )
+    }
 }
 
 struct Occurrence {
@@ -386,6 +409,11 @@ impl<'ast> Visit<'ast> for BlockScan {
         syn::visit::visit_expr_field(self, node);
     }
 
+    fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
+        self.mark(&node.func, UseCtx::CallFunc);
+        syn::visit::visit_expr_call(self, node);
+    }
+
     fn visit_expr_reference(&mut self, node: &'ast syn::ExprReference) {
         if node.mutability.is_some() {
             self.mark(&node.expr, UseCtx::RefMut);
@@ -464,6 +492,7 @@ impl<'ast> Visit<'ast> for BlockScan {
         if self.closure_depth == 0 {
             self.reject("block contains a `?` early exit".to_owned());
         }
+        self.mark(&node.expr, UseCtx::TryExpr);
         syn::visit::visit_expr_try(self, node);
     }
 
@@ -716,6 +745,15 @@ fn is_unsuffixed_int_lit(expr: &syn::Expr) -> bool {
     }
 }
 
+fn is_nonneg_unsuffixed_int_lit(expr: &syn::Expr) -> bool {
+    match expr {
+        syn::Expr::Lit(l) => matches!(&l.lit, syn::Lit::Int(i) if i.suffix().is_empty()),
+        syn::Expr::Paren(p) => is_nonneg_unsuffixed_int_lit(&p.expr),
+        syn::Expr::Group(g) => is_nonneg_unsuffixed_int_lit(&g.expr),
+        _ => false,
+    }
+}
+
 fn is_unsuffixed_float_lit(expr: &syn::Expr) -> bool {
     match expr {
         syn::Expr::Lit(l) => matches!(&l.lit, syn::Lit::Float(f) if f.suffix().is_empty()),
@@ -728,15 +766,97 @@ fn is_unsuffixed_float_lit(expr: &syn::Expr) -> bool {
     }
 }
 
+/// If `canon` is a shared reference to a slice (`&[T]`, `&'static [T]`, `&&[T]`), return `T`.
+fn slice_elem_type(canon: &str) -> Option<syn::Type> {
+    let ty: syn::Type = syn::parse_str(canon).ok()?;
+    let mut inner = &ty;
+    let mut saw_ref = false;
+    loop {
+        match inner {
+            syn::Type::Paren(p) => inner = &p.elem,
+            syn::Type::Group(g) => inner = &g.elem,
+            syn::Type::Reference(r) if r.mutability.is_none() => {
+                saw_ref = true;
+                inner = &r.elem;
+            }
+            _ => break,
+        }
+    }
+    if !saw_ref {
+        return None;
+    }
+    match inner {
+        syn::Type::Slice(s) => Some((*s.elem).clone()),
+        _ => None,
+    }
+}
+
+/// If `canon` is `Vec<T>` (or a shared reference `&Vec<T>`, optionally `std::vec::Vec<T>` /
+/// `alloc::vec::Vec<T>`), return `T`.
+fn vec_elem_type(canon: &str) -> Option<syn::Type> {
+    let ty: syn::Type = syn::parse_str(canon).ok()?;
+    let mut inner = &ty;
+    loop {
+        match inner {
+            syn::Type::Paren(p) => inner = &p.elem,
+            syn::Type::Group(g) => inner = &g.elem,
+            syn::Type::Reference(r) if r.mutability.is_none() => inner = &r.elem,
+            _ => break,
+        }
+    }
+    let syn::Type::Path(p) = inner else {
+        return None;
+    };
+    if p.qself.is_some() {
+        return None;
+    }
+    let segs: Vec<&syn::PathSegment> = p.path.segments.iter().collect();
+    let last = *segs.last()?;
+    if last.ident != "Vec" {
+        return None;
+    }
+    if segs.len() == 1 {
+        if p.path.leading_colon.is_some() {
+            return None;
+        }
+    } else {
+        let valid_prefix = segs.len() == 3
+            && matches!(segs[0].ident.to_string().as_str(), "std" | "alloc")
+            && segs[1].ident == "vec";
+        if !valid_prefix {
+            return None;
+        }
+    }
+    let syn::PathArguments::AngleBracketed(ab) = &last.arguments else {
+        return None;
+    };
+    if ab.args.len() != 1 {
+        return None;
+    }
+    match ab.args.first()? {
+        syn::GenericArgument::Type(elem) => Some(elem.clone()),
+        _ => None,
+    }
+}
+
 fn is_str_or_string_canon(canon: &str) -> bool {
-    matches!(canon, "String" | "& str" | "& 'static str" | "&str" | "&'static str")
+    matches!(
+        canon,
+        "String"
+            | "& String"
+            | "& 'static String"
+            | "& str"
+            | "& 'static str"
+            | "&str"
+            | "&'static str"
+    )
 }
 
 fn is_len_container_canon(canon: &str, kind: &TypeKind) -> bool {
     *kind == TypeKind::OwnedStd
         || is_str_or_string_canon(canon)
-        || canon.starts_with("& [")
-        || canon.starts_with("&[")
+        || slice_elem_type(canon).is_some()
+        || vec_elem_type(canon).is_some()
 }
 
 fn copy_prim_binding(canon: String) -> BindingType {
@@ -810,7 +930,24 @@ impl OuterBindings<'_> {
             syn::Expr::Path(_) => {
                 let name = direct_ident(expr)?.unraw().to_string();
                 let bt = self.active_binding(&name, at)?.ty.as_ref()?;
-                (bt.kind == TypeKind::Copy).then(|| bt.clone())
+                matches!(bt.kind, TypeKind::Copy | TypeKind::OwnedStd).then(|| bt.clone())
+            }
+            syn::Expr::Index(idx) => {
+                let index_is_usize = is_nonneg_unsuffixed_int_lit(&idx.index)
+                    || self
+                        .infer_expr_type(&idx.index, at)
+                        .is_some_and(|t| t.canon == "usize");
+                if !index_is_usize {
+                    return None;
+                }
+                let base = self.infer_expr_type(&idx.expr, at)?;
+                let elem = slice_elem_type(&base.canon).or_else(|| vec_elem_type(&base.canon))?;
+                let kind = classify_type(&elem, self.forbidden);
+                matches!(kind, TypeKind::Copy | TypeKind::OwnedStd).then(|| BindingType {
+                    canon: elem.to_token_stream().to_string(),
+                    span: None,
+                    kind,
+                })
             }
             syn::Expr::Binary(b) => {
                 use syn::BinOp as O;
@@ -877,6 +1014,24 @@ impl OuterBindings<'_> {
                         }
                         "as_bytes" if is_str_or_string_canon(&recv.canon) => {
                             Some(copy_prim_binding("& [u8]".to_owned()))
+                        }
+                        "as_slice" => {
+                            let elem = vec_elem_type(&recv.canon)?;
+                            let slice_ty = syn::Type::Reference(syn::TypeReference {
+                                and_token: Default::default(),
+                                lifetime: None,
+                                mutability: None,
+                                elem: Box::new(syn::Type::Slice(syn::TypeSlice {
+                                    bracket_token: Default::default(),
+                                    elem: Box::new(elem),
+                                })),
+                            });
+                            let kind = classify_type(&slice_ty, self.forbidden);
+                            (kind == TypeKind::Copy).then(|| BindingType {
+                                canon: slice_ty.to_token_stream().to_string(),
+                                span: None,
+                                kind,
+                            })
                         }
                         "to_owned" | "to_string"
                             if is_str_or_string_canon(&recv.canon)
@@ -1294,15 +1449,25 @@ pub fn analyze_block_dataflow(
                     if !copy {
                         return moved();
                     }
-                    rewrites.push((occ.span, format!("{name}: (*{name})")));
+                    rewrites.push((occ.span, format!("{name}: *{name}")));
                 }
-                (CaptureMode::MutRef, UseCtx::Value | UseCtx::OtherMethod | UseCtx::FieldBase)
-                    if !copy =>
-                {
+                (
+                    CaptureMode::MutRef,
+                    UseCtx::Value
+                    | UseCtx::OtherMethod
+                    | UseCtx::FieldBase
+                    | UseCtx::CallFunc
+                    | UseCtx::TryExpr,
+                ) if !copy => {
                     return moved();
                 }
-                (CaptureMode::MutRef, _) => {
-                    rewrites.push((occ.span, format!("(*{name})")));
+                (CaptureMode::MutRef, ctx) => {
+                    let text = if ctx.needs_deref_parens() {
+                        format!("(*{name})")
+                    } else {
+                        format!("*{name}")
+                    };
+                    rewrites.push((occ.span, text));
                 }
                 (CaptureMode::SharedRef, UseCtx::ReadMethod | UseCtx::IndexBase) => {}
                 (CaptureMode::SharedRef, UseCtx::RefShared) => {
@@ -1472,7 +1637,16 @@ fn helper_body(
             if s < block.0 || e > block.1 {
                 return Err("capture rewrite leaves the block".to_owned());
             }
-            Ok((s - block.0, e - block.0, text.clone()))
+            // Guard against `/` immediately before `x` (e.g. `a/x` -> `a/*x` block comment).
+            let replacement = if text.starts_with('*')
+                && s > 0
+                && src.as_bytes().get(s - 1) == Some(&b'/')
+            {
+                format!(" {text}")
+            } else {
+                text.clone()
+            };
+            Ok((s - block.0, e - block.0, replacement))
         })
         .collect::<Result<Vec<_>, String>>()?;
     if let Some(au) = literal_au {
@@ -2084,11 +2258,289 @@ fn scan_spans(tokens: &[u8]) -> usize {
             "{}",
             ex.helper
         );
+        assert!(
+            ex.helper.contains("while *idx < tokens.len()")
+                && ex.helper.contains("if tokens[*idx] == b','")
+                && ex.helper.contains("*idx += 1;")
+                && !ex.helper.contains("(*idx)"),
+            "expected clean `*idx` without unused parens:\n{}",
+            ex.helper
+        );
         assert_eq!(ex.left_call, "scan_spans_block_shared(&mut idx, tokens)");
         assert_eq!(
             ex.right_call,
             "scan_spans_block_shared(&mut body_end, tokens)"
         );
+    }
+
+    #[test]
+    fn mut_deref_rewrites_omit_unused_parens_and_keep_required_postfix_parens() {
+        let src = "\
+struct Mark {
+    idx: usize,
+}
+
+fn sink(_n: usize, _r: &Vec<u8>, _m: &mut Vec<u8>) {}
+
+fn parse_a(tokens: &[u8]) -> usize {
+    let mut idx = 0usize;
+    let mut sum = 1u64;
+    let mut out = Vec::<u8>::new();
+    while idx < tokens.len() {
+        let b = tokens[idx];
+        let next = idx + 1;
+        let wide = idx as u64;
+        let q = 10/idx;
+        let _mark = Mark { idx };
+        sum = sum.wrapping_add(wide.wrapping_add(b as u64).wrapping_add(q as u64));
+        out.push(b);
+        let _first = out[0];
+        sink(next, &out, &mut out);
+        idx += 1;
+    }
+    idx + sum as usize + out.len()
+}
+
+fn parse_b(bytes: &[u8]) -> usize {
+    let mut idx = 0usize;
+    let mut acc = 1u64;
+    let mut buf = Vec::<u8>::new();
+    while idx < bytes.len() {
+        let c = bytes[idx];
+        let step = idx + 1;
+        let wide = idx as u64;
+        let q = 10/idx;
+        let _mark = Mark { idx };
+        acc = acc.wrapping_add(wide.wrapping_add(c as u64).wrapping_add(q as u64));
+        buf.push(c);
+        let _first = buf[0];
+        sink(step, &buf, &mut buf);
+        idx += 1;
+    }
+    idx + acc as usize + buf.len()
+}
+";
+        let ex = plan(src, "parse_a", "parse_b", "while ").unwrap();
+        assert!(ex.helper.contains("while *idx < tokens.len()"), "{}", ex.helper);
+        assert!(ex.helper.contains("let b = tokens[*idx];"), "{}", ex.helper);
+        assert!(ex.helper.contains("let next = *idx + 1;"), "{}", ex.helper);
+        assert!(ex.helper.contains("let wide = *idx as u64;"), "{}", ex.helper);
+        assert!(
+            ex.helper.contains("let q = 10/ *idx;"),
+            "division without space must avoid `/*` comment:\n{}",
+            ex.helper
+        );
+        assert!(
+            ex.helper.contains("let _mark = Mark { idx: *idx };"),
+            "{}",
+            ex.helper
+        );
+        assert!(
+            ex.helper.contains("*sum = (*sum).wrapping_add("),
+            "method receiver must keep parens:\n{}",
+            ex.helper
+        );
+        assert!(
+            ex.helper.contains("(*out).push(b);"),
+            "mutating method receiver must keep parens:\n{}",
+            ex.helper
+        );
+        assert!(
+            ex.helper.contains("let _first = (*out)[0];"),
+            "index base must keep parens:\n{}",
+            ex.helper
+        );
+        assert!(
+            ex.helper.contains("sink(next, &*out, &mut *out);"),
+            "reborrows should emit `&*out` / `&mut *out`:\n{}",
+            ex.helper
+        );
+        assert!(
+            !ex.helper.contains("(*idx)"),
+            "value uses of `idx` must not emit unused parens:\n{}",
+            ex.helper
+        );
+    }
+
+    #[test]
+    fn inferred_slice_vec_indexing_as_bytes_and_as_slice_with_negative_controls() {
+        // 1. `String::as_bytes()` and `&str::as_bytes()` infer `&[u8]`, and `bytes[i]` infers `u8`.
+        let as_bytes_and_index = "\
+fn count_str(text: &str, pos: usize) -> usize {
+    let bytes = text.as_bytes();
+    let needle = bytes[pos];
+    let mut hits = 0usize;
+    for b in bytes {
+        if *b == needle {
+            hits += 1;
+        }
+    }
+    hits
+}
+
+fn count_string(owned: String, idx: usize) -> usize {
+    let raw = owned.as_bytes();
+    let target = raw[idx];
+    let mut total = 0usize;
+    for byte in raw {
+        if *byte == target {
+            total += 1;
+        }
+    }
+    total
+}
+";
+        let ex = plan(as_bytes_and_index, "count_str", "count_string", "for ").unwrap();
+        assert!(
+            ex.helper
+                .starts_with("fn count_str_block_shared(bytes: & [u8], needle: u8, hits: &mut usize) {"),
+            "{}",
+            ex.helper
+        );
+
+        // 2. `Vec::as_slice()`, `&Vec::as_slice()`, and `Vec<u8>` indexing `buf[0]` / `slice[i]`.
+        let as_slice_and_vec_index = "\
+fn scan_owned_vec(buf: Vec<u8>) -> usize {
+    let slice = buf.as_slice();
+    let first = buf[0];
+    let mut hits = 0usize;
+    for b in slice {
+        if *b == first {
+            hits += 1;
+        }
+    }
+    hits
+}
+
+fn scan_ref_vec(data: &Vec<u8>) -> usize {
+    let view = data.as_slice();
+    let head = data.as_slice()[0];
+    let mut total = 0usize;
+    for byte in view {
+        if *byte == head {
+            total += 1;
+        }
+    }
+    total
+}
+";
+        let ex = plan(
+            as_slice_and_vec_index,
+            "scan_owned_vec",
+            "scan_ref_vec",
+            "for ",
+        )
+        .unwrap();
+        assert!(
+            ex.helper
+                .starts_with("fn scan_owned_vec_block_shared(slice: & [u8], first: u8, hits: &mut usize) {"),
+            "{}",
+            ex.helper
+        );
+
+        // 3. Negative controls: range index, unknown index, negative literal, HashMap index,
+        //    unsupported element struct, and generic element type MUST all stay rejected.
+        let range_index = "\
+fn a(bytes: &[u8]) -> usize {
+    let sub = &bytes[0..2];
+    let mut s = 0usize;
+    for b in sub { s += *b as usize; }
+    s
+}
+fn b(raw: &[u8]) -> usize {
+    let part = &raw[0..2];
+    let mut t = 0usize;
+    for c in part { t += *c as usize; }
+    t
+}
+";
+        reject(range_index, "a", "b", "for ", "cannot be proven");
+
+        let unknown_index = "\
+fn pick() -> usize { 0 }
+fn a(bytes: &[u8]) -> usize {
+    let k = pick();
+    let target = bytes[k];
+    let mut s = 0usize;
+    for b in bytes { if *b == target { s += 1; } }
+    s
+}
+fn b(raw: &[u8]) -> usize {
+    let k = pick();
+    let want = raw[k];
+    let mut t = 0usize;
+    for c in raw { if *c == want { t += 1; } }
+    t
+}
+";
+        reject(unknown_index, "a", "b", "for ", "cannot be proven");
+
+        let neg_index = "\
+fn a(bytes: &[u8]) -> usize {
+    let target = bytes[-1];
+    let mut s = 0usize;
+    for b in bytes { if *b == target { s += 1; } }
+    s
+}
+fn b(raw: &[u8]) -> usize {
+    let want = raw[-1];
+    let mut t = 0usize;
+    for c in raw { if *c == want { t += 1; } }
+    t
+}
+";
+        reject(neg_index, "a", "b", "for ", "cannot be proven");
+
+        let map_index = "\
+use std::collections::HashMap;
+fn a(map: &HashMap<usize, u8>, bytes: &[u8]) -> usize {
+    let target = map[&0usize];
+    let mut s = 0usize;
+    for b in bytes { if *b == target { s += 1; } }
+    s
+}
+fn b(tbl: &HashMap<usize, u8>, raw: &[u8]) -> usize {
+    let want = tbl[&0usize];
+    let mut t = 0usize;
+    for c in raw { if *c == want { t += 1; } }
+    t
+}
+";
+        reject(map_index, "a", "b", "for ", "cannot be proven");
+
+        let custom_elem = "\
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Tag(u8);
+fn a(items: &[Tag]) -> usize {
+    let target = items[0];
+    let mut s = 0usize;
+    for x in items { if *x == target { s += 1; } }
+    s
+}
+fn b(vals: &[Tag]) -> usize {
+    let want = vals[0];
+    let mut t = 0usize;
+    for y in vals { if *y == want { t += 1; } }
+    t
+}
+";
+        reject(custom_elem, "a", "b", "for ", "cannot be proven");
+
+        let generic_elem = "\
+fn a<T: Copy + PartialEq>(items: &[T]) -> usize {
+    let target = items[0];
+    let mut s = 0usize;
+    for _ in 0..2usize { let _ = target; s += 1; }
+    s
+}
+fn b<T: Copy + PartialEq>(vals: &[T]) -> usize {
+    let want = vals[0];
+    let mut t = 0usize;
+    for _ in 0..2usize { let _ = want; t += 1; }
+    t
+}
+";
+        reject(generic_elem, "a", "b", "for ", "cannot be proven");
     }
 
     #[test]
