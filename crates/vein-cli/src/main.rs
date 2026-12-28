@@ -27,6 +27,7 @@ mod cache;
 mod cli;
 mod daemon;
 mod deps;
+mod fixpoint;
 mod git_diff;
 mod guard;
 mod kiln;
@@ -109,16 +110,19 @@ use crate::cache::{
     CacheKey, CacheStats, CachedDriftVerdict, DepCache, DriftProbeCache, ScanCache,
 };
 use crate::cli::{
-    BlockDetection, BlockExtractionMode, CacheOptions, CliArgs, CliMode, CreateSharedCrateMode,
-    CrossCrateMode, DepDelegationMode, DiffExplanation, ExtractMode, MethodExtractionMode,
-    OutputFormat, ParameterizeMode, PrivateInlineMode, RustExtraction, SemanticMode, VerifyMode,
-    validate_mode_flags,
+    BlockDetection, BlockExtractionMode, CacheMode, CacheOptions, CliArgs, CliMode,
+    CreateSharedCrateMode, CrossCrateMode, DepDelegationMode, DiffExplanation, ExtractMode,
+    FixpointMode, MethodExtractionMode, OutputFormat, ParameterizeMode, PrivateInlineMode,
+    RustExtraction, SemanticMode, VerifyMode, validate_mode_flags,
 };
 use crate::deps::{DepDepth, DepEcosystem, DepResolveOptions, DepsMode};
-use crate::render::{CratePlacements, EpistemicEmitPayload, LanguageCounts};
+use crate::fixpoint::{
+    FixpointPassSummary, FixpointStatus, FixpointSummary, action_block_key, snapshot_sources_blake3,
+};
+use crate::render::{CratePlacements, EpistemicEmitPayload, FixpointJsonInput, LanguageCounts};
 use crate::runner::{
     ActionOutcome, ActionStatus, ApplyCtx, ApplyEditsResult, ApplyEditsStatus, apply_edits_to_repo,
-    execute_plan,
+    execute_plan, execute_plan_with_verifier, with_verifier,
 };
 use crate::walk::{
     SourceFile, WalkOptions, bound_utf8_snippet, canonical_or_self, resolve_repo_name,
@@ -380,6 +384,14 @@ pub(crate) fn block_token_threshold(policy: BlockDetectionPolicy) -> Option<usiz
 }
 
 fn scan(cli: &CliArgs, file_cfg: &VeinFileConfig) -> Result<Scan, String> {
+    scan_with_cache(cli, file_cfg, cli.cache)
+}
+
+fn scan_with_cache(
+    cli: &CliArgs,
+    file_cfg: &VeinFileConfig,
+    cache_opts: CacheOptions,
+) -> Result<Scan, String> {
     let base = AnalysisConfig {
         cross_repo: cli.resolved_cross_repo_policy(),
         test_policy: TestPolicy::ExcludeTests,
@@ -422,7 +434,7 @@ fn scan(cli: &CliArgs, file_cfg: &VeinFileConfig) -> Result<Scan, String> {
 
     let repos = resolve_repo_names(&cli.repos)?;
     let cache_key = CacheKey::with_blocks(cfg.min_fn_tokens, cfg.min_file_tokens, min_block_tokens);
-    let mut cache = ScanCache::open(&cli.cache, cache_key)?;
+    let mut cache = ScanCache::open(&cache_opts, cache_key)?;
     let cross_repo = cfg.cross_repo;
     let dep_match_scope = cfg.dep_match_scope;
     let mut analyzer = Analyzer::new(cfg);
@@ -498,7 +510,7 @@ fn scan(cli: &CliArgs, file_cfg: &VeinFileConfig) -> Result<Scan, String> {
             // `ScanCache::open` already honored `--clear-cache` (including `vein/deps/`).
             let dep_cache = DepCache::open(&CacheOptions {
                 clear_first: false,
-                ..cli.cache
+                ..cache_opts
             })?;
             for dep in resolved.deps {
                 let role = match dep.depth {
@@ -576,7 +588,7 @@ fn scan(cli: &CliArgs, file_cfg: &VeinFileConfig) -> Result<Scan, String> {
     if let Some(e) = save_error {
         eprintln!("vein: warning: extraction cache not saved: {e}");
     }
-    if cli.cache.print_stats {
+    if cache_opts.print_stats {
         eprintln!(
             "vein: extraction cache: {} entries, {} hits, {} misses",
             stats.entries, stats.hits, stats.misses
@@ -5231,6 +5243,540 @@ pub(crate) fn configure_rayon_pool(jobs: Option<usize>) -> Result<(), String> {
     Ok(())
 }
 
+struct PlannedPass {
+    plan: ExtractionPlan,
+    original_sources: BTreeMap<SourceKey, String>,
+    non_rust_sources: BTreeMap<SourceKey, String>,
+}
+
+fn need_unit_graph(cli: &CliArgs) -> bool {
+    cli.deps != DepsMode::None
+        || cli.plan_shared_libs
+        || cli.emit_extract_dag.is_some()
+        || cli.features.cross_crate == CrossCrateMode::Enabled
+        || cli.features.delegate_deps == DepDelegationMode::Enabled
+        || cli.emit_cairn.is_some()
+}
+
+fn plan_pass_extractions(
+    cli: &CliArgs,
+    scan: &Scan,
+    sources: BTreeMap<SourceKey, String>,
+    unit_graph: Option<&UnitGraph>,
+) -> Result<PlannedPass, String> {
+    let extract_cfg = build_extract_config(cli, scan.read_only_repos.clone());
+    let mut manifests = BTreeMap::new();
+    // Non-Rust sources stay out of the Rust-only planner and rewriter: their clones remain
+    // in the report (and `--explain-diffs`) but are never auto-extracted.
+    let (non_rust_sources, mut original_sources): (BTreeMap<SourceKey, String>, _) = sources
+        .into_iter()
+        .partition(|((_, path), _)| is_non_rust_source(path));
+    if extract_cfg.cross_crate == CrossCrateExtraction::Enabled
+        || extract_cfg.create_shared_crate == CreateSharedCratePolicy::Enabled
+        || extract_cfg.delegate_to_deps == DepDelegationPolicy::Enabled
+    {
+        let walk_opts = WalkOptions {
+            include_tests: false,
+            excludes: scan.excludes.clone(),
+        };
+        for (repo, root) in &scan.repo_roots {
+            for (rel_path, text) in walk_cargo_manifests(root, &walk_opts)? {
+                let key = (repo.clone(), rel_path);
+                original_sources.insert(key.clone(), text.clone());
+                manifests.insert(key, text);
+            }
+        }
+    }
+    let mut plan = match cli.rust_extraction {
+        RustExtraction::Planned => plan_extractions_with_unit_graph(
+            &scan.report,
+            &original_sources,
+            &manifests,
+            unit_graph,
+            &extract_cfg,
+        ),
+        RustExtraction::Skipped => ExtractionPlan {
+            actions: Vec::new(),
+            manual_plans: Vec::new(),
+        },
+    };
+    label_non_rust_manual_plans(&mut plan);
+    plan_nickel(
+        cli,
+        &non_rust_sources,
+        &scan.repo_roots,
+        &extract_cfg.read_only_repos,
+        &mut original_sources,
+        &mut plan,
+    );
+    plan_lean(
+        cli,
+        &non_rust_sources,
+        &scan.repo_roots,
+        &extract_cfg.read_only_repos,
+        &mut original_sources,
+        &mut plan,
+    );
+    Ok(PlannedPass {
+        plan,
+        original_sources,
+        non_rust_sources,
+    })
+}
+
+fn build_writable_snapshot(
+    repo_roots: &BTreeMap<String, PathBuf>,
+    original_sources: &BTreeMap<SourceKey, String>,
+    non_rust_sources: &BTreeMap<SourceKey, String>,
+) -> BTreeMap<SourceKey, Vec<u8>> {
+    let mut files = BTreeMap::new();
+    for (key, text) in original_sources.iter().chain(non_rust_sources.iter()) {
+        if repo_roots.contains_key(&key.0) {
+            files.insert(key.clone(), text.as_bytes().to_vec());
+        }
+    }
+    files
+}
+
+fn run_fixpoint_extraction(
+    cli: &CliArgs,
+    file_cfg: &VeinFileConfig,
+    max_passes: usize,
+) -> Result<(), String> {
+    let mneme_decisions = load_mneme_decisions(cli)?;
+    let mut blocked_keys: BTreeSet<String> = BTreeSet::new();
+    let mut seen_repo_hashes: BTreeSet<String> = BTreeSet::new();
+    let mut modified_files: BTreeSet<SourceKey> = BTreeSet::new();
+    let mut pass_summaries: Vec<FixpointPassSummary> = Vec::new();
+    let mut cumulative_actions = Vec::new();
+    let mut cumulative_outcomes = Vec::new();
+    let mut total_plans_applied = 0usize;
+    let mut total_plans_rolled_back = 0usize;
+    let mut initial_clusters: Option<usize> = None;
+    let mut initial_non_ws_bytes: Option<usize> = None;
+    let mut fixpoint_status = FixpointStatus::Converged;
+    let mut final_scan: Option<Scan> = None;
+    let mut final_manual_plans = Vec::new();
+    let mut last_pass_mutated_disk = false;
+
+    let fresh_cache_opts = CacheOptions {
+        mode: CacheMode::Disabled,
+        print_stats: false,
+        clear_first: false,
+    };
+
+    with_verifier(&cli.verify_mode, |mut verifier| -> Result<(), String> {
+        for pass in 1..=max_passes {
+            let cache_opts = if pass == 1 {
+                cli.cache
+            } else {
+                fresh_cache_opts
+            };
+            let mut pass_scan = scan_with_cache(cli, file_cfg, cache_opts)?;
+            if let Some(diff_ranges) = resolve_diff_ranges_by_repo(cli, &pass_scan.repo_roots)? {
+                filter_report_by_diff(&mut pass_scan.report, &diff_ranges);
+            }
+            if let Some(filter) = mneme_decisions.as_ref() {
+                filter.filter_analysis_report(&mut pass_scan.report);
+            }
+            if initial_clusters.is_none() {
+                initial_clusters = Some(pass_scan.report.clusters.len());
+                initial_non_ws_bytes = Some(pass_scan.line_integrity.non_ws_bytes);
+            }
+
+            let unit_graph = if need_unit_graph(cli) {
+                Some(build_unit_graph(
+                    &pass_scan.cargo_metadata_json,
+                    &pass_scan.unit2nix_plans,
+                    &pass_scan.owned_repo_roots,
+                    &pass_scan.repo_roots,
+                    &pass_scan.excludes,
+                )?)
+            } else {
+                None
+            };
+
+            load_matched_dep_sources(
+                &pass_scan.report,
+                &pass_scan.dep_roots,
+                &mut pass_scan.sources,
+                cli.features.delegate_deps == DepDelegationMode::Enabled,
+            );
+
+            let pass_sources = std::mem::take(&mut pass_scan.sources);
+            let PlannedPass {
+                plan,
+                original_sources,
+                non_rust_sources,
+            } = plan_pass_extractions(cli, &pass_scan, pass_sources, unit_graph.as_ref())?;
+            final_manual_plans = plan.manual_plans;
+
+            let raw_planned = plan.actions.len();
+            let mut snapshot_files = build_writable_snapshot(
+                &pass_scan.repo_roots,
+                &original_sources,
+                &non_rust_sources,
+            );
+            let before_hash = snapshot_sources_blake3(&snapshot_files);
+            seen_repo_hashes.insert(before_hash.clone());
+
+            let mut active_actions = Vec::new();
+            let mut blocked_skipped = 0usize;
+            for action in plan.actions {
+                let key = action_block_key(&action);
+                if blocked_keys.contains(&key) {
+                    blocked_skipped += 1;
+                } else {
+                    active_actions.push((key, action));
+                }
+            }
+
+            if raw_planned == 0 {
+                pass_summaries.push(FixpointPassSummary {
+                    pass,
+                    planned: 0,
+                    applied: 0,
+                    rolled_back: 0,
+                    blocked_skipped: 0,
+                });
+                fixpoint_status = FixpointStatus::Converged;
+                pass_scan.sources = original_sources;
+                pass_scan.sources.extend(non_rust_sources);
+                final_scan = Some(pass_scan);
+                last_pass_mutated_disk = false;
+                break;
+            }
+
+            if active_actions.is_empty() {
+                pass_summaries.push(FixpointPassSummary {
+                    pass,
+                    planned: raw_planned,
+                    applied: 0,
+                    rolled_back: 0,
+                    blocked_skipped,
+                });
+                fixpoint_status = FixpointStatus::AllRemainingBlocked;
+                pass_scan.sources = original_sources;
+                pass_scan.sources.extend(non_rust_sources);
+                final_scan = Some(pass_scan);
+                last_pass_mutated_disk = false;
+                break;
+            }
+
+            let active_plan = ExtractionPlan {
+                actions: active_actions
+                    .iter()
+                    .map(|(_, action)| action.clone())
+                    .collect(),
+                manual_plans: Vec::new(),
+            };
+            check_non_cargo_verifiers(cli, &active_plan, &pass_scan.repo_roots)?;
+            let ctx = ApplyCtx {
+                repo_roots: &pass_scan.repo_roots,
+                original_sources: &original_sources,
+            };
+            let outcomes = execute_plan_with_verifier(
+                &active_plan,
+                cli.extract_mode,
+                verifier.as_deref_mut(),
+                &ctx,
+            );
+            if let Some(err) = rollback_failure(&outcomes) {
+                return Err(err);
+            }
+
+            let mut applied = 0usize;
+            let mut rolled_back = 0usize;
+            for ((key, mut action), mut outcome) in active_actions.into_iter().zip(outcomes) {
+                match &outcome.status {
+                    ActionStatus::AppliedVerified | ActionStatus::AppliedUnverified => {
+                        applied += 1;
+                        for edit in &action.edits {
+                            if let Some(root) = pass_scan.repo_roots.get(&edit.repo)
+                                && let Ok(disk_bytes) = fs::read(root.join(&edit.path))
+                            {
+                                let source_key = (edit.repo.clone(), edit.path.clone());
+                                let changed = snapshot_files
+                                    .get(&source_key)
+                                    .is_none_or(|prev| prev != &disk_bytes);
+                                if changed {
+                                    modified_files.insert(source_key.clone());
+                                    snapshot_files.insert(source_key, disk_bytes);
+                                }
+                            }
+                        }
+                    }
+                    ActionStatus::RolledBack(_) => {
+                        rolled_back += 1;
+                        blocked_keys.insert(key);
+                    }
+                    ActionStatus::Failed(_) => {
+                        blocked_keys.insert(key);
+                    }
+                    ActionStatus::DryRun | ActionStatus::RollbackFailed { .. } => {}
+                }
+                let pass_id = format!("p{pass}-{}", action.id);
+                action.id = pass_id.clone();
+                outcome.id = pass_id;
+                cumulative_actions.push(action);
+                cumulative_outcomes.push(outcome);
+            }
+
+            total_plans_applied += applied;
+            total_plans_rolled_back += rolled_back;
+            pass_summaries.push(FixpointPassSummary {
+                pass,
+                planned: raw_planned,
+                applied,
+                rolled_back,
+                blocked_skipped,
+            });
+
+            if applied == 0 {
+                fixpoint_status = FixpointStatus::AllRemainingBlocked;
+                pass_scan.sources = original_sources;
+                pass_scan.sources.extend(non_rust_sources);
+                final_scan = Some(pass_scan);
+                last_pass_mutated_disk = false;
+                break;
+            }
+
+            let after_hash = snapshot_sources_blake3(&snapshot_files);
+            if after_hash == before_hash {
+                fixpoint_status = FixpointStatus::Converged;
+                pass_scan.sources = original_sources;
+                pass_scan.sources.extend(non_rust_sources);
+                final_scan = Some(pass_scan);
+                last_pass_mutated_disk = false;
+                break;
+            }
+
+            if seen_repo_hashes.contains(&after_hash) {
+                fixpoint_status = FixpointStatus::AllRemainingBlocked;
+                last_pass_mutated_disk = true;
+                break;
+            }
+
+            if pass == max_passes {
+                fixpoint_status = FixpointStatus::MaxPassesReached;
+                last_pass_mutated_disk = true;
+                break;
+            }
+        }
+        Ok(())
+    })?;
+
+    let post_scan = match (last_pass_mutated_disk, final_scan) {
+        (false, Some(scan)) => scan,
+        _ => {
+            let mut rescan = scan_with_cache(cli, file_cfg, fresh_cache_opts)?;
+            if let Some(diff_ranges) = resolve_diff_ranges_by_repo(cli, &rescan.repo_roots)? {
+                filter_report_by_diff(&mut rescan.report, &diff_ranges);
+            }
+            if let Some(filter) = mneme_decisions.as_ref() {
+                filter.filter_analysis_report(&mut rescan.report);
+            }
+            if cli.features.explain_diffs == DiffExplanation::Hunks {
+                load_matched_dep_sources(
+                    &rescan.report,
+                    &rescan.dep_roots,
+                    &mut rescan.sources,
+                    cli.features.delegate_deps == DepDelegationMode::Enabled,
+                );
+            }
+            rescan
+        }
+    };
+
+    let final_clusters = post_scan.report.clusters.len();
+    let final_non_ws_bytes = post_scan.line_integrity.non_ws_bytes;
+    let fixpoint_summary = FixpointSummary {
+        fixpoint_status,
+        passes_executed: pass_summaries.len(),
+        total_plans_applied,
+        total_plans_rolled_back,
+        total_files_modified: modified_files.len(),
+        initial_clusters: initial_clusters.unwrap_or(final_clusters),
+        final_clusters,
+        initial_non_ws_bytes: initial_non_ws_bytes.unwrap_or(final_non_ws_bytes),
+        final_non_ws_bytes,
+        passes: pass_summaries,
+    };
+
+    let unit_graph = if need_unit_graph(cli) {
+        Some(build_unit_graph(
+            &post_scan.cargo_metadata_json,
+            &post_scan.unit2nix_plans,
+            &post_scan.owned_repo_roots,
+            &post_scan.repo_roots,
+            &post_scan.excludes,
+        )?)
+    } else {
+        None
+    };
+
+    let shared_lib_bundles = if let Some(ug) = unit_graph.as_ref()
+        && (cli.plan_shared_libs
+            || cli.emit_extract_dag.is_some()
+            || (cli.emit_cairn.is_some() && cli.deps != DepsMode::None))
+    {
+        Some(plan_shared_lib_bundles(
+            &post_scan.report,
+            &post_scan.sources,
+            ug,
+        ))
+    } else {
+        None
+    };
+    let output_bundles = shared_lib_bundles
+        .as_deref()
+        .filter(|_| cli.plan_shared_libs);
+
+    if let Some(out_path) = &cli.emit_mneme {
+        render::emit_mneme(cli, &post_scan.report, out_path)?;
+    }
+    if let Some(miner_out) = &cli.emit_mneme_miner {
+        render::emit_mneme_miner_report(cli, &post_scan.report, miner_out)?;
+    }
+    if let Some(baseline_out) = &cli.save_baseline {
+        let snapshot = BaselineSnapshot::from_report(&post_scan.report);
+        render::save_baseline(baseline_out, &snapshot)?;
+    }
+    if let Some(cairn_dir) = &cli.emit_cairn {
+        let proposals = if let Some(ug) = unit_graph.as_ref()
+            && (cli.plan_shared_libs || cli.deps != DepsMode::None)
+        {
+            emit_unit_graph_cairn_proposals(
+                &post_scan.report,
+                ug,
+                shared_lib_bundles.as_deref().unwrap_or(&[]),
+                cli.max_cairn_proposals,
+            )
+        } else {
+            let all_repos: BTreeSet<&str> = post_scan.repo_roots.keys().map(String::as_str).collect();
+            let graph = build_workspace_graph(&all_repos, &post_scan.repo_roots, &post_scan.excludes)?;
+            emit_cairn_proposals(&post_scan.report, Some(&graph), cli.max_cairn_proposals)
+        };
+        render::emit_cairn_dir(cairn_dir, &proposals)?;
+    }
+    if let Some(dag_dir) = &cli.emit_extract_dag
+        && let Some(ug) = unit_graph.as_ref()
+    {
+        let bundles = shared_lib_bundles.as_deref().unwrap_or(&[]);
+        let repo_root_strings: BTreeMap<String, String> = post_scan
+            .repo_roots
+            .iter()
+            .map(|(name, dir)| {
+                let resolved = post_scan
+                    .owned_repo_roots
+                    .get(name)
+                    .cloned()
+                    .unwrap_or_else(|| dir.to_string_lossy().into_owned());
+                (name.clone(), resolved)
+            })
+            .collect();
+        let dag_cfg = ExtractDagConfig {
+            max_bundles: cli.max_extract_bundles,
+            ..Default::default()
+        };
+        let dag_plan = build_extract_dag(
+            &post_scan.report,
+            &post_scan.sources,
+            ug,
+            bundles,
+            &repo_root_strings,
+            &dag_cfg,
+        );
+        render::emit_extract_dag_dir(dag_dir, &dag_plan)?;
+    }
+
+    let ratchet = if let Some(baseline_path) = &cli.baseline {
+        let text = fs::read_to_string(baseline_path)
+            .map_err(|e| format!("failed to read baseline {}: {e}", baseline_path.display()))?;
+        let baseline = BaselineSnapshot::from_json(&text)
+            .map_err(|e| format!("invalid baseline {}: {e}", baseline_path.display()))?;
+        Some(diff_against_baseline(
+            &baseline,
+            &post_scan.report,
+            &file_cfg.ratchet,
+        ))
+    } else {
+        None
+    };
+
+    let cumulative_plan = ExtractionPlan {
+        actions: cumulative_actions,
+        manual_plans: final_manual_plans,
+    };
+    let line_integrity_enforced = file_cfg.ratchet.has_line_integrity_checks();
+    let mut out = std::io::stdout().lock();
+    match cli.format {
+        OutputFormat::Sarif => {
+            return Err("--sarif cannot be combined with --extract/--apply".to_owned());
+        }
+        OutputFormat::Json => render::extraction_fixpoint_json(
+            &mut out,
+            &FixpointJsonInput {
+                mode: cli.extract_mode,
+                fixpoint: &fixpoint_summary,
+                report: &post_scan.report,
+                plan: &cumulative_plan,
+                outcomes: &cumulative_outcomes,
+                ratchet: ratchet.as_ref(),
+                shared_lib_bundles: output_bundles,
+            },
+        )?,
+        OutputFormat::Human => {
+            if !(cli.languages.len() == 1 && cli.languages.contains(&SourceLanguage::Rust)) {
+                render::human_language_summary(&mut out, &cli.languages, &post_scan.language_counts)?;
+            }
+            render::human_scan(&mut out, &post_scan.report, post_scan.cross_repo)?;
+            if cli.features.explain_diffs == DiffExplanation::Hunks {
+                render::human_diff_explanations(&mut out, &post_scan.report, &post_scan.sources)?;
+            }
+            render::human_workspace_placement(
+                &mut out,
+                &crate_placements(&post_scan.report, &post_scan.repo_roots, &post_scan.excludes)?,
+            )?;
+            if let Some(bundles) = output_bundles {
+                render::human_shared_lib_bundles(&mut out, bundles)?;
+            }
+            if let Some(diff) = &ratchet {
+                render::human_ratchet(&mut out, diff)?;
+            }
+            if line_integrity_enforced || !post_scan.line_integrity.passed {
+                render::human_line_integrity(&mut out, &post_scan.line_integrity)?;
+            }
+            render::human_extraction(
+                &mut out,
+                &cumulative_plan,
+                &cumulative_outcomes,
+                cli.extract_mode,
+            )?;
+            render::human_fixpoint(&mut out, &fixpoint_summary)?;
+        }
+    }
+    out.flush()
+        .map_err(|e| format!("failed to flush output: {e}"))?;
+
+    let mut failures = Vec::new();
+    if let Some(diff) = ratchet.as_ref()
+        && !diff.passed
+    {
+        failures.push(format!("baseline ratchet failed: {}", diff.summary));
+    }
+    if !post_scan.line_integrity.passed {
+        failures.push(format!(
+            "line-integrity ratchet failed: {}",
+            post_scan.line_integrity.summary
+        ));
+    }
+    if !failures.is_empty() {
+        return Err(failures.join("; "));
+    }
+    Ok(())
+}
+
 fn run(cli: &CliArgs) -> Result<(), String> {
     validate_mode_flags(cli)?;
     let mode = cli.resolve_mode()?;
@@ -5287,6 +5833,9 @@ fn run(cli: &CliArgs) -> Result<(), String> {
     }
 
     let file_cfg = load_file_config(cli)?;
+    if let FixpointMode::Enabled { max_passes } = cli.fixpoint {
+        return run_fixpoint_extraction(cli, &file_cfg, max_passes);
+    }
     let Scan {
         mut report,
         cross_repo,

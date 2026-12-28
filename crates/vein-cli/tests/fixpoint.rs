@@ -1,0 +1,528 @@
+//! End-to-end tests for iterative fixed-point extraction (`--fixpoint` / `--max-passes`).
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+const MINIMAL_CARGO_TOML: &str = r#"[package]
+name = "vein-fixpoint-fixture"
+version = "0.1.0"
+edition = "2024"
+"#;
+
+/// Pass 1 (`--inline-private`) redirects `helper_b` calls to `helper_a` and deletes `helper_b`.
+/// Only after `outer_two` calls `helper_a` instead of `helper_b` do `outer_one` and `outer_two`
+/// become strictly alpha-equivalent, unlocking Pass 2 delegation (`outer_two` -> `outer_one`).
+/// Pass 3 observes 0 remaining extractions and terminates with `converged`.
+const CASCADING_LIB_RS: &str = r#"fn helper_a(input: &[u8], salt: usize) -> usize {
+    let mut acc = salt.wrapping_add(7);
+    for b in input {
+        acc = acc.wrapping_mul(31).wrapping_add(*b as usize);
+    }
+    acc ^ (input.len().wrapping_mul(13))
+}
+
+fn helper_b(bytes: &[u8], seed: usize) -> usize {
+    let mut total = seed.wrapping_add(7);
+    for byte in bytes {
+        total = total.wrapping_mul(31).wrapping_add(*byte as usize);
+    }
+    total ^ (bytes.len().wrapping_mul(13))
+}
+
+pub fn outer_one(data: &[u8], label: &str) -> Result<usize, String> {
+    if label.is_empty() {
+        return Err("empty".to_owned());
+    }
+    let mixed = helper_a(data, label.len());
+    if mixed == 0 {
+        return Err("zero".to_owned());
+    }
+    let folded = mixed.wrapping_add(label.len().wrapping_mul(17));
+    Ok(folded ^ 0x55usize)
+}
+
+pub fn outer_two(raw: &[u8], tag: &str) -> Result<usize, String> {
+    if tag.is_empty() {
+        return Err("empty".to_owned());
+    }
+    let hashed = helper_b(raw, tag.len());
+    if hashed == 0 {
+        return Err("zero".to_owned());
+    }
+    let combined = hashed.wrapping_add(tag.len().wrapping_mul(17));
+    Ok(combined ^ 0x55usize)
+}
+"#;
+
+/// Single extractable duplicate pair for rollback / anti-loop tests.
+const SINGLE_PAIR_LIB_RS: &str = r#"pub fn verify_digest_alpha(input_bytes: &[u8], expected_hex: &str) -> Result<usize, String> {
+    let mut acc = 0usize;
+    for b in input_bytes {
+        acc = acc.wrapping_add((*b as usize).wrapping_mul(31));
+    }
+    if expected_hex.is_empty() {
+        return Err("empty".to_owned());
+    }
+    if acc == 0 {
+        return Err("zero".to_owned());
+    }
+    Ok(acc.wrapping_add(expected_hex.len()))
+}
+
+pub fn check_hash_beta(raw_data: &[u8], target_digest: &str) -> Result<usize, String> {
+    let mut total = 0usize;
+    for byte in raw_data {
+        total = total.wrapping_add((*byte as usize).wrapping_mul(31));
+    }
+    if target_digest.is_empty() {
+        return Err("empty".to_owned());
+    }
+    if total == 0 {
+        return Err("zero".to_owned());
+    }
+    Ok(total.wrapping_add(target_digest.len()))
+}
+"#;
+
+/// Two independent exact clone pairs (`good_*` and `bad_*`) for selective rollback + blocking.
+const TWO_INDEPENDENT_PAIRS_LIB_RS: &str = r#"pub fn good_alpha(input_bytes: &[u8], expected_hex: &str) -> Result<usize, String> {
+    let mut acc = 0usize;
+    for b in input_bytes {
+        acc = acc.wrapping_add((*b as usize).wrapping_mul(31));
+    }
+    if expected_hex.is_empty() {
+        return Err("empty".to_owned());
+    }
+    if acc == 0 {
+        return Err("zero".to_owned());
+    }
+    Ok(acc.wrapping_add(expected_hex.len()))
+}
+
+pub fn good_beta(raw_data: &[u8], target_digest: &str) -> Result<usize, String> {
+    let mut total = 0usize;
+    for byte in raw_data {
+        total = total.wrapping_add((*byte as usize).wrapping_mul(31));
+    }
+    if target_digest.is_empty() {
+        return Err("empty".to_owned());
+    }
+    if total == 0 {
+        return Err("zero".to_owned());
+    }
+    Ok(total.wrapping_add(target_digest.len()))
+}
+
+pub fn bad_alpha(values: &[u64], floor: u64) -> Result<u64, String> {
+    let mut sum = floor;
+    for v in values {
+        sum = sum.wrapping_add(v.wrapping_mul(17));
+    }
+    if values.is_empty() {
+        return Err("no-values".to_owned());
+    }
+    if sum < floor {
+        return Err("underflow".to_owned());
+    }
+    Ok(sum ^ 0xA5u64)
+}
+
+pub fn bad_beta(items: &[u64], min_val: u64) -> Result<u64, String> {
+    let mut acc = min_val;
+    for item in items {
+        acc = acc.wrapping_add(item.wrapping_mul(17));
+    }
+    if items.is_empty() {
+        return Err("no-values".to_owned());
+    }
+    if acc < min_val {
+        return Err("underflow".to_owned());
+    }
+    Ok(acc ^ 0xA5u64)
+}
+"#;
+
+const CLEAN_NO_CLONES_LIB_RS: &str = r#"pub fn unique_alpha(x: u64) -> u64 {
+    x.wrapping_mul(3).wrapping_add(1)
+}
+"#;
+
+struct TempRepo(PathBuf);
+
+impl TempRepo {
+    fn new(label: &str, lib_rs: &str) -> Self {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "vein-fixpoint-test-{label}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(path.join("src")).expect("create src dir");
+        fs::write(path.join("Cargo.toml"), MINIMAL_CARGO_TOML).expect("write Cargo.toml");
+        fs::write(path.join("src/lib.rs"), lib_rs).expect("write src/lib.rs");
+        Self(path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+
+    fn read_lib(&self) -> String {
+        fs::read_to_string(self.0.join("src/lib.rs")).expect("read src/lib.rs")
+    }
+}
+
+impl Drop for TempRepo {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn run_vein(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_vein"))
+        .arg("--no-cache")
+        .args(args)
+        .output()
+        .expect("run vein binary")
+}
+
+fn describe(out: &Output) -> String {
+    format!(
+        "status={} stdout={} stderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+#[test]
+fn fixpoint_cascading_convergence_unlocks_pass_two_and_converges_on_pass_three() {
+    let repo = TempRepo::new("cascade", CASCADING_LIB_RS);
+    let repo_s = repo.path().to_str().expect("utf8 path");
+
+    let out = run_vein(&[
+        "--extract",
+        "--apply",
+        "--fixpoint",
+        "--inline-private",
+        "--verify",
+        "--json",
+        repo_s,
+    ]);
+    assert!(out.status.success(), "{}", describe(&out));
+
+    let payload: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("parse fixpoint JSON");
+    assert_eq!(payload["mode"], "apply");
+    assert_eq!(payload["fixpoint_status"], "converged");
+    assert_eq!(payload["passes_executed"], 3);
+    assert_eq!(payload["total_plans_applied"], 2);
+    assert_eq!(payload["total_plans_rolled_back"], 0);
+    assert_eq!(payload["total_files_modified"], 1);
+    assert!(
+        payload["initial_clusters"].as_u64().unwrap() >= 1,
+        "expected initial clusters >= 1: {payload}"
+    );
+    assert_eq!(payload["final_clusters"], 0);
+    assert!(
+        payload["final_non_ws_bytes"].as_u64().unwrap()
+            < payload["initial_non_ws_bytes"].as_u64().unwrap(),
+        "expected non_ws_bytes to shrink: {payload}"
+    );
+
+    let passes = payload["passes"].as_array().expect("passes array");
+    assert_eq!(passes.len(), 3);
+    assert_eq!(passes[0]["pass"], 1);
+    assert_eq!(passes[0]["planned"], 1);
+    assert_eq!(passes[0]["applied"], 1);
+    assert_eq!(passes[0]["rolled_back"], 0);
+    assert_eq!(passes[0]["blocked_skipped"], 0);
+
+    assert_eq!(passes[1]["pass"], 2);
+    assert_eq!(passes[1]["planned"], 1);
+    assert_eq!(passes[1]["applied"], 1);
+    assert_eq!(passes[1]["rolled_back"], 0);
+    assert_eq!(passes[1]["blocked_skipped"], 0);
+
+    assert_eq!(passes[2]["pass"], 3);
+    assert_eq!(passes[2]["planned"], 0);
+    assert_eq!(passes[2]["applied"], 0);
+    assert_eq!(passes[2]["rolled_back"], 0);
+    assert_eq!(passes[2]["blocked_skipped"], 0);
+
+    let final_src = repo.read_lib();
+    assert!(
+        !final_src.contains("fn helper_b"),
+        "expected helper_b to be inlined and removed:\n{final_src}"
+    );
+    assert!(
+        final_src.contains("outer_one("),
+        "expected outer_two to delegate to outer_one:\n{final_src}"
+    );
+}
+
+#[test]
+fn fixpoint_rollback_restores_exact_bytes_and_terminates_without_looping() {
+    let repo = TempRepo::new("rollback", SINGLE_PAIR_LIB_RS);
+    let repo_s = repo.path().to_str().expect("utf8 path");
+    let before_bytes = fs::read(repo.path().join("src/lib.rs")).expect("read before bytes");
+
+    let out = run_vein(&[
+        "--extract",
+        "--apply",
+        "--fixpoint",
+        "--verify-cmd",
+        "false",
+        "--json",
+        repo_s,
+    ]);
+    assert!(out.status.success(), "{}", describe(&out));
+
+    let payload: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("parse fixpoint JSON");
+    assert_eq!(payload["fixpoint_status"], "all_remaining_blocked");
+    assert_eq!(payload["passes_executed"], 1);
+    assert_eq!(payload["total_plans_applied"], 0);
+    assert_eq!(payload["total_plans_rolled_back"], 1);
+    assert_eq!(payload["total_files_modified"], 0);
+
+    let passes = payload["passes"].as_array().expect("passes array");
+    assert_eq!(passes.len(), 1);
+    assert_eq!(passes[0]["planned"], 1);
+    assert_eq!(passes[0]["applied"], 0);
+    assert_eq!(passes[0]["rolled_back"], 1);
+    assert_eq!(passes[0]["blocked_skipped"], 0);
+
+    let after_bytes = fs::read(repo.path().join("src/lib.rs")).expect("read after bytes");
+    assert_eq!(
+        before_bytes, after_bytes,
+        "rollback must restore exact original file bytes"
+    );
+}
+
+#[test]
+fn fixpoint_selective_verify_keeps_good_plan_and_blocks_failing_plan_across_passes() {
+    let repo = TempRepo::new("selective-block", TWO_INDEPENDENT_PAIRS_LIB_RS);
+    let repo_s = repo.path().to_str().expect("utf8 path");
+
+    // Reject only edits that make `bad_beta` delegate to `bad_alpha`.
+    let verify_cmd = "if grep -q 'bad_alpha(items' src/lib.rs; then exit 1; fi";
+    let out = run_vein(&[
+        "--extract",
+        "--apply",
+        "--fixpoint",
+        "--verify-cmd",
+        verify_cmd,
+        "--json",
+        repo_s,
+    ]);
+    assert!(out.status.success(), "{}", describe(&out));
+
+    let payload: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("parse fixpoint JSON");
+    assert_eq!(payload["fixpoint_status"], "all_remaining_blocked");
+    assert_eq!(payload["passes_executed"], 2);
+    assert_eq!(payload["total_plans_applied"], 1);
+    assert_eq!(payload["total_plans_rolled_back"], 1);
+    assert_eq!(payload["total_files_modified"], 1);
+
+    let passes = payload["passes"].as_array().expect("passes array");
+    assert_eq!(passes.len(), 2);
+    assert_eq!(passes[0]["pass"], 1);
+    assert_eq!(passes[0]["planned"], 2);
+    assert_eq!(passes[0]["applied"], 1);
+    assert_eq!(passes[0]["rolled_back"], 1);
+    assert_eq!(passes[0]["blocked_skipped"], 0);
+
+    assert_eq!(passes[1]["pass"], 2);
+    assert_eq!(passes[1]["planned"], 1);
+    assert_eq!(passes[1]["applied"], 0);
+    assert_eq!(passes[1]["rolled_back"], 0);
+    assert_eq!(passes[1]["blocked_skipped"], 1);
+
+    let final_src = repo.read_lib();
+    assert!(
+        final_src.contains("good_alpha(raw_data, target_digest)"),
+        "expected good_beta to delegate to good_alpha:\n{final_src}"
+    );
+    assert!(
+        !final_src.contains("bad_alpha(items, min_val)"),
+        "expected bad_beta rollback to remain untouched:\n{final_src}"
+    );
+}
+
+#[test]
+fn fixpoint_max_passes_cap_and_zero_rejection() {
+    let repo = TempRepo::new("max-passes", CASCADING_LIB_RS);
+    let repo_s = repo.path().to_str().expect("utf8 path");
+
+    // `--max-passes 0` must fail closed.
+    let zero_out = run_vein(&[
+        "--extract",
+        "--apply",
+        "--fixpoint",
+        "--max-passes",
+        "0",
+        repo_s,
+    ]);
+    assert!(!zero_out.status.success(), "{}", describe(&zero_out));
+
+    // `--max-passes 1` must stop after Pass 1 with `max_passes_reached` even though Pass 2
+    // would unlock `outer_two` -> `outer_one`.
+    let out = run_vein(&[
+        "--extract",
+        "--apply",
+        "--fixpoint",
+        "--max-passes",
+        "1",
+        "--inline-private",
+        "--json",
+        repo_s,
+    ]);
+    assert!(out.status.success(), "{}", describe(&out));
+
+    let payload: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("parse fixpoint JSON");
+    assert_eq!(payload["fixpoint_status"], "max_passes_reached");
+    assert_eq!(payload["passes_executed"], 1);
+    assert_eq!(payload["total_plans_applied"], 1);
+    assert_eq!(payload["total_plans_rolled_back"], 0);
+    assert_eq!(payload["total_files_modified"], 1);
+    assert!(
+        payload["final_clusters"].as_u64().unwrap() >= 1,
+        "expected remaining unlocked cluster after max-passes 1: {payload}"
+    );
+
+    let after_pass_1 = repo.read_lib();
+    assert!(
+        !after_pass_1.contains("fn helper_b"),
+        "pass 1 should have inlined helper_b:\n{after_pass_1}"
+    );
+    assert!(
+        !after_pass_1.contains("outer_one(raw, tag)"),
+        "pass 2 must not have executed under --max-passes 1:\n{after_pass_1}"
+    );
+}
+
+#[test]
+fn fixpoint_without_apply_fails_closed() {
+    let repo = TempRepo::new("no-apply", SINGLE_PAIR_LIB_RS);
+    let repo_s = repo.path().to_str().expect("utf8 path");
+
+    for args in [
+        &["--extract", "--fixpoint", repo_s][..],
+        &["--fixpoint", repo_s][..],
+    ] {
+        let out = run_vein(args);
+        assert!(!out.status.success(), "{}", describe(&out));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("--fixpoint requires --apply"),
+            "unexpected stderr for {args:?}: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn fixpoint_human_output_and_already_converged_json_schema() {
+    // 1. Human output on cascading repo
+    let cascade = TempRepo::new("human", CASCADING_LIB_RS);
+    let cascade_s = cascade.path().to_str().expect("utf8 path");
+    let human_out = run_vein(&[
+        "--extract",
+        "--apply",
+        "--fixpoint",
+        "--inline-private",
+        cascade_s,
+    ]);
+    assert!(human_out.status.success(), "{}", describe(&human_out));
+    let stdout = String::from_utf8_lossy(&human_out.stdout);
+    assert!(
+        stdout.contains("=== FIXPOINT EXTRACTION SUMMARY ==="),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(
+            "status: converged | passes: 3 | applied: 2 | rolled-back: 0 | files-modified: 1"
+        ),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("pass 1: planned=1 applied=1 rolled_back=0 blocked_skipped=0"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("pass 2: planned=1 applied=1 rolled_back=0 blocked_skipped=0"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("pass 3: planned=0 applied=0 rolled_back=0 blocked_skipped=0"),
+        "{stdout}"
+    );
+
+    // 2. Already-converged repo JSON schema check
+    let clean = TempRepo::new("clean", CLEAN_NO_CLONES_LIB_RS);
+    let clean_s = clean.path().to_str().expect("utf8 path");
+    let json_out = run_vein(&["--extract", "--apply", "--fixpoint", "--json", clean_s]);
+    assert!(json_out.status.success(), "{}", describe(&json_out));
+    let payload: serde_json::Value =
+        serde_json::from_slice(&json_out.stdout).expect("parse clean fixpoint JSON");
+    assert_eq!(payload["mode"], "apply");
+    assert_eq!(payload["fixpoint_status"], "converged");
+    assert_eq!(payload["passes_executed"], 1);
+    assert_eq!(payload["total_plans_applied"], 0);
+    assert_eq!(payload["total_plans_rolled_back"], 0);
+    assert_eq!(payload["total_files_modified"], 0);
+    assert_eq!(payload["initial_clusters"], 0);
+    assert_eq!(payload["final_clusters"], 0);
+    assert_eq!(
+        payload["initial_non_ws_bytes"],
+        payload["final_non_ws_bytes"]
+    );
+    assert!(payload["report"].is_object());
+    assert!(payload["plan"].is_object());
+    assert!(payload["outcomes"].is_array());
+    assert_eq!(payload["passes"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn fixpoint_cascading_converges_with_cache_enabled_no_stale_reads() {
+    let repo = TempRepo::new("cache-fresh", CASCADING_LIB_RS);
+    let cache_dir = repo.path().join(".xdg-cache");
+    fs::create_dir_all(&cache_dir).expect("create cache dir");
+    let repo_s = repo.path().to_str().expect("utf8 path");
+
+    // Pre-warm the extraction cache with a normal scan, then run `--fixpoint` WITHOUT
+    // `--no-cache` to verify pass > 1 always indexes freshly modified files.
+    let warm = Command::new(env!("CARGO_BIN_EXE_vein"))
+        .env("XDG_CACHE_HOME", &cache_dir)
+        .args(["--json", repo_s])
+        .output()
+        .expect("warm cache");
+    assert!(warm.status.success(), "{}", describe(&warm));
+
+    let out = Command::new(env!("CARGO_BIN_EXE_vein"))
+        .env("XDG_CACHE_HOME", &cache_dir)
+        .args([
+            "--extract",
+            "--apply",
+            "--fixpoint",
+            "--inline-private",
+            "--json",
+            repo_s,
+        ])
+        .output()
+        .expect("run fixpoint with cache enabled");
+    assert!(out.status.success(), "{}", describe(&out));
+
+    let payload: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("parse cached fixpoint JSON");
+    assert_eq!(payload["fixpoint_status"], "converged");
+    assert_eq!(payload["passes_executed"], 3);
+    assert_eq!(payload["total_plans_applied"], 2);
+    assert_eq!(payload["final_clusters"], 0);
+}

@@ -75,6 +75,13 @@ impl ExtractMode {
     }
 }
 
+/// Iterative fixed-point extraction mode (`--fixpoint`, `--max-passes`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FixpointMode {
+    Off,
+    Enabled { max_passes: usize },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VerifyMode {
     Off,
@@ -340,6 +347,19 @@ struct RawArgs {
     /// Write planned extraction edits to disk.
     #[arg(long)]
     apply: bool,
+    /// Run `--extract --apply` iteratively until a fixed point (0 remaining extractions)
+    /// or `--max-passes` is reached.
+    #[arg(long)]
+    fixpoint: bool,
+    /// Maximum extraction passes when `--fixpoint` is active (must be >= 1).
+    #[arg(
+        long,
+        value_name = "N",
+        default_value_t = 16,
+        requires = "fixpoint",
+        value_parser = clap::value_parser!(u16).range(1..)
+    )]
+    max_passes: u16,
     /// Apply a serialized `Vec<FileEdit>` JSON file (e.g. `edits.json` from `--emit-extract-dag`)
     /// directly to a single repository directory with path-safety checks and rollback.
     #[arg(long, value_name = "EDITS_JSON")]
@@ -760,6 +780,8 @@ pub struct CliArgs {
     pub extract_mode: ExtractMode,
     /// Whether `--extract` / `--fix` was explicitly passed on the command line.
     pub extract_requested: bool,
+    /// Iterative fixed-point extraction mode (`--fixpoint`, `--max-passes`).
+    pub fixpoint: FixpointMode,
     /// Serialized `Vec<FileEdit>` JSON file to apply directly (`--apply-edits`).
     pub apply_edits: Option<PathBuf>,
     pub verify_mode: VerifyMode,
@@ -1014,6 +1036,24 @@ pub fn validate_mode_flags(cli: &CliArgs) -> Result<(), String> {
                 "--extract-lean cannot be combined with {}",
                 mode.flag_name()
             ));
+        }
+    }
+
+    if let FixpointMode::Enabled { max_passes } = cli.fixpoint {
+        if max_passes == 0 {
+            return Err("--max-passes must be >= 1".to_owned());
+        }
+        if mode != CliMode::Scan {
+            return Err(format!(
+                "--fixpoint cannot be combined with {}",
+                mode.flag_name()
+            ));
+        }
+        if cli.extract_mode != ExtractMode::Apply {
+            return Err(
+                "--fixpoint requires --apply (dry-run does not mutate files across passes)"
+                    .to_owned(),
+            );
         }
     }
 
@@ -1394,6 +1434,13 @@ impl From<RawArgs> for CliArgs {
             None if raw.verify => VerifyMode::CargoCheck,
             None => VerifyMode::Off,
         };
+        let fixpoint = if raw.fixpoint {
+            FixpointMode::Enabled {
+                max_passes: usize::from(raw.max_passes),
+            }
+        } else {
+            FixpointMode::Off
+        };
         let repos = if raw.apply_edits.is_some() && raw.repos.is_empty() {
             vec![PathBuf::from(".")]
         } else {
@@ -1411,6 +1458,7 @@ impl From<RawArgs> for CliArgs {
             cross_repo,
             extract_mode,
             extract_requested: raw.extract,
+            fixpoint,
             apply_edits: raw.apply_edits,
             verify_mode,
             extract_to: raw.extract_to,
@@ -3038,5 +3086,72 @@ mod tests {
                 "unexpected error for {args:?}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn fixpoint_and_max_passes_flags_parse_and_validate_fail_closed() {
+        let default_fp = parse(&["--extract", "--apply", "--fixpoint", "/tmp/r"]);
+        assert_eq!(default_fp.fixpoint, FixpointMode::Enabled { max_passes: 16 });
+        assert_eq!(default_fp.extract_mode, ExtractMode::Apply);
+
+        let custom_fp = parse(&[
+            "--extract",
+            "--apply",
+            "--fixpoint",
+            "--max-passes",
+            "5",
+            "/tmp/r",
+        ]);
+        assert_eq!(custom_fp.fixpoint, FixpointMode::Enabled { max_passes: 5 });
+
+        let apply_only_fp = parse(&["--apply", "--fixpoint", "/tmp/r"]);
+        assert_eq!(
+            apply_only_fp.fixpoint,
+            FixpointMode::Enabled { max_passes: 16 }
+        );
+        assert_eq!(apply_only_fp.extract_mode, ExtractMode::Apply);
+
+        let off_fp = parse(&["--extract", "--apply", "/tmp/r"]);
+        assert_eq!(off_fp.fixpoint, FixpointMode::Off);
+
+        // `--fixpoint` without `--apply` fails closed.
+        for args in [
+            &["--extract", "--fixpoint", "/tmp/r"][..],
+            &["--fixpoint", "/tmp/r"][..],
+        ] {
+            let err = parse_err(args);
+            assert!(
+                err.contains("--fixpoint requires --apply"),
+                "unexpected error for {args:?}: {err}"
+            );
+        }
+
+        // `--max-passes 0` fails closed.
+        let zero_err = parse_err(&[
+            "--extract",
+            "--apply",
+            "--fixpoint",
+            "--max-passes",
+            "0",
+            "/tmp/r",
+        ]);
+        assert!(
+            zero_err.contains("0") && zero_err.contains("1.."),
+            "unexpected error for --max-passes 0: {zero_err}"
+        );
+
+        // `--max-passes` without `--fixpoint` fails closed.
+        let req_err = parse_err(&["--extract", "--apply", "--max-passes", "4", "/tmp/r"]);
+        assert!(
+            req_err.contains("--fixpoint"),
+            "unexpected error for --max-passes without --fixpoint: {req_err}"
+        );
+
+        // `--fixpoint` cannot be combined with specialized modes.
+        let mode_err = parse_err(&["--fix-all-drift", "--apply", "--fixpoint", "/tmp/r"]);
+        assert!(
+            mode_err.contains("--fixpoint cannot be combined with --fix-all-drift"),
+            "unexpected error: {mode_err}"
+        );
     }
 }

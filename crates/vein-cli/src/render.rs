@@ -24,6 +24,7 @@ use vein_core::workspace::SharedCrateRecommendation;
 use vein_core::{CrossRepoPolicy, ExactMatchKind, SourceLanguage};
 
 use crate::cli::{CliArgs, ExtractMode};
+use crate::fixpoint::FixpointSummary;
 use crate::runner::{ActionOutcome, ActionStatus};
 
 fn io_err(e: std::io::Error) -> String {
@@ -431,6 +432,83 @@ pub fn emit_extract_dag_dir(dir: &Path, plan: &ExtractDagPlan) -> Result<(), Str
     for (rel, content) in validated {
         let target = dir.join(&rel);
         write_atomic_no_symlink(&target, content)?;
+    }
+    Ok(())
+}
+
+/// Inputs for rendering a `--fixpoint --json` extraction payload.
+pub struct FixpointJsonInput<'a> {
+    pub mode: ExtractMode,
+    pub fixpoint: &'a FixpointSummary,
+    pub report: &'a AnalysisReport,
+    pub plan: &'a ExtractionPlan,
+    pub outcomes: &'a [ActionOutcome],
+    pub ratchet: Option<&'a RatchetDiff>,
+    pub shared_lib_bundles: Option<&'a [SharedLibBundle]>,
+}
+
+/// JSON payload for iterative `--fixpoint` extraction runs.
+pub fn extraction_fixpoint_json(
+    out: &mut impl Write,
+    input: &FixpointJsonInput<'_>,
+) -> Result<(), String> {
+    let mut payload = serde_json::Map::new();
+    payload.insert("mode".to_owned(), input.mode.as_str().into());
+    payload.extend(input.fixpoint.to_json_fields());
+    payload.insert(
+        "report".to_owned(),
+        map_json_err(serde_json::to_value(input.report))?,
+    );
+    payload.insert(
+        "plan".to_owned(),
+        map_json_err(serde_json::to_value(input.plan))?,
+    );
+    payload.insert(
+        "outcomes".to_owned(),
+        input.outcomes.iter().map(ActionOutcome::to_json).collect(),
+    );
+    insert_optional_json(
+        &mut payload,
+        "ratchet",
+        input.ratchet.map(serde_json::to_value),
+    )?;
+    insert_optional_json(
+        &mut payload,
+        "shared_lib_bundles",
+        input.shared_lib_bundles.map(serde_json::to_value),
+    )?;
+    write_json(out, serde_json::to_string_pretty(&payload))
+}
+
+/// Human summary for an iterative `--fixpoint` extraction run.
+pub fn human_fixpoint(out: &mut impl Write, summary: &FixpointSummary) -> Result<(), String> {
+    writeln!(out, "\n=== FIXPOINT EXTRACTION SUMMARY ===").map_err(io_err)?;
+    writeln!(
+        out,
+        "  status: {} | passes: {} | applied: {} | rolled-back: {} | files-modified: {}",
+        summary.fixpoint_status.as_str(),
+        summary.passes_executed,
+        summary.total_plans_applied,
+        summary.total_plans_rolled_back,
+        summary.total_files_modified,
+    )
+    .map_err(io_err)?;
+    writeln!(
+        out,
+        "  clusters: {} -> {} | non_ws_bytes: {} -> {}",
+        summary.initial_clusters,
+        summary.final_clusters,
+        summary.initial_non_ws_bytes,
+        summary.final_non_ws_bytes,
+    )
+    .map_err(io_err)?;
+    for p in &summary.passes {
+        writeln!(
+            out,
+            "  pass {}: planned={} applied={} rolled_back={} blocked_skipped={}",
+            p.pass, p.planned, p.applied, p.rolled_back, p.blocked_skipped,
+        )
+        .map_err(io_err)?;
     }
     Ok(())
 }
@@ -1423,5 +1501,87 @@ mod tests {
             val["line_integrity_violations"][0]["code"],
             E_VEIN_MULTI_ITEM_LINE
         );
+    }
+
+    #[test]
+    fn fixpoint_renders_human_and_json_summary() {
+        use crate::fixpoint::{FixpointPassSummary, FixpointStatus};
+
+        let summary = FixpointSummary {
+            fixpoint_status: FixpointStatus::Converged,
+            passes_executed: 3,
+            total_plans_applied: 2,
+            total_plans_rolled_back: 0,
+            total_files_modified: 1,
+            initial_clusters: 2,
+            final_clusters: 0,
+            initial_non_ws_bytes: 512,
+            final_non_ws_bytes: 340,
+            passes: vec![
+                FixpointPassSummary {
+                    pass: 1,
+                    planned: 1,
+                    applied: 1,
+                    rolled_back: 0,
+                    blocked_skipped: 0,
+                },
+                FixpointPassSummary {
+                    pass: 2,
+                    planned: 1,
+                    applied: 1,
+                    rolled_back: 0,
+                    blocked_skipped: 0,
+                },
+                FixpointPassSummary {
+                    pass: 3,
+                    planned: 0,
+                    applied: 0,
+                    rolled_back: 0,
+                    blocked_skipped: 0,
+                },
+            ],
+        };
+
+        let mut text_buf = Vec::new();
+        human_fixpoint(&mut text_buf, &summary).unwrap();
+        let text = String::from_utf8(text_buf).unwrap();
+        assert!(text.contains("=== FIXPOINT EXTRACTION SUMMARY ==="), "{text}");
+        assert!(text.contains("status: converged | passes: 3 | applied: 2 | rolled-back: 0 | files-modified: 1"), "{text}");
+        assert!(text.contains("clusters: 2 -> 0 | non_ws_bytes: 512 -> 340"), "{text}");
+        assert!(text.contains("pass 3: planned=0 applied=0 rolled_back=0 blocked_skipped=0"), "{text}");
+
+        let report = vein_core::Analyzer::new(vein_core::index::AnalysisConfig::default()).finish();
+        let plan = ExtractionPlan {
+            actions: Vec::new(),
+            manual_plans: Vec::new(),
+        };
+        let mut json_buf = Vec::new();
+        extraction_fixpoint_json(
+            &mut json_buf,
+            &FixpointJsonInput {
+                mode: ExtractMode::Apply,
+                fixpoint: &summary,
+                report: &report,
+                plan: &plan,
+                outcomes: &[],
+                ratchet: None,
+                shared_lib_bundles: None,
+            },
+        )
+        .unwrap();
+        let val: serde_json::Value = serde_json::from_slice(&json_buf).unwrap();
+        assert_eq!(val["mode"], "apply");
+        assert_eq!(val["fixpoint_status"], "converged");
+        assert_eq!(val["passes_executed"], 3);
+        assert_eq!(val["total_plans_applied"], 2);
+        assert_eq!(val["total_plans_rolled_back"], 0);
+        assert_eq!(val["total_files_modified"], 1);
+        assert_eq!(val["initial_clusters"], 2);
+        assert_eq!(val["final_clusters"], 0);
+        assert_eq!(val["initial_non_ws_bytes"], 512);
+        assert_eq!(val["final_non_ws_bytes"], 340);
+        assert_eq!(val["passes"].as_array().unwrap().len(), 3);
+        assert_eq!(val["passes"][1]["pass"], 2);
+        assert_eq!(val["passes"][1]["applied"], 1);
     }
 }

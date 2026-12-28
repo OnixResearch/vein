@@ -1468,9 +1468,9 @@ pub struct ApplyCtx<'a> {
     pub original_sources: &'a BTreeMap<SourceKey, String>,
 }
 
-fn with_verifier<R>(
+pub(crate) fn with_verifier<R>(
     verify_mode: &VerifyMode,
-    f: impl FnOnce(Option<&mut dyn Verifier>) -> R,
+    f: impl FnOnce(Option<&mut (dyn Verifier + '_)>) -> R,
 ) -> R {
     match verify_mode {
         VerifyMode::Off => f(None),
@@ -1484,11 +1484,12 @@ fn with_verifier<R>(
     }
 }
 
-/// Execute `plan` according to `mode`, returning one outcome per action in plan order.
-pub fn execute_plan(
+/// Execute `plan` according to `mode` using an existing verifier instance so multi-pass
+/// runs can reuse cached repository verification environments across passes.
+pub(crate) fn execute_plan_with_verifier<'v>(
     plan: &ExtractionPlan,
     mode: ExtractMode,
-    verify_mode: &VerifyMode,
+    verifier: Option<&mut (dyn Verifier + 'v)>,
     ctx: &ApplyCtx<'_>,
 ) -> Vec<ActionOutcome> {
     if mode != ExtractMode::Apply {
@@ -1498,8 +1499,18 @@ pub fn execute_plan(
             .map(|a| outcome(a, ActionStatus::DryRun))
             .collect();
     }
+    apply_actions(&plan.actions, ctx, verifier).0
+}
+
+/// Execute `plan` according to `mode`, returning one outcome per action in plan order.
+pub fn execute_plan(
+    plan: &ExtractionPlan,
+    mode: ExtractMode,
+    verify_mode: &VerifyMode,
+    ctx: &ApplyCtx<'_>,
+) -> Vec<ActionOutcome> {
     with_verifier(verify_mode, |verifier| {
-        apply_actions(&plan.actions, ctx, verifier).0
+        execute_plan_with_verifier(plan, mode, verifier, ctx)
     })
 }
 
@@ -1605,11 +1616,11 @@ pub fn apply_edits_to_repo(
     })
 }
 
-fn apply_edits_with_verifier(
+fn apply_edits_with_verifier<'v>(
     repo_dir: &Path,
     repo_name: &str,
     edits: &[FileEdit],
-    mut verifier: Option<&mut dyn Verifier>,
+    mut verifier: Option<&mut (dyn Verifier + 'v)>,
 ) -> ApplyEditsResult {
     let fail = |files_touched: Vec<String>, err: String| ApplyEditsResult {
         repo: repo_name.to_owned(),
@@ -1817,10 +1828,10 @@ const NOT_ATTEMPTED: &str = "not attempted: aborted after rollback failure";
 ///
 /// Halts as soon as any rollback fails: the failing group is marked
 /// [`ActionStatus::RollbackFailed`] and every unsettled action is reported as not attempted.
-pub fn apply_actions(
+pub fn apply_actions<'v>(
     actions: &[ExtractionAction],
     ctx: &ApplyCtx<'_>,
-    verifier: Option<&mut dyn Verifier>,
+    verifier: Option<&mut (dyn Verifier + 'v)>,
 ) -> (Vec<ActionOutcome>, usize) {
     let mut applier = Applier {
         actions,
@@ -1890,10 +1901,10 @@ struct WriteJournal {
     created_dirs: Vec<PathBuf>,
 }
 
-struct Applier<'a, 'v> {
+struct Applier<'a, 'b, 'v> {
     actions: &'a [ExtractionAction],
     ctx: &'a ApplyCtx<'a>,
-    verifier: Option<&'v mut dyn Verifier>,
+    verifier: Option<&'b mut (dyn Verifier + 'v)>,
     /// Edits of accepted actions per file; disk always equals original + accepted.
     accepted: BTreeMap<SourceKey, Vec<FileEdit>>,
     statuses: Vec<Option<ActionStatus>>,
@@ -1902,7 +1913,7 @@ struct Applier<'a, 'v> {
     aborted: bool,
 }
 
-impl Applier<'_, '_> {
+impl Applier<'_, '_, '_> {
     fn settle(&mut self, group: &[usize]) {
         if self.aborted || group.is_empty() {
             return;
