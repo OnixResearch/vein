@@ -31,6 +31,7 @@ mod git_diff;
 mod guard;
 mod kiln;
 mod mcp;
+mod pre_commit;
 mod render;
 mod runner;
 mod triple_kernel;
@@ -152,6 +153,19 @@ fn main() -> ExitCode {
             Err(msg) if msg.contains("Broken pipe") => ExitCode::SUCCESS,
             Err(msg) => {
                 eprintln!("vein guard: {msg}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if raw_args.get(1).is_some_and(|a| a == "pre-commit") {
+        let mut pc_argv = Vec::with_capacity(raw_args.len().saturating_sub(1));
+        pc_argv.push(std::ffi::OsString::from("vein pre-commit"));
+        pc_argv.extend(raw_args.into_iter().skip(2));
+        return match pre_commit::run_pre_commit_from_args(pc_argv) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(msg) if msg.contains("Broken pipe") => ExitCode::SUCCESS,
+            Err(msg) => {
+                eprintln!("vein pre-commit: {msg}");
                 ExitCode::FAILURE
             }
         };

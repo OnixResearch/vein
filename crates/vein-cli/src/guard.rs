@@ -941,7 +941,7 @@ fn elapsed_millis(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
-fn guard_supported_language(path: &Path) -> Option<SourceLanguage> {
+pub(crate) fn guard_supported_language(path: &Path) -> Option<SourceLanguage> {
     let ext = path.extension()?.to_str()?;
     if ext.eq_ignore_ascii_case("rs") {
         Some(SourceLanguage::Rust)
@@ -954,7 +954,9 @@ fn guard_supported_language(path: &Path) -> Option<SourceLanguage> {
     }
 }
 
-fn load_guard_mneme_decisions(path: Option<&Path>) -> Result<Option<MnemeDecisionFilter>, String> {
+pub(crate) fn load_guard_mneme_decisions(
+    path: Option<&Path>,
+) -> Result<Option<MnemeDecisionFilter>, String> {
     let Some(path) = path else {
         return Ok(None);
     };
@@ -965,7 +967,9 @@ fn load_guard_mneme_decisions(path: Option<&Path>) -> Result<Option<MnemeDecisio
         .map_err(|e| format!("invalid Mneme decisions {}: {e}", path.display()))
 }
 
-fn load_guard_fleet_index(explicit: Option<&Path>) -> Result<Option<FleetLeafIndex>, String> {
+pub(crate) fn load_guard_fleet_index(
+    explicit: Option<&Path>,
+) -> Result<Option<FleetLeafIndex>, String> {
     if let Some(path) = explicit {
         let raw = fs::read(path)
             .map_err(|e| format!("failed to read fleet index {}: {e}", path.display()))?;
