@@ -50,10 +50,21 @@ fn vein_bin() -> &'static str {
     env!("CARGO_BIN_EXE_vein")
 }
 
+fn strip_outer_git_env(cmd: &mut Command) -> &mut Command {
+    cmd.env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+}
+
 fn vein_isolated_cmd(empty_env_dir: &Path) -> Command {
     let mut cmd = Command::new(vein_bin());
-    cmd.env_remove("VEIN_DAEMON_SOCKET")
+    strip_outer_git_env(&mut cmd)
+        .env_remove("VEIN_DAEMON_SOCKET")
         .env_remove("VEIN_FLEET_INDEX")
+        .env_remove("VEIN_MNEME_GUARDS")
         .env_remove("VEIN_VALENCE_CACHE")
         .env_remove("LATTICE_PRE_COMMIT_FIX")
         .env("XDG_RUNTIME_DIR", empty_env_dir)
@@ -100,7 +111,9 @@ fn wait_for_daemon_ready(sock: &Path) {
 }
 
 fn git(repo: &Path, args: &[&str]) {
-    let status = Command::new("git")
+    let mut cmd = Command::new("git");
+    strip_outer_git_env(&mut cmd);
+    let status = cmd
         .arg("-C")
         .arg(repo)
         .args(args)
@@ -192,7 +205,8 @@ fn pre_commit_install_honors_core_hooks_path_and_is_idempotent() {
     .expect("seed hook");
 
     for _ in 0..2 {
-        let out = Command::new(vein_bin())
+        let mut cmd = Command::new(vein_bin());
+        let out = strip_outer_git_env(&mut cmd)
             .args(["pre-commit", "--repo"])
             .arg(repo)
             .args(["--install", "--json"])
@@ -509,8 +523,9 @@ fn pre_commit_catches_renamed_drift_type_changes_and_skips_submodules() {
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-q", "-m", "initial commit"]);
 
+    let mut rev_cmd = Command::new("git");
     let head_sha = String::from_utf8(
-        Command::new("git")
+        strip_outer_git_env(&mut rev_cmd)
             .arg("-C")
             .arg(&repo)
             .args(["rev-parse", "HEAD"])
@@ -821,7 +836,8 @@ fn pre_commit_fix_preserves_executable_mode_and_honors_lattice_fix_env() {
         mode, 0o755,
         "auto-fix must preserve executable 0755 file mode, got {mode:#o}"
     );
-    let stage_out = Command::new("git")
+    let mut stage_cmd = Command::new("git");
+    let stage_out = strip_outer_git_env(&mut stage_cmd)
         .arg("-C")
         .arg(&repo)
         .args(["ls-files", "--stage", "--", "src/a_exec.rs"])
@@ -832,4 +848,240 @@ fn pre_commit_fix_preserves_executable_mode_and_honors_lattice_fix_env() {
         stage_line.starts_with("100755 "),
         "re-staged index entry must preserve 100755 mode, got: {stage_line}"
     );
+}
+
+#[test]
+fn pre_commit_auto_discovers_ambient_mneme_guards_and_honors_override_flags() {
+    let temp = TempDir::new("mneme-guards-e2e");
+    let repo = temp.path().join("repo");
+    let env_dir = temp.path().join("env");
+    fs::create_dir_all(repo.join("src")).expect("mkdir src");
+    fs::create_dir_all(env_dir.join(".cache/vein")).expect("mkdir .cache/vein");
+    git(&repo, &["init", "-q"]);
+
+    fs::write(
+        repo.join("src/runner.rs"),
+        "pub fn exec_cmd() { let _ = unsafe_shell_exec(\"ls\"); }\n",
+    )
+    .expect("write runner.rs");
+    git(&repo, &["add", "src/runner.rs"]);
+
+    // 1. Ambient ~/.cache/vein/mneme-compiled-guards.json with blocking `error` rule.
+    let ambient_guards = env_dir.join(".cache/vein/mneme-compiled-guards.json");
+    fs::write(
+        &ambient_guards,
+        serde_json::json!({
+            "schema": "mneme-compiled-guards.v1",
+            "compiled_blake3": "abcd",
+            "source_playbook_entries": 1,
+            "rules": [{
+                "rule_id": "ban.unsafe_shell_exec",
+                "rule_blake3": "1234",
+                "kind": "forbidden_call_pattern",
+                "match_pattern": "unsafe_shell_exec(",
+                "scope_glob": "src/**/*.rs",
+                "replacement_hint": "Use SafeExecutable::spawn instead of unsafe_shell_exec",
+                "severity": "error",
+                "rationale": "Prevent arbitrary command execution"
+            }]
+        })
+        .to_string(),
+    )
+    .expect("write ambient mneme guards");
+
+    let blocked = vein_isolated_cmd(&env_dir)
+        .args(["pre-commit", "--repo"])
+        .arg(&repo)
+        .args(["--no-fleet-index", "--json"])
+        .output()
+        .expect("run pre-commit with ambient mneme guards");
+    assert!(
+        !blocked.status.success(),
+        "ambient error mneme guard must block commit: stdout={} stderr={}",
+        String::from_utf8_lossy(&blocked.stdout),
+        String::from_utf8_lossy(&blocked.stderr),
+    );
+    let blocked_json: serde_json::Value =
+        serde_json::from_slice(&blocked.stdout).expect("valid json");
+    assert_eq!(blocked_json["status"], "fail", "{blocked_json:#}");
+    assert_eq!(blocked_json["mneme_guard_count"], 1, "{blocked_json:#}");
+    assert_eq!(blocked_json["blocking_count"], 1, "{blocked_json:#}");
+    let remediation = blocked_json["remediation"]
+        .as_array()
+        .expect("top-level remediation array");
+    assert_eq!(remediation.len(), 1, "{blocked_json:#}");
+    assert_eq!(remediation[0]["kind"], "mneme-guard");
+    assert_eq!(remediation[0]["symbol"], "ban.unsafe_shell_exec");
+    assert_eq!(remediation[0]["blocking"], true);
+    assert_eq!(remediation[0]["auto_fixable"], false);
+    assert!(remediation[0].get("fix_command").is_none());
+    assert!(
+        remediation[0]["action"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("SafeExecutable::spawn"),
+        "expected replacement_hint in remediation action: {remediation:?}"
+    );
+
+    // 2. `--no-mneme-guards` disables ambient discovery and PASSES with no remediation key.
+    let bypassed = vein_isolated_cmd(&env_dir)
+        .args(["pre-commit", "--repo"])
+        .arg(&repo)
+        .args(["--no-fleet-index", "--no-mneme-guards", "--json"])
+        .output()
+        .expect("run pre-commit with --no-mneme-guards");
+    assert!(
+        bypassed.status.success(),
+        "--no-mneme-guards should bypass ambient guard: stdout={} stderr={}",
+        String::from_utf8_lossy(&bypassed.stdout),
+        String::from_utf8_lossy(&bypassed.stderr),
+    );
+    let bypassed_json: serde_json::Value =
+        serde_json::from_slice(&bypassed.stdout).expect("valid json");
+    assert_eq!(bypassed_json["status"], "pass", "{bypassed_json:#}");
+    assert_eq!(bypassed_json["mneme_guard_count"], 0, "{bypassed_json:#}");
+    assert!(
+        bypassed_json.get("remediation").is_none(),
+        "passing report with zero findings must omit remediation: {bypassed_json:#}"
+    );
+
+    // 3. Explicit `--mneme-guards` with warning-only rule reports advisory finding without blocking.
+    let warn_guards = temp.path().join("warn-guards.json");
+    fs::write(
+        &warn_guards,
+        serde_json::json!({
+            "schema": "mneme-compiled-guards.v1",
+            "compiled_blake3": "ef01",
+            "source_playbook_entries": 1,
+            "rules": [{
+                "rule_id": "warn.unsafe_shell_exec",
+                "rule_blake3": "5678",
+                "kind": "forbidden_call_pattern",
+                "match_pattern": "unsafe_shell_exec(",
+                "replacement_hint": "Prefer typed SafeExecutable",
+                "severity": "warning",
+                "rationale": "Advisory shell check"
+            }]
+        })
+        .to_string(),
+    )
+    .expect("write warn guards");
+
+    let warned = vein_isolated_cmd(&env_dir)
+        .args(["pre-commit", "--repo"])
+        .arg(&repo)
+        .arg("--no-fleet-index")
+        .arg("--mneme-guards")
+        .arg(&warn_guards)
+        .arg("--json")
+        .output()
+        .expect("run pre-commit with warning --mneme-guards");
+    assert!(
+        warned.status.success(),
+        "warning-only mneme guard must not block commit: stdout={} stderr={}",
+        String::from_utf8_lossy(&warned.stdout),
+        String::from_utf8_lossy(&warned.stderr),
+    );
+    let warned_json: serde_json::Value =
+        serde_json::from_slice(&warned.stdout).expect("valid json");
+    assert_eq!(warned_json["status"], "pass", "{warned_json:#}");
+    assert_eq!(warned_json["mneme_guard_count"], 1, "{warned_json:#}");
+    assert_eq!(warned_json["blocking_count"], 0, "{warned_json:#}");
+    assert_eq!(warned_json["remediation"][0]["blocking"], false);
+}
+
+#[test]
+fn pre_commit_emits_structured_remediation_hints_for_auto_fixable_and_manual_findings() {
+    let temp = TempDir::new("remediation-hints");
+    let repo = temp.path().join("repo");
+    let env_dir = temp.path().join("env");
+    fs::create_dir_all(repo.join("src")).expect("mkdir src");
+    fs::create_dir_all(repo.join("crates/demo-core/src")).expect("mkdir demo-core");
+    fs::create_dir_all(&env_dir).expect("mkdir env");
+    git(&repo, &["init", "-q"]);
+
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"remediation-demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .expect("write Cargo.toml");
+    fs::write(
+        repo.join("src/canonical.rs"),
+        "pub fn is_blake3_hex(s: &str) -> bool {\n    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))\n}\n",
+    )
+    .expect("write canonical.rs");
+    fs::write(
+        repo.join("src/a_weaker.rs"),
+        "pub fn is_blake3_hex(s: &str) -> bool {\n    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())\n}\n",
+    )
+    .expect("write a_weaker.rs");
+    fs::write(
+        repo.join("crates/demo-core/src/lib.rs"),
+        "pub fn leaky_read(p: &str) -> String { std::fs::read_to_string(p).unwrap_or_default() }\n",
+    )
+    .expect("write demo-core lib.rs");
+    git(
+        &repo,
+        &[
+            "add",
+            "Cargo.toml",
+            "src/canonical.rs",
+            "src/a_weaker.rs",
+            "crates/demo-core/src/lib.rs",
+        ],
+    );
+
+    let out = vein_isolated_cmd(&env_dir)
+        .args(["pre-commit", "--repo"])
+        .arg(&repo)
+        .args(["--no-fleet-index", "--no-mneme-guards", "--json"])
+        .output()
+        .expect("run pre-commit with mixed findings");
+    assert!(
+        !out.status.success(),
+        "mixed weaker-drift and effect-leak findings must block commit"
+    );
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid json");
+    assert_eq!(json["status"], "fail", "{json:#}");
+    let remediation = json["remediation"]
+        .as_array()
+        .expect("non-empty remediation array");
+    assert!(remediation.len() >= 2, "expected >= 2 remediation hints: {json:#}");
+
+    let drift_hint = remediation
+        .iter()
+        .find(|h| h["kind"] == "weaker-drift")
+        .expect("weaker-drift remediation hint");
+    assert_eq!(drift_hint["auto_fixable"], true, "{drift_hint:#}");
+    assert_eq!(
+        drift_hint["fix_command"], "vein pre-commit --fix",
+        "{drift_hint:#}"
+    );
+    assert_eq!(drift_hint["blocking"], true, "{drift_hint:#}");
+
+    let leak_hint = remediation
+        .iter()
+        .find(|h| h["kind"] == "effect-leak")
+        .expect("effect-leak remediation hint");
+    assert_eq!(leak_hint["auto_fixable"], false, "{leak_hint:#}");
+    assert!(leak_hint.get("fix_command").is_none(), "{leak_hint:#}");
+    assert_eq!(leak_hint["blocking"], true, "{leak_hint:#}");
+
+    // Verify per-finding enrichment inside `files[].findings[]` matches top-level hints.
+    let files = json["files"].as_array().expect("files array");
+    let weaker_file = files
+        .iter()
+        .find(|f| f["rel_path"] == "src/a_weaker.rs")
+        .expect("src/a_weaker.rs entry");
+    assert_eq!(weaker_file["findings"][0]["auto_fixable"], true);
+    assert_eq!(
+        weaker_file["findings"][0]["fix_command"],
+        "vein pre-commit --fix"
+    );
+    let leak_file = files
+        .iter()
+        .find(|f| f["rel_path"] == "crates/demo-core/src/lib.rs")
+        .expect("demo-core entry");
+    assert_eq!(leak_file["findings"][0]["auto_fixable"], false);
+    assert!(leak_file["findings"][0].get("fix_command").is_none());
 }

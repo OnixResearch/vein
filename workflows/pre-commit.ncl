@@ -1,7 +1,8 @@
-# OnixResearch/vein diff-routed concurrent pre-commit verification DAG (Lattice V3).
+# OnixResearch/vein diff-routed concurrent pre-commit verification DAG (Lattice V4).
 #
-# Auto-discovered and executed by `lattice pre-commit` with per-subtree content-addressed
-# caching (`LATTICE_CACHE_SCOPE`) under `.git/lattice-precommit-store`.
+# Auto-discovered and executed by `lattice pre-commit` with zero-fork in-process classify,
+# staged-index shadow worktree isolation (`LATTICE_STAGED_WORKTREE=1`), and per-subtree
+# content-addressed caching (`LATTICE_CACHE_SCOPE`) under `.git/lattice-precommit-store`.
 #
 # Validate:  lattice import --check workflows/pre-commit.ncl
 # Lint:      lattice lint --strict workflows/pre-commit.ncl
@@ -181,14 +182,12 @@ let guard_paths =
 in
 let pre_commit_scope = std.string.join "," pre_commit_paths in
 let guard_scope = std.string.join "," guard_paths in
-let pre_commit_git_paths = std.string.join " " pre_commit_paths in
-let guard_git_paths = std.string.join " " guard_paths in
 
 (
   {
     meta = {
       name = "vein-pre-commit",
-      description = "Diff-routed concurrent pre-commit DAG for OnixResearch/vein: native staged hygiene & pure-core ratchet shield, diff-routed octet-guard and mneme-check nodes, plus per-subtree cached pre_commit_hook and wave42_guard integration gates.",
+      description = "V4 diff-routed concurrent pre-commit DAG for OnixResearch/vein: zero-fork in-process classify, native staged hygiene + vault policy + claim-fence + pure-core ratchet shield, diff-routed octet-guard and mneme-check nodes, plus staged-index shadow worktree (LATTICE_STAGED_WORKTREE=1) pre_commit_hook and wave42_guard integration gates.",
       created = "2026-12-27T00:00:00Z",
       modified = "2026-12-28T00:00:00Z",
     },
@@ -237,14 +236,11 @@ let guard_git_paths = std.string.join " " guard_paths in
       { source = check_mneme * 10 + 1, target = 204 },
     ],
     configs = [
-      shell_config classify 30 [] m%"
-        set -eu
-        lattice pre-commit classify \
-          --rule "pre_commit=%{pre_commit_scope}" \
-          --rule "guard=%{guard_scope}" \
-          --rule 'octet_core=crates/vein-core/src/:.rs' \
-          --rule 'mneme_docs=*.mneme,*.adoc'
-      "%,
+      shell_config
+        classify
+        30
+        []
+        "lattice pre-commit classify --rule pre_commit=%{pre_commit_scope} --rule guard=%{guard_scope} --rule octet_core=crates/vein-core/src/:.rs --rule mneme_docs=*.mneme,*.adoc",
       shell_config hygiene 30 [] m%"
         set -eu
         lattice pre-commit hygiene \
@@ -254,6 +250,7 @@ let guard_git_paths = std.string.join " " guard_paths in
           --check-vault-policy \
           --ratchet-allow-clippy crates/vein-core/src \
           --ratchet-unsafe crates/vein-core/src
+        lattice pre-commit claim-fence
       "%,
       route_config route_pre_commit "run_pre_commit" "json_eq:/has_pre_commit=true",
       route_config route_guard "run_guard" "json_eq:/has_guard=true",
@@ -267,19 +264,14 @@ let guard_git_paths = std.string.join " " guard_paths in
             key = "LATTICE_CACHE_SCOPE",
             value = pre_commit_scope,
           },
+          {
+            key = "LATTICE_STAGED_WORKTREE",
+            value = "1",
+          },
         ]
         m%"
           set -eu
-          if ! git diff --quiet -- %{pre_commit_git_paths}; then
-            echo "pre-commit-hook-gate: unstaged working-tree edits detected in tested scope (stage or stash before committing)" >&2
-            exit 1
-          fi
-          if [ -n "$(git ls-files --others --exclude-standard -- %{pre_commit_git_paths})" ]; then
-            echo "pre-commit-hook-gate: untracked files detected in tested scope (stage or remove before committing)" >&2
-            exit 1
-          fi
-          export CARGO_INCREMENTAL=0
-          cargo test --locked -j 4 -p vein-cli --test pre_commit_hook
+          env -u LATTICE_PRE_COMMIT_ACTIVE -u LATTICE_PRE_COMMIT_FIX -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES CARGO_INCREMENTAL=0 cargo test --locked -j 4 -p vein-cli --test pre_commit_hook
         "%,
       shell_config
         check_guard
@@ -289,19 +281,14 @@ let guard_git_paths = std.string.join " " guard_paths in
             key = "LATTICE_CACHE_SCOPE",
             value = guard_scope,
           },
+          {
+            key = "LATTICE_STAGED_WORKTREE",
+            value = "1",
+          },
         ]
         m%"
           set -eu
-          if ! git diff --quiet -- %{guard_git_paths}; then
-            echo "guard-test-gate: unstaged working-tree edits detected in tested scope (stage or stash before committing)" >&2
-            exit 1
-          fi
-          if [ -n "$(git ls-files --others --exclude-standard -- %{guard_git_paths})" ]; then
-            echo "guard-test-gate: untracked files detected in tested scope (stage or remove before committing)" >&2
-            exit 1
-          fi
-          export CARGO_INCREMENTAL=0
-          cargo test --locked -j 4 -p vein-cli --test wave42_guard
+          env -u LATTICE_PRE_COMMIT_ACTIVE -u LATTICE_PRE_COMMIT_FIX -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR -u GIT_OBJECT_DIRECTORY -u GIT_ALTERNATE_OBJECT_DIRECTORIES CARGO_INCREMENTAL=0 cargo test --locked -j 4 -p vein-cli --test wave42_guard
         "%,
       shell_config check_octet 60 [] m%"
         set -eu

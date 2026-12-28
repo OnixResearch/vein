@@ -33,6 +33,9 @@ use vein_core::extract::check_lean_proof_soundness_tokens;
 use vein_core::fleet_index::{FleetLeafEntry, FleetLeafIndex, FleetTypeEntry};
 use vein_core::index::{AnalysisConfig, TestPolicy};
 use vein_core::mneme::{MnemeDecisionFilter, parse_mneme_decisions_json};
+use vein_core::mneme_guards::{
+    CompiledMnemeGuardPack, evaluate_compiled_mneme_guards, parse_mneme_compiled_guards_json,
+};
 use vein_core::nickel_drift::{
     BUILTIN_CANONICAL_NICKEL_PATH, BUILTIN_CANONICAL_NICKEL_REPO, BUILTIN_CANONICAL_NICKEL_SOURCE,
     NickelContractDriftFinding, extract_nickel_regex_contracts, find_nickel_contract_drifts,
@@ -223,7 +226,7 @@ fn json_opt_str_vec(
 /// One finding emitted by `vein guard`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GuardFinding {
-    /// `"duplicate-primitive"`, `"weaker-drift"`, or `"effect-leak"`.
+    /// `"duplicate-primitive"`, `"weaker-drift"`, `"effect-leak"`, or `"mneme-guard"`.
     pub kind: String,
     pub symbol: String,
     pub line: usize,
@@ -250,6 +253,11 @@ pub struct GuardFinding {
     pub effect_witness_chain: Option<String>,
     pub onix_replacement_hint: Option<String>,
     pub provenance_badges: Option<ProvenanceBadges>,
+
+    pub mneme_rule_id: Option<String>,
+    pub mneme_rule_kind: Option<String>,
+    pub mneme_severity: Option<String>,
+    pub mneme_replacement_hint: Option<String>,
 }
 
 impl GuardFinding {
@@ -316,6 +324,18 @@ impl GuardFinding {
         if let Some(v) = &self.provenance_badges {
             map.insert("provenance_badges".to_owned(), serde_json::json!(v));
         }
+        if let Some(v) = &self.mneme_rule_id {
+            map.insert("mneme_rule_id".to_owned(), serde_json::json!(v));
+        }
+        if let Some(v) = &self.mneme_rule_kind {
+            map.insert("mneme_rule_kind".to_owned(), serde_json::json!(v));
+        }
+        if let Some(v) = &self.mneme_severity {
+            map.insert("mneme_severity".to_owned(), serde_json::json!(v));
+        }
+        if let Some(v) = &self.mneme_replacement_hint {
+            map.insert("mneme_replacement_hint".to_owned(), serde_json::json!(v));
+        }
         serde_json::Value::Object(map)
     }
 
@@ -360,6 +380,10 @@ impl GuardFinding {
             effect_witness_chain: json_opt_str(obj, "effect_witness_chain"),
             onix_replacement_hint: json_opt_str(obj, "onix_replacement_hint"),
             provenance_badges,
+            mneme_rule_id: json_opt_str(obj, "mneme_rule_id"),
+            mneme_rule_kind: json_opt_str(obj, "mneme_rule_kind"),
+            mneme_severity: json_opt_str(obj, "mneme_severity"),
+            mneme_replacement_hint: json_opt_str(obj, "mneme_replacement_hint"),
         })
     }
 }
@@ -400,6 +424,7 @@ pub struct GuardReport {
     pub duplicate_count: usize,
     pub weaker_drift_count: usize,
     pub effect_leak_count: usize,
+    pub mneme_guard_count: usize,
     pub suppressed_count: usize,
     pub findings: Vec<GuardFinding>,
     pub applied_fixes: Option<usize>,
@@ -429,6 +454,10 @@ impl GuardReport {
         map.insert(
             "effect_leak_count".to_owned(),
             serde_json::json!(self.effect_leak_count),
+        );
+        map.insert(
+            "mneme_guard_count".to_owned(),
+            serde_json::json!(self.mneme_guard_count),
         );
         map.insert(
             "suppressed_count".to_owned(),
@@ -480,6 +509,7 @@ impl GuardReport {
             duplicate_count: json_usize(obj, "duplicate_count")?,
             weaker_drift_count: json_usize(obj, "weaker_drift_count")?,
             effect_leak_count: json_usize(obj, "effect_leak_count")?,
+            mneme_guard_count: json_opt_usize(obj, "mneme_guard_count").unwrap_or(0),
             suppressed_count: json_usize(obj, "suppressed_count")?,
             findings,
             applied_fixes: None,
@@ -501,6 +531,7 @@ pub(crate) struct GuardEvalInput<'a> {
     pub valence_cache: Option<&'a ValenceProofCache>,
     pub drift_probes: Option<&'a DriftProbeCache>,
     pub decisions: Option<&'a MnemeDecisionFilter>,
+    pub mneme_guards: Option<&'a CompiledMnemeGuardPack>,
 }
 
 /// Evaluate all `vein guard` checks (duplicate fleet primitives, weaker semantic drift,
@@ -527,6 +558,7 @@ pub(crate) fn evaluate_guard_in_memory(input: &GuardEvalInput<'_>) -> Result<Gua
             duplicate_count: 0,
             weaker_drift_count: 0,
             effect_leak_count: 0,
+            mneme_guard_count: 0,
             suppressed_count: 0,
             findings: Vec::new(),
             applied_fixes: None,
@@ -551,6 +583,7 @@ pub(crate) fn evaluate_guard_in_memory(input: &GuardEvalInput<'_>) -> Result<Gua
             duplicate_count: 0,
             weaker_drift_count: 0,
             effect_leak_count: 0,
+            mneme_guard_count: 0,
             suppressed_count: 0,
             findings: Vec::new(),
             applied_fixes: None,
@@ -630,12 +663,21 @@ pub(crate) fn evaluate_guard_in_memory(input: &GuardEvalInput<'_>) -> Result<Gua
         _ => {}
     }
 
+    // 4. Fast (<5ms) compiled Mneme epistemic guards (`mneme-compiled-guards.v1`).
+    if let Some(pack) = input.mneme_guards {
+        let (mneme_findings, mneme_suppressed) =
+            check_guard_mneme_compiled(&repo_name, &rel_path, &source, pack, input.decisions);
+        findings.extend(mneme_findings);
+        suppressed_count += mneme_suppressed;
+    }
+
     let duplicate_count = findings
         .iter()
         .filter(|f| f.kind == "duplicate-primitive")
         .count();
     let weaker_drift_count = findings.iter().filter(|f| f.kind == "weaker-drift").count();
     let effect_leak_count = findings.iter().filter(|f| f.kind == "effect-leak").count();
+    let mneme_guard_count = findings.iter().filter(|f| f.kind == "mneme-guard").count();
 
     Ok(GuardReport {
         schema_version: GUARD_SCHEMA_VERSION,
@@ -645,6 +687,7 @@ pub(crate) fn evaluate_guard_in_memory(input: &GuardEvalInput<'_>) -> Result<Gua
         duplicate_count,
         weaker_drift_count,
         effect_leak_count,
+        mneme_guard_count,
         suppressed_count,
         findings,
         applied_fixes: None,
@@ -759,6 +802,7 @@ pub fn run_guard(args: &GuardArgs) -> Result<(), String> {
             valence_cache: valence_cache.as_ref(),
             drift_probes: drift_probes.as_ref(),
             decisions: decisions.as_ref(),
+            mneme_guards: None,
         };
         report = Some(evaluate_guard_in_memory(&eval_input)?);
     }
@@ -1007,6 +1051,82 @@ pub(crate) fn load_guard_mneme_decisions(
     parse_mneme_decisions_json(&text)
         .map(Some)
         .map_err(|e| format!("invalid Mneme decisions {}: {e}", path.display()))
+}
+
+pub(crate) fn default_mneme_guards_path() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(|home| PathBuf::from(home).join(".cache/vein/mneme-compiled-guards.json"))
+}
+
+pub(crate) fn load_mneme_compiled_guards_strict(
+    path: &Path,
+) -> Result<CompiledMnemeGuardPack, String> {
+    let text = fs::read_to_string(path)
+        .map_err(|e| format!("failed to read Mneme compiled guards {}: {e}", path.display()))?;
+    parse_mneme_compiled_guards_json(&text)
+        .map_err(|e| format!("invalid Mneme compiled guards {}: {e}", path.display()))
+}
+
+fn check_guard_mneme_compiled(
+    repo_name: &str,
+    rel_path: &str,
+    source: &str,
+    pack: &CompiledMnemeGuardPack,
+    decisions: Option<&MnemeDecisionFilter>,
+) -> (Vec<GuardFinding>, usize) {
+    let violations = evaluate_compiled_mneme_guards(pack, rel_path, source);
+    let mut findings = Vec::with_capacity(violations.len());
+    let mut suppressed = 0usize;
+
+    for v in violations {
+        if let Some(filter) = decisions
+            && (filter.matches_site(repo_name, rel_path, &v.rule_id)
+                || filter.matches_cluster_id(&v.rule_id))
+        {
+            suppressed += 1;
+            continue;
+        }
+        let message = if v.rationale.trim().is_empty() {
+            format!(
+                "mneme guard `{}` ({}) matched `{}`",
+                v.rule_id, v.kind, v.matched_pattern
+            )
+        } else {
+            format!("{} (matched `{}`)", v.rationale.trim(), v.matched_pattern)
+        };
+        findings.push(GuardFinding {
+            kind: "mneme-guard".to_owned(),
+            symbol: v.rule_id.clone(),
+            line: v.line,
+            end_line: None,
+            message,
+            canonical_import: None,
+            crate_name: None,
+            package_name: None,
+            canonical_symbol: None,
+            canonical_path: None,
+            kamacite_function_address: None,
+            mir_hash: None,
+            jaccard: None,
+            counterexample: None,
+            full_input_witness: None,
+            repair_kind: None,
+            suggested_repair: None,
+            lean_verified: None,
+            effect_mask: None,
+            effect_names: None,
+            effect_witness_chain: None,
+            onix_replacement_hint: None,
+            provenance_badges: None,
+            mneme_rule_id: Some(v.rule_id),
+            mneme_rule_kind: Some(v.kind),
+            mneme_severity: Some(v.severity),
+            mneme_replacement_hint: v.replacement_hint,
+        });
+    }
+
+    (findings, suppressed)
 }
 
 pub(crate) fn load_guard_fleet_index(
@@ -1354,6 +1474,10 @@ fn check_guard_duplicates(ctx: &GuardDuplicateContext<'_>) -> (Vec<GuardFinding>
             effect_witness_chain: matched_entry.and_then(|entry| entry.effect_witness.clone()),
             onix_replacement_hint: None,
             provenance_badges,
+            mneme_rule_id: None,
+            mneme_rule_kind: None,
+            mneme_severity: None,
+            mneme_replacement_hint: None,
         });
     }
 
@@ -1453,6 +1577,10 @@ fn check_guard_effect_leaks(
             effect_witness_chain: res.witness_chain,
             onix_replacement_hint: replacement_hint,
             provenance_badges: None,
+            mneme_rule_id: None,
+            mneme_rule_kind: None,
+            mneme_severity: None,
+            mneme_replacement_hint: None,
         });
     }
 
@@ -1757,6 +1885,10 @@ fn check_guard_weaker_drift(
                         effect_witness_chain: None,
                         onix_replacement_hint: None,
                         provenance_badges: None,
+                        mneme_rule_id: None,
+                        mneme_rule_kind: None,
+                        mneme_severity: None,
+                        mneme_replacement_hint: None,
                     });
                 }
             }
@@ -1921,6 +2053,10 @@ fn check_guard_weaker_drift(
                 effect_witness_chain: m.canonical_entry.effect_witness.clone(),
                 onix_replacement_hint: None,
                 provenance_badges,
+                mneme_rule_id: None,
+                mneme_rule_kind: None,
+                mneme_severity: None,
+                mneme_replacement_hint: None,
             });
         }
     }
@@ -2042,6 +2178,10 @@ fn check_guard_nickel_weaker_drift(
                 effect_witness_chain: None,
                 onix_replacement_hint: None,
                 provenance_badges: None,
+                mneme_rule_id: None,
+                mneme_rule_kind: None,
+                mneme_severity: None,
+                mneme_replacement_hint: None,
             });
         }
     };

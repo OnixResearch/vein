@@ -18,12 +18,13 @@ use std::time::Instant;
 use clap::Parser;
 use vein_core::fleet_index::FleetLeafIndex;
 use vein_core::mneme::MnemeDecisionFilter;
+use vein_core::mneme_guards::CompiledMnemeGuardPack;
 use vein_core::valence_cache::ValenceProofCache;
 
 use crate::guard::{
     GuardEvalInput, GuardFinding, GuardReport, apply_guard_fixes, evaluate_guard_in_memory,
     guard_supported_language, load_guard_fleet_index, load_guard_mneme_decisions,
-    load_optional_valence_cache,
+    load_mneme_compiled_guards_strict, load_optional_valence_cache,
 };
 
 /// Wire schema identifier for `vein pre-commit --json`.
@@ -55,6 +56,15 @@ pub struct PreCommitArgs {
     /// Optional Mneme human-decisions JSON file to suppress rejected seams/drifts.
     #[arg(long, value_name = "PATH")]
     pub mneme_decisions: Option<PathBuf>,
+
+    /// Optional Mneme compiled guards JSON (`mneme-compiled-guards.v1`).
+    /// Falls back to `$VEIN_MNEME_GUARDS` or `~/.cache/vein/mneme-compiled-guards.json` if present.
+    #[arg(long, value_name = "PATH")]
+    pub mneme_guards: Option<PathBuf>,
+
+    /// Disable automatic ambient Mneme compiled guards discovery (`~/.cache/vein/mneme-compiled-guards.json`).
+    #[arg(long)]
+    pub no_mneme_guards: bool,
 
     /// Optional Valence proof-cache JSON (`valence.verification-cache.v1`).
     #[arg(long, value_name = "PATH")]
@@ -485,6 +495,42 @@ fn load_pre_commit_fleet_index(args: &PreCommitArgs) -> Result<Option<FleetLeafI
     Ok(None)
 }
 
+fn load_pre_commit_mneme_guards_with_env(
+    args: &PreCommitArgs,
+    env_mneme_guards: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Result<Option<CompiledMnemeGuardPack>, String> {
+    if args.no_mneme_guards {
+        return Ok(None);
+    }
+    if let Some(path) = args.mneme_guards.as_deref() {
+        return load_mneme_compiled_guards_strict(path).map(Some);
+    }
+    if let Some(env_path) = env_mneme_guards.filter(|v| !v.is_empty()) {
+        let path = PathBuf::from(env_path);
+        if path.is_file() {
+            return load_mneme_compiled_guards_strict(&path).map(Some);
+        }
+    }
+    if let Some(home_dir) = home.filter(|h| !h.is_empty()) {
+        let ambient = PathBuf::from(home_dir).join(".cache/vein/mneme-compiled-guards.json");
+        if ambient.is_file()
+            && let Ok(pack) = load_mneme_compiled_guards_strict(&ambient)
+        {
+            return Ok(Some(pack));
+        }
+    }
+    Ok(None)
+}
+
+fn load_pre_commit_mneme_guards(
+    args: &PreCommitArgs,
+) -> Result<Option<CompiledMnemeGuardPack>, String> {
+    let env_val = std::env::var_os("VEIN_MNEME_GUARDS");
+    let home = std::env::var_os("HOME");
+    load_pre_commit_mneme_guards_with_env(args, env_val.as_deref(), home.as_deref())
+}
+
 fn has_unstaged_diff(repo_root: &Path, rel_path: &str) -> Result<bool, String> {
     let output = Command::new("git")
         .arg("-C")
@@ -528,6 +574,12 @@ fn active_cache_override_flags(args: &PreCommitArgs) -> Vec<&'static str> {
     }
     if args.mneme_decisions.is_some() {
         flags.push("--mneme-decisions");
+    }
+    if args.no_mneme_guards {
+        flags.push("--no-mneme-guards");
+    }
+    if args.mneme_guards.is_some() {
+        flags.push("--mneme-guards");
     }
     if args.valence_cache.is_some() {
         flags.push("--valence-cache");
@@ -670,6 +722,7 @@ struct PreCommitEvaluator<'a> {
     // Lazily loaded in-memory indices ONLY if needed (no daemon or daemon unreachable).
     loaded_local: bool,
     decisions: Option<MnemeDecisionFilter>,
+    mneme_guards: Option<CompiledMnemeGuardPack>,
     fleet_index: Option<FleetLeafIndex>,
     valence_cache: Option<ValenceProofCache>,
     external_effects: Option<BTreeMap<String, (u32, Option<String>)>>,
@@ -677,8 +730,10 @@ struct PreCommitEvaluator<'a> {
 
 impl<'a> PreCommitEvaluator<'a> {
     fn new(repo_root: &'a Path, args: &'a PreCommitArgs) -> Self {
-        let disable_ambient_daemon =
-            args.daemon_socket.is_none() && !active_cache_override_flags(args).is_empty();
+        let has_env_mneme_guards =
+            std::env::var_os("VEIN_MNEME_GUARDS").is_some_and(|v| !v.is_empty());
+        let disable_ambient_daemon = args.daemon_socket.is_none()
+            && (!active_cache_override_flags(args).is_empty() || has_env_mneme_guards);
         let daemon_candidates = if disable_ambient_daemon {
             Vec::new()
         } else {
@@ -691,6 +746,7 @@ impl<'a> PreCommitEvaluator<'a> {
             next_daemon_idx: 0,
             loaded_local: false,
             decisions: None,
+            mneme_guards: None,
             fleet_index: None,
             valence_cache: None,
             external_effects: None,
@@ -720,6 +776,7 @@ impl<'a> PreCommitEvaluator<'a> {
 
         if !self.loaded_local {
             self.decisions = load_guard_mneme_decisions(self.args.mneme_decisions.as_deref())?;
+            self.mneme_guards = load_pre_commit_mneme_guards(self.args)?;
             self.fleet_index = load_pre_commit_fleet_index(self.args)?;
             self.valence_cache =
                 load_optional_valence_cache(self.args.valence_cache.as_deref())?.map(|(_, c)| c);
@@ -736,9 +793,109 @@ impl<'a> PreCommitEvaluator<'a> {
             valence_cache: self.valence_cache.as_ref(),
             drift_probes: None,
             decisions: self.decisions.as_ref(),
+            mneme_guards: self.mneme_guards.as_ref(),
         };
         Ok((evaluate_guard_in_memory(&eval_input)?, false))
     }
+}
+
+fn finding_is_blocking(finding: &GuardFinding, args: &PreCommitArgs) -> bool {
+    match finding.kind.as_str() {
+        "weaker-drift" => !args.no_fail_on_weaker_drift,
+        "effect-leak" => !args.no_fail_on_effect_leaks,
+        "duplicate-primitive" => args.fail_on_duplicates,
+        "mneme-guard" => finding.mneme_severity.as_deref() != Some("warning"),
+        _ => false,
+    }
+}
+
+fn finding_auto_fix_command(finding: &GuardFinding) -> Option<&'static str> {
+    if finding.kind == "weaker-drift" && finding.suggested_repair.is_some() {
+        Some("vein pre-commit --fix")
+    } else {
+        None
+    }
+}
+
+fn finding_remediation_action(finding: &GuardFinding) -> String {
+    if finding.kind == "weaker-drift"
+        && let Some(repair) = &finding.suggested_repair
+    {
+        return repair.description.clone();
+    }
+    match finding.kind.as_str() {
+        "effect-leak" => finding
+            .onix_replacement_hint
+            .clone()
+            .unwrap_or_else(|| "extract impure I/O or ambient effect out of pure-core scope".to_owned()),
+        "duplicate-primitive" => finding
+            .canonical_import
+            .as_ref()
+            .map(|imp| format!("reuse canonical fleet primitive: `{imp}`"))
+            .unwrap_or_else(|| "delegate to canonical fleet primitive".to_owned()),
+        "mneme-guard" => finding
+            .mneme_replacement_hint
+            .clone()
+            .unwrap_or_else(|| finding.message.clone()),
+        _ => finding.message.clone(),
+    }
+}
+
+fn build_remediation_hints(
+    file_reports: &[(String, GuardReport)],
+    args: &PreCommitArgs,
+) -> Vec<serde_json::Value> {
+    let mut hints = Vec::new();
+    for (rel, rep) in file_reports {
+        for finding in &rep.findings {
+            let fix_command = finding_auto_fix_command(finding);
+            let auto_fixable = fix_command.is_some();
+            let mut item = serde_json::Map::new();
+            item.insert("rel_path".to_owned(), serde_json::json!(rel));
+            item.insert("line".to_owned(), serde_json::json!(finding.line));
+            item.insert("kind".to_owned(), serde_json::json!(finding.kind));
+            item.insert("symbol".to_owned(), serde_json::json!(finding.symbol));
+            item.insert(
+                "blocking".to_owned(),
+                serde_json::json!(finding_is_blocking(finding, args)),
+            );
+            item.insert("auto_fixable".to_owned(), serde_json::json!(auto_fixable));
+            if let Some(cmd) = fix_command {
+                item.insert("fix_command".to_owned(), serde_json::json!(cmd));
+            }
+            item.insert(
+                "action".to_owned(),
+                serde_json::json!(finding_remediation_action(finding)),
+            );
+            if let Some(witness) = &finding.full_input_witness {
+                item.insert("witness".to_owned(), serde_json::json!(witness));
+            }
+            hints.push(serde_json::Value::Object(item));
+        }
+    }
+    hints
+}
+
+fn enrich_file_report_json(rel: &str, rep: &GuardReport) -> serde_json::Value {
+    let mut v = rep.to_json();
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert("rel_path".to_owned(), serde_json::json!(rel));
+        if let Some(arr) = obj.get_mut("findings").and_then(serde_json::Value::as_array_mut) {
+            for (finding_val, finding) in arr.iter_mut().zip(&rep.findings) {
+                if let Some(fobj) = finding_val.as_object_mut() {
+                    let fix_command = finding_auto_fix_command(finding);
+                    fobj.insert(
+                        "auto_fixable".to_owned(),
+                        serde_json::json!(fix_command.is_some()),
+                    );
+                    if let Some(cmd) = fix_command {
+                        fobj.insert("fix_command".to_owned(), serde_json::json!(cmd));
+                    }
+                }
+            }
+        }
+    }
+    v
 }
 
 /// Execute `vein pre-commit`.
@@ -774,6 +931,7 @@ pub fn run_pre_commit(args: &PreCommitArgs) -> Result<(), String> {
                 "duplicate_count": 0,
                 "weaker_drift_count": 0,
                 "effect_leak_count": 0,
+                "mneme_guard_count": 0,
                 "suppressed_count": 0,
                 "blocking_count": 0,
                 "files": [],
@@ -873,11 +1031,19 @@ pub fn run_pre_commit(args: &PreCommitArgs) -> Result<(), String> {
     let mut total_duplicates = 0usize;
     let mut total_weaker_drift = 0usize;
     let mut total_effect_leaks = 0usize;
+    let mut total_mneme_guards = 0usize;
+    let mut blocking_mneme_guards = 0usize;
     let mut total_suppressed = 0usize;
     for (_, rep) in &file_reports {
         total_duplicates += rep.duplicate_count;
         total_weaker_drift += rep.weaker_drift_count;
         total_effect_leaks += rep.effect_leak_count;
+        total_mneme_guards += rep.mneme_guard_count;
+        blocking_mneme_guards += rep
+            .findings
+            .iter()
+            .filter(|f| f.kind == "mneme-guard" && f.mneme_severity.as_deref() != Some("warning"))
+            .count();
         total_suppressed += rep.suppressed_count;
     }
 
@@ -896,20 +1062,15 @@ pub fn run_pre_commit(args: &PreCommitArgs) -> Result<(), String> {
     } else {
         0
     };
-    let blocking_count = blocking_drift + blocking_effects + blocking_dups;
+    let blocking_count = blocking_drift + blocking_effects + blocking_dups + blocking_mneme_guards;
     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
     if args.json {
         let files_json: Vec<serde_json::Value> = file_reports
             .iter()
-            .map(|(rel, rep)| {
-                let mut v = rep.to_json();
-                if let Some(obj) = v.as_object_mut() {
-                    obj.insert("rel_path".to_owned(), serde_json::json!(rel));
-                }
-                v
-            })
+            .map(|(rel, rep)| enrich_file_report_json(rel, rep))
             .collect();
+        let remediation = build_remediation_hints(&file_reports, args);
         let mut payload = serde_json::json!({
             "schema": PRE_COMMIT_SCHEMA,
             "mode": "pre-commit",
@@ -922,10 +1083,19 @@ pub fn run_pre_commit(args: &PreCommitArgs) -> Result<(), String> {
             "duplicate_count": total_duplicates,
             "weaker_drift_count": total_weaker_drift,
             "effect_leak_count": total_effect_leaks,
+            "mneme_guard_count": total_mneme_guards,
             "suppressed_count": total_suppressed,
             "blocking_count": blocking_count,
             "files": files_json,
         });
+        if !remediation.is_empty()
+            && let Some(obj) = payload.as_object_mut()
+        {
+            obj.insert(
+                "remediation".to_owned(),
+                serde_json::Value::Array(remediation),
+            );
+        }
         if fix_enabled
             && let Some(obj) = payload.as_object_mut()
         {
@@ -956,9 +1126,7 @@ pub fn run_pre_commit(args: &PreCommitArgs) -> Result<(), String> {
     } else {
         for (rel, rep) in &file_reports {
             for finding in &rep.findings {
-                let is_blocking = (finding.kind == "weaker-drift" && !args.no_fail_on_weaker_drift)
-                    || (finding.kind == "effect-leak" && !args.no_fail_on_effect_leaks)
-                    || (finding.kind == "duplicate-primitive" && args.fail_on_duplicates);
+                let is_blocking = finding_is_blocking(finding, args);
                 let level = if is_blocking { "BLOCK" } else { "WARN" };
                 eprintln!(
                     "vein pre-commit [{level}] {rel}:{} [{}] `{}` — {}",
@@ -970,16 +1138,28 @@ pub fn run_pre_commit(args: &PreCommitArgs) -> Result<(), String> {
                 if let Some(import) = &finding.canonical_import {
                     eprintln!("  reuse:   {import}");
                 }
-                if finding.suggested_repair.is_some() {
+                if let Some(hint) = &finding.mneme_replacement_hint {
+                    eprintln!("  hint:    {hint}");
+                }
+                if let Some(cmd) = finding_auto_fix_command(finding) {
+                    eprintln!("  fix:     {cmd}");
+                } else if finding.suggested_repair.is_some() {
                     eprintln!("  fix:     vein guard --fix {rel}");
                 }
             }
         }
         if blocking_count == 0 {
-            let advisory = if total_duplicates > 0 {
-                format!(", {total_duplicates} advisory duplicate(s)")
-            } else {
+            let mut advisory_parts = Vec::new();
+            if total_duplicates > 0 {
+                advisory_parts.push(format!("{total_duplicates} advisory duplicate(s)"));
+            }
+            if total_mneme_guards > 0 {
+                advisory_parts.push(format!("{total_mneme_guards} advisory mneme guard(s)"));
+            }
+            let advisory = if advisory_parts.is_empty() {
                 String::new()
+            } else {
+                format!(", {}", advisory_parts.join(", "))
             };
             let fixed_note = if total_applied_fixes > 0 {
                 format!(", auto-fixed {total_applied_fixes} span(s)")
@@ -1005,7 +1185,7 @@ pub fn run_pre_commit(args: &PreCommitArgs) -> Result<(), String> {
 
     if blocking_count > 0 {
         return Err(format!(
-            "blocked commit with {blocking_count} finding(s) across {} staged file(s) (weaker_drift={total_weaker_drift}, effect_leaks={total_effect_leaks}, duplicates={total_duplicates})",
+            "blocked commit with {blocking_count} finding(s) across {} staged file(s) (weaker_drift={total_weaker_drift}, effect_leaks={total_effect_leaks}, mneme_guards={total_mneme_guards}, duplicates={total_duplicates})",
             file_reports.len()
         ));
     }
@@ -1186,6 +1366,8 @@ mod tests {
             vec!["vein pre-commit", "--daemon-socket", "/tmp/v.sock", "--no-fleet-index"],
             vec!["vein pre-commit", "--daemon-socket", "/tmp/v.sock", "--fleet-index", "/tmp/f.json"],
             vec!["vein pre-commit", "--daemon-socket", "/tmp/v.sock", "--mneme-decisions", "/tmp/m.json"],
+            vec!["vein pre-commit", "--daemon-socket", "/tmp/v.sock", "--mneme-guards", "/tmp/g.json"],
+            vec!["vein pre-commit", "--daemon-socket", "/tmp/v.sock", "--no-mneme-guards"],
             vec!["vein pre-commit", "--daemon-socket", "/tmp/v.sock", "--valence-cache", "/tmp/vc.json"],
         ] {
             let parsed = PreCommitArgs::parse_from(flag_args);
@@ -1196,6 +1378,193 @@ mod tests {
                 "expected clear diagnostic naming --daemon-socket, got: {err}"
             );
         }
+    }
+
+    #[test]
+    fn load_pre_commit_mneme_guards_honors_precedence_and_no_flag() {
+        let dir = UnitTempDir::new("mneme-guards");
+        let home = dir.0.join("home");
+        let ambient = home.join(".cache/vein/mneme-compiled-guards.json");
+        fs::create_dir_all(ambient.parent().unwrap()).expect("mkdir ambient");
+        let env_file = dir.0.join("env-guards.json");
+        let explicit_file = dir.0.join("explicit-guards.json");
+
+        let mk_pack = |rule_id: &str| {
+            serde_json::json!({
+                "schema": "mneme-compiled-guards.v1",
+                "compiled_blake3": "0000",
+                "source_playbook_entries": 1,
+                "rules": [{
+                    "rule_id": rule_id,
+                    "rule_blake3": "1111",
+                    "kind": "forbidden_call_pattern",
+                    "match_pattern": "bad_call()",
+                    "severity": "error",
+                    "rationale": "test rule"
+                }]
+            })
+            .to_string()
+        };
+        fs::write(&ambient, mk_pack("ambient.rule")).expect("write ambient");
+        fs::write(&env_file, mk_pack("env.rule")).expect("write env");
+        fs::write(&explicit_file, mk_pack("explicit.rule")).expect("write explicit");
+
+        // 1. Ambient discovery when no explicit flag or env var.
+        let base = PreCommitArgs::parse_from(["vein pre-commit"]);
+        let loaded = load_pre_commit_mneme_guards_with_env(&base, None, Some(home.as_os_str()))
+            .expect("load ambient")
+            .expect("ambient pack");
+        assert_eq!(loaded.rules[0].rule_id, "ambient.rule");
+
+        // 2. VEIN_MNEME_GUARDS overrides ambient.
+        let loaded_env = load_pre_commit_mneme_guards_with_env(
+            &base,
+            Some(env_file.as_os_str()),
+            Some(home.as_os_str()),
+        )
+        .expect("load env")
+        .expect("env pack");
+        assert_eq!(loaded_env.rules[0].rule_id, "env.rule");
+
+        // 3. Explicit --mneme-guards overrides both env and ambient.
+        let explicit = PreCommitArgs::parse_from([
+            "vein pre-commit",
+            "--mneme-guards",
+            explicit_file.to_str().unwrap(),
+        ]);
+        let loaded_explicit = load_pre_commit_mneme_guards_with_env(
+            &explicit,
+            Some(env_file.as_os_str()),
+            Some(home.as_os_str()),
+        )
+        .expect("load explicit")
+        .expect("explicit pack");
+        assert_eq!(loaded_explicit.rules[0].rule_id, "explicit.rule");
+
+        // 4. --no-mneme-guards disables all discovery.
+        let disabled = PreCommitArgs::parse_from(["vein pre-commit", "--no-mneme-guards"]);
+        assert!(
+            load_pre_commit_mneme_guards_with_env(
+                &disabled,
+                Some(env_file.as_os_str()),
+                Some(home.as_os_str()),
+            )
+            .expect("disabled ok")
+            .is_none()
+        );
+
+        // 5. Missing explicit --mneme-guards fails closed.
+        let missing = PreCommitArgs::parse_from([
+            "vein pre-commit",
+            "--mneme-guards",
+            dir.0.join("missing.json").to_str().unwrap(),
+        ]);
+        assert!(
+            load_pre_commit_mneme_guards_with_env(&missing, None, Some(home.as_os_str())).is_err()
+        );
+    }
+
+    #[test]
+    fn build_remediation_hints_distinguishes_auto_fixable_from_manual() {
+        use crate::guard::GuardRepairSpan;
+
+        let args = PreCommitArgs::parse_from(["vein pre-commit"]);
+        let fixable_finding = GuardFinding {
+            kind: "weaker-drift".to_owned(),
+            symbol: "is_blake3_hex".to_owned(),
+            line: 2,
+            end_line: None,
+            message: "strictly weaker".to_owned(),
+            canonical_import: None,
+            crate_name: None,
+            package_name: None,
+            canonical_symbol: None,
+            canonical_path: None,
+            kamacite_function_address: None,
+            mir_hash: None,
+            jaccard: None,
+            counterexample: None,
+            full_input_witness: Some("AAAA".to_owned()),
+            repair_kind: Some("tighten-hex".to_owned()),
+            suggested_repair: Some(GuardRepairSpan {
+                start_byte: 0,
+                end_byte: 10,
+                replacement: "strict".to_owned(),
+                description: "tighten hex check to lowercase".to_owned(),
+            }),
+            lean_verified: None,
+            effect_mask: None,
+            effect_names: None,
+            effect_witness_chain: None,
+            onix_replacement_hint: None,
+            provenance_badges: None,
+            mneme_rule_id: None,
+            mneme_rule_kind: None,
+            mneme_severity: None,
+            mneme_replacement_hint: None,
+        };
+        let manual_finding = GuardFinding {
+            kind: "mneme-guard".to_owned(),
+            symbol: "ban.raw_sh".to_owned(),
+            line: 9,
+            end_line: None,
+            message: "no raw sh".to_owned(),
+            canonical_import: None,
+            crate_name: None,
+            package_name: None,
+            canonical_symbol: None,
+            canonical_path: None,
+            kamacite_function_address: None,
+            mir_hash: None,
+            jaccard: None,
+            counterexample: None,
+            full_input_witness: None,
+            repair_kind: None,
+            suggested_repair: None,
+            lean_verified: None,
+            effect_mask: None,
+            effect_names: None,
+            effect_witness_chain: None,
+            onix_replacement_hint: None,
+            provenance_badges: None,
+            mneme_rule_id: Some("ban.raw_sh".to_owned()),
+            mneme_rule_kind: Some("forbidden_call_pattern".to_owned()),
+            mneme_severity: Some("error".to_owned()),
+            mneme_replacement_hint: Some("Use SafeExecutable".to_owned()),
+        };
+
+        let report = GuardReport {
+            schema_version: 1,
+            mode: "guard",
+            file: "src/lib.rs".to_owned(),
+            elapsed_ms: 1,
+            duplicate_count: 0,
+            weaker_drift_count: 1,
+            effect_leak_count: 0,
+            mneme_guard_count: 1,
+            suppressed_count: 0,
+            findings: vec![fixable_finding, manual_finding],
+            applied_fixes: None,
+            applied_fix_details: None,
+        };
+        let hints = build_remediation_hints(&[("src/lib.rs".to_owned(), report.clone())], &args);
+        assert_eq!(hints.len(), 2);
+        assert_eq!(hints[0]["auto_fixable"], true);
+        assert_eq!(hints[0]["fix_command"], "vein pre-commit --fix");
+        assert_eq!(hints[0]["blocking"], true);
+        assert_eq!(hints[0]["witness"], "AAAA");
+        assert_eq!(hints[1]["auto_fixable"], false);
+        assert!(hints[1].get("fix_command").is_none());
+        assert_eq!(hints[1]["action"], "Use SafeExecutable");
+
+        let enriched = enrich_file_report_json("src/lib.rs", &report);
+        assert_eq!(enriched["findings"][0]["auto_fixable"], true);
+        assert_eq!(
+            enriched["findings"][0]["fix_command"],
+            "vein pre-commit --fix"
+        );
+        assert_eq!(enriched["findings"][1]["auto_fixable"], false);
+        assert!(enriched["findings"][1].get("fix_command").is_none());
     }
 
     #[test]

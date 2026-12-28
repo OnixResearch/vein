@@ -20,6 +20,7 @@ use clap::Parser;
 use vein_core::ca_store::CaArtifactKind;
 use vein_core::fleet_index::FleetLeafIndex;
 use vein_core::mneme::{MnemeDecisionFilter, parse_mneme_decisions_json};
+use vein_core::mneme_guards::CompiledMnemeGuardPack;
 use vein_core::valence_cache::ValenceProofCache;
 
 use crate::ca_store::{
@@ -27,7 +28,10 @@ use crate::ca_store::{
     resolve_ca_store_dir,
 };
 use crate::cache::{DriftProbeCache, default_drift_cache_path};
-use crate::guard::{GuardEvalInput, default_valence_cache_path, evaluate_guard_in_memory};
+use crate::guard::{
+    GuardEvalInput, default_mneme_guards_path, default_valence_cache_path,
+    evaluate_guard_in_memory, load_mneme_compiled_guards_strict,
+};
 
 /// Wire schema identifier for `vein daemon` RPC envelopes.
 pub const DAEMON_RPC_SCHEMA: &str = "vein.daemon.rpc.v1";
@@ -67,6 +71,11 @@ pub struct DaemonArgs {
     /// Optional Mneme human-decisions JSON file to suppress rejected seams/drifts.
     #[arg(long, value_name = "PATH")]
     pub mneme_decisions: Option<PathBuf>,
+
+    /// Optional Mneme compiled guards JSON (`mneme-compiled-guards.v1`;
+    /// falls back to `$VEIN_MNEME_GUARDS` or `~/.cache/vein/mneme-compiled-guards.json`).
+    #[arg(long, value_name = "PATH")]
+    pub mneme_guards: Option<PathBuf>,
 
     /// Path prefix or glob treated as a pure/core scope for `[effect-leak]` checks
     /// (repeatable; `*-core/src/` paths are auto-detected).
@@ -308,6 +317,13 @@ fn ambient_valence_cache_path() -> Option<PathBuf> {
         .or_else(default_valence_cache_path)
 }
 
+fn ambient_mneme_guards_path() -> Option<PathBuf> {
+    std::env::var_os("VEIN_MNEME_GUARDS")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(default_mneme_guards_path)
+}
+
 /// Hot resident state shared across every RPC request handled by `vein daemon`.
 struct DaemonState {
     ca_store: Option<CaDiskStore>,
@@ -318,6 +334,7 @@ struct DaemonState {
     valence_cache: WatchedAsset<ValenceProofCache>,
     drift_probes: WatchedAsset<DriftProbeCache>,
     mneme_decisions: WatchedAsset<MnemeDecisionFilter>,
+    mneme_guards: WatchedAsset<CompiledMnemeGuardPack>,
     pure_scope: Vec<String>,
 }
 
@@ -371,6 +388,11 @@ impl DaemonState {
 
         let mneme_decisions =
             WatchedAsset::load_initial(args.mneme_decisions.as_deref(), None, load_mneme_file)?;
+        let mneme_guards = WatchedAsset::load_initial(
+            args.mneme_guards.as_deref(),
+            ambient_mneme_guards_path(),
+            load_mneme_compiled_guards_strict,
+        )?;
         Ok(Self {
             ca_store,
             fleet_from_ca,
@@ -380,6 +402,7 @@ impl DaemonState {
             valence_cache,
             drift_probes,
             mneme_decisions,
+            mneme_guards,
             pure_scope: args.pure_scope.clone(),
         })
     }
@@ -409,6 +432,8 @@ impl DaemonState {
                 .refresh_if_changed(DriftProbeCache::load_strict);
         }
         self.mneme_decisions.refresh_if_changed(load_mneme_file);
+        self.mneme_guards
+            .refresh_if_changed(load_mneme_compiled_guards_strict);
     }
 
     /// Handle one JSON RPC request line, returning `(response_json, should_shutdown)`.
@@ -436,6 +461,7 @@ impl DaemonState {
                     .get()
                     .map_or(0, ValenceProofCache::entry_count);
                 let drift_probe_entries = self.drift_probes.get().map_or(0, DriftProbeCache::len);
+                let mneme_guard_rules = self.mneme_guards.get().map_or(0, |p| p.rules.len());
                 (
                     serde_json::json!({
                         "ok": true,
@@ -443,6 +469,7 @@ impl DaemonState {
                         "fleet_entries": fleet_entries,
                         "valence_entries": valence_entries,
                         "drift_probe_entries": drift_probe_entries,
+                        "mneme_guard_rules": mneme_guard_rules,
                     }),
                     false,
                 )
@@ -523,6 +550,7 @@ impl DaemonState {
             valence_cache: self.valence_cache.get(),
             drift_probes: self.drift_probes.get(),
             decisions: self.mneme_decisions.get(),
+            mneme_guards: self.mneme_guards.get(),
         };
 
         match evaluate_guard_in_memory(&eval_input) {
@@ -809,6 +837,7 @@ mod tests {
             valence_cache: None,
             drift_probes: None,
             mneme_decisions: None,
+            mneme_guards: None,
             pure_scope: Vec::new(),
             ca_store: None,
         };

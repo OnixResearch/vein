@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+
+# BEGIN LATTICE-COMMIT-MSG-HOOK
+if command -v lattice >/dev/null 2>&1 && [ -n "${1:-}" ]; then
+  lattice pre-commit commit-msg "$1" || true
+fi
+# END LATTICE-COMMIT-MSG-HOOK

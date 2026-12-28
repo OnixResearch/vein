@@ -25,6 +25,7 @@ pub mod intern;
 pub mod lang;
 pub(crate) mod macro_ast;
 pub mod mneme;
+pub mod mneme_guards;
 pub mod nickel_drift;
 pub mod nickel_rust_equiv;
 pub mod normalize;

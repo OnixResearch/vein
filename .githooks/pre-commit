@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+
+# BEGIN VEIN-PRE-COMMIT-HOOK
+if command -v vein >/dev/null 2>&1; then
+  vein pre-commit || exit $?
+fi
+# END VEIN-PRE-COMMIT-HOOK
+
+# BEGIN LATTICE-PRE-COMMIT-HOOK
+if command -v lattice >/dev/null 2>&1; then
+  lattice pre-commit || exit $?
+fi
+# END LATTICE-PRE-COMMIT-HOOK
