@@ -944,9 +944,28 @@ fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
         ".{file_name}.vein-guard-fix-{}.tmp",
         std::process::id()
     ));
+    let existing_perms = match fs::metadata(path) {
+        Ok(meta) => Some(meta.permissions()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(format!(
+                "failed to stat existing file {}: {e}",
+                path.display()
+            ));
+        }
+    };
     if let Err(e) = fs::write(&tmp_path, bytes) {
         return Err(format!(
             "failed to write temp file {}: {e}",
+            tmp_path.display()
+        ));
+    }
+    if let Some(perms) = existing_perms
+        && let Err(e) = fs::set_permissions(&tmp_path, perms)
+    {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "failed to preserve permissions on temp file {}: {e}",
             tmp_path.display()
         ));
     }

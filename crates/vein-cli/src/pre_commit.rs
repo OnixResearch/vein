@@ -72,6 +72,7 @@ pub struct PreCommitArgs {
 
     /// Safely auto-heal blocking `weaker-drift` findings that have verified `suggested_repair`
     /// spans when the file has no unstaged working-tree diff, re-stage, and re-evaluate.
+    /// Also honored via `LATTICE_PRE_COMMIT_FIX=1` (or opted out via `LATTICE_PRE_COMMIT_FIX=0`).
     #[arg(long)]
     pub fix: bool,
 
@@ -373,11 +374,70 @@ fn install_hook(repo_root: &Path, args: &PreCommitArgs) -> Result<(), String> {
     Ok(())
 }
 
+fn parse_raw_staged_diff_z(stdout: &[u8]) -> Result<Vec<String>, String> {
+    let mut paths = Vec::new();
+    let mut parts = stdout.split(|&b| b == 0);
+    while let Some(meta_bytes) = parts.next() {
+        if meta_bytes.is_empty() {
+            continue;
+        }
+        let meta = std::str::from_utf8(meta_bytes).map_err(|_| {
+            format!(
+                "git diff --cached --raw header is not valid UTF-8: {:?}",
+                String::from_utf8_lossy(meta_bytes)
+            )
+        })?;
+        let mut fields = meta.split_ascii_whitespace();
+        let _old_mode = fields.next();
+        let new_mode = fields.next().unwrap_or_default();
+        let _old_oid = fields.next();
+        let _new_oid = fields.next();
+        let status = fields.next().unwrap_or_default();
+
+        let raw_path = parts.next().ok_or_else(|| {
+            format!("git diff --cached --raw truncated before path for header `{meta}`")
+        })?;
+        // Defensively handle two-path status codes (R/C) even though --no-renames is passed.
+        let target_raw = if status.starts_with('R') || status.starts_with('C') {
+            parts.next().ok_or_else(|| {
+                format!(
+                    "git diff --cached --raw truncated before destination path for header `{meta}`"
+                )
+            })?
+        } else {
+            raw_path
+        };
+
+        // Filter out gitlink submodules (mode 160000), which are commits rather than file blobs.
+        if new_mode == "160000" {
+            continue;
+        }
+        if target_raw.is_empty() {
+            continue;
+        }
+        let rel = std::str::from_utf8(target_raw).map_err(|_| {
+            format!(
+                "staged file path is not valid UTF-8: {:?}",
+                String::from_utf8_lossy(target_raw)
+            )
+        })?;
+        paths.push(rel.to_owned());
+    }
+    Ok(paths)
+}
+
 fn list_staged_files(repo_root: &Path) -> Result<Vec<String>, String> {
     let output = Command::new("git")
         .arg("-C")
         .arg(repo_root)
-        .args(["diff", "--cached", "--name-only", "--diff-filter=ACM", "-z"])
+        .args([
+            "diff",
+            "--cached",
+            "--raw",
+            "--no-renames",
+            "--diff-filter=ACMT",
+            "-z",
+        ])
         .output()
         .map_err(|e| format!("failed to list staged files: {e}"))?;
     if !output.status.success() {
@@ -386,17 +446,7 @@ fn list_staged_files(repo_root: &Path) -> Result<Vec<String>, String> {
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
-    let mut paths = Vec::new();
-    for raw in output.stdout.split(|&b| b == 0) {
-        if raw.is_empty() {
-            continue;
-        }
-        let Ok(rel) = std::str::from_utf8(raw) else {
-            continue;
-        };
-        paths.push(rel.to_owned());
-    }
-    Ok(paths)
+    parse_raw_staged_diff_z(&output.stdout)
 }
 
 fn read_staged_blob(repo_root: &Path, rel_path: &str) -> Result<Option<String>, String> {
@@ -468,39 +518,114 @@ fn stage_file(repo_root: &Path, rel_path: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn resolve_daemon_socket_with_env(
+fn active_cache_override_flags(args: &PreCommitArgs) -> Vec<&'static str> {
+    let mut flags = Vec::new();
+    if args.no_fleet_index {
+        flags.push("--no-fleet-index");
+    }
+    if args.fleet_index.is_some() {
+        flags.push("--fleet-index");
+    }
+    if args.mneme_decisions.is_some() {
+        flags.push("--mneme-decisions");
+    }
+    if args.valence_cache.is_some() {
+        flags.push("--valence-cache");
+    }
+    flags
+}
+
+fn validate_daemon_flag_compatibility(args: &PreCommitArgs) -> Result<(), String> {
+    let overrides = active_cache_override_flags(args);
+    if args.daemon_socket.is_some() && !overrides.is_empty() {
+        return Err(format!(
+            "vein pre-commit: --daemon-socket cannot be combined with {} (the resident daemon uses its own pre-loaded caches; omit --daemon-socket to evaluate locally with explicit overrides)",
+            overrides.join(", ")
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_fix_enabled_with_env(cli_fix: bool, env_val: Option<&OsStr>) -> bool {
+    if let Some(raw) = env_val.and_then(OsStr::to_str) {
+        let trimmed = raw.trim();
+        if trimmed == "0"
+            || trimmed.eq_ignore_ascii_case("false")
+            || trimmed.eq_ignore_ascii_case("no")
+        {
+            return false;
+        }
+        if trimmed == "1"
+            || trimmed.eq_ignore_ascii_case("true")
+            || trimmed.eq_ignore_ascii_case("yes")
+        {
+            return true;
+        }
+    }
+    cli_fix
+}
+
+fn resolve_fix_enabled(cli_fix: bool) -> bool {
+    let env_val = std::env::var_os("LATTICE_PRE_COMMIT_FIX");
+    resolve_fix_enabled_with_env(cli_fix, env_val.as_deref())
+}
+
+fn is_unix_socket(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        fs::metadata(path)
+            .map(|m| m.file_type().is_socket())
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        path.exists()
+    }
+}
+
+fn resolve_daemon_socket_candidates_with_env(
     explicit: Option<&Path>,
     env_socket: Option<&OsStr>,
     xdg_runtime_dir: Option<&OsStr>,
     home: Option<&OsStr>,
-) -> Option<PathBuf> {
+) -> Vec<PathBuf> {
     if let Some(path) = explicit {
-        return Some(path.to_path_buf());
+        return if is_unix_socket(path) {
+            vec![path.to_path_buf()]
+        } else {
+            Vec::new()
+        };
     }
-    if let Some(p) = env_socket
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .filter(|p| p.exists())
-    {
-        return Some(p);
+    let mut candidates = Vec::new();
+    let mut push_if_socket = |p: PathBuf| {
+        if is_unix_socket(&p) && !candidates.contains(&p) {
+            candidates.push(p);
+        }
+    };
+    if let Some(p) = env_socket.filter(|s| !s.is_empty()).map(PathBuf::from) {
+        push_if_socket(p);
     }
     if let Some(p) = xdg_runtime_dir
         .filter(|s| !s.is_empty())
         .map(|dir| PathBuf::from(dir).join("vein-guardd.sock"))
-        .filter(|p| p.exists())
     {
-        return Some(p);
+        push_if_socket(p);
     }
-    home.filter(|s| !s.is_empty())
+    if let Some(p) = home
+        .filter(|s| !s.is_empty())
         .map(|dir| PathBuf::from(dir).join(".cache/vein/daemon.sock"))
-        .filter(|p| p.exists())
+    {
+        push_if_socket(p);
+    }
+    candidates
 }
 
-fn resolve_daemon_socket(explicit: Option<&Path>) -> Option<PathBuf> {
+fn resolve_daemon_socket_candidates(explicit: Option<&Path>) -> Vec<PathBuf> {
     let env_socket = std::env::var_os("VEIN_DAEMON_SOCKET");
     let xdg_runtime_dir = std::env::var_os("XDG_RUNTIME_DIR");
     let home = std::env::var_os("HOME");
-    resolve_daemon_socket_with_env(
+    resolve_daemon_socket_candidates_with_env(
         explicit,
         env_socket.as_deref(),
         xdg_runtime_dir.as_deref(),
@@ -540,9 +665,8 @@ fn try_query_daemon_for_staged(
 struct PreCommitEvaluator<'a> {
     repo_root: &'a Path,
     args: &'a PreCommitArgs,
-    daemon_socket: Option<PathBuf>,
-    daemon_alive: bool,
-    used_daemon: bool,
+    daemon_candidates: Vec<PathBuf>,
+    next_daemon_idx: usize,
     // Lazily loaded in-memory indices ONLY if needed (no daemon or daemon unreachable).
     loaded_local: bool,
     decisions: Option<MnemeDecisionFilter>,
@@ -553,14 +677,18 @@ struct PreCommitEvaluator<'a> {
 
 impl<'a> PreCommitEvaluator<'a> {
     fn new(repo_root: &'a Path, args: &'a PreCommitArgs) -> Self {
-        let daemon_socket = resolve_daemon_socket(args.daemon_socket.as_deref());
-        let daemon_alive = daemon_socket.is_some();
+        let disable_ambient_daemon =
+            args.daemon_socket.is_none() && !active_cache_override_flags(args).is_empty();
+        let daemon_candidates = if disable_ambient_daemon {
+            Vec::new()
+        } else {
+            resolve_daemon_socket_candidates(args.daemon_socket.as_deref())
+        };
         Self {
             repo_root,
             args,
-            daemon_socket,
-            daemon_alive,
-            used_daemon: false,
+            daemon_candidates,
+            next_daemon_idx: 0,
             loaded_local: false,
             decisions: None,
             fleet_index: None,
@@ -569,10 +697,13 @@ impl<'a> PreCommitEvaluator<'a> {
         }
     }
 
-    fn eval_staged(&mut self, abs_file: &Path, staged_source: &str) -> Result<GuardReport, String> {
-        if self.daemon_alive
-            && let Some(sock) = self.daemon_socket.as_deref()
-        {
+    fn eval_staged(
+        &mut self,
+        abs_file: &Path,
+        staged_source: &str,
+    ) -> Result<(GuardReport, bool), String> {
+        while self.next_daemon_idx < self.daemon_candidates.len() {
+            let sock = &self.daemon_candidates[self.next_daemon_idx];
             match try_query_daemon_for_staged(
                 sock,
                 abs_file,
@@ -580,12 +711,9 @@ impl<'a> PreCommitEvaluator<'a> {
                 staged_source,
                 self.args,
             ) {
-                Some(report) => {
-                    self.used_daemon = true;
-                    return Ok(report);
-                }
+                Some(report) => return Ok((report, true)),
                 None => {
-                    self.daemon_alive = false;
+                    self.next_daemon_idx += 1;
                 }
             }
         }
@@ -609,7 +737,7 @@ impl<'a> PreCommitEvaluator<'a> {
             drift_probes: None,
             decisions: self.decisions.as_ref(),
         };
-        evaluate_guard_in_memory(&eval_input)
+        Ok((evaluate_guard_in_memory(&eval_input)?, false))
     }
 }
 
@@ -621,6 +749,9 @@ pub fn run_pre_commit(args: &PreCommitArgs) -> Result<(), String> {
     if args.install {
         return install_hook(&repo_root, args);
     }
+
+    validate_daemon_flag_compatibility(args)?;
+    let fix_enabled = resolve_fix_enabled(args.fix);
 
     let staged_paths = list_staged_files(&repo_root)?;
     let supported_paths: Vec<String> = staged_paths
@@ -637,6 +768,7 @@ pub fn run_pre_commit(args: &PreCommitArgs) -> Result<(), String> {
                 "repo": repo_root.display().to_string(),
                 "status": "pass",
                 "used_daemon": false,
+                "daemon_files_checked": 0,
                 "files_checked": 0,
                 "elapsed_ms": elapsed_ms,
                 "duplicate_count": 0,
@@ -659,6 +791,7 @@ pub fn run_pre_commit(args: &PreCommitArgs) -> Result<(), String> {
 
     let mut evaluator = PreCommitEvaluator::new(&repo_root, args);
     let mut file_reports: Vec<(String, GuardReport)> = Vec::with_capacity(supported_paths.len());
+    let mut daemon_files_checked = 0usize;
     let mut total_applied_fixes = 0usize;
     let mut fixed_files: Vec<String> = Vec::new();
     let mut fix_refusals: Vec<(String, String)> = Vec::new();
@@ -668,9 +801,9 @@ pub fn run_pre_commit(args: &PreCommitArgs) -> Result<(), String> {
             continue;
         };
         let abs_file = repo_root.join(rel_path);
-        let mut report = evaluator.eval_staged(&abs_file, &staged_source)?;
+        let (mut report, mut file_used_daemon) = evaluator.eval_staged(&abs_file, &staged_source)?;
 
-        if args.fix && !args.no_fail_on_weaker_drift {
+        if fix_enabled && !args.no_fail_on_weaker_drift {
             let repairable_drifts: Vec<GuardFinding> = report
                 .findings
                 .iter()
@@ -708,8 +841,9 @@ pub fn run_pre_commit(args: &PreCommitArgs) -> Result<(), String> {
                                             "repaired staged blob `{rel_path}` is not valid UTF-8"
                                         )
                                     })?;
-                                let mut reeval =
+                                let (mut reeval, reeval_used_daemon) =
                                     evaluator.eval_staged(&abs_file, &repaired_source)?;
+                                file_used_daemon = file_used_daemon && reeval_used_daemon;
                                 total_applied_fixes += applied.len();
                                 fixed_files.push(rel_path.clone());
                                 reeval.applied_fixes = Some(applied.len());
@@ -728,10 +862,13 @@ pub fn run_pre_commit(args: &PreCommitArgs) -> Result<(), String> {
             }
         }
 
+        if file_used_daemon {
+            daemon_files_checked += 1;
+        }
         file_reports.push((rel_path.clone(), report));
     }
 
-    let used_daemon = evaluator.used_daemon;
+    let used_daemon = !file_reports.is_empty() && daemon_files_checked == file_reports.len();
 
     let mut total_duplicates = 0usize;
     let mut total_weaker_drift = 0usize;
@@ -779,6 +916,7 @@ pub fn run_pre_commit(args: &PreCommitArgs) -> Result<(), String> {
             "repo": repo_root.display().to_string(),
             "status": if blocking_count > 0 { "fail" } else { "pass" },
             "used_daemon": used_daemon,
+            "daemon_files_checked": daemon_files_checked,
             "files_checked": file_reports.len(),
             "elapsed_ms": elapsed_ms,
             "duplicate_count": total_duplicates,
@@ -788,7 +926,7 @@ pub fn run_pre_commit(args: &PreCommitArgs) -> Result<(), String> {
             "blocking_count": blocking_count,
             "files": files_json,
         });
-        if args.fix
+        if fix_enabled
             && let Some(obj) = payload.as_object_mut()
         {
             obj.insert(
@@ -848,7 +986,16 @@ pub fn run_pre_commit(args: &PreCommitArgs) -> Result<(), String> {
             } else {
                 String::new()
             };
-            let daemon_tag = if used_daemon { " (daemon)" } else { "" };
+            let daemon_tag = if used_daemon {
+                " (daemon)".to_owned()
+            } else if daemon_files_checked > 0 {
+                format!(
+                    " (daemon partial: {daemon_files_checked}/{})",
+                    file_reports.len()
+                )
+            } else {
+                String::new()
+            };
             println!(
                 "vein pre-commit: PASS ({} staged file(s){advisory}{fixed_note}, {elapsed_ms}ms){daemon_tag}",
                 file_reports.len()
@@ -893,8 +1040,11 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
-    fn resolve_daemon_socket_honors_precedence_order() {
+    fn resolve_daemon_socket_candidates_honors_precedence_and_filters_non_sockets() {
+        use std::os::unix::net::UnixListener;
+
         let dir = UnitTempDir::new("sock-precedence");
         let explicit = dir.0.join("explicit.sock");
         let env_sock = dir.0.join("env.sock");
@@ -905,66 +1055,159 @@ mod tests {
 
         fs::create_dir_all(&xdg_dir).expect("mkdir xdg");
         fs::create_dir_all(home_sock.parent().unwrap()).expect("mkdir home cache");
-        fs::write(&home_sock, b"").expect("touch home sock");
 
-        // 3. Falls back to $HOME/.cache/vein/daemon.sock when only it exists.
+        // Regular files at socket locations must be ignored by `is_unix_socket`.
+        fs::write(&env_sock, b"not-a-socket").expect("write regular file at env_sock");
+        fs::write(&xdg_sock, b"not-a-socket").expect("write regular file at xdg_sock");
+        fs::write(&home_sock, b"not-a-socket").expect("write regular file at home_sock");
+        assert!(
+            resolve_daemon_socket_candidates_with_env(
+                None,
+                Some(env_sock.as_os_str()),
+                Some(xdg_dir.as_os_str()),
+                Some(home_dir.as_os_str()),
+            )
+            .is_empty(),
+            "regular files must not be treated as Unix sockets"
+        );
+        fs::remove_file(&env_sock).expect("rm env_sock");
+        fs::remove_file(&xdg_sock).expect("rm xdg_sock");
+        fs::remove_file(&home_sock).expect("rm home_sock");
+
+        // Bind real Unix sockets in reverse precedence order and verify ordered candidate list.
+        let _home_listener = UnixListener::bind(&home_sock).expect("bind home sock");
         assert_eq!(
-            resolve_daemon_socket_with_env(
+            resolve_daemon_socket_candidates_with_env(
                 None,
                 Some(env_sock.as_os_str()),
                 Some(xdg_dir.as_os_str()),
                 Some(home_dir.as_os_str()),
             ),
-            Some(home_sock.clone())
+            vec![home_sock.clone()]
         );
 
-        // 2. $XDG_RUNTIME_DIR/vein-guardd.sock overrides $HOME/.cache/vein/daemon.sock.
-        fs::write(&xdg_sock, b"").expect("touch xdg sock");
+        let _xdg_listener = UnixListener::bind(&xdg_sock).expect("bind xdg sock");
         assert_eq!(
-            resolve_daemon_socket_with_env(
+            resolve_daemon_socket_candidates_with_env(
                 None,
                 Some(env_sock.as_os_str()),
                 Some(xdg_dir.as_os_str()),
                 Some(home_dir.as_os_str()),
             ),
-            Some(xdg_sock.clone())
+            vec![xdg_sock.clone(), home_sock.clone()]
         );
 
-        // 1. $VEIN_DAEMON_SOCKET overrides $XDG_RUNTIME_DIR/vein-guardd.sock.
-        fs::write(&env_sock, b"").expect("touch env sock");
+        let _env_listener = UnixListener::bind(&env_sock).expect("bind env sock");
         assert_eq!(
-            resolve_daemon_socket_with_env(
+            resolve_daemon_socket_candidates_with_env(
                 None,
                 Some(env_sock.as_os_str()),
                 Some(xdg_dir.as_os_str()),
                 Some(home_dir.as_os_str()),
             ),
-            Some(env_sock.clone())
+            vec![env_sock.clone(), xdg_sock.clone(), home_sock.clone()]
         );
 
-        // 0. Explicit --daemon-socket always wins (even if missing, so caller falls back).
+        // Explicit missing socket yields empty list (does not fall through to ambient env sockets).
+        assert!(
+            resolve_daemon_socket_candidates_with_env(
+                Some(&explicit),
+                Some(env_sock.as_os_str()),
+                Some(xdg_dir.as_os_str()),
+                Some(home_dir.as_os_str()),
+            )
+            .is_empty()
+        );
+
+        // Explicit live socket yields ONLY the explicit socket.
+        let _explicit_listener = UnixListener::bind(&explicit).expect("bind explicit sock");
         assert_eq!(
-            resolve_daemon_socket_with_env(
+            resolve_daemon_socket_candidates_with_env(
                 Some(&explicit),
                 Some(env_sock.as_os_str()),
                 Some(xdg_dir.as_os_str()),
                 Some(home_dir.as_os_str()),
             ),
-            Some(explicit)
+            vec![explicit]
         );
 
-        // Missing everywhere -> None.
+        // Missing everywhere -> empty.
         let empty_dir = dir.0.join("empty");
         fs::create_dir_all(&empty_dir).expect("mkdir empty");
-        assert_eq!(
-            resolve_daemon_socket_with_env(
+        assert!(
+            resolve_daemon_socket_candidates_with_env(
                 None,
                 Some(OsStr::new("")),
                 Some(empty_dir.as_os_str()),
                 Some(empty_dir.as_os_str()),
-            ),
-            None
+            )
+            .is_empty()
         );
+    }
+
+    #[test]
+    fn parse_raw_staged_diff_z_handles_acmt_skips_gitlinks_and_rejects_non_utf8() {
+        let raw = b":000000 100644 0000000 1111111 A\0src/added.rs\0\
+:100644 100755 1111111 2222222 M\0src/mod.rs\0\
+:120000 100644 2222222 3333333 T\0src/typechanged.rs\0\
+:000000 160000 0000000 4444444 A\0vendor/submod.rs\0";
+        let paths = parse_raw_staged_diff_z(raw).expect("valid staged diff");
+        assert_eq!(
+            paths,
+            vec![
+                "src/added.rs".to_owned(),
+                "src/mod.rs".to_owned(),
+                "src/typechanged.rs".to_owned(),
+            ]
+        );
+
+        let non_utf8 = b":000000 100644 0000000 1111111 A\0src/bad_\xff.rs\0";
+        let err = parse_raw_staged_diff_z(non_utf8).expect_err("non-UTF-8 staged path must error");
+        assert!(
+            err.contains("not valid UTF-8"),
+            "unexpected error message: {err}"
+        );
+    }
+
+    #[test]
+    fn daemon_flag_compatibility_rejects_explicit_socket_with_cache_overrides() {
+        let base = PreCommitArgs::parse_from(["vein pre-commit"]);
+        assert!(validate_daemon_flag_compatibility(&base).is_ok());
+        assert!(active_cache_override_flags(&base).is_empty());
+
+        let ambient_override = PreCommitArgs::parse_from(["vein pre-commit", "--no-fleet-index"]);
+        assert!(validate_daemon_flag_compatibility(&ambient_override).is_ok());
+        assert_eq!(
+            active_cache_override_flags(&ambient_override),
+            vec!["--no-fleet-index"]
+        );
+
+        for flag_args in [
+            vec!["vein pre-commit", "--daemon-socket", "/tmp/v.sock", "--no-fleet-index"],
+            vec!["vein pre-commit", "--daemon-socket", "/tmp/v.sock", "--fleet-index", "/tmp/f.json"],
+            vec!["vein pre-commit", "--daemon-socket", "/tmp/v.sock", "--mneme-decisions", "/tmp/m.json"],
+            vec!["vein pre-commit", "--daemon-socket", "/tmp/v.sock", "--valence-cache", "/tmp/vc.json"],
+        ] {
+            let parsed = PreCommitArgs::parse_from(flag_args);
+            let err = validate_daemon_flag_compatibility(&parsed)
+                .expect_err("explicit --daemon-socket with cache override must fail closed");
+            assert!(
+                err.contains("--daemon-socket"),
+                "expected clear diagnostic naming --daemon-socket, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_fix_enabled_honors_lattice_env_var() {
+        assert!(!resolve_fix_enabled_with_env(false, None));
+        assert!(resolve_fix_enabled_with_env(true, None));
+        assert!(resolve_fix_enabled_with_env(false, Some(OsStr::new("1"))));
+        assert!(resolve_fix_enabled_with_env(false, Some(OsStr::new("true"))));
+        assert!(!resolve_fix_enabled_with_env(false, Some(OsStr::new("0"))));
+        assert!(!resolve_fix_enabled_with_env(true, Some(OsStr::new("0"))));
+        assert!(!resolve_fix_enabled_with_env(true, Some(OsStr::new("false"))));
+        assert!(resolve_fix_enabled_with_env(true, Some(OsStr::new(""))));
     }
 
     #[test]

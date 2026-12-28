@@ -156,13 +156,46 @@ let check_pre_commit = 10 in
 let check_guard = 11 in
 let merge_settled = 20 in
 
+let shared_deps_paths = [
+  "crates/vein-core/",
+  "crates/vein-cli/Cargo.toml",
+  "crates/vein-cli/src/lib.rs",
+  "crates/vein-cli/src/main.rs",
+  "crates/vein-cli/src/ca_store.rs",
+  "crates/vein-cli/src/cache.rs",
+  "crates/vein-cli/src/walk.rs",
+  "Cargo.toml",
+  "Cargo.lock",
+] in
+let pre_commit_paths =
+  [
+    "crates/vein-cli/src/pre_commit.rs",
+    "crates/vein-cli/tests/pre_commit_hook.rs",
+    "crates/vein-cli/src/guard.rs",
+    "crates/vein-cli/src/daemon.rs",
+  ]
+  @ shared_deps_paths
+in
+let guard_paths =
+  [
+    "crates/vein-cli/src/guard.rs",
+    "crates/vein-cli/tests/wave42_guard.rs",
+    "crates/vein-cli/src/daemon.rs",
+  ]
+  @ shared_deps_paths
+in
+let pre_commit_scope = std.string.join "," pre_commit_paths in
+let guard_scope = std.string.join "," guard_paths in
+let pre_commit_git_paths = std.string.join " " pre_commit_paths in
+let guard_git_paths = std.string.join " " guard_paths in
+
 (
   {
     meta = {
       name = "vein-pre-commit",
       description = "Diff-routed concurrent pre-commit DAG for OnixResearch/vein: native staged hygiene & pure-core ratchet shield plus per-subtree cached pre_commit_hook and wave42_guard integration gates.",
       created = "2026-12-27T00:00:00Z",
-      modified = "2026-12-27T00:00:00Z",
+      modified = "2026-12-28T00:00:00Z",
     },
     nodes = [
       root_shell_node classify "classify-staged" 0 120,
@@ -200,8 +233,8 @@ let merge_settled = 20 in
       shell_config classify 30 [] m%"
         set -eu
         lattice pre-commit classify \
-          --rule pre_commit=crates/vein-cli/src/pre_commit.rs,crates/vein-cli/tests/pre_commit_hook.rs \
-          --rule guard=crates/vein-cli/src/guard.rs,crates/vein-cli/tests/wave42_guard.rs
+          --rule pre_commit=%{pre_commit_scope} \
+          --rule guard=%{guard_scope}
       "%,
       shell_config hygiene 30 [] m%"
         set -eu
@@ -220,11 +253,15 @@ let merge_settled = 20 in
         [
           {
             key = "LATTICE_CACHE_SCOPE",
-            value = "crates/vein-cli/src/pre_commit.rs,crates/vein-cli/tests/pre_commit_hook.rs,crates/vein-cli/src/guard.rs,crates/vein-cli/src/daemon.rs",
+            value = pre_commit_scope,
           },
         ]
         m%"
           set -eu
+          if ! git diff --quiet -- %{pre_commit_git_paths}; then
+            echo "pre-commit-hook-gate: unstaged working-tree edits detected in tested scope (stage or stash before committing)" >&2
+            exit 1
+          fi
           export CARGO_INCREMENTAL=0
           cargo test --locked -j 4 -p vein-cli --test pre_commit_hook
         "%,
@@ -234,11 +271,15 @@ let merge_settled = 20 in
         [
           {
             key = "LATTICE_CACHE_SCOPE",
-            value = "crates/vein-cli/src/guard.rs,crates/vein-cli/tests/wave42_guard.rs",
+            value = guard_scope,
           },
         ]
         m%"
           set -eu
+          if ! git diff --quiet -- %{guard_git_paths}; then
+            echo "guard-test-gate: unstaged working-tree edits detected in tested scope (stage or stash before committing)" >&2
+            exit 1
+          fi
           export CARGO_INCREMENTAL=0
           cargo test --locked -j 4 -p vein-cli --test wave42_guard
         "%,

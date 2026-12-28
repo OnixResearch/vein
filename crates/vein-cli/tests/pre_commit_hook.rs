@@ -55,6 +55,7 @@ fn vein_isolated_cmd(empty_env_dir: &Path) -> Command {
     cmd.env_remove("VEIN_DAEMON_SOCKET")
         .env_remove("VEIN_FLEET_INDEX")
         .env_remove("VEIN_VALENCE_CACHE")
+        .env_remove("LATTICE_PRE_COMMIT_FIX")
         .env("XDG_RUNTIME_DIR", empty_env_dir)
         .env("HOME", empty_env_dir);
     cmd
@@ -332,7 +333,7 @@ fn pre_commit_falls_back_cleanly_when_daemon_socket_is_stale_or_missing() {
         .env("VEIN_DAEMON_SOCKET", &stale_sock)
         .args(["pre-commit", "--repo"])
         .arg(&repo)
-        .args(["--no-fleet-index", "--json"])
+        .arg("--json")
         .output()
         .expect("run vein pre-commit against stale socket");
     assert!(
@@ -345,6 +346,7 @@ fn pre_commit_falls_back_cleanly_when_daemon_socket_is_stale_or_missing() {
         serde_json::from_slice(&stale_out.stdout).expect("valid json");
     assert_eq!(stale_json["status"], "pass");
     assert_eq!(stale_json["used_daemon"], false);
+    assert_eq!(stale_json["daemon_files_checked"], 0);
     assert_eq!(stale_json["files_checked"], 1);
 
     // 2. Missing explicit --daemon-socket also falls back cleanly to in-process evaluation.
@@ -354,7 +356,7 @@ fn pre_commit_falls_back_cleanly_when_daemon_socket_is_stale_or_missing() {
         .arg(&repo)
         .arg("--daemon-socket")
         .arg(&missing_sock)
-        .args(["--no-fleet-index", "--json"])
+        .arg("--json")
         .output()
         .expect("run vein pre-commit against missing socket");
     assert!(
@@ -367,6 +369,7 @@ fn pre_commit_falls_back_cleanly_when_daemon_socket_is_stale_or_missing() {
         serde_json::from_slice(&missing_out.stdout).expect("valid json");
     assert_eq!(missing_json["status"], "pass");
     assert_eq!(missing_json["used_daemon"], false);
+    assert_eq!(missing_json["daemon_files_checked"], 0);
 }
 
 #[test]
@@ -469,4 +472,364 @@ fn pre_commit_fix_refuses_unstaged_edits_and_auto_heals_clean_weaker_drift() {
     );
     // Verify the repaired file was cleanly re-staged (`git diff --quiet` exits 0).
     git(&repo, &["diff", "--quiet", "--", "src/a_edited.rs"]);
+}
+
+#[test]
+fn pre_commit_catches_renamed_drift_type_changes_and_skips_submodules() {
+    let temp = TempDir::new("rename-typechange");
+    let repo = temp.path().join("repo");
+    let env_dir = temp.path().join("env");
+    fs::create_dir_all(repo.join("src")).expect("mkdir src");
+    fs::create_dir_all(repo.join("crates/demo-core/src")).expect("mkdir demo-core");
+    fs::create_dir_all(&env_dir).expect("mkdir env");
+    git(&repo, &["init", "-q"]);
+
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"rename-drift-demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .expect("write Cargo.toml");
+    fs::write(
+        repo.join("src/canonical.rs"),
+        "pub fn is_blake3_hex(s: &str) -> bool {\n    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))\n}\n",
+    )
+    .expect("write canonical.rs");
+    let orig_src = "pub fn is_blake3_hex(s: &str) -> bool {\n    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())\n}\n";
+    fs::write(repo.join("src/old_validator.rs"), orig_src).expect("write old_validator.rs");
+    fs::write(
+        repo.join("crates/demo-core/src/target.rs"),
+        "pub fn ok() -> u32 { 1 }\n",
+    )
+    .expect("write target.rs");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("target.rs", repo.join("crates/demo-core/src/linked.rs"))
+            .expect("create symlink");
+    }
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "initial commit"]);
+
+    let head_sha = String::from_utf8(
+        Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .expect("rev-parse HEAD")
+            .stdout,
+    )
+    .expect("utf8 sha")
+    .trim()
+    .to_owned();
+
+    // 1. Pure `git mv` (100% rename -> git status `R100` under default rename detection) MUST be caught.
+    git(&repo, &["mv", "src/old_validator.rs", "src/a_renamed.rs"]);
+    // Also stage a gitlink submodule ending in `.rs` (mode 160000) to confirm it is skipped cleanly.
+    let cacheinfo = format!("160000,{head_sha},vendor/submod.rs");
+    git(&repo, &["update-index", "--add", "--cacheinfo", &cacheinfo]);
+
+    let rename_out = vein_isolated_cmd(&env_dir)
+        .args(["pre-commit", "--repo"])
+        .arg(&repo)
+        .args(["--no-fleet-index", "--json"])
+        .output()
+        .expect("run vein pre-commit after git mv");
+    assert!(
+        !rename_out.status.success(),
+        "renamed file with weaker drift must be caught and block commit: stdout={} stderr={}",
+        String::from_utf8_lossy(&rename_out.stdout),
+        String::from_utf8_lossy(&rename_out.stderr),
+    );
+    let rename_json: serde_json::Value =
+        serde_json::from_slice(&rename_out.stdout).expect("valid json");
+    assert_eq!(rename_json["status"], "fail", "{rename_json:#}");
+    assert_eq!(rename_json["files_checked"], 1, "{rename_json:#}");
+    assert!(
+        rename_json["weaker_drift_count"].as_u64().unwrap_or(0) >= 1,
+        "expected weaker_drift_count >= 1 on renamed file: {rename_json:#}"
+    );
+
+    // 2. Type-change (`T`): replace symlink in `*-core/src/` with a regular file containing an effect leak.
+    #[cfg(unix)]
+    {
+        git(&repo, &["reset", "-q", "HEAD"]);
+        let _ = fs::remove_file(repo.join("src/a_renamed.rs"));
+        git(&repo, &["checkout", "--", "src/old_validator.rs"]);
+        let linked = repo.join("crates/demo-core/src/linked.rs");
+        fs::remove_file(&linked).expect("remove symlink");
+        fs::write(
+            &linked,
+            "pub fn leaky(p: &str) -> String { std::fs::read_to_string(p).unwrap_or_default() }\n",
+        )
+        .expect("replace symlink with regular file");
+        git(&repo, &["add", "crates/demo-core/src/linked.rs"]);
+
+        let tc_out = vein_isolated_cmd(&env_dir)
+            .args(["pre-commit", "--repo"])
+            .arg(&repo)
+            .args(["--no-fleet-index", "--json"])
+            .output()
+            .expect("run vein pre-commit after typechange");
+        assert!(
+            !tc_out.status.success(),
+            "type-changed file with effect leak must block commit: stdout={} stderr={}",
+            String::from_utf8_lossy(&tc_out.stdout),
+            String::from_utf8_lossy(&tc_out.stderr),
+        );
+        let tc_json: serde_json::Value =
+            serde_json::from_slice(&tc_out.stdout).expect("valid json");
+        assert_eq!(tc_json["status"], "fail", "{tc_json:#}");
+        assert!(
+            tc_json["effect_leak_count"].as_u64().unwrap_or(0) >= 1,
+            "expected effect_leak_count >= 1 on type-changed file: {tc_json:#}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn pre_commit_cache_overrides_disable_ambient_daemon_and_reject_explicit_socket() {
+    let temp = TempDir::new("daemon-overrides");
+    let repo = temp.path().join("repo");
+    let env_dir = temp.path().join("env");
+    fs::create_dir_all(repo.join("src")).expect("mkdir src");
+    fs::create_dir_all(&env_dir).expect("mkdir env");
+    git(&repo, &["init", "-q"]);
+    fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn pure_sub(a: u32, b: u32) -> u32 { a.wrapping_sub(b) }\n",
+    )
+    .expect("write lib.rs");
+    git(&repo, &["add", "src/lib.rs"]);
+
+    let sock_path = temp.path().join("vein-override.sock");
+    let child = vein_isolated_cmd(&env_dir)
+        .args(["daemon", "--socket"])
+        .arg(&sock_path)
+        .spawn()
+        .expect("spawn vein daemon");
+    let mut daemon_guard = ChildGuard(Some(child));
+    wait_for_daemon_ready(&sock_path);
+
+    // 1. `--no-fleet-index` disables ambient `VEIN_DAEMON_SOCKET` auto-discovery.
+    let no_fleet_out = vein_isolated_cmd(&env_dir)
+        .env("VEIN_DAEMON_SOCKET", &sock_path)
+        .args(["pre-commit", "--repo"])
+        .arg(&repo)
+        .args(["--no-fleet-index", "--json"])
+        .output()
+        .expect("run vein pre-commit with --no-fleet-index");
+    assert!(
+        no_fleet_out.status.success(),
+        "expected PASS locally with --no-fleet-index: stdout={} stderr={}",
+        String::from_utf8_lossy(&no_fleet_out.stdout),
+        String::from_utf8_lossy(&no_fleet_out.stderr),
+    );
+    let no_fleet_json: serde_json::Value =
+        serde_json::from_slice(&no_fleet_out.stdout).expect("valid json");
+    assert_eq!(no_fleet_json["used_daemon"], false, "{no_fleet_json:#}");
+    assert_eq!(no_fleet_json["daemon_files_checked"], 0, "{no_fleet_json:#}");
+
+    // 2. Explicit `--fleet-index` also disables ambient `VEIN_DAEMON_SOCKET` auto-discovery.
+    let fleet_path = temp.path().join("empty-fleet.json");
+    fs::write(
+        &fleet_path,
+        r#"{"schema_version":1,"crates":[],"entries":[],"type_entries":[]}"#,
+    )
+    .expect("write fleet index");
+    let fleet_out = vein_isolated_cmd(&env_dir)
+        .env("VEIN_DAEMON_SOCKET", &sock_path)
+        .args(["pre-commit", "--repo"])
+        .arg(&repo)
+        .arg("--fleet-index")
+        .arg(&fleet_path)
+        .arg("--json")
+        .output()
+        .expect("run vein pre-commit with --fleet-index");
+    assert!(
+        fleet_out.status.success(),
+        "expected PASS locally with --fleet-index: stdout={} stderr={}",
+        String::from_utf8_lossy(&fleet_out.stdout),
+        String::from_utf8_lossy(&fleet_out.stderr),
+    );
+    let fleet_json: serde_json::Value =
+        serde_json::from_slice(&fleet_out.stdout).expect("valid json");
+    assert_eq!(fleet_json["used_daemon"], false, "{fleet_json:#}");
+    assert_eq!(fleet_json["daemon_files_checked"], 0, "{fleet_json:#}");
+
+    // 3. Explicit `--daemon-socket` + `--no-fleet-index` MUST fail closed with a clear error.
+    let conflict_out = vein_isolated_cmd(&env_dir)
+        .args(["pre-commit", "--repo"])
+        .arg(&repo)
+        .arg("--daemon-socket")
+        .arg(&sock_path)
+        .args(["--no-fleet-index", "--json"])
+        .output()
+        .expect("run vein pre-commit with conflicting flags");
+    assert!(
+        !conflict_out.status.success(),
+        "explicit --daemon-socket + --no-fleet-index must fail closed"
+    );
+    let stderr = String::from_utf8_lossy(&conflict_out.stderr);
+    assert!(
+        stderr.contains("--daemon-socket") && stderr.contains("--no-fleet-index"),
+        "expected clear conflict error on stderr, got: {stderr}"
+    );
+
+    let _ = send_unix_rpc(&sock_path, &serde_json::json!({"op": "shutdown"}));
+    if let Some(mut c) = daemon_guard.0.take() {
+        let _ = c.wait();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn pre_commit_stale_higher_precedence_socket_falls_through_to_live_lower_socket() {
+    use std::os::unix::net::UnixListener;
+
+    let temp = TempDir::new("daemon-fallthrough");
+    let repo = temp.path().join("repo");
+    let env_dir = temp.path().join("env");
+    let xdg_dir = temp.path().join("xdg");
+    fs::create_dir_all(repo.join("src")).expect("mkdir src");
+    fs::create_dir_all(&env_dir).expect("mkdir env");
+    fs::create_dir_all(&xdg_dir).expect("mkdir xdg");
+    git(&repo, &["init", "-q"]);
+    fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn pure_xor(a: u32, b: u32) -> u32 { a ^ b }\n",
+    )
+    .expect("write lib.rs");
+    git(&repo, &["add", "src/lib.rs"]);
+
+    // Higher-precedence $VEIN_DAEMON_SOCKET is a stale Unix socket.
+    let stale_sock = temp.path().join("stale-env.sock");
+    {
+        let _listener = UnixListener::bind(&stale_sock).expect("bind stale env sock");
+    }
+
+    // Lower-precedence $XDG_RUNTIME_DIR/vein-guardd.sock is a live resident daemon.
+    let live_xdg_sock = xdg_dir.join("vein-guardd.sock");
+    let child = vein_isolated_cmd(&env_dir)
+        .args(["daemon", "--socket"])
+        .arg(&live_xdg_sock)
+        .spawn()
+        .expect("spawn live xdg daemon");
+    let mut daemon_guard = ChildGuard(Some(child));
+    wait_for_daemon_ready(&live_xdg_sock);
+
+    let out = vein_isolated_cmd(&env_dir)
+        .env("VEIN_DAEMON_SOCKET", &stale_sock)
+        .env("XDG_RUNTIME_DIR", &xdg_dir)
+        .args(["pre-commit", "--repo"])
+        .arg(&repo)
+        .arg("--json")
+        .output()
+        .expect("run vein pre-commit with stale env + live xdg socket");
+    assert!(
+        out.status.success(),
+        "expected PASS via lower-precedence live daemon: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid json");
+    assert_eq!(json["status"], "pass", "{json:#}");
+    assert_eq!(json["used_daemon"], true, "{json:#}");
+    assert_eq!(json["daemon_files_checked"], 1, "{json:#}");
+    assert_eq!(json["files_checked"], 1, "{json:#}");
+
+    let _ = send_unix_rpc(&live_xdg_sock, &serde_json::json!({"op": "shutdown"}));
+    if let Some(mut c) = daemon_guard.0.take() {
+        let _ = c.wait();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn pre_commit_fix_preserves_executable_mode_and_honors_lattice_fix_env() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = TempDir::new("fix-mode-perms");
+    let repo = temp.path().join("repo");
+    let env_dir = temp.path().join("env");
+    fs::create_dir_all(repo.join("src")).expect("mkdir src");
+    fs::create_dir_all(&env_dir).expect("mkdir env");
+    git(&repo, &["init", "-q"]);
+
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"perms-demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .expect("write Cargo.toml");
+    fs::write(
+        repo.join("src/canonical.rs"),
+        "pub fn is_blake3_hex(s: &str) -> bool {\n    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))\n}\n",
+    )
+    .expect("write canonical.rs");
+
+    let weaker_src = "pub fn is_blake3_hex(s: &str) -> bool {\n    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())\n}\n";
+    let exec_rs = repo.join("src/a_exec.rs");
+    fs::write(&exec_rs, weaker_src).expect("write a_exec.rs");
+    fs::set_permissions(&exec_rs, fs::Permissions::from_mode(0o755)).expect("chmod 0755");
+    git(&repo, &["add", "Cargo.toml", "src/canonical.rs", "src/a_exec.rs"]);
+
+    // 1. LATTICE_PRE_COMMIT_FIX=0 opts out even when `--fix` is passed.
+    let opt_out = vein_isolated_cmd(&env_dir)
+        .env("LATTICE_PRE_COMMIT_FIX", "0")
+        .args(["pre-commit", "--repo"])
+        .arg(&repo)
+        .args(["--no-fleet-index", "--fix", "--json"])
+        .output()
+        .expect("run with LATTICE_PRE_COMMIT_FIX=0");
+    assert!(
+        !opt_out.status.success(),
+        "LATTICE_PRE_COMMIT_FIX=0 must opt out of auto-fix"
+    );
+    assert_eq!(
+        fs::read_to_string(&exec_rs).expect("read unmodified"),
+        weaker_src
+    );
+
+    // 2. LATTICE_PRE_COMMIT_FIX=1 enables auto-fix without `--fix`, preserving 0755 mode.
+    let env_fix = vein_isolated_cmd(&env_dir)
+        .env("LATTICE_PRE_COMMIT_FIX", "1")
+        .args(["pre-commit", "--repo"])
+        .arg(&repo)
+        .args(["--no-fleet-index", "--json"])
+        .output()
+        .expect("run with LATTICE_PRE_COMMIT_FIX=1");
+    assert!(
+        env_fix.status.success(),
+        "LATTICE_PRE_COMMIT_FIX=1 should auto-heal and pass: stdout={} stderr={}",
+        String::from_utf8_lossy(&env_fix.stdout),
+        String::from_utf8_lossy(&env_fix.stderr),
+    );
+    let fix_json: serde_json::Value =
+        serde_json::from_slice(&env_fix.stdout).expect("valid json");
+    assert_eq!(fix_json["status"], "pass", "{fix_json:#}");
+    assert!(
+        fix_json["applied_fixes"].as_u64().unwrap_or(0) >= 1,
+        "expected applied_fixes >= 1: {fix_json:#}"
+    );
+
+    let mode = fs::metadata(&exec_rs)
+        .expect("stat repaired file")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        mode, 0o755,
+        "auto-fix must preserve executable 0755 file mode, got {mode:#o}"
+    );
+    let stage_out = Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["ls-files", "--stage", "--", "src/a_exec.rs"])
+        .output()
+        .expect("git ls-files --stage");
+    let stage_line = String::from_utf8_lossy(&stage_out.stdout);
+    assert!(
+        stage_line.starts_with("100755 "),
+        "re-staged index entry must preserve 100755 mode, got: {stage_line}"
+    );
 }
