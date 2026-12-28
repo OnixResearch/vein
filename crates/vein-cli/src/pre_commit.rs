@@ -9,7 +9,7 @@
 //! hook block honoring `core.hooksPath` (or `.git/hooks/pre-commit`).
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -17,10 +17,13 @@ use std::time::Instant;
 
 use clap::Parser;
 use vein_core::fleet_index::FleetLeafIndex;
+use vein_core::mneme::MnemeDecisionFilter;
+use vein_core::valence_cache::ValenceProofCache;
 
 use crate::guard::{
-    GuardEvalInput, GuardReport, evaluate_guard_in_memory, guard_supported_language,
-    load_guard_fleet_index, load_guard_mneme_decisions, load_optional_valence_cache,
+    GuardEvalInput, GuardFinding, GuardReport, apply_guard_fixes, evaluate_guard_in_memory,
+    guard_supported_language, load_guard_fleet_index, load_guard_mneme_decisions,
+    load_optional_valence_cache,
 };
 
 /// Wire schema identifier for `vein pre-commit --json`.
@@ -61,9 +64,16 @@ pub struct PreCommitArgs {
     #[arg(long, value_name = "GLOB_OR_PREFIX")]
     pub pure_scope: Vec<String>,
 
-    /// Optional Unix socket path of a resident `vein daemon` (falls back to `$VEIN_DAEMON_SOCKET` or in-process).
+    /// Optional Unix socket path of a resident `vein daemon` (auto-discovers
+    /// `$VEIN_DAEMON_SOCKET`, `$XDG_RUNTIME_DIR/vein-guardd.sock`, or
+    /// `$HOME/.cache/vein/daemon.sock` when omitted; falls back to in-process evaluation).
     #[arg(long, value_name = "PATH")]
     pub daemon_socket: Option<PathBuf>,
+
+    /// Safely auto-heal blocking `weaker-drift` findings that have verified `suggested_repair`
+    /// spans when the file has no unstaged working-tree diff, re-stage, and re-evaluate.
+    #[arg(long)]
+    pub fix: bool,
 
     /// Exit non-zero if any `duplicate-primitive` finding is reported (advisory by default).
     #[arg(long)]
@@ -175,6 +185,9 @@ fn resolve_hook_path(repo_root: &Path) -> Result<PathBuf, String> {
 
 fn hook_block(args: &PreCommitArgs) -> String {
     let mut flags = Vec::new();
+    if args.fix {
+        flags.push("--fix");
+    }
     if args.fail_on_duplicates {
         flags.push("--fail-on-duplicates");
     }
@@ -422,14 +435,77 @@ fn load_pre_commit_fleet_index(args: &PreCommitArgs) -> Result<Option<FleetLeafI
     Ok(None)
 }
 
-fn resolve_daemon_socket(explicit: Option<&Path>) -> Option<PathBuf> {
+fn has_unstaged_diff(repo_root: &Path, rel_path: &str) -> Result<bool, String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["diff", "--quiet", "--", rel_path])
+        .output()
+        .map_err(|e| format!("failed to run git diff --quiet for {rel_path}: {e}"))?;
+    match output.status.code() {
+        Some(0) => Ok(false),
+        Some(1) => Ok(true),
+        _ => Err(format!(
+            "git diff --quiet -- {rel_path} failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )),
+    }
+}
+
+fn stage_file(repo_root: &Path, rel_path: &str) -> Result<(), String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["add", "--", rel_path])
+        .output()
+        .map_err(|e| format!("failed to stage repaired file {rel_path}: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "git add -- {rel_path} failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_daemon_socket_with_env(
+    explicit: Option<&Path>,
+    env_socket: Option<&OsStr>,
+    xdg_runtime_dir: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Option<PathBuf> {
     if let Some(path) = explicit {
         return Some(path.to_path_buf());
     }
-    std::env::var_os("VEIN_DAEMON_SOCKET")
+    if let Some(p) = env_socket
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .filter(|p| p.exists())
+    {
+        return Some(p);
+    }
+    if let Some(p) = xdg_runtime_dir
+        .filter(|s| !s.is_empty())
+        .map(|dir| PathBuf::from(dir).join("vein-guardd.sock"))
+        .filter(|p| p.exists())
+    {
+        return Some(p);
+    }
+    home.filter(|s| !s.is_empty())
+        .map(|dir| PathBuf::from(dir).join(".cache/vein/daemon.sock"))
+        .filter(|p| p.exists())
+}
+
+fn resolve_daemon_socket(explicit: Option<&Path>) -> Option<PathBuf> {
+    let env_socket = std::env::var_os("VEIN_DAEMON_SOCKET");
+    let xdg_runtime_dir = std::env::var_os("XDG_RUNTIME_DIR");
+    let home = std::env::var_os("HOME");
+    resolve_daemon_socket_with_env(
+        explicit,
+        env_socket.as_deref(),
+        xdg_runtime_dir.as_deref(),
+        home.as_deref(),
+    )
 }
 
 fn try_query_daemon_for_staged(
@@ -461,6 +537,82 @@ fn try_query_daemon_for_staged(
         .ok()
 }
 
+struct PreCommitEvaluator<'a> {
+    repo_root: &'a Path,
+    args: &'a PreCommitArgs,
+    daemon_socket: Option<PathBuf>,
+    daemon_alive: bool,
+    used_daemon: bool,
+    // Lazily loaded in-memory indices ONLY if needed (no daemon or daemon unreachable).
+    loaded_local: bool,
+    decisions: Option<MnemeDecisionFilter>,
+    fleet_index: Option<FleetLeafIndex>,
+    valence_cache: Option<ValenceProofCache>,
+    external_effects: Option<BTreeMap<String, (u32, Option<String>)>>,
+}
+
+impl<'a> PreCommitEvaluator<'a> {
+    fn new(repo_root: &'a Path, args: &'a PreCommitArgs) -> Self {
+        let daemon_socket = resolve_daemon_socket(args.daemon_socket.as_deref());
+        let daemon_alive = daemon_socket.is_some();
+        Self {
+            repo_root,
+            args,
+            daemon_socket,
+            daemon_alive,
+            used_daemon: false,
+            loaded_local: false,
+            decisions: None,
+            fleet_index: None,
+            valence_cache: None,
+            external_effects: None,
+        }
+    }
+
+    fn eval_staged(&mut self, abs_file: &Path, staged_source: &str) -> Result<GuardReport, String> {
+        if self.daemon_alive
+            && let Some(sock) = self.daemon_socket.as_deref()
+        {
+            match try_query_daemon_for_staged(
+                sock,
+                abs_file,
+                self.repo_root,
+                staged_source,
+                self.args,
+            ) {
+                Some(report) => {
+                    self.used_daemon = true;
+                    return Ok(report);
+                }
+                None => {
+                    self.daemon_alive = false;
+                }
+            }
+        }
+
+        if !self.loaded_local {
+            self.decisions = load_guard_mneme_decisions(self.args.mneme_decisions.as_deref())?;
+            self.fleet_index = load_pre_commit_fleet_index(self.args)?;
+            self.valence_cache =
+                load_optional_valence_cache(self.args.valence_cache.as_deref())?.map(|(_, c)| c);
+            self.loaded_local = true;
+        }
+        let eval_input = GuardEvalInput {
+            file: abs_file,
+            repo: Some(self.repo_root),
+            source: Some(staged_source),
+            pure_scope: &self.args.pure_scope,
+            verify_lean: self.args.verify_lean,
+            fleet_index: self.fleet_index.as_ref(),
+            external_effects: self.external_effects.as_ref(),
+            valence_cache: self.valence_cache.as_ref(),
+            drift_probes: None,
+            decisions: self.decisions.as_ref(),
+        };
+        evaluate_guard_in_memory(&eval_input)
+    }
+}
+
 /// Execute `vein pre-commit`.
 pub fn run_pre_commit(args: &PreCommitArgs) -> Result<(), String> {
     let started = Instant::now();
@@ -484,6 +636,7 @@ pub fn run_pre_commit(args: &PreCommitArgs) -> Result<(), String> {
                 "mode": "pre-commit",
                 "repo": repo_root.display().to_string(),
                 "status": "pass",
+                "used_daemon": false,
                 "files_checked": 0,
                 "elapsed_ms": elapsed_ms,
                 "duplicate_count": 0,
@@ -504,65 +657,81 @@ pub fn run_pre_commit(args: &PreCommitArgs) -> Result<(), String> {
         return Ok(());
     }
 
-    let daemon_socket = resolve_daemon_socket(args.daemon_socket.as_deref());
-    let mut daemon_alive = daemon_socket.is_some();
-
-    // Lazily load in-memory indices ONLY if needed (no daemon or daemon unreachable).
-    let mut loaded_local = false;
-    let mut decisions = None;
-    let mut fleet_index: Option<FleetLeafIndex> = None;
-    let mut valence_cache = None;
-    let external_effects: Option<BTreeMap<String, (u32, Option<String>)>> = None;
-
+    let mut evaluator = PreCommitEvaluator::new(&repo_root, args);
     let mut file_reports: Vec<(String, GuardReport)> = Vec::with_capacity(supported_paths.len());
+    let mut total_applied_fixes = 0usize;
+    let mut fixed_files: Vec<String> = Vec::new();
+    let mut fix_refusals: Vec<(String, String)> = Vec::new();
+
     for rel_path in &supported_paths {
         let Some(staged_source) = read_staged_blob(&repo_root, rel_path)? else {
             continue;
         };
         let abs_file = repo_root.join(rel_path);
+        let mut report = evaluator.eval_staged(&abs_file, &staged_source)?;
 
-        let remote_report = if daemon_alive
-            && let Some(sock) = daemon_socket.as_deref()
-        {
-            match try_query_daemon_for_staged(sock, &abs_file, &repo_root, &staged_source, args) {
-                Some(r) => Some(r),
-                None => {
-                    daemon_alive = false;
-                    None
+        if args.fix && !args.no_fail_on_weaker_drift {
+            let repairable_drifts: Vec<GuardFinding> = report
+                .findings
+                .iter()
+                .filter(|f| f.kind == "weaker-drift" && f.suggested_repair.is_some())
+                .cloned()
+                .collect();
+            if !repairable_drifts.is_empty() {
+                if has_unstaged_diff(&repo_root, rel_path)? {
+                    let msg = format!(
+                        "refusing to auto-fix `{rel_path}`: working tree has unstaged edits (stage or stash working-tree changes first)"
+                    );
+                    eprintln!("vein pre-commit [FIX-REFUSED] {msg}");
+                    fix_refusals.push((rel_path.clone(), msg));
+                } else if let Some(lang) = guard_supported_language(&abs_file) {
+                    let meta = fs::symlink_metadata(&abs_file).ok();
+                    let disk_matches_staged = meta
+                        .as_ref()
+                        .is_some_and(|m| m.file_type().is_file())
+                        && fs::read_to_string(&abs_file).ok().as_deref()
+                            == Some(staged_source.as_str());
+                    if !disk_matches_staged {
+                        let msg = format!(
+                            "refusing to auto-fix `{rel_path}`: working-tree file is not a regular file matching staged contents"
+                        );
+                        eprintln!("vein pre-commit [FIX-REFUSED] {msg}");
+                        fix_refusals.push((rel_path.clone(), msg));
+                    } else if !vein_core::is_generated_source(&staged_source) {
+                        match apply_guard_fixes(&abs_file, lang, &staged_source, &repairable_drifts)
+                        {
+                            Ok(applied) if !applied.is_empty() => {
+                                stage_file(&repo_root, rel_path)?;
+                                let repaired_source = read_staged_blob(&repo_root, rel_path)?
+                                    .ok_or_else(|| {
+                                        format!(
+                                            "repaired staged blob `{rel_path}` is not valid UTF-8"
+                                        )
+                                    })?;
+                                let mut reeval =
+                                    evaluator.eval_staged(&abs_file, &repaired_source)?;
+                                total_applied_fixes += applied.len();
+                                fixed_files.push(rel_path.clone());
+                                reeval.applied_fixes = Some(applied.len());
+                                reeval.applied_fix_details = Some(applied);
+                                report = reeval;
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                let msg = format!("failed to auto-fix `{rel_path}`: {err}");
+                                eprintln!("vein pre-commit [FIX-REFUSED] {msg}");
+                                fix_refusals.push((rel_path.clone(), msg));
+                            }
+                        }
+                    }
                 }
             }
-        } else {
-            None
-        };
-
-        let report = match remote_report {
-            Some(r) => r,
-            None => {
-                if !loaded_local {
-                    decisions = load_guard_mneme_decisions(args.mneme_decisions.as_deref())?;
-                    fleet_index = load_pre_commit_fleet_index(args)?;
-                    valence_cache = load_optional_valence_cache(args.valence_cache.as_deref())?
-                        .map(|(_, c)| c);
-                    loaded_local = true;
-                }
-                let eval_input = GuardEvalInput {
-                    file: &abs_file,
-                    repo: Some(&repo_root),
-                    source: Some(&staged_source),
-                    pure_scope: &args.pure_scope,
-                    verify_lean: args.verify_lean,
-                    fleet_index: fleet_index.as_ref(),
-                    external_effects: external_effects.as_ref(),
-                    valence_cache: valence_cache.as_ref(),
-                    drift_probes: None,
-                    decisions: decisions.as_ref(),
-                };
-                evaluate_guard_in_memory(&eval_input)?
-            }
-        };
+        }
 
         file_reports.push((rel_path.clone(), report));
     }
+
+    let used_daemon = evaluator.used_daemon;
 
     let mut total_duplicates = 0usize;
     let mut total_weaker_drift = 0usize;
@@ -604,11 +773,12 @@ pub fn run_pre_commit(args: &PreCommitArgs) -> Result<(), String> {
                 v
             })
             .collect();
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "schema": PRE_COMMIT_SCHEMA,
             "mode": "pre-commit",
             "repo": repo_root.display().to_string(),
             "status": if blocking_count > 0 { "fail" } else { "pass" },
+            "used_daemon": used_daemon,
             "files_checked": file_reports.len(),
             "elapsed_ms": elapsed_ms,
             "duplicate_count": total_duplicates,
@@ -618,6 +788,28 @@ pub fn run_pre_commit(args: &PreCommitArgs) -> Result<(), String> {
             "blocking_count": blocking_count,
             "files": files_json,
         });
+        if args.fix
+            && let Some(obj) = payload.as_object_mut()
+        {
+            obj.insert(
+                "applied_fixes".to_owned(),
+                serde_json::json!(total_applied_fixes),
+            );
+            obj.insert("fixed_files".to_owned(), serde_json::json!(fixed_files));
+            let refusals_json: Vec<serde_json::Value> = fix_refusals
+                .iter()
+                .map(|(path, reason)| {
+                    serde_json::json!({
+                        "rel_path": path,
+                        "reason": reason,
+                    })
+                })
+                .collect();
+            obj.insert(
+                "fix_refusals".to_owned(),
+                serde_json::Value::Array(refusals_json),
+            );
+        }
         println!(
             "{}",
             serde_json::to_string_pretty(&payload)
@@ -651,8 +843,14 @@ pub fn run_pre_commit(args: &PreCommitArgs) -> Result<(), String> {
             } else {
                 String::new()
             };
+            let fixed_note = if total_applied_fixes > 0 {
+                format!(", auto-fixed {total_applied_fixes} span(s)")
+            } else {
+                String::new()
+            };
+            let daemon_tag = if used_daemon { " (daemon)" } else { "" };
             println!(
-                "vein pre-commit: PASS ({} staged file(s){advisory}, {elapsed_ms}ms)",
+                "vein pre-commit: PASS ({} staged file(s){advisory}{fixed_note}, {elapsed_ms}ms){daemon_tag}",
                 file_reports.len()
             );
         }
@@ -670,6 +868,104 @@ pub fn run_pre_commit(args: &PreCommitArgs) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static UNIT_TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct UnitTempDir(PathBuf);
+
+    impl UnitTempDir {
+        fn new(label: &str) -> Self {
+            let id = UNIT_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "vein-pre-commit-unit-{label}-{}-{id}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("create unit temp dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for UnitTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn resolve_daemon_socket_honors_precedence_order() {
+        let dir = UnitTempDir::new("sock-precedence");
+        let explicit = dir.0.join("explicit.sock");
+        let env_sock = dir.0.join("env.sock");
+        let xdg_dir = dir.0.join("xdg");
+        let xdg_sock = xdg_dir.join("vein-guardd.sock");
+        let home_dir = dir.0.join("home");
+        let home_sock = home_dir.join(".cache/vein/daemon.sock");
+
+        fs::create_dir_all(&xdg_dir).expect("mkdir xdg");
+        fs::create_dir_all(home_sock.parent().unwrap()).expect("mkdir home cache");
+        fs::write(&home_sock, b"").expect("touch home sock");
+
+        // 3. Falls back to $HOME/.cache/vein/daemon.sock when only it exists.
+        assert_eq!(
+            resolve_daemon_socket_with_env(
+                None,
+                Some(env_sock.as_os_str()),
+                Some(xdg_dir.as_os_str()),
+                Some(home_dir.as_os_str()),
+            ),
+            Some(home_sock.clone())
+        );
+
+        // 2. $XDG_RUNTIME_DIR/vein-guardd.sock overrides $HOME/.cache/vein/daemon.sock.
+        fs::write(&xdg_sock, b"").expect("touch xdg sock");
+        assert_eq!(
+            resolve_daemon_socket_with_env(
+                None,
+                Some(env_sock.as_os_str()),
+                Some(xdg_dir.as_os_str()),
+                Some(home_dir.as_os_str()),
+            ),
+            Some(xdg_sock.clone())
+        );
+
+        // 1. $VEIN_DAEMON_SOCKET overrides $XDG_RUNTIME_DIR/vein-guardd.sock.
+        fs::write(&env_sock, b"").expect("touch env sock");
+        assert_eq!(
+            resolve_daemon_socket_with_env(
+                None,
+                Some(env_sock.as_os_str()),
+                Some(xdg_dir.as_os_str()),
+                Some(home_dir.as_os_str()),
+            ),
+            Some(env_sock.clone())
+        );
+
+        // 0. Explicit --daemon-socket always wins (even if missing, so caller falls back).
+        assert_eq!(
+            resolve_daemon_socket_with_env(
+                Some(&explicit),
+                Some(env_sock.as_os_str()),
+                Some(xdg_dir.as_os_str()),
+                Some(home_dir.as_os_str()),
+            ),
+            Some(explicit)
+        );
+
+        // Missing everywhere -> None.
+        let empty_dir = dir.0.join("empty");
+        fs::create_dir_all(&empty_dir).expect("mkdir empty");
+        assert_eq!(
+            resolve_daemon_socket_with_env(
+                None,
+                Some(OsStr::new("")),
+                Some(empty_dir.as_os_str()),
+                Some(empty_dir.as_os_str()),
+            ),
+            None
+        );
+    }
 
     #[test]
     fn merge_hook_content_inserts_before_exec_and_is_idempotent() {

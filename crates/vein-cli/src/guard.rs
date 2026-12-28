@@ -837,7 +837,7 @@ pub fn run_guard(args: &GuardArgs) -> Result<(), String> {
     Ok(())
 }
 
-fn apply_guard_fixes(
+pub(crate) fn apply_guard_fixes(
     file_path: &Path,
     lang: SourceLanguage,
     source: &str,
