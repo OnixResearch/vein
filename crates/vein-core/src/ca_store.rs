@@ -4,6 +4,7 @@
 //! (`<store>/blobs/<64-hex-blake3>.blob`), deterministic domain-separated extraction
 //! cache keys, canonical artifact kinds, and JSON ref manifests.
 
+use std::collections::BTreeSet;
 use std::fmt;
 
 use crate::store_promotions::STORE_PROMOTIONS_SCHEMA_V1;
@@ -177,22 +178,127 @@ impl fmt::Display for CaArtifactKind {
 
 /// JSON ref manifest persisted at `<store>/vein/refs/<kind>.json` pointing to an immutable
 /// blob at `<store>/blobs/<blob_blake3>.blob`.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+///
+/// Fields are private so callers cannot forge an unvalidated manifest by struct literal
+/// construction; construct via [`CaStoreRef::new`], [`CaStoreRef::from_json_bytes`], or
+/// [`CaStoreRef::from_json_strict`].
+///
+/// ```compile_fail
+/// use vein_core::ca_store::{CaArtifactKind, CaBlobDigest, CaStoreRef};
+///
+/// let _forged = CaStoreRef {
+///     schema: "forged/v0".to_owned(),
+///     kind: CaArtifactKind::FleetIndex,
+///     artifact_schema: "".to_owned(),
+///     blob_blake3: CaBlobDigest::from_bytes(b""),
+///     byte_len: 0,
+/// };
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct CaStoreRef {
-    pub schema: String,
-    pub kind: CaArtifactKind,
-    pub artifact_schema: String,
-    pub blob_blake3: CaBlobDigest,
-    pub byte_len: u64,
+    schema: String,
+    kind: CaArtifactKind,
+    artifact_schema: String,
+    blob_blake3: CaBlobDigest,
+    byte_len: u64,
 }
 
 #[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CaStoreRefWire {
     schema: String,
     kind: CaArtifactKind,
     artifact_schema: String,
     blob_blake3: String,
     byte_len: u64,
+}
+
+/// Zero-allocation-value JSON validator that rejects duplicate object keys at every depth,
+/// including keys that collide after JSON `\uXXXX` escape decoding.
+struct StrictNoDuplicateKeys;
+
+impl<'de> serde::Deserialize<'de> for StrictNoDuplicateKeys {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct StrictVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for StrictVisitor {
+            type Value = StrictNoDuplicateKeys;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("any valid JSON value without duplicate object keys")
+            }
+
+            fn visit_bool<E>(self, _v: bool) -> Result<Self::Value, E> {
+                Ok(StrictNoDuplicateKeys)
+            }
+
+            fn visit_i64<E>(self, _v: i64) -> Result<Self::Value, E> {
+                Ok(StrictNoDuplicateKeys)
+            }
+
+            fn visit_u64<E>(self, _v: u64) -> Result<Self::Value, E> {
+                Ok(StrictNoDuplicateKeys)
+            }
+
+            fn visit_f64<E>(self, _v: f64) -> Result<Self::Value, E> {
+                Ok(StrictNoDuplicateKeys)
+            }
+
+            fn visit_str<E>(self, _v: &str) -> Result<Self::Value, E> {
+                Ok(StrictNoDuplicateKeys)
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(StrictNoDuplicateKeys)
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                while seq.next_element::<StrictNoDuplicateKeys>()?.is_some() {}
+                Ok(StrictNoDuplicateKeys)
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut seen = BTreeSet::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if !seen.insert(key.clone()) {
+                        return Err(serde::de::Error::custom(format!(
+                            "duplicate JSON object key `{key}`"
+                        )));
+                    }
+                    let _ = map.next_value::<StrictNoDuplicateKeys>()?;
+                }
+                Ok(StrictNoDuplicateKeys)
+            }
+        }
+
+        deserializer.deserialize_any(StrictVisitor)
+    }
+}
+
+/// Reject any JSON document containing duplicate keys in any object (fail-closed).
+fn reject_duplicate_json_keys(bytes: &[u8]) -> Result<(), String> {
+    serde_json::from_slice::<StrictNoDuplicateKeys>(bytes)
+        .map(|_| ())
+        .map_err(|e| format!("invalid CA store ref JSON: {e}"))
+}
+
+impl<'de> serde::Deserialize<'de> for CaStoreRef {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire = CaStoreRefWire::deserialize(deserializer)?;
+        Self::from_wire(wire).map_err(serde::de::Error::custom)
+    }
 }
 
 impl CaStoreRef {
@@ -216,37 +322,82 @@ impl CaStoreRef {
         })
     }
 
+    fn from_wire(wire: CaStoreRefWire) -> Result<Self, String> {
+        let CaStoreRefWire {
+            schema,
+            kind,
+            artifact_schema,
+            blob_blake3,
+            byte_len,
+        } = wire;
+        if schema != CA_STORE_MANIFEST_SCHEMA_V1 {
+            return Err(format!(
+                "unsupported CA store ref schema `{schema}` (expected `{CA_STORE_MANIFEST_SCHEMA_V1}`)"
+            ));
+        }
+        if artifact_schema.trim().is_empty() {
+            return Err("invalid CA store ref: `artifact_schema` must not be empty".to_owned());
+        }
+        let blob_blake3 = CaBlobDigest::parse_hex(&blob_blake3)
+            .map_err(|e| format!("invalid CA store ref `blob_blake3`: {e}"))?;
+        Ok(Self {
+            schema,
+            kind,
+            artifact_schema,
+            blob_blake3,
+            byte_len,
+        })
+    }
+
+    /// Canonical manifest schema version (`vein-ca-store-ref/v1`).
+    pub fn schema(&self) -> &str {
+        &self.schema
+    }
+
+    /// Artifact kind tracked by this ref manifest.
+    pub fn kind(&self) -> CaArtifactKind {
+        self.kind
+    }
+
+    /// Payload schema identifier for the referenced artifact blob.
+    pub fn artifact_schema(&self) -> &str {
+        &self.artifact_schema
+    }
+
+    /// Validated 64-character lowercase hex BLAKE3 digest of the referenced blob.
+    pub fn blob_blake3(&self) -> &CaBlobDigest {
+        &self.blob_blake3
+    }
+
+    /// Exact byte length of the referenced blob.
+    pub fn byte_len(&self) -> u64 {
+        self.byte_len
+    }
+
     /// Serialize this ref manifest to canonical pretty-printed JSON.
     pub fn to_json_pretty(&self) -> Result<String, String> {
         serde_json::to_string_pretty(self)
             .map_err(|e| format!("failed to serialize CA store ref: {e}"))
     }
 
+    /// Parse and strictly validate a [`CaStoreRef`] from a JSON string.
+    ///
+    /// Rejects duplicate JSON keys, unknown fields, unknown schema versions, empty
+    /// `artifact_schema`, unknown `kind`, and malformed or uppercase `blob_blake3` digests.
+    pub fn from_json_strict(json: &str) -> Result<Self, String> {
+        Self::from_json_bytes(json.as_bytes())
+    }
+
     /// Parse and strictly validate a [`CaStoreRef`] from JSON bytes.
     ///
-    /// Rejects unknown schema versions, empty `artifact_schema`, unknown `kind`, and
-    /// malformed or uppercase `blob_blake3` digests fail-closed.
+    /// Rejects duplicate JSON keys, unknown fields, unknown schema versions, empty
+    /// `artifact_schema`, unknown `kind`, and malformed or uppercase `blob_blake3` digests
+    /// fail-closed.
     pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, String> {
+        reject_duplicate_json_keys(bytes)?;
         let wire: CaStoreRefWire =
             serde_json::from_slice(bytes).map_err(|e| format!("invalid CA store ref JSON: {e}"))?;
-        if wire.schema != CA_STORE_MANIFEST_SCHEMA_V1 {
-            return Err(format!(
-                "unsupported CA store ref schema `{}` (expected `{CA_STORE_MANIFEST_SCHEMA_V1}`)",
-                wire.schema
-            ));
-        }
-        if wire.artifact_schema.trim().is_empty() {
-            return Err("invalid CA store ref: `artifact_schema` must not be empty".to_owned());
-        }
-        let blob_blake3 = CaBlobDigest::parse_hex(&wire.blob_blake3)
-            .map_err(|e| format!("invalid CA store ref `blob_blake3`: {e}"))?;
-        Ok(Self {
-            schema: wire.schema,
-            kind: wire.kind,
-            artifact_schema: wire.artifact_schema,
-            blob_blake3,
-            byte_len: wire.byte_len,
-        })
+        Self::from_wire(wire)
     }
 }
 
@@ -398,5 +549,77 @@ mod tests {
         // Empty artifact_schema fails closed.
         let empty_artifact_schema = json.replace(STORE_PROMOTIONS_SCHEMA_V1, "   ");
         assert!(CaStoreRef::from_json_bytes(empty_artifact_schema.as_bytes()).is_err());
+
+        // Getters expose exact validated fields.
+        assert_eq!(parsed.schema(), CA_STORE_MANIFEST_SCHEMA_V1);
+        assert_eq!(parsed.kind(), CaArtifactKind::StorePromotions);
+        assert_eq!(parsed.artifact_schema(), STORE_PROMOTIONS_SCHEMA_V1);
+        assert_eq!(parsed.blob_blake3(), &digest);
+        assert_eq!(parsed.byte_len(), bytes.len() as u64);
+        assert_eq!(CaStoreRef::from_json_strict(&json).expect("strict"), parsed);
+    }
+
+    #[test]
+    fn ca_store_ref_rejects_unknown_fields_duplicate_keys_and_serde_bypass() {
+        let digest = CaBlobDigest::from_bytes(b"payload-for-strict-json");
+        let other_digest = CaBlobDigest::from_bytes(b"other-payload");
+
+        // 1. Unknown field fails closed in both from_json_strict and direct serde_json::from_str.
+        let with_unknown = format!(
+            r#"{{"schema":"{CA_STORE_MANIFEST_SCHEMA_V1}","kind":"fleet-index","artifact_schema":"vein-fleet-index/v1","blob_blake3":"{digest}","byte_len":23,"extra":true}}"#
+        );
+        let err = CaStoreRef::from_json_strict(&with_unknown)
+            .expect_err("unknown field must fail closed");
+        assert!(
+            err.contains("unknown field"),
+            "expected unknown field error, got: {err}"
+        );
+        assert!(
+            serde_json::from_str::<CaStoreRef>(&with_unknown).is_err(),
+            "serde Deserialize must also reject unknown fields"
+        );
+
+        // 2. Duplicate JSON key fails closed (exact key duplication).
+        let dup_key = format!(
+            r#"{{"schema":"{CA_STORE_MANIFEST_SCHEMA_V1}","kind":"fleet-index","artifact_schema":"vein-fleet-index/v1","blob_blake3":"{digest}","blob_blake3":"{other_digest}","byte_len":23}}"#
+        );
+        let dup_err = CaStoreRef::from_json_strict(&dup_key)
+            .expect_err("duplicate blob_blake3 key must fail closed");
+        assert!(
+            dup_err.contains("duplicate"),
+            "expected duplicate key error, got: {dup_err}"
+        );
+        assert!(
+            serde_json::from_str::<CaStoreRef>(&dup_key).is_err(),
+            "serde Deserialize must also reject duplicate keys"
+        );
+
+        // 3. Unicode-escaped duplicate key (`\u0062` == `'b'`) fails closed.
+        let escaped_dup_key = format!(
+            r#"{{"schema":"{CA_STORE_MANIFEST_SCHEMA_V1}","kind":"fleet-index","artifact_schema":"vein-fleet-index/v1","blob_blake3":"{digest}","blob_\u0062lake3":"{other_digest}","byte_len":23}}"#
+        );
+        let esc_err = CaStoreRef::from_json_strict(&escaped_dup_key)
+            .expect_err("unicode-escaped duplicate key must fail closed");
+        assert!(
+            esc_err.contains("duplicate"),
+            "expected duplicate key error on escaped key, got: {esc_err}"
+        );
+
+        // 4. Direct serde_json::from_str::<CaStoreRef> cannot bypass schema/empty/digest checks.
+        let bad_schema = format!(
+            r#"{{"schema":"vein-ca-store-ref/v99","kind":"fleet-index","artifact_schema":"vein-fleet-index/v1","blob_blake3":"{digest}","byte_len":23}}"#
+        );
+        assert!(serde_json::from_str::<CaStoreRef>(&bad_schema).is_err());
+
+        let empty_schema = format!(
+            r#"{{"schema":"{CA_STORE_MANIFEST_SCHEMA_V1}","kind":"fleet-index","artifact_schema":"   ","blob_blake3":"{digest}","byte_len":23}}"#
+        );
+        assert!(serde_json::from_str::<CaStoreRef>(&empty_schema).is_err());
+
+        let upper_digest = format!(
+            r#"{{"schema":"{CA_STORE_MANIFEST_SCHEMA_V1}","kind":"fleet-index","artifact_schema":"vein-fleet-index/v1","blob_blake3":"{}","byte_len":23}}"#,
+            digest.as_str().to_ascii_uppercase()
+        );
+        assert!(serde_json::from_str::<CaStoreRef>(&upper_digest).is_err());
     }
 }

@@ -12,7 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -20,17 +20,16 @@ use clap::Parser;
 use vein_core::ca_store::CaArtifactKind;
 use vein_core::fleet_index::FleetLeafIndex;
 use vein_core::mneme::{MnemeDecisionFilter, parse_mneme_decisions_json};
-use vein_core::mneme_guards::CompiledMnemeGuardPack;
+use vein_core::mneme_guards::{CompiledMnemeGuardPack, parse_mneme_compiled_guards_json};
 use vein_core::valence_cache::ValenceProofCache;
 
 use crate::ca_store::{
     CaDiskStore, MAX_CA_DRIFT_PROBES_BYTES, MAX_CA_FLEET_INDEX_BYTES, MAX_CA_VALENCE_CACHE_BYTES,
-    resolve_ca_store_dir,
+    VerifiedCaArtifact, read_regular_file_bounded_with_metadata, resolve_ca_store_dir,
 };
-use crate::cache::{DriftProbeCache, default_drift_cache_path};
+use crate::cache::{DriftProbeCache, default_drift_cache_path, is_eloop, reject_symlinks};
 use crate::guard::{
-    GuardEvalInput, default_mneme_guards_path, default_valence_cache_path,
-    evaluate_guard_in_memory, load_mneme_compiled_guards_strict,
+    GuardEvalInput, default_mneme_guards_path, default_valence_cache_path, evaluate_guard_in_memory,
 };
 
 /// Wire schema identifier for `vein daemon` RPC envelopes.
@@ -38,6 +37,9 @@ pub const DAEMON_RPC_SCHEMA: &str = "vein.daemon.rpc.v1";
 
 /// Maximum accepted newline-delimited JSON RPC request size (8 MiB).
 const MAX_RPC_LINE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Maximum accepted Mneme decisions / compiled-guards JSON size (64 MiB).
+const MAX_DAEMON_MNEME_BYTES: usize = 64 * 1024 * 1024;
 
 /// Per-connection I/O timeout so a stalled peer cannot wedge the daemon.
 const CONNECTION_IO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -89,39 +91,83 @@ pub struct DaemonArgs {
     pub ca_store: Option<PathBuf>,
 }
 
-/// Lightweight `(mtime, len)` file stamp used to avoid disk reads when assets are unchanged.
+/// Lightweight `(mtime, len, dev, ino)` file stamp used to avoid disk reads when assets are
+/// unchanged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FileStamp {
     modified: Option<SystemTime>,
     len: u64,
     #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
     ino: u64,
 }
 
 impl FileStamp {
-    fn of(path: &Path) -> Option<Self> {
-        let meta = fs::metadata(path).ok()?;
-        if !meta.is_file() {
-            return None;
+    fn from_metadata(meta: &fs::Metadata, path: &Path) -> Result<Self, String> {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing to use symlinked watched path {}",
+                path.display()
+            ));
+        }
+        if !meta.file_type().is_file() {
+            return Err(format!(
+                "refusing non-regular watched path {}",
+                path.display()
+            ));
         }
         #[cfg(unix)]
-        let ino = {
+        let (dev, ino) = {
             use std::os::unix::fs::MetadataExt;
-            meta.ino()
+            (meta.dev(), meta.ino())
         };
-        Some(Self {
+        Ok(Self {
             modified: meta.modified().ok(),
             len: meta.len(),
+            #[cfg(unix)]
+            dev,
             #[cfg(unix)]
             ino,
         })
     }
+
+    /// Inspect `path` fail-closed without following symlinks.
+    ///
+    /// Returns:
+    /// - `Ok(Some(stamp))` for a regular file,
+    /// - `Ok(None)` ONLY when `symlink_metadata` genuinely returns `ErrorKind::NotFound`,
+    /// - `Err(...)` on symlinks (including dangling symlinks and symlinked ancestors),
+    ///   non-regular files, `ELOOP`, `PermissionDenied`, or any other I/O error.
+    fn of(path: &Path) -> Result<Option<Self>, String> {
+        reject_symlinks(path)?;
+        match fs::symlink_metadata(path) {
+            Ok(meta) => Self::from_metadata(&meta, path).map(Some),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) if is_eloop(&e) => Err(format!(
+                "refusing to use symlinked watched path {}: {e}",
+                path.display()
+            )),
+            Err(e) => Err(format!(
+                "failed to stat watched path {}: {e}",
+                path.display()
+            )),
+        }
+    }
 }
 
-/// Hot in-memory asset paired with its watched on-disk path and `(mtime, len)` stamp.
+/// Asset loaded atomically alongside the exact `FileStamp`(s) from its `O_NOFOLLOW`-opened fd(s).
+struct LoadedAsset<T> {
+    value: T,
+    stamp: FileStamp,
+    secondary_watch: Option<(PathBuf, FileStamp)>,
+}
+
+/// Hot in-memory asset paired with its watched on-disk path and `(mtime, len, dev, ino)` stamp.
 struct WatchedAsset<T> {
     path: Option<PathBuf>,
     stamp: Option<FileStamp>,
+    secondary_watch: Option<(PathBuf, FileStamp)>,
     value: Option<T>,
     reloads: u64,
 }
@@ -131,98 +177,114 @@ impl<T> WatchedAsset<T> {
         Self {
             path,
             stamp: None,
+            secondary_watch: None,
             value: None,
             reloads: 0,
         }
     }
 
-    /// Load an explicitly requested asset (failing closed if missing or malformed) or an
-    /// optional ambient asset (loading softly when present on disk).
+    /// Load an explicitly requested asset (failing closed if missing, symlinked, or malformed)
+    /// or an optional ambient asset (failing closed on symlinks/tamper/I/O errors, returning
+    /// empty watcher only on genuine `NotFound`).
+    ///
+    /// Both value and stamp are derived from the same `O_NOFOLLOW`-opened file descriptor,
+    /// eliminating startup load-vs-stamp TOCTOU gaps.
     fn load_initial(
         explicit: Option<&Path>,
         ambient: Option<PathBuf>,
-        loader: impl Fn(&Path) -> Result<T, String>,
+        loader: impl Fn(&Path) -> Result<Option<LoadedAsset<T>>, String>,
     ) -> Result<Self, String> {
         if let Some(path) = explicit {
-            let value = loader(path)?;
-            let stamp = FileStamp::of(path);
+            let loaded = loader(path)?
+                .ok_or_else(|| format!("watched asset {} not found", path.display()))?;
             return Ok(Self {
                 path: Some(path.to_path_buf()),
-                stamp,
-                value: Some(value),
+                stamp: Some(loaded.stamp),
+                secondary_watch: loaded.secondary_watch,
+                value: Some(loaded.value),
                 reloads: 1,
             });
         }
         let Some(path) = ambient else {
             return Ok(Self::empty(None));
         };
-        if let Some(stamp) = FileStamp::of(&path)
-            && let Ok(value) = loader(&path)
-        {
-            return Ok(Self {
+        match loader(&path)? {
+            None => Ok(Self::empty(Some(path))),
+            Some(loaded) => Ok(Self {
                 path: Some(path),
-                stamp: Some(stamp),
-                value: Some(value),
+                stamp: Some(loaded.stamp),
+                secondary_watch: loaded.secondary_watch,
+                value: Some(loaded.value),
                 reloads: 1,
-            });
+            }),
         }
-        Ok(Self::empty(Some(path)))
     }
 
     /// Load an artifact backed by a CA store ref (`vein/refs/<kind>.json`).
     ///
-    /// If the ref is absent at startup, returns an empty watcher that hot-reloads as soon as
-    /// the ref appears on disk. If the ref is present, verifies and loads it fail-closed.
+    /// Loads and stamps from the same `O_NOFOLLOW`-opened file descriptors (zero startup TOCTOU).
+    /// Returns an empty watcher ONLY when the ref genuinely does not exist (`NotFound`); fails
+    /// closed on symlinks, dangling symlinks, permission errors, corrupt refs, or tampered blobs.
     fn load_initial_ca(
         ref_path: PathBuf,
-        loader: impl Fn() -> Result<Option<T>, String>,
+        loader: impl Fn() -> Result<Option<LoadedAsset<T>>, String>,
     ) -> Result<Self, String> {
-        match fs::symlink_metadata(&ref_path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::empty(Some(ref_path))),
-            Err(e) => Err(format!(
-                "failed to stat CA artifact ref {}: {e}",
-                ref_path.display()
-            )),
-            Ok(_) => {
-                let value = loader()?.ok_or_else(|| {
-                    format!(
-                        "CA artifact ref {} disappeared during load",
-                        ref_path.display()
-                    )
-                })?;
-                let stamp = FileStamp::of(&ref_path);
-                Ok(Self {
-                    path: Some(ref_path),
-                    stamp,
-                    value: Some(value),
-                    reloads: 1,
-                })
-            }
+        match loader()? {
+            None => Ok(Self::empty(Some(ref_path))),
+            Some(loaded) => Ok(Self {
+                path: Some(ref_path),
+                stamp: Some(loaded.stamp),
+                secondary_watch: loaded.secondary_watch,
+                value: Some(loaded.value),
+                reloads: 1,
+            }),
         }
     }
 
-    /// Check `stat()` on the watched path and reload ONLY if `(mtime, len)` changed.
-    fn refresh_if_changed(&mut self, loader: impl Fn(&Path) -> Result<T, String>) {
+    /// Check `lstat()` on the watched path (and backing CA blob when present), reloading ONLY
+    /// when a stamp changes.
+    ///
+    /// Fails closed on symlinks (including dangling symlinks), non-regular files, `ELOOP`,
+    /// `PermissionDenied`, corrupt manifests, or tampered blobs — propagating `Err` to the RPC
+    /// caller without silently serving stale state or wiping `self.value`. Clears `self.value`
+    /// ONLY when `symlink_metadata` genuinely returns `ErrorKind::NotFound`.
+    fn refresh_if_changed(
+        &mut self,
+        loader: impl Fn(&Path) -> Result<Option<LoadedAsset<T>>, String>,
+    ) -> Result<(), String> {
         let Some(path) = self.path.as_deref() else {
-            return;
+            return Ok(());
         };
-        let current = FileStamp::of(path);
-        if current == self.stamp {
-            return;
+        let current = FileStamp::of(path)?;
+        if current.is_none() {
+            self.stamp = None;
+            self.secondary_watch = None;
+            self.value = None;
+            return Ok(());
         }
-        match current {
+
+        let secondary_unchanged = match &self.secondary_watch {
+            None => true,
+            Some((sec_path, sec_stamp)) => FileStamp::of(sec_path)? == Some(*sec_stamp),
+        };
+        if current == self.stamp && secondary_unchanged {
+            return Ok(());
+        }
+
+        match loader(path)? {
             None => {
+                // Path was genuinely removed (`NotFound`) between stat and open.
                 self.stamp = None;
+                self.secondary_watch = None;
                 self.value = None;
+                Ok(())
             }
-            Some(new_stamp) => {
-                // Keep previous valid value if a concurrent writer is mid-update;
-                // leaving `stamp` unchanged causes the next request to retry cleanly.
-                if let Ok(new_val) = loader(path) {
-                    self.stamp = Some(new_stamp);
-                    self.value = Some(new_val);
-                    self.reloads += 1;
-                }
+            Some(loaded) => {
+                self.stamp = Some(loaded.stamp);
+                self.secondary_watch = loaded.secondary_watch;
+                self.value = Some(loaded.value);
+                self.reloads += 1;
+                Ok(())
             }
         }
     }
@@ -232,6 +294,29 @@ impl<T> WatchedAsset<T> {
     }
 }
 
+fn read_watched_file(
+    path: &Path,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Option<(Vec<u8>, FileStamp)>, String> {
+    let Some((bytes, meta)) = read_regular_file_bounded_with_metadata(path, max_bytes)
+        .map_err(|e| format!("failed to read {label} {}: {e}", path.display()))?
+    else {
+        return Ok(None);
+    };
+    let stamp = FileStamp::from_metadata(&meta, path)?;
+    Ok(Some((bytes, stamp)))
+}
+
+fn ca_artifact_stamps(
+    ref_path: &Path,
+    artifact: &VerifiedCaArtifact,
+) -> Result<(FileStamp, PathBuf, FileStamp), String> {
+    let ref_stamp = FileStamp::from_metadata(&artifact.ref_metadata, ref_path)?;
+    let blob_stamp = FileStamp::from_metadata(&artifact.blob_metadata, &artifact.blob_path)?;
+    Ok((ref_stamp, artifact.blob_path.clone(), blob_stamp))
+}
+
 /// Pre-loaded fleet leaf index paired with its precomputed transitive effect map.
 struct HotFleetIndex {
     index: FleetLeafIndex,
@@ -239,10 +324,17 @@ struct HotFleetIndex {
 }
 
 impl HotFleetIndex {
-    fn load(path: &Path) -> Result<Self, String> {
-        let raw = fs::read(path)
-            .map_err(|e| format!("failed to read fleet index {}: {e}", path.display()))?;
-        Self::from_json_bytes(&raw, &path.display().to_string())
+    fn load_with_stamp(path: &Path) -> Result<Option<LoadedAsset<Self>>, String> {
+        let Some((raw, stamp)) = read_watched_file(path, MAX_CA_FLEET_INDEX_BYTES, "fleet index")?
+        else {
+            return Ok(None);
+        };
+        let value = Self::from_json_bytes(&raw, &path.display().to_string())?;
+        Ok(Some(LoadedAsset {
+            value,
+            stamp,
+            secondary_watch: None,
+        }))
     }
 
     fn from_json_bytes(raw: &[u8], source_label: &str) -> Result<Self, String> {
@@ -252,56 +344,133 @@ impl HotFleetIndex {
         Ok(Self { index, effect_map })
     }
 
-    fn load_from_ca(store: &CaDiskStore) -> Result<Option<Self>, String> {
-        let Some(raw) =
-            store.get_artifact_bytes(CaArtifactKind::FleetIndex, MAX_CA_FLEET_INDEX_BYTES)?
+    fn load_from_ca_with_stamp(store: &CaDiskStore) -> Result<Option<LoadedAsset<Self>>, String> {
+        let Some(artifact) = store
+            .get_artifact_with_metadata(CaArtifactKind::FleetIndex, MAX_CA_FLEET_INDEX_BYTES)?
         else {
             return Ok(None);
         };
-        let label = store
-            .artifact_ref_path(CaArtifactKind::FleetIndex)
-            .display()
-            .to_string();
-        Self::from_json_bytes(&raw, &label).map(Some)
+        let ref_path = store.artifact_ref_path(CaArtifactKind::FleetIndex);
+        let (ref_stamp, blob_path, blob_stamp) = ca_artifact_stamps(&ref_path, &artifact)?;
+        let label = ref_path.display().to_string();
+        let value = Self::from_json_bytes(&artifact.bytes, &label)?;
+        Ok(Some(LoadedAsset {
+            value,
+            stamp: ref_stamp,
+            secondary_watch: Some((blob_path, blob_stamp)),
+        }))
     }
 }
 
-fn load_valence_file(path: &Path) -> Result<ValenceProofCache, String> {
-    let raw = fs::read(path)
-        .map_err(|e| format!("failed to read Valence proof cache {}: {e}", path.display()))?;
-    ValenceProofCache::from_json_bytes(&raw)
-        .map_err(|e| format!("invalid Valence proof cache {}: {e}", path.display()))
-}
-
-fn load_valence_from_ca(store: &CaDiskStore) -> Result<Option<ValenceProofCache>, String> {
-    let Some(raw) =
-        store.get_artifact_bytes(CaArtifactKind::ValenceCache, MAX_CA_VALENCE_CACHE_BYTES)?
+fn load_valence_with_stamp(path: &Path) -> Result<Option<LoadedAsset<ValenceProofCache>>, String> {
+    let Some((raw, stamp)) =
+        read_watched_file(path, MAX_CA_VALENCE_CACHE_BYTES, "Valence proof cache")?
     else {
         return Ok(None);
     };
-    ValenceProofCache::from_json_bytes(&raw)
-        .map(Some)
-        .map_err(|e| format!("invalid CA Valence proof cache: {e}"))
+    let value = ValenceProofCache::from_json_bytes(&raw)
+        .map_err(|e| format!("invalid Valence proof cache {}: {e}", path.display()))?;
+    Ok(Some(LoadedAsset {
+        value,
+        stamp,
+        secondary_watch: None,
+    }))
 }
 
-fn load_drift_probes_from_ca(store: &CaDiskStore) -> Result<Option<DriftProbeCache>, String> {
-    let Some(raw) =
-        store.get_artifact_bytes(CaArtifactKind::DriftProbes, MAX_CA_DRIFT_PROBES_BYTES)?
+fn load_valence_from_ca_with_stamp(
+    store: &CaDiskStore,
+) -> Result<Option<LoadedAsset<ValenceProofCache>>, String> {
+    let Some(artifact) = store
+        .get_artifact_with_metadata(CaArtifactKind::ValenceCache, MAX_CA_VALENCE_CACHE_BYTES)?
     else {
         return Ok(None);
     };
-    let label = store
-        .artifact_ref_path(CaArtifactKind::DriftProbes)
-        .display()
-        .to_string();
-    DriftProbeCache::from_json_bytes(&raw, &label).map(Some)
+    let ref_path = store.artifact_ref_path(CaArtifactKind::ValenceCache);
+    let (ref_stamp, blob_path, blob_stamp) = ca_artifact_stamps(&ref_path, &artifact)?;
+    let value = ValenceProofCache::from_json_bytes(&artifact.bytes)
+        .map_err(|e| format!("invalid CA Valence proof cache: {e}"))?;
+    Ok(Some(LoadedAsset {
+        value,
+        stamp: ref_stamp,
+        secondary_watch: Some((blob_path, blob_stamp)),
+    }))
 }
 
-fn load_mneme_file(path: &Path) -> Result<MnemeDecisionFilter, String> {
-    let text = fs::read_to_string(path)
-        .map_err(|e| format!("failed to read Mneme decisions {}: {e}", path.display()))?;
-    parse_mneme_decisions_json(&text)
-        .map_err(|e| format!("invalid Mneme decisions {}: {e}", path.display()))
+fn load_drift_probes_with_stamp(
+    path: &Path,
+) -> Result<Option<LoadedAsset<DriftProbeCache>>, String> {
+    let Some((raw, stamp)) =
+        read_watched_file(path, MAX_CA_DRIFT_PROBES_BYTES, "drift probe cache")?
+    else {
+        return Ok(None);
+    };
+    let label = path.display().to_string();
+    let value = DriftProbeCache::from_json_bytes(&raw, &label)?;
+    Ok(Some(LoadedAsset {
+        value,
+        stamp,
+        secondary_watch: None,
+    }))
+}
+
+fn load_drift_probes_from_ca_with_stamp(
+    store: &CaDiskStore,
+) -> Result<Option<LoadedAsset<DriftProbeCache>>, String> {
+    let Some(artifact) =
+        store.get_artifact_with_metadata(CaArtifactKind::DriftProbes, MAX_CA_DRIFT_PROBES_BYTES)?
+    else {
+        return Ok(None);
+    };
+    let ref_path = store.artifact_ref_path(CaArtifactKind::DriftProbes);
+    let (ref_stamp, blob_path, blob_stamp) = ca_artifact_stamps(&ref_path, &artifact)?;
+    let label = ref_path.display().to_string();
+    let value = DriftProbeCache::from_json_bytes(&artifact.bytes, &label)?;
+    Ok(Some(LoadedAsset {
+        value,
+        stamp: ref_stamp,
+        secondary_watch: Some((blob_path, blob_stamp)),
+    }))
+}
+
+fn load_mneme_decisions_with_stamp(
+    path: &Path,
+) -> Result<Option<LoadedAsset<MnemeDecisionFilter>>, String> {
+    let Some((raw, stamp)) = read_watched_file(path, MAX_DAEMON_MNEME_BYTES, "Mneme decisions")?
+    else {
+        return Ok(None);
+    };
+    let text = String::from_utf8(raw)
+        .map_err(|e| format!("invalid UTF-8 in Mneme decisions {}: {e}", path.display()))?;
+    let value = parse_mneme_decisions_json(&text)
+        .map_err(|e| format!("invalid Mneme decisions {}: {e}", path.display()))?;
+    Ok(Some(LoadedAsset {
+        value,
+        stamp,
+        secondary_watch: None,
+    }))
+}
+
+fn load_mneme_guards_with_stamp(
+    path: &Path,
+) -> Result<Option<LoadedAsset<CompiledMnemeGuardPack>>, String> {
+    let Some((raw, stamp)) =
+        read_watched_file(path, MAX_DAEMON_MNEME_BYTES, "Mneme compiled guards")?
+    else {
+        return Ok(None);
+    };
+    let text = String::from_utf8(raw).map_err(|e| {
+        format!(
+            "invalid UTF-8 in Mneme compiled guards {}: {e}",
+            path.display()
+        )
+    })?;
+    let value = parse_mneme_compiled_guards_json(&text)
+        .map_err(|e| format!("invalid Mneme compiled guards {}: {e}", path.display()))?;
+    Ok(Some(LoadedAsset {
+        value,
+        stamp,
+        secondary_watch: None,
+    }))
 }
 
 fn ambient_fleet_index_path() -> Option<PathBuf> {
@@ -348,13 +517,13 @@ impl DaemonState {
         let fleet_index = if let Some(store) = ca_store.as_ref().filter(|_| fleet_from_ca) {
             WatchedAsset::load_initial_ca(
                 store.artifact_ref_path(CaArtifactKind::FleetIndex),
-                || HotFleetIndex::load_from_ca(store),
+                || HotFleetIndex::load_from_ca_with_stamp(store),
             )?
         } else {
             WatchedAsset::load_initial(
                 args.fleet_index.as_deref(),
                 ambient_fleet_index_path(),
-                HotFleetIndex::load,
+                HotFleetIndex::load_with_stamp,
             )?
         };
 
@@ -362,13 +531,13 @@ impl DaemonState {
         let valence_cache = if let Some(store) = ca_store.as_ref().filter(|_| valence_from_ca) {
             WatchedAsset::load_initial_ca(
                 store.artifact_ref_path(CaArtifactKind::ValenceCache),
-                || load_valence_from_ca(store),
+                || load_valence_from_ca_with_stamp(store),
             )?
         } else {
             WatchedAsset::load_initial(
                 args.valence_cache.as_deref(),
                 ambient_valence_cache_path(),
-                load_valence_file,
+                load_valence_with_stamp,
             )?
         };
 
@@ -376,22 +545,25 @@ impl DaemonState {
         let drift_probes = if let Some(store) = ca_store.as_ref().filter(|_| drift_from_ca) {
             WatchedAsset::load_initial_ca(
                 store.artifact_ref_path(CaArtifactKind::DriftProbes),
-                || load_drift_probes_from_ca(store),
+                || load_drift_probes_from_ca_with_stamp(store),
             )?
         } else {
             WatchedAsset::load_initial(
                 args.drift_probes.as_deref(),
                 default_drift_cache_path(),
-                DriftProbeCache::load_strict,
+                load_drift_probes_with_stamp,
             )?
         };
 
-        let mneme_decisions =
-            WatchedAsset::load_initial(args.mneme_decisions.as_deref(), None, load_mneme_file)?;
+        let mneme_decisions = WatchedAsset::load_initial(
+            args.mneme_decisions.as_deref(),
+            None,
+            load_mneme_decisions_with_stamp,
+        )?;
         let mneme_guards = WatchedAsset::load_initial(
             args.mneme_guards.as_deref(),
             ambient_mneme_guards_path(),
-            load_mneme_compiled_guards_strict,
+            load_mneme_guards_with_stamp,
         )?;
         Ok(Self {
             ca_store,
@@ -407,33 +579,33 @@ impl DaemonState {
         })
     }
 
-    fn refresh_watched(&mut self) {
+    fn refresh_watched(&mut self) -> Result<(), String> {
         if let Some(store) = self.ca_store.as_ref().filter(|_| self.fleet_from_ca) {
-            self.fleet_index.refresh_if_changed(|_| {
-                HotFleetIndex::load_from_ca(store)?
-                    .ok_or_else(|| "CA fleet index absent".to_owned())
-            });
+            self.fleet_index
+                .refresh_if_changed(|_| HotFleetIndex::load_from_ca_with_stamp(store))?;
         } else {
-            self.fleet_index.refresh_if_changed(HotFleetIndex::load);
+            self.fleet_index
+                .refresh_if_changed(HotFleetIndex::load_with_stamp)?;
         }
         if let Some(store) = self.ca_store.as_ref().filter(|_| self.valence_from_ca) {
-            self.valence_cache.refresh_if_changed(|_| {
-                load_valence_from_ca(store)?.ok_or_else(|| "CA valence cache absent".to_owned())
-            });
+            self.valence_cache
+                .refresh_if_changed(|_| load_valence_from_ca_with_stamp(store))?;
         } else {
-            self.valence_cache.refresh_if_changed(load_valence_file);
+            self.valence_cache
+                .refresh_if_changed(load_valence_with_stamp)?;
         }
         if let Some(store) = self.ca_store.as_ref().filter(|_| self.drift_from_ca) {
-            self.drift_probes.refresh_if_changed(|_| {
-                load_drift_probes_from_ca(store)?.ok_or_else(|| "CA drift probes absent".to_owned())
-            });
+            self.drift_probes
+                .refresh_if_changed(|_| load_drift_probes_from_ca_with_stamp(store))?;
         } else {
             self.drift_probes
-                .refresh_if_changed(DriftProbeCache::load_strict);
+                .refresh_if_changed(load_drift_probes_with_stamp)?;
         }
-        self.mneme_decisions.refresh_if_changed(load_mneme_file);
+        self.mneme_decisions
+            .refresh_if_changed(load_mneme_decisions_with_stamp)?;
         self.mneme_guards
-            .refresh_if_changed(load_mneme_compiled_guards_strict);
+            .refresh_if_changed(load_mneme_guards_with_stamp)?;
+        Ok(())
     }
 
     /// Handle one JSON RPC request line, returning `(response_json, should_shutdown)`.
@@ -451,7 +623,9 @@ impl DaemonState {
 
         match op {
             "ping" => {
-                self.refresh_watched();
+                if let Err(err) = self.refresh_watched() {
+                    return (error_envelope(&err), false);
+                }
                 let fleet_entries = self
                     .fleet_index
                     .get()
@@ -475,7 +649,9 @@ impl DaemonState {
                 )
             }
             "guard" => {
-                self.refresh_watched();
+                if let Err(err) = self.refresh_watched() {
+                    return (error_envelope(&err), false);
+                }
                 let resp = self.handle_guard(obj);
                 (resp, false)
             }
@@ -810,19 +986,222 @@ mod tests {
         write_sample_fleet_index(&idx_path, false);
 
         let mut asset =
-            WatchedAsset::load_initial(Some(&idx_path), None, HotFleetIndex::load).expect("load");
+            WatchedAsset::load_initial(Some(&idx_path), None, HotFleetIndex::load_with_stamp)
+                .expect("load");
         assert_eq!(asset.reloads, 1);
         assert_eq!(asset.get().expect("hot").index.entries.len(), 1);
 
         // Unchanged file must NOT reload.
-        asset.refresh_if_changed(HotFleetIndex::load);
+        asset
+            .refresh_if_changed(HotFleetIndex::load_with_stamp)
+            .expect("unchanged refresh");
         assert_eq!(asset.reloads, 1);
 
-        // Mutating file size changes `(mtime, len)` stamp -> hot reload triggers.
+        // Mutating file size changes `(mtime, len, dev, ino)` stamp -> hot reload triggers.
         write_sample_fleet_index(&idx_path, true);
-        asset.refresh_if_changed(HotFleetIndex::load);
+        asset
+            .refresh_if_changed(HotFleetIndex::load_with_stamp)
+            .expect("changed refresh");
         assert_eq!(asset.reloads, 2);
         assert_eq!(asset.get().expect("hot").index.entries.len(), 2);
+
+        // Genuine deletion (`ErrorKind::NotFound`) clears value cleanly.
+        fs::remove_file(&idx_path).expect("remove fleet index");
+        asset
+            .refresh_if_changed(HotFleetIndex::load_with_stamp)
+            .expect("genuine deletion must succeed and clear value");
+        assert!(asset.get().is_none());
+        assert!(asset.stamp.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ca_watched_asset_fails_closed_on_dangling_symlink_tampered_ref_and_tampered_blob() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+
+        let dir = TempDir::new("ca-fail-closed");
+        let ca_dir = dir.0.join("ca-store");
+        let store = CaDiskStore::open(ca_dir.clone()).expect("open ca store");
+
+        // Build and publish a valid fleet index into the CA store.
+        let fleet_tmp = dir.0.join("seed-fleet.json");
+        write_sample_fleet_index(&fleet_tmp, false);
+        let fleet_bytes = fs::read(&fleet_tmp).expect("read seed fleet");
+        let store_ref = store
+            .put_artifact_ref(
+                CaArtifactKind::FleetIndex,
+                CaArtifactKind::FleetIndex.default_artifact_schema(),
+                &fleet_bytes,
+            )
+            .expect("put fleet artifact");
+        let ref_path = store.artifact_ref_path(CaArtifactKind::FleetIndex);
+        let blob_path = store.blob_path(store_ref.blob_blake3());
+
+        // 1. Startup load captures exact single-fd inode/len metadata matching the opened ref.
+        let ref_stat = fs::symlink_metadata(&ref_path).expect("stat ref");
+        let mut asset = WatchedAsset::load_initial_ca(ref_path.clone(), || {
+            HotFleetIndex::load_from_ca_with_stamp(&store)
+        })
+        .expect("initial ca load");
+        assert_eq!(asset.reloads, 1);
+        assert_eq!(asset.get().expect("loaded").index.entries.len(), 1);
+        let initial_stamp = asset.stamp.expect("stamp set from opened fd");
+        assert_eq!(initial_stamp.ino, ref_stat.ino());
+        assert_eq!(initial_stamp.dev, ref_stat.dev());
+        assert_eq!(initial_stamp.len, ref_stat.len());
+
+        // 2. Replacing CA ref with a dangling symlink MUST fail closed AND NOT wipe `self.value`.
+        let saved_ref_bytes = fs::read(&ref_path).expect("backup ref");
+        fs::remove_file(&ref_path).expect("remove ref");
+        symlink(dir.0.join("does-not-exist.json"), &ref_path).expect("dangling symlink");
+
+        let err = asset
+            .refresh_if_changed(|_| HotFleetIndex::load_from_ca_with_stamp(&store))
+            .expect_err("dangling symlink must fail closed");
+        assert!(err.contains("symlinked"), "unexpected error: {err}");
+        assert!(
+            asset.get().is_some(),
+            "dangling symlink must NOT wipe last loaded value to None"
+        );
+
+        // 3. Replacing CA ref with tampered/corrupt JSON MUST fail closed (never serve stale ok).
+        fs::remove_file(&ref_path).expect("remove dangling symlink");
+        fs::write(
+            &ref_path,
+            b"{\"schema\":\"vein-ca-store-ref/v1\",\"broken\":true}",
+        )
+        .expect("write corrupt ref");
+        let corrupt_err = asset
+            .refresh_if_changed(|_| HotFleetIndex::load_from_ca_with_stamp(&store))
+            .expect_err("corrupt CA ref must fail closed");
+        assert!(
+            corrupt_err.contains("invalid CA artifact ref"),
+            "unexpected error: {corrupt_err}"
+        );
+        assert!(asset.get().is_some());
+
+        // 4. Restoring the valid ref recovers cleanly.
+        fs::write(&ref_path, &saved_ref_bytes).expect("restore ref");
+        asset
+            .refresh_if_changed(|_| HotFleetIndex::load_from_ca_with_stamp(&store))
+            .expect("restored ref should reload cleanly");
+        assert_eq!(asset.get().expect("restored").index.entries.len(), 1);
+
+        // 5. Tampering with the backing `.blob` (without touching `vein/refs/fleet-index.json`)
+        //    MUST fail closed on refresh!
+        let mut tampered_blob = fleet_bytes.clone();
+        tampered_blob[0] ^= 0xff;
+        // Write a different-length tampered payload to guarantee stamp change even on coarse mtime.
+        tampered_blob.push(b' ');
+        fs::write(&blob_path, &tampered_blob).expect("tamper blob");
+        let blob_err = asset
+            .refresh_if_changed(|_| HotFleetIndex::load_from_ca_with_stamp(&store))
+            .expect_err("tampered CA blob must fail closed");
+        assert!(
+            blob_err.contains("mismatch"),
+            "expected digest mismatch error, got: {blob_err}"
+        );
+
+        // Restore valid blob and verify recovery.
+        fs::write(&blob_path, &fleet_bytes).expect("restore blob");
+        asset
+            .refresh_if_changed(|_| HotFleetIndex::load_from_ca_with_stamp(&store))
+            .expect("restored blob should reload cleanly");
+
+        // 6. PermissionDenied on refs directory MUST fail closed without wiping `self.value`.
+        let refs_dir = store.refs_dir();
+        let owner_uid = fs::symlink_metadata(&refs_dir).expect("stat refs").uid();
+        if owner_uid != 0 {
+            fs::set_permissions(&refs_dir, fs::Permissions::from_mode(0o000)).expect("chmod 000");
+            let perm_res =
+                asset.refresh_if_changed(|_| HotFleetIndex::load_from_ca_with_stamp(&store));
+            fs::set_permissions(&refs_dir, fs::Permissions::from_mode(0o700)).expect("chmod 700");
+            assert!(
+                perm_res.is_err(),
+                "PermissionDenied on CA refs dir must fail closed"
+            );
+            assert!(
+                asset.get().is_some(),
+                "PermissionDenied must NOT wipe value to None"
+            );
+        }
+
+        // 7. Genuine `NotFound` deletion of the CA ref clears `self.value = None` cleanly.
+        fs::remove_file(&ref_path).expect("delete ref");
+        asset
+            .refresh_if_changed(|_| HotFleetIndex::load_from_ca_with_stamp(&store))
+            .expect("genuine NotFound removal must succeed");
+        assert!(asset.get().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_rpc_propagates_ca_refresh_errors_fail_closed() {
+        use std::os::unix::fs::symlink;
+
+        let dir = TempDir::new("rpc-ca-fail");
+        let ca_dir = dir.0.join("ca-store");
+        let store = CaDiskStore::open(ca_dir.clone()).expect("open ca store");
+
+        let fleet_tmp = dir.0.join("seed-fleet.json");
+        write_sample_fleet_index(&fleet_tmp, false);
+        let fleet_bytes = fs::read(&fleet_tmp).expect("read seed fleet");
+        store
+            .put_artifact_ref(
+                CaArtifactKind::FleetIndex,
+                CaArtifactKind::FleetIndex.default_artifact_schema(),
+                &fleet_bytes,
+            )
+            .expect("put fleet");
+
+        let args = DaemonArgs {
+            socket: dir.0.join("vein.sock"),
+            fleet_index: None,
+            valence_cache: None,
+            drift_probes: None,
+            mneme_decisions: None,
+            mneme_guards: None,
+            pure_scope: Vec::new(),
+            ca_store: Some(ca_dir),
+        };
+        let mut state = DaemonState::from_args(&args).expect("state");
+
+        let (ping_ok, stop) = state.handle_request_line(r#"{"op":"ping"}"#);
+        assert!(!stop);
+        assert_eq!(ping_ok["ok"], true);
+        assert_eq!(ping_ok["fleet_entries"], 1);
+
+        // Replace CA ref with a dangling symlink -> BOTH ping and guard MUST fail closed.
+        let ref_path = store.artifact_ref_path(CaArtifactKind::FleetIndex);
+        fs::remove_file(&ref_path).expect("remove ref");
+        symlink(dir.0.join("missing-target.json"), &ref_path).expect("dangling symlink");
+
+        let (ping_err, stop) = state.handle_request_line(r#"{"op":"ping"}"#);
+        assert!(!stop);
+        assert_eq!(ping_err["ok"], false, "ping must fail closed: {ping_err}");
+        assert!(
+            ping_err["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("symlinked")),
+            "expected symlink error in RPC envelope: {ping_err}"
+        );
+
+        let guard_req = serde_json::json!({
+            "op": "guard",
+            "path": dir.0.join("demo/src/lib.rs").to_string_lossy().into_owned(),
+            "source": "pub fn f() -> u32 { 1 }\n"
+        });
+        let (guard_err, stop) = state.handle_request_line(&guard_req.to_string());
+        assert!(!stop);
+        assert_eq!(
+            guard_err["ok"], false,
+            "guard must fail closed: {guard_err}"
+        );
+
+        // Shutdown still succeeds cleanly.
+        let (bye, stop) = state.handle_request_line(r#"{"op":"shutdown"}"#);
+        assert!(stop);
+        assert_eq!(bye["ok"], true);
     }
 
     #[test]

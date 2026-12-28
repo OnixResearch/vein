@@ -423,7 +423,7 @@ fn hostile_store_corruption_is_detected_fail_closed_for_extractions_and_artifact
     let store_ref = CaStoreRef::from_json_bytes(&ref_bytes).expect("parse fleet ref");
     let fleet_blob = ca_dir
         .join("blobs")
-        .join(format!("{}.blob", store_ref.blob_blake3.as_str()));
+        .join(format!("{}.blob", store_ref.blob_blake3().as_str()));
     let mut bad_fleet = fs::read(&fleet_blob).expect("read fleet blob");
     bad_fleet[0] ^= 0xff;
     fs::write(&fleet_blob, &bad_fleet).expect("corrupt fleet blob");
@@ -549,12 +549,12 @@ fn fleet_index_guard_daemon_and_store_promotions_round_trip_through_ca_store() {
     assert!(fleet_ref_path.is_file(), "fleet-index ref must be written");
     let fleet_ref =
         CaStoreRef::from_json_bytes(&fs::read(&fleet_ref_path).unwrap()).expect("parse fleet ref");
-    assert_eq!(fleet_ref.schema, CA_STORE_MANIFEST_SCHEMA_V1);
-    assert_eq!(fleet_ref.kind, CaArtifactKind::FleetIndex);
+    assert_eq!(fleet_ref.schema(), CA_STORE_MANIFEST_SCHEMA_V1);
+    assert_eq!(fleet_ref.kind(), CaArtifactKind::FleetIndex);
     let fleet_disk_bytes = fs::read(&fleet_json_path).unwrap();
     assert_eq!(
-        fleet_ref.blob_blake3,
-        CaBlobDigest::from_bytes(&fleet_disk_bytes)
+        fleet_ref.blob_blake3(),
+        &CaBlobDigest::from_bytes(&fleet_disk_bytes)
     );
 
     // 2. `vein guard --ca-store <DIR>` WITHOUT `--fleet-index` detects duplicate from CA store!
@@ -613,12 +613,12 @@ fn fleet_index_guard_daemon_and_store_promotions_round_trip_through_ca_store() {
     );
     let promo_ref =
         CaStoreRef::from_json_bytes(&fs::read(&promo_ref_path).unwrap()).expect("parse promo ref");
-    assert_eq!(promo_ref.schema, CA_STORE_MANIFEST_SCHEMA_V1);
-    assert_eq!(promo_ref.kind, CaArtifactKind::StorePromotions);
-    assert_eq!(promo_ref.artifact_schema, "vein-store-promotions/v1");
+    assert_eq!(promo_ref.schema(), CA_STORE_MANIFEST_SCHEMA_V1);
+    assert_eq!(promo_ref.kind(), CaArtifactKind::StorePromotions);
+    assert_eq!(promo_ref.artifact_schema(), "vein-store-promotions/v1");
     let promo_blob_path = ca_dir
         .join("blobs")
-        .join(format!("{}.blob", promo_ref.blob_blake3.as_str()));
+        .join(format!("{}.blob", promo_ref.blob_blake3().as_str()));
     let promo_blob_bytes = fs::read(&promo_blob_path).expect("read promo blob");
     assert_eq!(
         promo_blob_bytes, promo.stdout,
@@ -689,6 +689,52 @@ fn fleet_index_guard_daemon_and_store_promotions_round_trip_through_ca_store() {
         assert_eq!(
             ping2["fleet_entries"], 2,
             "daemon must hot-reload updated CA fleet-index ref: {ping2}"
+        );
+
+        // Replacing CA fleet-index ref with a dangling symlink MUST fail closed on RPC.
+        let saved_ref = fs::read(&fleet_ref_path).expect("save ref");
+        fs::remove_file(&fleet_ref_path).expect("remove ref");
+        std::os::unix::fs::symlink(tmp.path().join("nonexistent-ref.json"), &fleet_ref_path)
+            .expect("plant dangling symlink");
+        let ping_sym = rpc(r#"{"op":"ping"}"#);
+        assert_eq!(
+            ping_sym["ok"], false,
+            "daemon must fail closed on dangling symlink CA ref: {ping_sym}"
+        );
+        assert!(
+            ping_sym["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("symlinked")),
+            "expected symlink refusal in RPC error: {ping_sym}"
+        );
+
+        // Restoring the valid ref recovers cleanly.
+        fs::remove_file(&fleet_ref_path).expect("remove dangling symlink");
+        fs::write(&fleet_ref_path, &saved_ref).expect("restore ref");
+        let ping3 = rpc(r#"{"op":"ping"}"#);
+        assert_eq!(ping3["ok"], true, "restored CA ref should recover: {ping3}");
+        assert_eq!(ping3["fleet_entries"], 2);
+
+        // Tampering with CA ref (unknown field) MUST fail closed instead of serving stale state.
+        let unknown_field_ref = String::from_utf8(saved_ref.clone())
+            .expect("utf8 ref")
+            .replace("\"byte_len\"", "\"extra_tamper\": true,\n  \"byte_len\"");
+        fs::write(&fleet_ref_path, unknown_field_ref.as_bytes()).expect("write tampered ref");
+        let ping_unknown = rpc(r#"{"op":"ping"}"#);
+        assert_eq!(
+            ping_unknown["ok"], false,
+            "daemon must fail closed on unknown-field CA ref: {ping_unknown}"
+        );
+
+        // Tampering with CA ref (duplicate JSON key) MUST also fail closed.
+        let dup_key_ref = String::from_utf8(saved_ref.clone())
+            .expect("utf8 ref")
+            .replace("\"byte_len\":", "\"byte_len\": 1,\n  \"byte_len\":");
+        fs::write(&fleet_ref_path, dup_key_ref.as_bytes()).expect("write dup-key ref");
+        let ping_dup = rpc(r#"{"op":"ping"}"#);
+        assert_eq!(
+            ping_dup["ok"], false,
+            "daemon must fail closed on duplicate-key CA ref: {ping_dup}"
         );
 
         let bye = rpc(r#"{"op":"shutdown"}"#);

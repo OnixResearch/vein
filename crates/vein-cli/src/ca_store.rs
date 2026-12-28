@@ -12,14 +12,14 @@
 //! - Every blob read recomputes BLAKE3 (`verify_blob_bytes`) and rejects any mismatch fail-closed.
 
 use std::ffi::OsString;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use vein_core::ca_store::{CaArtifactKind, CaBlobDigest, CaStoreRef, verify_blob_bytes};
 
-use crate::cache::{reject_symlinks, same_file};
+use crate::cache::{is_eloop, reject_symlinks, same_file};
 
 /// Environment variable selecting the default CA store directory when `--ca-store` is omitted.
 pub const VEIN_CA_STORE_ENV: &str = "VEIN_CA_STORE";
@@ -59,6 +59,55 @@ pub fn is_symlink_error(err: &str) -> bool {
     err.contains("refusing to use symlinked")
 }
 
+/// Return an [`OpenOptions`] preconfigured with `O_NOFOLLOW` on Unix so kernel `open(2)`
+/// refuses symlinks atomically without a TOCTOU gap.
+#[cfg(unix)]
+pub(crate) fn open_options_no_follow() -> OpenOptions {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "riscv64",
+            target_arch = "s390x",
+            target_arch = "loongarch64"
+        )
+    ))]
+    const O_NOFOLLOW: i32 = 0o400000;
+
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    const O_NOFOLLOW: i32 = 0o100000;
+
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    const O_NOFOLLOW: i32 = 0x0100;
+
+    let mut opts = OpenOptions::new();
+    opts.custom_flags(O_NOFOLLOW);
+    opts
+}
+
+#[cfg(not(unix))]
+pub(crate) fn open_options_no_follow() -> OpenOptions {
+    OpenOptions::new()
+}
+
+/// Verified CA artifact payload paired with the `O_NOFOLLOW`-opened metadata of both its
+/// ref manifest and its backing blob (eliminating load-vs-stamp TOCTOU in watchers).
+pub(crate) struct VerifiedCaArtifact {
+    pub bytes: Vec<u8>,
+    pub ref_metadata: fs::Metadata,
+    pub blob_path: PathBuf,
+    pub blob_metadata: fs::Metadata,
+}
+
 /// Hardened disk adapter for a content-addressed object store compatible with Noble's
 /// `DiskBlobStore` (`<root>/blobs/<64-hex-blake3>.blob`).
 #[derive(Debug, Clone)]
@@ -69,10 +118,26 @@ pub struct CaDiskStore {
 impl CaDiskStore {
     /// Open and validate a CA store directory at `root`.
     ///
-    /// Rejects symlinked `root`, symlinked ancestors, and any existing symlinked or
-    /// non-directory `blobs/`, `vein/`, `vein/extractions/`, or `vein/refs/` subdirectories.
+    /// Absolutizes relative `root` paths against `std::env::current_dir()` before checking
+    /// ancestors, and rejects symlinked `root`, symlinked ancestors, and any existing symlinked
+    /// or non-directory `blobs/`, `vein/`, `vein/extractions/`, or `vein/refs/` subdirectories.
     pub fn open(root: PathBuf) -> Result<Self, String> {
-        let store = Self { root };
+        if root.as_os_str().is_empty() {
+            return Err("CA store root path must not be empty".to_owned());
+        }
+        let abs_root = if root.is_absolute() {
+            root
+        } else {
+            std::env::current_dir()
+                .map_err(|e| {
+                    format!(
+                        "failed to resolve current directory for CA store {}: {e}",
+                        root.display()
+                    )
+                })?
+                .join(&root)
+        };
+        let store = Self { root: abs_root };
         store.validate_directory_layout()?;
         Ok(store)
     }
@@ -167,11 +232,15 @@ impl CaDiskStore {
                         path.display()
                     ));
                 }
-                if meta.len() == bytes.len() as u64
-                    && let Ok(Some(existing)) = read_regular_file_bounded(&path, bytes.len())
-                    && verify_blob_bytes(&digest, &existing).is_ok()
-                {
-                    return Ok(digest);
+                if meta.len() == bytes.len() as u64 {
+                    match read_regular_file_bounded(&path, bytes.len()) {
+                        Ok(Some(existing)) if verify_blob_bytes(&digest, &existing).is_ok() => {
+                            return Ok(digest);
+                        }
+                        Ok(_) => {}
+                        Err(err) if is_symlink_error(&err) => return Err(err),
+                        Err(_) => {}
+                    }
                 }
                 write_atomic_checked(&path, bytes)?;
             }
@@ -186,6 +255,21 @@ impl CaDiskStore {
         Ok(digest)
     }
 
+    /// Read and cryptographically verify `<root>/blobs/<digest>.blob` up to `max_bytes`,
+    /// returning both the verified bytes and the `O_NOFOLLOW`-opened fd's `fs::Metadata`.
+    pub(crate) fn get_blob_with_metadata(
+        &self,
+        digest: &CaBlobDigest,
+        max_bytes: usize,
+    ) -> Result<Option<(Vec<u8>, fs::Metadata)>, String> {
+        let path = self.blob_path(digest);
+        let Some((bytes, meta)) = read_regular_file_bounded_with_metadata(&path, max_bytes)? else {
+            return Ok(None);
+        };
+        verify_blob_bytes(digest, &bytes)?;
+        Ok(Some((bytes, meta)))
+    }
+
     /// Read and cryptographically verify `<root>/blobs/<digest>.blob` up to `max_bytes`.
     ///
     /// Returns `Ok(None)` when absent, `Err` on symlink, non-regular file, size-limit excess,
@@ -195,12 +279,9 @@ impl CaDiskStore {
         digest: &CaBlobDigest,
         max_bytes: usize,
     ) -> Result<Option<Vec<u8>>, String> {
-        let path = self.blob_path(digest);
-        let Some(bytes) = read_regular_file_bounded(&path, max_bytes)? else {
-            return Ok(None);
-        };
-        verify_blob_bytes(digest, &bytes)?;
-        Ok(Some(bytes))
+        Ok(self
+            .get_blob_with_metadata(digest, max_bytes)?
+            .map(|(bytes, _)| bytes))
     }
 
     /// Store an encoded single-file extraction blob and atomically point
@@ -273,23 +354,72 @@ impl CaDiskStore {
         Ok(store_ref)
     }
 
-    /// Read and validate `<root>/vein/refs/<kind>.json`, returning `Ok(None)` when absent.
-    pub fn get_artifact_ref(&self, kind: CaArtifactKind) -> Result<Option<CaStoreRef>, String> {
+    /// Read and validate `<root>/vein/refs/<kind>.json`, returning both the parsed
+    /// [`CaStoreRef`] and the `O_NOFOLLOW`-opened fd's `fs::Metadata`.
+    pub(crate) fn get_artifact_ref_with_metadata(
+        &self,
+        kind: CaArtifactKind,
+    ) -> Result<Option<(CaStoreRef, fs::Metadata)>, String> {
         let ref_path = self.artifact_ref_path(kind);
-        let Some(raw) = read_regular_file_bounded(&ref_path, MAX_CA_ARTIFACT_REF_BYTES)? else {
+        let Some((raw, meta)) =
+            read_regular_file_bounded_with_metadata(&ref_path, MAX_CA_ARTIFACT_REF_BYTES)?
+        else {
             return Ok(None);
         };
         let store_ref = CaStoreRef::from_json_bytes(&raw)
             .map_err(|e| format!("invalid CA artifact ref {}: {e}", ref_path.display()))?;
-        if store_ref.kind != kind {
+        if store_ref.kind() != kind {
             return Err(format!(
                 "CA artifact ref {} kind mismatch: expected `{}`, got `{}`",
                 ref_path.display(),
                 kind.ref_name(),
-                store_ref.kind.ref_name()
+                store_ref.kind().ref_name()
             ));
         }
-        Ok(Some(store_ref))
+        Ok(Some((store_ref, meta)))
+    }
+
+    /// Read `<root>/vein/refs/<kind>.json` (capturing its opened-fd metadata), fetch and
+    /// BLAKE3-verify its blob from `blobs/<hash>.blob` (capturing its opened-fd metadata),
+    /// verify declared `byte_len`, and return the verified artifact bundle.
+    pub(crate) fn get_artifact_with_metadata(
+        &self,
+        kind: CaArtifactKind,
+        max_bytes: usize,
+    ) -> Result<Option<VerifiedCaArtifact>, String> {
+        let Some((store_ref, ref_metadata)) = self.get_artifact_ref_with_metadata(kind)? else {
+            return Ok(None);
+        };
+        if store_ref.byte_len() > max_bytes as u64 {
+            return Err(format!(
+                "CA artifact `{}` declared byte_len {} exceeds {max_bytes}-byte limit",
+                kind.ref_name(),
+                store_ref.byte_len()
+            ));
+        }
+        let Some((bytes, blob_metadata)) =
+            self.get_blob_with_metadata(store_ref.blob_blake3(), max_bytes)?
+        else {
+            return Err(format!(
+                "CA artifact ref `{}` points to missing blob {}",
+                kind.ref_name(),
+                store_ref.blob_blake3()
+            ));
+        };
+        if bytes.len() as u64 != store_ref.byte_len() {
+            return Err(format!(
+                "CA artifact `{}` length mismatch: ref declares {}, blob has {} bytes",
+                kind.ref_name(),
+                store_ref.byte_len(),
+                bytes.len()
+            ));
+        }
+        Ok(Some(VerifiedCaArtifact {
+            bytes,
+            ref_metadata,
+            blob_path: self.blob_path(store_ref.blob_blake3()),
+            blob_metadata,
+        }))
     }
 
     /// Read `<root>/vein/refs/<kind>.json`, fetch its blob from `blobs/<hash>.blob`,
@@ -299,32 +429,9 @@ impl CaDiskStore {
         kind: CaArtifactKind,
         max_bytes: usize,
     ) -> Result<Option<Vec<u8>>, String> {
-        let Some(store_ref) = self.get_artifact_ref(kind)? else {
-            return Ok(None);
-        };
-        if store_ref.byte_len > max_bytes as u64 {
-            return Err(format!(
-                "CA artifact `{}` declared byte_len {} exceeds {max_bytes}-byte limit",
-                kind.ref_name(),
-                store_ref.byte_len
-            ));
-        }
-        let Some(bytes) = self.get_blob(&store_ref.blob_blake3, max_bytes)? else {
-            return Err(format!(
-                "CA artifact ref `{}` points to missing blob {}",
-                kind.ref_name(),
-                store_ref.blob_blake3
-            ));
-        };
-        if bytes.len() as u64 != store_ref.byte_len {
-            return Err(format!(
-                "CA artifact `{}` length mismatch: ref declares {}, blob has {} bytes",
-                kind.ref_name(),
-                store_ref.byte_len,
-                bytes.len()
-            ));
-        }
-        Ok(Some(bytes))
+        Ok(self
+            .get_artifact_with_metadata(kind, max_bytes)?
+            .map(|artifact| artifact.bytes))
     }
 
     /// Remove all `vein/extractions/*.ref` files safely (refusing symlinks anywhere along
@@ -395,13 +502,22 @@ impl CaDiskStore {
     }
 }
 
-/// Read a non-symlink regular file up to `max_bytes`, checking `same_file` after `open`
-/// to prevent TOCTOU symlink swaps.
-fn read_regular_file_bounded(path: &Path, max_bytes: usize) -> Result<Option<Vec<u8>>, String> {
+/// Read a non-symlink regular file up to `max_bytes` using `O_NOFOLLOW`, returning both the
+/// bytes and the opened file descriptor's `fs::Metadata` (eliminating read-vs-stamp TOCTOU).
+pub(crate) fn read_regular_file_bounded_with_metadata(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Option<(Vec<u8>, fs::Metadata)>, String> {
     reject_symlinks(path)?;
     let checked = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) if is_eloop(&e) => {
+            return Err(format!(
+                "refusing to use symlinked cache path {}: {e}",
+                path.display()
+            ));
+        }
         Err(e) => {
             return Err(format!(
                 "failed to stat CA store path {}: {e}",
@@ -409,6 +525,12 @@ fn read_regular_file_bounded(path: &Path, max_bytes: usize) -> Result<Option<Vec
             ));
         }
     };
+    if checked.file_type().is_symlink() {
+        return Err(format!(
+            "refusing to use symlinked cache path {}",
+            path.display()
+        ));
+    }
     if !checked.file_type().is_file() {
         return Err(format!(
             "refusing non-regular CA store path {}",
@@ -422,21 +544,48 @@ fn read_regular_file_bounded(path: &Path, max_bytes: usize) -> Result<Option<Vec
             checked.len()
         ));
     }
-    let file = File::open(path)
-        .map_err(|e| format!("failed to open CA store path {}: {e}", path.display()))?;
+    let file = match open_options_no_follow().read(true).open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) if is_eloop(&e) => {
+            return Err(format!(
+                "refusing to use symlinked cache path {}: {e}",
+                path.display()
+            ));
+        }
+        Err(e) => {
+            return Err(format!(
+                "failed to open CA store path {}: {e}",
+                path.display()
+            ));
+        }
+    };
     let opened = file.metadata().map_err(|e| {
         format!(
             "failed to stat opened CA store path {}: {e}",
             path.display()
         )
     })?;
+    if !opened.file_type().is_file() {
+        return Err(format!(
+            "refusing non-regular CA store path {}",
+            path.display()
+        ));
+    }
     if !same_file(&checked, &opened) {
         return Err(format!(
             "refusing to use symlinked cache path {} (swapped during open)",
             path.display()
         ));
     }
-    let mut bytes = Vec::with_capacity(usize::try_from(checked.len()).unwrap_or(0));
+    if opened.len() > max_bytes as u64 {
+        return Err(format!(
+            "CA store file {} ({} bytes) exceeds {max_bytes}-byte limit",
+            path.display(),
+            opened.len()
+        ));
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(opened.len()).unwrap_or(0));
     let limit = (max_bytes as u64).saturating_add(1);
     file.take(limit)
         .read_to_end(&mut bytes)
@@ -447,28 +596,75 @@ fn read_regular_file_bounded(path: &Path, max_bytes: usize) -> Result<Option<Vec
             path.display()
         ));
     }
-    Ok(Some(bytes))
+    Ok(Some((bytes, opened)))
+}
+
+/// Read a non-symlink regular file up to `max_bytes`, opening with `O_NOFOLLOW` and
+/// checking `same_file` after `open` to prevent TOCTOU symlink swaps.
+fn read_regular_file_bounded(path: &Path, max_bytes: usize) -> Result<Option<Vec<u8>>, String> {
+    Ok(read_regular_file_bounded_with_metadata(path, max_bytes)?.map(|(bytes, _)| bytes))
+}
+
+#[cfg(unix)]
+fn sync_parent_dir(dir: &Path) -> Result<(), String> {
+    let dir_file = open_options_no_follow().read(true).open(dir).map_err(|e| {
+        format!(
+            "failed to open CA store parent directory {} for fsync: {e}",
+            dir.display()
+        )
+    })?;
+    dir_file.sync_all().map_err(|e| {
+        format!(
+            "failed to fsync CA store parent directory {}: {e}",
+            dir.display()
+        )
+    })
+}
+
+#[cfg(not(unix))]
+fn sync_parent_dir(_dir: &Path) -> Result<(), String> {
+    Ok(())
 }
 
 /// Atomically write `bytes` to `path` via a sibling `.<name>.tmp.<pid>.<seq>` temp file
-/// created with `create_new(true)`, enforcing symlink rejection before and after dir creation.
+/// created with `create_new(true)` + `O_NOFOLLOW`, `sync_all()` on the file, atomic `rename`,
+/// and `fsync` on the parent directory after rename.
 fn write_atomic_checked(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let (dir, file_name) = match (path.parent(), path.file_name()) {
+    let (raw_dir, file_name) = match (path.parent(), path.file_name()) {
         (Some(dir), Some(name)) => (dir, name),
         _ => return Err(format!("invalid CA store path {}", path.display())),
+    };
+    let dir = if raw_dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        raw_dir
     };
     reject_symlinks(path)?;
     fs::create_dir_all(dir)
         .map_err(|e| format!("failed to create CA store directory {}: {e}", dir.display()))?;
     reject_symlinks(path)?;
 
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && !meta.file_type().is_file()
-    {
-        return Err(format!(
-            "refusing to replace non-regular CA store path {}",
-            path.display()
-        ));
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(format!(
+                "refusing to use symlinked cache path {}",
+                path.display()
+            ));
+        }
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err(format!(
+                "refusing to replace non-regular CA store path {}",
+                path.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!(
+                "failed to inspect CA store path {}: {e}",
+                path.display()
+            ));
+        }
     }
 
     let seq = NEXT_CA_TEMP_SUFFIX.fetch_add(1, Ordering::Relaxed);
@@ -478,7 +674,7 @@ fn write_atomic_checked(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let tmp = dir.join(tmp_name);
 
     let io_err = |e: std::io::Error| format!("failed to write {}: {e}", tmp.display());
-    let written = OpenOptions::new()
+    let renamed = open_options_no_follow()
         .write(true)
         .create_new(true)
         .open(&tmp)
@@ -496,10 +692,11 @@ fn write_atomic_checked(path: &Path, bytes: &[u8]) -> Result<(), String> {
                 )
             })
         });
-    if written.is_err() {
+    if let Err(err) = renamed {
         let _ = fs::remove_file(&tmp);
+        return Err(err);
     }
-    written
+    sync_parent_dir(dir)
 }
 
 #[cfg(test)]
@@ -594,7 +791,7 @@ mod tests {
                 art_payload,
             )
             .expect("put artifact");
-        assert_eq!(art_ref.byte_len, art_payload.len() as u64);
+        assert_eq!(art_ref.byte_len(), art_payload.len() as u64);
         assert_eq!(
             store
                 .get_artifact_bytes(CaArtifactKind::StorePromotions, 4096)
@@ -657,6 +854,52 @@ mod tests {
         assert!(
             is_symlink_error(&write_err),
             "unexpected error: {write_err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn o_nofollow_open_refuses_symlinks_directly_and_single_fd_metadata_matches() {
+        use std::os::unix::fs::{MetadataExt, symlink};
+
+        let dir = TempDir::new("nofollow");
+        let target = dir.0.join("real.txt");
+        fs::write(&target, b"real-bytes").expect("write real");
+        let link = dir.0.join("link.txt");
+        symlink(&target, &link).expect("symlink");
+
+        // Direct open_options_no_follow MUST fail with ELOOP on a symlink.
+        let open_err = open_options_no_follow()
+            .read(true)
+            .open(&link)
+            .expect_err("O_NOFOLLOW must reject symlink");
+        assert!(
+            is_eloop(&open_err),
+            "expected ELOOP from O_NOFOLLOW, got: {open_err:?}"
+        );
+
+        // Single-fd read returns exact metadata matching the opened file's inode and length.
+        let (bytes, meta) = read_regular_file_bounded_with_metadata(&target, 1024)
+            .expect("read regular")
+            .expect("present");
+        let stat_meta = fs::symlink_metadata(&target).expect("stat");
+        assert_eq!(bytes, b"real-bytes");
+        assert_eq!(meta.ino(), stat_meta.ino());
+        assert_eq!(meta.dev(), stat_meta.dev());
+        assert_eq!(meta.len(), stat_meta.len());
+
+        // Atomic write with O_NOFOLLOW + parent dir fsync succeeds and leaves no stray temp files.
+        let atomic_target = dir.0.join("atomic.bin");
+        write_atomic_checked(&atomic_target, b"durable-payload").expect("write atomic");
+        assert_eq!(fs::read(&atomic_target).expect("read"), b"durable-payload");
+        let stray_temps: Vec<_> = fs::read_dir(&dir.0)
+            .expect("readdir")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(
+            stray_temps.is_empty(),
+            "no stray temp files should remain: {stray_temps:?}"
         );
     }
 }

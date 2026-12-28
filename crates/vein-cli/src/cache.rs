@@ -402,22 +402,113 @@ fn should_refuse_symlink(is_leaf: bool, root_owned: bool) -> bool {
     is_leaf || !root_owned
 }
 
-/// Refuse `path` when it or any existing ancestor is a symlink. Root-owned ancestor links
-/// (such as macOS `/var` -> `/private/var`) are system layout only root could have planted;
-/// the leaf `path` itself is always refused when it is a symlink.
-pub(crate) fn reject_symlinks(path: &Path) -> Result<(), String> {
-    for candidate in path.ancestors().filter(|p| !p.as_os_str().is_empty()) {
-        if let Ok(meta) = fs::symlink_metadata(candidate)
-            && meta.file_type().is_symlink()
-            && should_refuse_symlink(candidate == path, is_root_owned(&meta))
-        {
-            return Err(format!(
-                "refusing to use symlinked cache path {}",
-                candidate.display()
-            ));
+/// Return `true` if `err` is Unix `ELOOP` (symlink loop or `O_NOFOLLOW` symlink hit).
+pub(crate) fn is_eloop(err: &std::io::Error) -> bool {
+    #[cfg(target_os = "linux")]
+    const ELOOP: i32 = 40;
+
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    const ELOOP: i32 = 62;
+
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        err.raw_os_error() == Some(ELOOP)
+    }
+
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        let _ = err;
+        false
+    }
+}
+
+fn reject_symlinks_relative_to(path: &Path, base_dir: Option<&Path>) -> Result<(), String> {
+    if path.as_os_str().is_empty() {
+        return Err("refusing empty cache path".to_owned());
+    }
+    let abs_path = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Some(base) = base_dir {
+        base.join(path)
+    } else {
+        std::env::current_dir()
+            .map_err(|e| {
+                format!(
+                    "failed to resolve current directory for cache path {}: {e}",
+                    path.display()
+                )
+            })?
+            .join(path)
+    };
+
+    let mut prefixes = Vec::new();
+    let mut current = PathBuf::new();
+    for component in abs_path.components() {
+        current.push(component.as_os_str());
+        prefixes.push(current.clone());
+    }
+
+    let last_idx = prefixes.len().saturating_sub(1);
+    for (idx, candidate) in prefixes.iter().enumerate() {
+        let is_leaf = idx == last_idx;
+        match fs::symlink_metadata(candidate) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink()
+                    && should_refuse_symlink(is_leaf, is_root_owned(&meta))
+                {
+                    return Err(format!(
+                        "refusing to use symlinked cache path {}",
+                        candidate.display()
+                    ));
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) if is_eloop(&e) => {
+                return Err(format!(
+                    "refusing to use symlinked cache path {}: {e}",
+                    candidate.display()
+                ));
+            }
+            Err(e) => {
+                return Err(format!(
+                    "failed to inspect cache path {}: {e}",
+                    candidate.display()
+                ));
+            }
         }
     }
     Ok(())
+}
+
+/// Refuse `path` when it or any existing ancestor is a symlink, or when `symlink_metadata`
+/// fails with any error other than `ErrorKind::NotFound` (such as `ELOOP` or `PermissionDenied`).
+///
+/// Relative paths are absolutized against `std::env::current_dir()` before walking ancestors
+/// so symlinked ancestors above a relative root cannot bypass the check. Root-owned ancestor
+/// links (such as macOS `/var` -> `/private/var`) are system layout only root could have
+/// planted; the leaf `path` itself is always refused when it is a symlink.
+pub(crate) fn reject_symlinks(path: &Path) -> Result<(), String> {
+    reject_symlinks_relative_to(path, None)
 }
 
 #[cfg(unix)]
@@ -1939,8 +2030,8 @@ impl DriftProbeCache {
         self.entries.len()
     }
 
-    /// Parse a [`DriftProbeCache`] strictly from verified JSON bytes (used by both
-    /// [`Self::load_strict`] and `--ca-store` verified blob loading).
+    /// Parse a [`DriftProbeCache`] strictly from verified JSON bytes (used by `vein daemon`
+    /// single-fd file loading and `--ca-store` verified blob loading).
     pub fn from_json_bytes(bytes: &[u8], source_label: &str) -> Result<Self, String> {
         if bytes.len() as u64 > MAX_DRIFT_CACHE_BYTES {
             return Err(format!(
@@ -1969,32 +2060,6 @@ impl DriftProbeCache {
             entries,
             dirty: false,
         })
-    }
-
-    /// Load a [`DriftProbeCache`] strictly from `path` (failing closed on missing, symlinked,
-    /// oversized, or malformed JSON), used by `vein daemon --drift-probes`.
-    pub fn load_strict(path: &Path) -> Result<Self, String> {
-        reject_symlinks(path)?;
-        let meta = fs::symlink_metadata(path)
-            .map_err(|e| format!("failed to stat drift probe cache {}: {e}", path.display()))?;
-        if !meta.file_type().is_file() {
-            return Err(format!(
-                "drift probe cache {} is not a regular file",
-                path.display()
-            ));
-        }
-        if meta.len() > MAX_DRIFT_CACHE_BYTES {
-            return Err(format!(
-                "drift probe cache {} exceeds {MAX_DRIFT_CACHE_BYTES}-byte limit",
-                path.display()
-            ));
-        }
-        let bytes = fs::read(path)
-            .map_err(|e| format!("failed to read drift probe cache {}: {e}", path.display()))?;
-        let label = path.display().to_string();
-        let mut parsed = Self::from_json_bytes(&bytes, &label)?;
-        parsed.path = Some(path.to_path_buf());
-        Ok(parsed)
     }
 
     pub fn insert(&mut self, fingerprint: String, verdict: CachedDriftVerdict) {
@@ -2853,6 +2918,79 @@ mod tests {
         assert!(should_refuse_symlink(true, false));
         assert!(!should_refuse_symlink(false, true));
         assert!(should_refuse_symlink(false, false));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reject_symlinks_catches_relative_ancestors_eloop_and_permission_denied() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = TempDir::new("reject-symlinks-hardened");
+        let real_base = dir.0.join("real_base");
+        fs::create_dir_all(real_base.join("sub")).unwrap();
+        let link_base = dir.0.join("link_base");
+        symlink(&real_base, &link_base).unwrap();
+
+        // 1. Relative path resolved against a symlinked base catches the symlinked ancestor.
+        let rel_err = reject_symlinks_relative_to(Path::new("sub/store"), Some(&link_base))
+            .expect_err("relative path under symlinked base must fail closed");
+        assert!(rel_err.contains("symlinked"), "unexpected error: {rel_err}");
+
+        // 2. Trailing slash on a leaf symlink is still caught as a symlink.
+        let trailing = PathBuf::from(format!("{}/", link_base.display()));
+        let trailing_err =
+            reject_symlinks(&trailing).expect_err("trailing-slash leaf symlink must fail closed");
+        assert!(
+            trailing_err.contains("symlinked"),
+            "unexpected error: {trailing_err}"
+        );
+
+        // 3. Symlink loop (ELOOP) fails closed.
+        let loop_a = dir.0.join("loop_a");
+        let loop_b = dir.0.join("loop_b");
+        symlink(&loop_b, &loop_a).unwrap();
+        symlink(&loop_a, &loop_b).unwrap();
+        let loop_err = reject_symlinks(&loop_a.join("child"))
+            .expect_err("symlink loop ancestor must fail closed");
+        assert!(
+            loop_err.contains("symlinked"),
+            "unexpected error: {loop_err}"
+        );
+
+        // 4. Non-directory ancestor (`regular_file/child` -> ENOTDIR) fails closed.
+        let regular_file = dir.0.join("not_a_dir");
+        fs::write(&regular_file, b"hello").unwrap();
+        let not_dir_err = reject_symlinks(&regular_file.join("child"))
+            .expect_err("ENOTDIR ancestor must fail closed");
+        assert!(
+            not_dir_err.contains("failed to inspect"),
+            "unexpected error: {not_dir_err}"
+        );
+
+        // 5. PermissionDenied on unreadable directory fails closed (unless running as root).
+        let locked_dir = dir.0.join("locked");
+        fs::create_dir_all(&locked_dir).unwrap();
+        fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o000)).unwrap();
+        let perm_result = reject_symlinks(&locked_dir.join("child"));
+        // Always restore permissions before asserting so TempDir cleanup succeeds.
+        fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        if fs::symlink_metadata(&locked_dir)
+            .map(|m| !is_root_owned(&m))
+            .unwrap_or(true)
+        {
+            let perm_err = perm_result.expect_err("PermissionDenied must fail closed");
+            assert!(
+                perm_err.contains("failed to inspect"),
+                "unexpected error: {perm_err}"
+            );
+        }
+
+        // 6. Not-yet-created descendants under a clean real directory succeed.
+        reject_symlinks(&real_base.join("future_dir/future_file"))
+            .expect("not-yet-created descendant under real dir must succeed");
+
+        // 7. Empty path fails closed.
+        assert!(reject_symlinks(Path::new("")).is_err());
     }
 
     #[test]
