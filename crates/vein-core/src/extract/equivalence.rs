@@ -1928,27 +1928,44 @@ fn is_simple_literal_expr(expr: &syn::Expr) -> bool {
     }
 }
 
+fn is_self_field_expr(expr: &syn::Expr) -> bool {
+    match strip_parens_expr(expr) {
+        syn::Expr::Field(f) if f.attrs.is_empty() => matches!(
+            strip_parens_expr(&f.base),
+            syn::Expr::Path(ep)
+                if ep.attrs.is_empty() && ep.qself.is_none() && ep.path.is_ident("self")
+        ),
+        _ => false,
+    }
+}
+
 fn is_thin_forwarding_arg(expr: &syn::Expr) -> bool {
     let inner = strip_parens_expr(expr);
-    if is_simple_ident_expr(inner) || is_simple_literal_expr(inner) {
+    if is_simple_ident_expr(inner) || is_simple_literal_expr(inner) || is_self_field_expr(inner) {
         return true;
+    }
+    if let syn::Expr::Unary(u) = inner
+        && u.attrs.is_empty()
+        && matches!(u.op, syn::UnOp::Deref(_))
+    {
+        let target = strip_parens_expr(&u.expr);
+        return is_simple_ident_expr(target) || is_self_field_expr(target);
     }
     if let syn::Expr::Reference(r) = inner
         && r.attrs.is_empty()
     {
         let target = strip_parens_expr(&r.expr);
-        return is_simple_ident_expr(target) || is_simple_literal_expr(target);
+        return is_simple_ident_expr(target)
+            || is_simple_literal_expr(target)
+            || is_self_field_expr(target);
     }
     false
 }
 
-/// If `func`'s entire body is a single thin delegation call — one tail expression (or
-/// single `return` statement) invoking a direct path callee `callee(args...)` (optionally
-/// wrapped in `unsafe { ... }`, `.await`, or grouping parens) where every argument is a
-/// simple identifier, literal, or reference to a simple identifier/literal — return the
-/// callee path.
-pub(super) fn thin_delegation_callee(func: &syn::ItemFn) -> Option<&syn::Path> {
-    let [syn::Stmt::Expr(first, _)] = func.block.stmts.as_slice() else {
+/// Unwrap a single-statement block to its sole inner expression (stripping grouping parens,
+/// `.await`, `return`, and single-expression `unsafe { ... }` wrappers).
+fn unwrap_single_block_expr(block: &syn::Block) -> Option<&syn::Expr> {
+    let [syn::Stmt::Expr(first, _)] = block.stmts.as_slice() else {
         return None;
     };
     let mut expr = first;
@@ -1964,9 +1981,18 @@ pub(super) fn thin_delegation_callee(func: &syn::ItemFn) -> Option<&syn::Path> {
                 };
                 expr = inner;
             }
-            _ => break,
+            _ => return Some(expr),
         }
     }
+}
+
+/// If `func`'s entire body is a single thin delegation call — one tail expression (or
+/// single `return` statement) invoking a direct path callee `callee(args...)` (optionally
+/// wrapped in `unsafe { ... }`, `.await`, or grouping parens) where every argument is a
+/// simple identifier, literal, `self.<field>`, or reference/deref thereof — return the
+/// callee path.
+pub(super) fn thin_delegation_callee(func: &syn::ItemFn) -> Option<&syn::Path> {
+    let expr = unwrap_single_block_expr(&func.block)?;
     let syn::Expr::Call(call) = expr else {
         return None;
     };
@@ -1985,10 +2011,39 @@ pub(super) fn thin_delegation_callee(func: &syn::ItemFn) -> Option<&syn::Path> {
     Some(&ep.path)
 }
 
+/// Whether `block`'s entire body is a single direct delegation call:
+/// - `helper(args...)`, `self::helper(args...)`, `Self::helper(args...)`,
+/// - UFCS `<Self as Trait>::helper(self, args...)`, or
+/// - method delegation `self.helper(args...)`,
+///
+/// forwarding only simple identifiers, literals, `self.<field>`, or `&`/`&mut`/`*` thereof.
+pub(super) fn is_thin_delegation_block(block: &syn::Block) -> bool {
+    let Some(expr) = unwrap_single_block_expr(block) else {
+        return false;
+    };
+    match expr {
+        syn::Expr::Call(call) if call.attrs.is_empty() => {
+            let syn::Expr::Path(ep) = strip_parens_expr(&call.func) else {
+                return false;
+            };
+            ep.attrs.is_empty() && call.args.iter().all(is_thin_forwarding_arg)
+        }
+        syn::Expr::MethodCall(mc) if mc.attrs.is_empty() => {
+            let is_bare_self = matches!(
+                strip_parens_expr(&mc.receiver),
+                syn::Expr::Path(ep)
+                    if ep.attrs.is_empty() && ep.qself.is_none() && ep.path.is_ident("self")
+            );
+            is_bare_self && mc.args.iter().all(is_thin_forwarding_arg)
+        }
+        _ => false,
+    }
+}
+
 /// Whether `func` is a thin delegation wrapper (single tail-expression or `return` direct
-/// call forwarding only simple identifiers, literals, or references to parameters).
+/// call forwarding only simple identifiers, literals, `self.<field>`, or references thereof).
 pub(super) fn is_thin_delegation_wrapper(func: &syn::ItemFn) -> bool {
-    thin_delegation_callee(func).is_some()
+    is_thin_delegation_block(&func.block)
 }
 
 #[cfg(test)]

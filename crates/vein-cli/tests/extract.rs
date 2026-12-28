@@ -182,13 +182,7 @@ fn verify_failure_rolls_back_file_byte_for_byte() {
     write_file(&lib_path, SAME_FILE_EXACT);
 
     let crate_str = crate_dir.to_str().unwrap();
-    let res = run_vein_json(&[
-        "--extract",
-        "--apply",
-        "--verify-cmd",
-        "exit 1",
-        crate_str,
-    ]);
+    let res = run_vein_json(&["--extract", "--apply", "--verify-cmd", "exit 1", crate_str]);
     assert_eq!(res["mode"], "apply");
     assert_eq!(res["outcomes"][0]["status"], "rolled-back");
     assert_eq!(fs::read_to_string(&lib_path).unwrap(), SAME_FILE_EXACT);
@@ -209,6 +203,7 @@ fn cross_file_extract_to_module_compiles_with_cargo_check_and_rolls_back_new_fil
     // 1. Failing verify command rolls back everything including deleting newly created src/vein_shared.rs
     let rolled = run_vein_json(&[
         "--extract",
+        "--allow-additive",
         "--extract-to",
         "src/vein_shared.rs",
         "--apply",
@@ -218,13 +213,23 @@ fn cross_file_extract_to_module_compiles_with_cargo_check_and_rolls_back_new_fil
     ]);
     assert_eq!(rolled["outcomes"][0]["status"], "rolled-back");
     assert!(!crate_dir.join("src/vein_shared.rs").exists());
-    assert_eq!(fs::read_to_string(crate_dir.join("src/lib.rs")).unwrap(), lib_orig);
-    assert_eq!(fs::read_to_string(crate_dir.join("src/a.rs")).unwrap(), FILE_A_EXACT);
-    assert_eq!(fs::read_to_string(crate_dir.join("src/b.rs")).unwrap(), FILE_B_EXACT);
+    assert_eq!(
+        fs::read_to_string(crate_dir.join("src/lib.rs")).unwrap(),
+        lib_orig
+    );
+    assert_eq!(
+        fs::read_to_string(crate_dir.join("src/a.rs")).unwrap(),
+        FILE_A_EXACT
+    );
+    assert_eq!(
+        fs::read_to_string(crate_dir.join("src/b.rs")).unwrap(),
+        FILE_B_EXACT
+    );
 
     // 2. Real `--verify` (`cargo check --all-targets`) succeeds end-to-end
     let applied = run_vein_json(&[
         "--extract",
+        "--allow-additive",
         "--extract-to",
         "src/vein_shared.rs",
         "--apply",
@@ -300,7 +305,11 @@ pub fn sum_digest_gamma(slice: &[u8], hex_str: &str) -> Result<usize, String> {
     let applied = run_vein_json(&["--extract", "--apply", "--verify", crate_str]);
     let outcomes = applied["outcomes"].as_array().unwrap();
     assert_eq!(outcomes.len(), 2);
-    assert!(outcomes.iter().all(|o| o["status"] == "applied" && o["verified"] == true));
+    assert!(
+        outcomes
+            .iter()
+            .all(|o| o["status"] == "applied" && o["verified"] == true)
+    );
 
     let updated = fs::read_to_string(&lib_path).unwrap();
     assert!(updated.contains("verify_digest_alpha(raw_data, target_digest)"));
@@ -399,13 +408,18 @@ fn two_extractions_into_one_new_module_compile_with_single_header_and_trait_impo
         &crate_dir.join("src/lib.rs"),
         "pub mod a;\npub mod b;\npub mod c;\npub mod d;\n",
     );
-    let fill = |template: &str, name: &str, var: &str| {
-        template.replace("NAME", name).replace("VAR", var)
-    };
+    let fill =
+        |template: &str, name: &str, var: &str| template.replace("NAME", name).replace("VAR", var);
     write_file(&crate_dir.join("src/a.rs"), &fill(PAIR_MAP, "mode_a", "xs"));
     write_file(&crate_dir.join("src/b.rs"), &fill(PAIR_MAP, "mode_b", "ys"));
-    write_file(&crate_dir.join("src/c.rs"), &fill(PAIR_READ, "load_c", "file"));
-    write_file(&crate_dir.join("src/d.rs"), &fill(PAIR_READ, "load_d", "handle"));
+    write_file(
+        &crate_dir.join("src/c.rs"),
+        &fill(PAIR_READ, "load_c", "file"),
+    );
+    write_file(
+        &crate_dir.join("src/d.rs"),
+        &fill(PAIR_READ, "load_d", "handle"),
+    );
 
     let applied = run_vein_json(&[
         "--extract",
@@ -429,7 +443,11 @@ fn two_extractions_into_one_new_module_compile_with_single_header_and_trait_impo
     let shared = fs::read_to_string(crate_dir.join("src/vein_shared.rs")).unwrap();
     assert!(shared.starts_with("//! "), "{shared}");
     assert_eq!(shared.matches("//!").count(), 1, "{shared}");
-    assert_eq!(shared.matches("use std::collections::HashMap;").count(), 1, "{shared}");
+    assert_eq!(
+        shared.matches("use std::collections::HashMap;").count(),
+        1,
+        "{shared}"
+    );
     assert_eq!(shared.matches("use std::io::Read;").count(), 1, "{shared}");
     assert!(shared.contains("pub(crate) fn mode_a("), "{shared}");
     assert!(shared.contains("pub(crate) fn load_c("), "{shared}");
@@ -582,9 +600,18 @@ pub fn NAME(VAR: &[u8]) -> usize {
     );
     let shared = fs::read_to_string(crate_dir.join("src/vein_shared.rs")).unwrap();
     assert!(shared.contains("use std::collections as col;"), "{shared}");
-    assert!(!shared.contains("std::collections::self as col"), "{shared}");
-    assert!(!shared.contains("use std::collections::HashMap;"), "{shared}");
-    assert!(!shared.contains("use std::collections::BTreeMap;"), "{shared}");
+    assert!(
+        !shared.contains("std::collections::self as col"),
+        "{shared}"
+    );
+    assert!(
+        !shared.contains("use std::collections::HashMap;"),
+        "{shared}"
+    );
+    assert!(
+        !shared.contains("use std::collections::BTreeMap;"),
+        "{shared}"
+    );
 }
 
 /// Round 2 Finding #6: differing `where Tag: Check<T>` type heads across files (with no
@@ -657,4 +684,104 @@ where
         "expected manual plan for conflicting `where` Tag, got: {res}"
     );
     assert!(!crate_dir.join("src/vein_shared.rs").exists());
+}
+
+/// Regression test for Bug 5: passing sibling crate directories (`crates/a crates/b`)
+/// from a single Cargo workspace to `--cross-crate --extract` must resolve their common
+/// enclosing workspace root and recognize them as same-workspace cross-crate clones.
+#[test]
+fn cross_crate_extract_resolves_enclosing_workspace_when_given_sibling_crate_dirs() {
+    let root = TempRoot::new("ws-sibling-args");
+    let ws = root.path().join("demo-ws");
+    write_file(
+        &ws.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/shared\", \"crates/alpha\", \"crates/beta\"]\nresolver = \"2\"\n",
+    );
+    write_file(
+        &ws.join("crates/shared/Cargo.toml"),
+        "[package]\nname = \"demo_shared\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_file(
+        &ws.join("crates/shared/src/lib.rs"),
+        "pub const VERSION: u32 = 1;\n",
+    );
+    write_file(
+        &ws.join("crates/alpha/Cargo.toml"),
+        "[package]\nname = \"alpha\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\ndemo_shared = { path = \"../shared\" }\n",
+    );
+    write_file(
+        &ws.join("crates/beta/Cargo.toml"),
+        "[package]\nname = \"beta\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\ndemo_shared = { path = \"../shared\" }\n",
+    );
+    // Large enough body so cross-crate extraction strictly shrinks non-whitespace bytes
+    // without needing `--allow-additive`.
+    let body = |fn_name: &str, bytes_var: &str, tag_var: &str| {
+        format!(
+            r#"pub fn {fn_name}({bytes_var}: &[u8], {tag_var}: &str) -> Result<u64, String> {{
+    if {tag_var}.is_empty() {{
+        return Err("missing tag".to_owned());
+    }}
+    let mut acc: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in {bytes_var} {{
+        acc ^= u64::from(*b);
+        acc = acc.wrapping_mul(0x0100_0000_01b3);
+        acc ^= acc >> 17;
+    }}
+    for b in {tag_var}.as_bytes() {{
+        acc ^= u64::from(*b);
+        acc = acc.wrapping_mul(0x0100_0000_01b3);
+        acc ^= acc >> 13;
+    }}
+    if acc == 0 {{
+        return Err("zero digest".to_owned());
+    }}
+    let folded = acc.rotate_left(7).wrapping_add({bytes_var}.len() as u64);
+    Ok(folded ^ ({tag_var}.len() as u64).wrapping_mul(31))
+}}
+"#
+        )
+    };
+    write_file(
+        &ws.join("crates/alpha/src/lib.rs"),
+        &body("digest_alpha", "input_bytes", "label"),
+    );
+    write_file(
+        &ws.join("crates/beta/src/lib.rs"),
+        &body("digest_beta", "raw_payload", "domain"),
+    );
+
+    let alpha_dir = ws.join("crates/alpha");
+    let beta_dir = ws.join("crates/beta");
+    let res = run_vein_json(&[
+        "--cross-crate",
+        "--extract",
+        "--apply",
+        "--verify",
+        "--min-tokens",
+        "20",
+        alpha_dir.to_str().unwrap(),
+        beta_dir.to_str().unwrap(),
+    ]);
+    let actions = res["plan"]["actions"].as_array().unwrap();
+    assert_eq!(
+        actions.len(),
+        1,
+        "expected 1 cross-crate auto action, got: {res}"
+    );
+    assert_eq!(actions[0]["kind"], "cross-crate-extract", "{res}");
+    assert_eq!(res["outcomes"][0]["status"], "applied", "{res}");
+    assert_eq!(res["outcomes"][0]["verified"], true, "{res}");
+
+    let shared_mod = fs::read_to_string(ws.join("crates/shared/src/vein_shared.rs")).unwrap();
+    assert!(shared_mod.contains("pub fn digest_alpha("), "{shared_mod}");
+    let alpha_after = fs::read_to_string(ws.join("crates/alpha/src/lib.rs")).unwrap();
+    let beta_after = fs::read_to_string(ws.join("crates/beta/src/lib.rs")).unwrap();
+    assert!(
+        alpha_after.contains("::demo_shared::vein_shared::digest_alpha("),
+        "{alpha_after}"
+    );
+    assert!(
+        beta_after.contains("::demo_shared::vein_shared::digest_alpha("),
+        "{beta_after}"
+    );
 }

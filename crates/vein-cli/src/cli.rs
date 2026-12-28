@@ -189,6 +189,13 @@ pub enum DiffExplanation {
     Hunks,
 }
 
+/// Whether planned extractions must strictly reduce non-whitespace bytes (`--allow-additive`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ByteSavingsMode {
+    RequireShrinkage,
+    AllowAdditive,
+}
+
 /// Analysis and extraction capabilities requested on the command line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FeatureRequests {
@@ -202,6 +209,7 @@ pub struct FeatureRequests {
     pub block_extraction: BlockExtractionMode,
     pub semantic: SemanticMode,
     pub explain_diffs: DiffExplanation,
+    pub byte_savings: ByteSavingsMode,
 }
 
 impl FeatureRequests {
@@ -250,6 +258,9 @@ impl FeatureRequests {
         }
         if self.explain_diffs == DiffExplanation::Hunks {
             flags.push("--explain-diffs".to_owned());
+        }
+        if self.byte_savings == ByteSavingsMode::AllowAdditive {
+            flags.push("--allow-additive".to_owned());
         }
         flags
     }
@@ -545,6 +556,9 @@ struct RawArgs {
     /// Print diverging-hunk diagnostics for near clones.
     #[arg(long)]
     explain_diffs: bool,
+    /// Allow `--extract` / `--fixpoint` plans that do not strictly shrink non-whitespace bytes.
+    #[arg(long)]
+    allow_additive: bool,
     /// Disable the incremental extraction cache.
     #[arg(long)]
     no_cache: bool,
@@ -1551,6 +1565,11 @@ impl From<RawArgs> for CliArgs {
                 } else {
                     DiffExplanation::Off
                 },
+                byte_savings: if raw.allow_additive {
+                    ByteSavingsMode::AllowAdditive
+                } else {
+                    ByteSavingsMode::RequireShrinkage
+                },
             },
             cache: CacheOptions {
                 mode: if raw.no_cache {
@@ -1878,6 +1897,7 @@ mod tests {
                 block_extraction: BlockExtractionMode::Off,
                 semantic: SemanticMode::Off,
                 explain_diffs: DiffExplanation::Hunks,
+                byte_savings: ByteSavingsMode::RequireShrinkage,
             }
         );
         assert_eq!(

@@ -1,6 +1,6 @@
 //! Deterministic, `.gitignore`-aware repository walking with parallel file reads.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -8,9 +8,16 @@ use ignore::WalkBuilder;
 use ignore::overrides::OverrideBuilder;
 use rayon::prelude::*;
 use vein_core::SourceLanguage;
+use vein_core::workspace::manifest_declares_workspace;
 
 /// Directory names never descended into (in addition to hidden directories).
-const SKIP_DIRS: &[&str] = &["target", "vendor", "node_modules", "result", "lake-packages"];
+const SKIP_DIRS: &[&str] = &[
+    "target",
+    "vendor",
+    "node_modules",
+    "result",
+    "lake-packages",
+];
 
 /// Directory names skipped unless `--include-tests` is passed.
 const TEST_DIRS: &[&str] = &["tests", "benches", "examples", "fixtures"];
@@ -54,6 +61,145 @@ pub fn resolve_repo_name(repo_dir: &Path) -> String {
         .ok()
         .and_then(|canonical| canonical.file_name()?.to_str().map(str::to_owned))
         .unwrap_or_else(|| "repo".to_owned())
+}
+
+/// Find the nearest enclosing directory (including `dir` itself) containing a `Cargo.toml`
+/// with a `[workspace]` table.
+pub fn find_enclosing_cargo_workspace_root(dir: &Path) -> Option<PathBuf> {
+    let canonical = fs::canonicalize(dir).ok()?;
+    for ancestor in canonical.ancestors() {
+        let manifest = ancestor.join("Cargo.toml");
+        if manifest.is_file()
+            && let Ok(text) = fs::read_to_string(&manifest)
+            && manifest_declares_workspace(&text)
+        {
+            return Some(ancestor.to_path_buf());
+        }
+    }
+    None
+}
+
+/// One resolved repository scan target: its repo identity, root directory (workspace root
+/// when sibling workspace crates are grouped under `--cross-crate`), and the specific
+/// directories to walk paired with their repo-relative prefix (`""` for the whole root).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedRepoTarget {
+    pub repo_name: String,
+    pub repo_root: PathBuf,
+    pub scan_dirs: Vec<(PathBuf, String)>,
+}
+
+fn rel_prefix_str(root: &Path, sub: &Path) -> Option<String> {
+    let rel = sub.strip_prefix(root).ok()?;
+    if rel.as_os_str().is_empty() {
+        Some(String::new())
+    } else {
+        Some(rel.to_string_lossy().replace('\\', "/"))
+    }
+}
+
+/// Deduplicate `scan_dirs` so an ancestor directory subsumes any descendant directory
+/// (preventing duplicate indexing when both a workspace root and a member crate are passed).
+fn dedup_scan_dirs(mut dirs: Vec<(PathBuf, String)>) -> Vec<(PathBuf, String)> {
+    dirs.sort_by(|a, b| a.1.len().cmp(&b.1.len()).then_with(|| a.1.cmp(&b.1)));
+    let mut kept: Vec<(PathBuf, String)> = Vec::new();
+    for (dir, prefix) in dirs {
+        let covered = kept.iter().any(|(_, existing)| {
+            existing.is_empty()
+                || existing == &prefix
+                || prefix
+                    .strip_prefix(existing.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+        });
+        if !covered {
+            kept.push((dir, prefix));
+        }
+    }
+    kept.sort_by(|a, b| a.1.cmp(&b.1));
+    kept
+}
+
+/// Resolve CLI repository paths into [`ResolvedRepoTarget`]s.
+///
+/// When `group_by_workspace` is `true` (e.g. under `--cross-crate`), multiple input paths
+/// that share an enclosing Cargo workspace root (`[workspace]` in `Cargo.toml`) are grouped
+/// under that shared workspace root and repo name, with each input directory scanned under
+/// its workspace-relative prefix (e.g. `crates/a`, `crates/b`).
+pub fn resolve_repo_targets(
+    repo_dirs: &[PathBuf],
+    group_by_workspace: bool,
+) -> Result<Vec<ResolvedRepoTarget>, String> {
+    let mut workspace_counts: BTreeMap<PathBuf, usize> = BTreeMap::new();
+    let mut dir_workspaces: Vec<Option<PathBuf>> = Vec::with_capacity(repo_dirs.len());
+    for dir in repo_dirs {
+        let ws = if group_by_workspace {
+            find_enclosing_cargo_workspace_root(dir)
+        } else {
+            None
+        };
+        if let Some(ref root) = ws {
+            *workspace_counts.entry(root.clone()).or_default() += 1;
+        }
+        dir_workspaces.push(ws);
+    }
+
+    let mut targets: Vec<ResolvedRepoTarget> = Vec::new();
+    let mut grouped_index: BTreeMap<PathBuf, usize> = BTreeMap::new();
+    for (dir, ws) in repo_dirs.iter().zip(dir_workspaces) {
+        if let Some(ws_root) = ws
+            && workspace_counts.get(&ws_root).copied().unwrap_or(0) >= 2
+            && let Some(canonical_dir) = fs::canonicalize(dir).ok()
+            && let Some(prefix) = rel_prefix_str(&ws_root, &canonical_dir)
+        {
+            if let Some(&idx) = grouped_index.get(&ws_root) {
+                targets[idx].scan_dirs.push((canonical_dir, prefix));
+            } else {
+                let idx = targets.len();
+                grouped_index.insert(ws_root.clone(), idx);
+                targets.push(ResolvedRepoTarget {
+                    repo_name: resolve_repo_name(&ws_root),
+                    repo_root: ws_root,
+                    scan_dirs: vec![(canonical_dir, prefix)],
+                });
+            }
+            continue;
+        }
+        targets.push(ResolvedRepoTarget {
+            repo_name: resolve_repo_name(dir),
+            repo_root: dir.clone(),
+            scan_dirs: vec![(dir.clone(), String::new())],
+        });
+    }
+    for target in &mut targets {
+        if target.scan_dirs.len() > 1 {
+            let dirs = std::mem::take(&mut target.scan_dirs);
+            target.scan_dirs = dedup_scan_dirs(dirs);
+        }
+    }
+
+    let mut by_name: BTreeMap<&str, Vec<&PathBuf>> = BTreeMap::new();
+    for target in &targets {
+        by_name
+            .entry(target.repo_name.as_str())
+            .or_default()
+            .push(&target.repo_root);
+    }
+    let ambiguous: Vec<String> = by_name
+        .iter()
+        .filter(|(_, dirs)| dirs.len() > 1)
+        .map(|(name, dirs)| {
+            let paths: Vec<String> = dirs.iter().map(|d| d.display().to_string()).collect();
+            format!(
+                "ambiguous repository name `{name}` for multiple input paths: {}",
+                paths.join(", ")
+            )
+        })
+        .collect();
+    if ambiguous.is_empty() {
+        Ok(targets)
+    } else {
+        Err(ambiguous.join("; "))
+    }
 }
 
 /// Collect every `.rs` file under `root` in sorted relative-path order.
@@ -618,5 +764,47 @@ mod tests {
         let files = walk_rs_files(&root.0, &WalkOptions::default()).unwrap();
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].rel_path, "src/lib.rs");
+    }
+
+    #[test]
+    fn resolve_repo_targets_groups_sibling_crates_under_shared_cargo_workspace() {
+        let root = TempDir::new("ws-group");
+        let ws = root.0.join("my-ws");
+        fs::create_dir_all(ws.join("crates/alpha/src")).unwrap();
+        fs::create_dir_all(ws.join("crates/beta/src")).unwrap();
+        fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"crates/alpha\", \"crates/beta\"]\nresolver = \"2\"\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("crates/alpha/Cargo.toml"),
+            "[package]\nname = \"alpha\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join("crates/beta/Cargo.toml"),
+            "[package]\nname = \"beta\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+
+        let inputs = vec![ws.join("crates/alpha"), ws.join("crates/beta")];
+        // Without workspace grouping: treated as two separate repos.
+        let ungrouped = resolve_repo_targets(&inputs, false).unwrap();
+        assert_eq!(ungrouped.len(), 2);
+        assert_eq!(ungrouped[0].repo_name, "alpha");
+        assert_eq!(ungrouped[1].repo_name, "beta");
+
+        // With workspace grouping: collapsed into one workspace repo with relative crate prefixes.
+        let grouped = resolve_repo_targets(&inputs, true).unwrap();
+        assert_eq!(grouped.len(), 1);
+        assert_eq!(grouped[0].repo_name, "my-ws");
+        assert_eq!(grouped[0].repo_root, fs::canonicalize(&ws).unwrap());
+        let prefixes: Vec<&str> = grouped[0]
+            .scan_dirs
+            .iter()
+            .map(|(_, p)| p.as_str())
+            .collect();
+        assert_eq!(prefixes, vec!["crates/alpha", "crates/beta"]);
     }
 }

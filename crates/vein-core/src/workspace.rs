@@ -13,6 +13,13 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 /// Crate-name suffixes that conventionally mark a shared foundation crate.
 const PREFERRED_SHARED_SUFFIXES: &[&str] = &["core", "common", "shared", "types"];
 
+/// Whether `toml_text` (a `Cargo.toml` file) declares a `[workspace]` table.
+pub fn manifest_declares_workspace(toml_text: &str) -> bool {
+    toml::from_str::<toml::Table>(toml_text)
+        .ok()
+        .is_some_and(|table| table.get("workspace").is_some_and(toml::Value::is_table))
+}
+
 /// One package declared by a `Cargo.toml` inside a repository.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct WorkspaceCrate {

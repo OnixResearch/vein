@@ -78,10 +78,7 @@ pub(super) fn find_module_fn<'a>(file: &'a syn::File, u: &CodeUnitRef) -> Option
 }
 
 /// The unique `impl` method identified by `u` (symbol `mod::path::<impl ty>::name`).
-pub(super) fn find_impl_method<'a>(
-    file: &'a syn::File,
-    u: &CodeUnitRef,
-) -> Option<ImplMethod<'a>> {
+pub(super) fn find_impl_method<'a>(file: &'a syn::File, u: &CodeUnitRef) -> Option<ImplMethod<'a>> {
     let mut found = Vec::new();
     walk_modules(&file.items, &mut Vec::new(), &mut |item, module| {
         let syn::Item::Impl(imp) = item else {
@@ -125,7 +122,10 @@ pub(super) fn module_items<'a>(file: &'a syn::File, path: &[String]) -> Option<&
 }
 
 /// Visibility of the function or method identified by `u`, if it can be located.
-pub(super) fn unit_visibility<'a>(file: &'a syn::File, u: &CodeUnitRef) -> Option<&'a syn::Visibility> {
+pub(super) fn unit_visibility<'a>(
+    file: &'a syn::File,
+    u: &CodeUnitRef,
+) -> Option<&'a syn::Visibility> {
     find_module_fn(file, u)
         .map(|f| &f.func.vis)
         .or_else(|| find_impl_method(file, u).map(|m| &m.method.vis))
@@ -195,7 +195,155 @@ pub(super) fn check_same_impl_pair(
             "method receivers differ".to_owned(),
         ));
     }
+    if is_trivial_constant_block(&canon.method.block)
+        || is_trivial_constant_block(&dup.method.block)
+    {
+        return Err(MethodRejection::Unsupported(
+            "method body is a trivial constant/literal expression; delegating it adds overhead and conflates distinct predicates"
+                .to_owned(),
+        ));
+    }
     Ok(())
+}
+
+/// Strip outer grouping parens, invisible groups, single-expression blocks, and `return`.
+fn unwrap_trivial_expr(mut expr: &syn::Expr) -> Option<&syn::Expr> {
+    loop {
+        match expr {
+            syn::Expr::Paren(p) if p.attrs.is_empty() => expr = &p.expr,
+            syn::Expr::Group(g) if g.attrs.is_empty() => expr = &g.expr,
+            syn::Expr::Return(r) if r.attrs.is_empty() => expr = r.expr.as_deref()?,
+            syn::Expr::Block(b) if b.attrs.is_empty() && b.label.is_none() => {
+                let [syn::Stmt::Expr(inner, _)] = b.block.stmts.as_slice() else {
+                    return None;
+                };
+                expr = inner;
+            }
+            _ => return Some(expr),
+        }
+    }
+}
+
+fn is_screaming_const_ident(name: &str) -> bool {
+    !name.is_empty()
+        && name.chars().any(|c| c.is_ascii_uppercase())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+}
+
+/// Whether `expr` is a trivial constant/literal expression (`true`, `false`, numeric/char/str/byte
+/// literal, negated literal, unit `()`, `None`, `Ok(())`, `Some(<const>)`, `Err(<const>)`,
+/// `Default::default()`, empty `&[]`, or a `SCREAMING_CONST` path).
+pub(super) fn is_trivial_constant_expr(expr: &syn::Expr) -> bool {
+    let Some(inner) = unwrap_trivial_expr(expr) else {
+        return false;
+    };
+    match inner {
+        syn::Expr::Lit(el) => el.attrs.is_empty(),
+        syn::Expr::Unary(u)
+            if u.attrs.is_empty() && matches!(u.op, syn::UnOp::Neg(_) | syn::UnOp::Not(_)) =>
+        {
+            is_trivial_constant_expr(&u.expr)
+        }
+        syn::Expr::Tuple(t) if t.attrs.is_empty() => t.elems.iter().all(is_trivial_constant_expr),
+        syn::Expr::Reference(r) if r.attrs.is_empty() && r.mutability.is_none() => {
+            is_trivial_constant_expr(&r.expr)
+        }
+        syn::Expr::Array(a) if a.attrs.is_empty() => a.elems.iter().all(is_trivial_constant_expr),
+        syn::Expr::Path(p) if p.attrs.is_empty() && p.qself.is_none() => {
+            p.path.segments.last().is_some_and(|seg| {
+                let name = seg.ident.unraw().to_string();
+                name == "None" || is_screaming_const_ident(&name)
+            })
+        }
+        syn::Expr::Call(c) if c.attrs.is_empty() => {
+            let syn::Expr::Path(p) = c.func.as_ref() else {
+                return false;
+            };
+            if !p.attrs.is_empty() || p.qself.is_some() {
+                return false;
+            }
+            let Some(last) = p.path.segments.last() else {
+                return false;
+            };
+            let name = last.ident.unraw().to_string();
+            match name.as_str() {
+                "Some" | "Ok" | "Err" => c.args.iter().all(is_trivial_constant_expr),
+                "default" => c.args.is_empty() && p.path.segments.len() >= 2,
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Whether `block` consists solely of a single trivial constant/literal expression.
+pub(super) fn is_trivial_constant_block(block: &syn::Block) -> bool {
+    matches!(
+        block.stmts.as_slice(),
+        [syn::Stmt::Expr(expr, _)] if is_trivial_constant_expr(expr)
+    )
+}
+
+fn is_bare_self_field_projection(expr: &syn::Expr) -> bool {
+    let Some(inner) = unwrap_trivial_expr(expr) else {
+        return false;
+    };
+    matches!(
+        inner,
+        syn::Expr::Field(f)
+            if f.attrs.is_empty()
+                && unwrap_trivial_expr(&f.base).is_some_and(|base| {
+                    matches!(
+                        base,
+                        syn::Expr::Path(p)
+                            if p.attrs.is_empty() && p.qself.is_none() && p.path.is_ident("self")
+                    )
+                })
+    )
+}
+
+/// Whether `block` is a trivial 1-expression field getter (`self.field`, `*self.field`,
+/// `&self.field`, `&mut self.field`, optionally parenthesized or `return`ed).
+pub(super) fn is_trivial_field_getter_block(block: &syn::Block) -> bool {
+    let [syn::Stmt::Expr(first, _)] = block.stmts.as_slice() else {
+        return false;
+    };
+    let Some(inner) = unwrap_trivial_expr(first) else {
+        return false;
+    };
+    if is_bare_self_field_projection(inner) {
+        return true;
+    }
+    match inner {
+        syn::Expr::Unary(u) if u.attrs.is_empty() && matches!(u.op, syn::UnOp::Deref(_)) => {
+            is_bare_self_field_projection(&u.expr)
+        }
+        syn::Expr::Reference(r) if r.attrs.is_empty() => is_bare_self_field_projection(&r.expr),
+        _ => false,
+    }
+}
+
+fn count_stream_leaf_tokens(stream: TokenStream) -> usize {
+    let mut count = 0usize;
+    for tree in stream {
+        match tree {
+            TokenTree::Group(g) => count += count_stream_leaf_tokens(g.stream()),
+            TokenTree::Ident(_) | TokenTree::Punct(_) | TokenTree::Literal(_) => count += 1,
+        }
+    }
+    count
+}
+
+/// Number of flattened leaf tokens in `block`'s statements (excluding the outer braces and
+/// the enclosing function/method signature).
+pub(super) fn block_body_token_count(block: &syn::Block) -> usize {
+    block
+        .stmts
+        .iter()
+        .map(|stmt| count_stream_leaf_tokens(stmt.to_token_stream()))
+        .sum()
 }
 
 /// UFCS call path for delegating to `canon` from a method of the same `impl` block.
@@ -283,10 +431,8 @@ impl<'ast> Visit<'ast> for CallScan<'_> {
             && seg.ident.unraw() == self.name
             && !matches!(seg.arguments, syn::PathArguments::Parenthesized(_))
         {
-            self.calls.insert(
-                key(seg.ident.span().start()),
-                key(seg.ident.span().end()),
-            );
+            self.calls
+                .insert(key(seg.ident.span().start()), key(seg.ident.span().end()));
         }
         syn::visit::visit_expr_call(self, node);
     }
@@ -315,7 +461,9 @@ fn direct_calls_only(
     let name = def.sig.ident.unraw().to_string();
     let scan = CallScan::run(file, &name, module);
     if scan.block_use {
-        return Err("file contains block-level `use` items that may shadow module items".to_owned());
+        return Err(
+            "file contains block-level `use` items that may shadow module items".to_owned(),
+        );
     }
     let mut mentions = BTreeSet::new();
     ident_occurrences(file.to_token_stream(), &name, &mut mentions);
@@ -496,7 +644,10 @@ mod tests {
         let nested = find_module_fn(&file, &unit("inner::a", 3)).unwrap();
         assert_eq!(nested.module, vec!["inner".to_owned()]);
         assert!(find_module_fn(&file, &unit("outer::a", 6)).is_none());
-        assert_eq!(module_items(&file, &["inner".to_owned()]).map(<[_]>::len), Some(1));
+        assert_eq!(
+            module_items(&file, &["inner".to_owned()]).map(<[_]>::len),
+            Some(1)
+        );
     }
 
     #[test]
@@ -522,7 +673,8 @@ mod tests {
 
     #[test]
     fn private_inline_requires_direct_calls_from_the_same_module() {
-        let base = "fn a(x: u8) -> u8 { x }\nfn b(x: u8) -> u8 { x }\nfn user() -> u8 { b(1) + b(2) }\n";
+        let base =
+            "fn a(x: u8) -> u8 { x }\nfn b(x: u8) -> u8 { x }\nfn user() -> u8 { b(1) + b(2) }\n";
         let plan = |src: &str| {
             let file = syn::parse_file(src).unwrap();
             let fns: Vec<&syn::ItemFn> = file
@@ -570,5 +722,69 @@ mod tests {
 
         let public = base.replace("fn b(", "pub fn b(");
         assert!(plan(&public).is_err());
+    }
+
+    #[test]
+    fn trivial_constant_return_methods_are_rejected_from_same_impl_delegation() {
+        let src = r#"struct Gate;
+impl Gate {
+    pub fn verified(&self) -> bool { false }
+    pub fn admitted(&self) -> bool { false }
+    pub fn flag_a(&self) -> bool { true }
+    pub fn flag_b(&self) -> bool { true }
+    pub fn zero_a(&self) -> u64 { 0 }
+    pub fn zero_b(&self) -> u64 { 0 }
+    pub fn str_a(&self) -> &'static str { "none" }
+    pub fn str_b(&self) -> &'static str { "none" }
+    pub fn opt_a(&self) -> Option<u8> { None }
+    pub fn opt_b(&self) -> Option<u8> { None }
+    pub fn res_a(&self) -> Result<(), u8> { Ok(()) }
+    pub fn res_b(&self) -> Result<(), u8> { Ok(()) }
+    pub fn real_a(&self, x: u64) -> u64 { x.wrapping_mul(3).wrapping_add(1) }
+    pub fn real_b(&self, y: u64) -> u64 { y.wrapping_mul(3).wrapping_add(1) }
+}
+"#;
+        let file = syn::parse_file(src).unwrap();
+        let m = |sym: &str, line| find_impl_method(&file, &unit(sym, line)).unwrap();
+
+        for ((a, la), (b, lb)) in [
+            (("Gate::verified", 3), ("Gate::admitted", 4)),
+            (("Gate::flag_a", 5), ("Gate::flag_b", 6)),
+            (("Gate::zero_a", 7), ("Gate::zero_b", 8)),
+            (("Gate::str_a", 9), ("Gate::str_b", 10)),
+            (("Gate::opt_a", 11), ("Gate::opt_b", 12)),
+            (("Gate::res_a", 13), ("Gate::res_b", 14)),
+        ] {
+            assert!(
+                matches!(
+                    check_same_impl_pair(&m(a, la), &m(b, lb)),
+                    Err(MethodRejection::Unsupported(ref msg)) if msg.contains("trivial constant")
+                ),
+                "expected trivial constant rejection for {a} / {b}"
+            );
+        }
+
+        // Non-trivial computational methods remain eligible.
+        assert!(check_same_impl_pair(&m("Gate::real_a", 15), &m("Gate::real_b", 16)).is_ok());
+    }
+
+    #[test]
+    fn trivial_field_getters_and_body_token_counts_are_classified_independently_of_signature() {
+        for getter in [
+            "{ self.foo }",
+            "{ *self.foo }",
+            "{ &self.foo }",
+            "{ &mut self.foo }",
+            "{ return self.foo; }",
+            "{ (self.foo) }",
+        ] {
+            let block: syn::Block = syn::parse_str(getter).unwrap();
+            assert!(is_trivial_field_getter_block(&block), "{getter}");
+            assert!(block_body_token_count(&block) <= 6, "{getter}");
+        }
+        let non_getter: syn::Block =
+            syn::parse_str("{ self.depth == 0 && self.prefix.is_empty() }").unwrap();
+        assert!(!is_trivial_field_getter_block(&non_getter));
+        assert!(block_body_token_count(&non_getter) >= 10);
     }
 }

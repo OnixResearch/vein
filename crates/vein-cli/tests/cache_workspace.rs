@@ -379,6 +379,7 @@ pub fn caller(xs: &[u8]) -> usize {
             "--min-tokens",
             "15",
             "--extract",
+            "--allow-additive",
             "--parameterize",
             "--max-params",
             "2",
@@ -679,6 +680,7 @@ include!("extra.rs");
             "--min-tokens",
             "10",
             "--extract",
+            "--allow-additive",
             "--parameterize",
             "--max-params",
             "2",
@@ -728,7 +730,10 @@ include!("extra.rs");
 
     let rewritten = fs::read_to_string(repo.join("src/lib.rs")).unwrap();
     assert!(rewritten.contains("fn ext_a_shared("), "{rewritten}");
-    assert!(!rewritten.contains("extern \"C\" fn ext_a_shared"), "{rewritten}");
+    assert!(
+        !rewritten.contains("extern \"C\" fn ext_a_shared"),
+        "{rewritten}"
+    );
     assert!(rewritten.contains("Self::into_ref(self)"), "{rewritten}");
     assert!(rewritten.contains("fn priv_b("), "{rewritten}");
     for forbidden in [
@@ -856,6 +861,7 @@ pub fn count(ys: &[u8]) -> usize {
             "15",
             "--cross-crate",
             "--extract",
+            "--allow-additive",
             "--apply",
             "--verify",
             repo.to_str().unwrap(),
@@ -955,6 +961,7 @@ pub fn use_b() -> usize {
             "src/vein_shared.rs",
             "--inline-cross-file",
             "--extract",
+            "--allow-additive",
             "--apply",
             "--verify",
             repo.to_str().unwrap(),
@@ -992,11 +999,11 @@ fn wave4_clear_cache_refuses_symlinked_cache_dir() {
         &cache_home,
         &["--clear-cache", "--no-cache", repo.to_str().unwrap()],
     );
-    assert!(!out.status.success(), "expected refusal on symlinked cache dir");
-    assert_eq!(
-        fs::read_to_string(&victim_file).unwrap(),
-        "precious-victim"
+    assert!(
+        !out.status.success(),
+        "expected refusal on symlinked cache dir"
     );
+    assert_eq!(fs::read_to_string(&victim_file).unwrap(), "precious-victim");
 }
 
 #[test]
@@ -1034,6 +1041,7 @@ fn wave4_repeated_extract_to_is_idempotent() {
         "--extract-to",
         "src/vein_shared.rs",
         "--extract",
+        "--allow-additive",
         "--apply",
         "--verify",
         repo.to_str().unwrap(),

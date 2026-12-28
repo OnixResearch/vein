@@ -580,6 +580,7 @@ fn upgrade_b2_cross_file_and_cross_crate_parameterize_compile_cleanly() {
         &target_dir,
         &[
             "--extract",
+            "--allow-additive",
             "--extract-to",
             "src/vein_shared.rs",
             "--parameterize",
@@ -697,6 +698,7 @@ fn upgrade_b2_cross_file_and_cross_crate_parameterize_compile_cleanly() {
         &target_dir,
         &[
             "--extract",
+            "--allow-additive",
             "--cross-crate",
             "--parameterize",
             "--semantic",

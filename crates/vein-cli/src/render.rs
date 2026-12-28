@@ -231,7 +231,11 @@ pub fn human_next_target(
         Some(t) => writeln!(
             out,
             "NEXT_TARGET {} members={} repos={} est_removable_lines={} rep={}",
-            t.cluster_id, t.member_count, t.repo_count, t.estimated_removable_lines, t.representative
+            t.cluster_id,
+            t.member_count,
+            t.repo_count,
+            t.estimated_removable_lines,
+            t.representative
         )
         .map_err(io_err),
         None => writeln!(out, "NEXT_TARGET none (0 duplication clusters)").map_err(io_err),
@@ -718,6 +722,57 @@ pub fn emit_mneme_epistemic_outputs(
     }
     if let Some(miner_out) = &cli.emit_mneme_miner {
         emit_mneme_miner_epistemic(cli, payload, miner_out)?;
+    }
+    Ok(())
+}
+
+/// Maximum algorithmic-equivalence rows shown in human stdout before emitting a truncation footer.
+pub const ALGO_EQUIV_HUMAN_LIMIT: usize = 25;
+
+/// Human summary for `--find-algo-equiv`, displaying up to [`ALGO_EQUIV_HUMAN_LIMIT`] items
+/// and an explicit truncation footer when more equivalences exist.
+pub fn human_algo_equiv(
+    out: &mut impl Write,
+    matches: &[vein_core::algo_equiv::AlgoEquivalenceMatch],
+    non_syntactic: usize,
+) -> Result<(), String> {
+    writeln!(
+        out,
+        "algo-equiv: {} algorithmic equivalence(s) ({} non-syntactic AST rewrites)",
+        matches.len(),
+        non_syntactic
+    )
+    .map_err(io_err)?;
+    for m in matches.iter().take(ALGO_EQUIV_HUMAN_LIMIT) {
+        let tag = if m.syntactic_match {
+            "syntactic"
+        } else {
+            "egraph-rewrite"
+        };
+        writeln!(
+            out,
+            "  [{tag}] {}/{}:{} {} ≡ {}/{}:{} {} (proof_test={}, lean_proof={})",
+            m.left_repo,
+            m.left_path,
+            m.left_line,
+            m.left_symbol,
+            m.right_repo,
+            m.right_path,
+            m.right_line,
+            m.right_symbol,
+            m.proof_test.is_some(),
+            m.lean_proof.is_some()
+        )
+        .map_err(io_err)?;
+    }
+    if matches.len() > ALGO_EQUIV_HUMAN_LIMIT {
+        let omitted = matches.len() - ALGO_EQUIV_HUMAN_LIMIT;
+        writeln!(
+            out,
+            "  ... ({omitted} more algorithmic equivalences omitted; pass --json for all {})",
+            matches.len()
+        )
+        .map_err(io_err)?;
     }
     Ok(())
 }
@@ -1545,10 +1600,24 @@ mod tests {
         let mut text_buf = Vec::new();
         human_fixpoint(&mut text_buf, &summary).unwrap();
         let text = String::from_utf8(text_buf).unwrap();
-        assert!(text.contains("=== FIXPOINT EXTRACTION SUMMARY ==="), "{text}");
-        assert!(text.contains("status: converged | passes: 3 | applied: 2 | rolled-back: 0 | files-modified: 1"), "{text}");
-        assert!(text.contains("clusters: 2 -> 0 | non_ws_bytes: 512 -> 340"), "{text}");
-        assert!(text.contains("pass 3: planned=0 applied=0 rolled_back=0 blocked_skipped=0"), "{text}");
+        assert!(
+            text.contains("=== FIXPOINT EXTRACTION SUMMARY ==="),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "status: converged | passes: 3 | applied: 2 | rolled-back: 0 | files-modified: 1"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("clusters: 2 -> 0 | non_ws_bytes: 512 -> 340"),
+            "{text}"
+        );
+        assert!(
+            text.contains("pass 3: planned=0 applied=0 rolled_back=0 blocked_skipped=0"),
+            "{text}"
+        );
 
         let report = vein_core::Analyzer::new(vein_core::index::AnalysisConfig::default()).finish();
         let plan = ExtractionPlan {
@@ -1583,5 +1652,53 @@ mod tests {
         assert_eq!(val["passes"].as_array().unwrap().len(), 3);
         assert_eq!(val["passes"][1]["pass"], 2);
         assert_eq!(val["passes"][1]["applied"], 1);
+    }
+
+    #[test]
+    fn human_algo_equiv_prints_truncation_footer_only_when_exceeding_limit() {
+        let make_match = |i: usize| vein_core::algo_equiv::AlgoEquivalenceMatch {
+            left_repo: "repo".to_owned(),
+            left_path: "src/a.rs".to_owned(),
+            left_symbol: format!("fn_a_{i}"),
+            left_line: i + 1,
+            right_repo: "repo".to_owned(),
+            right_path: "src/b.rs".to_owned(),
+            right_symbol: format!("fn_b_{i}"),
+            right_line: i + 101,
+            canonical_ir: "(+ x 1)".to_owned(),
+            syntactic_match: i.is_multiple_of(2),
+            proof_test: None,
+            vermilion_proof: None,
+            lean_proof: None,
+        };
+
+        // Exactly at the limit: no truncation footer.
+        let exact: Vec<_> = (0..ALGO_EQUIV_HUMAN_LIMIT).map(make_match).collect();
+        let mut exact_buf = Vec::new();
+        human_algo_equiv(&mut exact_buf, &exact, 12).unwrap();
+        let exact_text = String::from_utf8(exact_buf).unwrap();
+        assert!(
+            exact_text.contains("algo-equiv: 25 algorithmic equivalence(s)"),
+            "{exact_text}"
+        );
+        assert!(!exact_text.contains("omitted; pass --json"), "{exact_text}");
+
+        // Over the limit (30 > 25): prints 25 items and a 5-omitted footer.
+        let many: Vec<_> = (0..30).map(make_match).collect();
+        let mut many_buf = Vec::new();
+        human_algo_equiv(&mut many_buf, &many, 15).unwrap();
+        let many_text = String::from_utf8(many_buf).unwrap();
+        assert!(
+            many_text.contains("algo-equiv: 30 algorithmic equivalence(s)"),
+            "{many_text}"
+        );
+        assert!(many_text.contains("fn_a_24"), "{many_text}");
+        assert!(!many_text.contains("fn_a_25"), "{many_text}");
+        assert!(
+            many_text.contains(
+                "  ... (5 more algorithmic equivalences omitted; pass --json for all 30)"
+            ),
+            "{many_text}"
+        );
     }
 }

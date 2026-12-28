@@ -554,6 +554,7 @@ pub fn has_npkg_extension(path: &Path) -> bool {
         "--min-tokens",
         "10",
         "--extract",
+        "--allow-additive",
         "--apply",
         "--fixpoint",
         "--parameterize",
@@ -614,6 +615,7 @@ pub fn shift_inferred_b(ys: &[i32]) -> Vec<i32> {
         "--min-tokens",
         "10",
         "--extract",
+        "--allow-additive",
         "--apply",
         "--fixpoint",
         "--parameterize",
@@ -709,6 +711,7 @@ pub fn bare_fn_b(enabled: bool) -> fn() -> u8 {
         "--min-tokens",
         "10",
         "--extract",
+        "--allow-additive",
         "--apply",
         "--fixpoint",
         "--parameterize",
@@ -803,6 +806,7 @@ pub fn macro_block_b(vals: &[u64]) -> usize {
         "--min-tokens",
         "10",
         "--extract",
+        "--allow-additive",
         "--extract-blocks",
         "--parameterize",
         "--apply",
@@ -929,6 +933,7 @@ pub fn count_vec_head_ref(data: &Vec<u8>, bonus: usize, scale: usize) -> usize {
         "--min-tokens",
         "10",
         "--extract",
+        "--allow-additive",
         "--extract-blocks",
         "--parameterize",
         "--apply",
@@ -978,4 +983,191 @@ pub fn count_vec_head_ref(data: &Vec<u8>, bonus: usize, scale: usize) -> usize {
         "extracted crate with #![deny(warnings)] must compile cleanly under -D warnings:\n{}\n--- src/lib.rs ---\n{final_src}",
         describe(&check)
     );
+}
+
+/// Regression test for Bug 1: `--extract-traits` + `--min-tokens 12` under `--fixpoint`
+/// on structs with identical 1-line getters MUST NEVER generate recursive `*_shared_1` /
+/// `*_shared_2` wrapper towers and MUST converge cleanly in `<= 2` passes (even when
+/// `--allow-additive` is enabled, proving the structural fix itself stops the tower).
+#[test]
+fn fixpoint_extract_traits_with_low_min_tokens_never_creates_wrapper_tower_on_getters() {
+    let src = r#"pub struct HeaderA {
+    pub count: u64,
+    pub flags: u32,
+}
+
+pub struct HeaderB {
+    pub count: u64,
+    pub flags: u32,
+}
+
+impl HeaderA {
+    pub fn count(&self) -> u64 {
+        self.count
+    }
+
+    pub fn flags_ref(&self) -> &u32 {
+        &self.flags
+    }
+}
+
+impl HeaderB {
+    pub fn count(&self) -> u64 {
+        self.count
+    }
+
+    pub fn flags_ref(&self) -> &u32 {
+        &self.flags
+    }
+}
+"#;
+    for extra in [&[][..], &["--allow-additive"][..]] {
+        let repo = TempRepo::new("no-getter-tower", src);
+        let repo_s = repo.path().to_str().expect("utf8 path");
+        let mut args = vec![
+            "--extract",
+            "--apply",
+            "--fixpoint",
+            "--max-passes",
+            "8",
+            "--extract-traits",
+            "--min-tokens",
+            "12",
+            "--json",
+        ];
+        args.extend_from_slice(extra);
+        args.push(repo_s);
+
+        let out = run_vein(&args);
+        assert!(out.status.success(), "{}", describe(&out));
+        let payload: serde_json::Value =
+            serde_json::from_slice(&out.stdout).expect("parse getter tower JSON");
+        assert_eq!(payload["fixpoint_status"], "converged", "{payload}");
+        assert!(
+            payload["passes_executed"].as_u64().unwrap() <= 2,
+            "expected convergence in <= 2 passes: {payload}"
+        );
+        let final_src = repo.read_lib();
+        assert!(
+            !final_src.contains("_shared_1") && !final_src.contains("_shared_2"),
+            "must never create recursive wrapper towers:\n{final_src}"
+        );
+        assert_eq!(
+            final_src, src,
+            "trivial 1-line getters must not be rewritten into field helpers:\n{final_src}"
+        );
+    }
+}
+
+/// Regression test for Bug 2: net-additive 3-line block and short-getter/parameterized
+/// extractions MUST be rejected by `--fixpoint` with zero byte bloat
+/// (`final_non_ws_bytes <= initial_non_ws_bytes`).
+#[test]
+fn fixpoint_rejects_net_additive_small_block_and_param_extractions_with_zero_bloat() {
+    let src = r#"pub fn scan_a(tokens: &[u8]) -> usize {
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        if tokens[idx] == b',' {
+            break;
+        }
+        idx += 1;
+    }
+    let mut end = idx + 1;
+    while end < tokens.len() {
+        if tokens[end] == b',' {
+            break;
+        }
+        end += 1;
+    }
+    end
+}
+
+pub fn shift_a(xs: &[u64]) -> Vec<u64> {
+    xs.iter().copied().map(move |x| x + 10u64).collect()
+}
+
+pub fn shift_b(ys: &[u64]) -> Vec<u64> {
+    ys.iter().copied().map(move |y| y + 20u64).collect()
+}
+"#;
+    let repo = TempRepo::new("no-net-bloat", src);
+    let repo_s = repo.path().to_str().expect("utf8 path");
+
+    let out = run_vein(&[
+        "--extract",
+        "--apply",
+        "--fixpoint",
+        "--extract-blocks",
+        "--extract-traits",
+        "--parameterize",
+        "--min-tokens",
+        "10",
+        "--json",
+        repo_s,
+    ]);
+    assert!(out.status.success(), "{}", describe(&out));
+    let payload: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("parse no-bloat JSON");
+    assert_eq!(payload["fixpoint_status"], "converged", "{payload}");
+    assert_eq!(payload["total_plans_applied"], 0, "{payload}");
+    assert!(
+        payload["final_non_ws_bytes"].as_u64().unwrap()
+            <= payload["initial_non_ws_bytes"].as_u64().unwrap(),
+        "fixpoint must never bloat non_ws_bytes: {payload}"
+    );
+    assert_eq!(repo.read_lib(), src);
+}
+
+/// Regression tests for Bug 3 & Bug 4:
+/// - `--parameterize` MUST reject degenerate identity-function synthesis (`fn a() -> &'static str { "x" }`).
+/// - `--extract-methods` MUST skip trivial constant-return predicates (`fn verified(&self) -> bool { false }`).
+#[test]
+fn fixpoint_rejects_degenerate_identity_parameterization_and_constant_method_delegation() {
+    let src = r#"pub fn label_alpha() -> &'static str {
+    "alpha"
+}
+
+pub fn label_beta() -> &'static str {
+    "beta"
+}
+
+pub struct PolicyGate {
+    _marker: u8,
+}
+
+impl PolicyGate {
+    pub fn verified(&self) -> bool {
+        false
+    }
+
+    pub fn admitted(&self) -> bool {
+        false
+    }
+}
+"#;
+    let repo = TempRepo::new("no-identity-or-const-method", src);
+    let repo_s = repo.path().to_str().expect("utf8 path");
+
+    let out = run_vein(&[
+        "--extract",
+        "--apply",
+        "--fixpoint",
+        "--parameterize",
+        "--extract-methods",
+        "--allow-additive",
+        "--min-tokens",
+        "6",
+        "--json",
+        repo_s,
+    ]);
+    assert!(out.status.success(), "{}", describe(&out));
+    let payload: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("parse identity/const JSON");
+    assert_eq!(payload["fixpoint_status"], "converged", "{payload}");
+    assert_eq!(payload["total_plans_applied"], 0, "{payload}");
+    let final_src = repo.read_lib();
+    assert!(!final_src.contains("label_alpha_shared"), "{final_src}");
+    assert!(!final_src.contains("Self::verified"), "{final_src}");
+    assert!(!final_src.contains("Self::admitted"), "{final_src}");
+    assert_eq!(final_src, src);
 }

@@ -111,10 +111,10 @@ use crate::cache::{
     CacheKey, CacheStats, CachedDriftVerdict, DepCache, DriftProbeCache, ScanCache,
 };
 use crate::cli::{
-    BlockDetection, BlockExtractionMode, CacheMode, CacheOptions, CliArgs, CliMode,
-    CreateSharedCrateMode, CrossCrateMode, DepDelegationMode, DiffExplanation, ExtractMode,
-    FixpointMode, MethodExtractionMode, OutputFormat, ParameterizeMode, PrivateInlineMode,
-    RustExtraction, SemanticMode, VerifyMode, validate_mode_flags,
+    BlockDetection, BlockExtractionMode, ByteSavingsMode, CacheMode, CacheOptions, CliArgs,
+    CliMode, CreateSharedCrateMode, CrossCrateMode, DepDelegationMode, DiffExplanation,
+    ExtractMode, FixpointMode, MethodExtractionMode, OutputFormat, ParameterizeMode,
+    PrivateInlineMode, RustExtraction, SemanticMode, VerifyMode, validate_mode_flags,
 };
 use crate::deps::{DepDepth, DepEcosystem, DepResolveOptions, DepsMode};
 use crate::fixpoint::{
@@ -127,7 +127,7 @@ use crate::runner::{
 };
 use crate::walk::{
     SourceFile, WalkOptions, bound_utf8_snippet, canonical_or_self, resolve_repo_name,
-    walk_cargo_manifests, walk_dep_source_files, walk_source_files,
+    resolve_repo_targets, walk_cargo_manifests, walk_dep_source_files, walk_source_files,
 };
 
 fn main() -> ExitCode {
@@ -433,7 +433,11 @@ fn scan_with_cache(
         || cli.emit_store_promotions
         || (cli.emit_cairn.is_some() && cli.deps != DepsMode::None);
 
-    let repos = resolve_repo_names(&cli.repos)?;
+    let group_by_workspace = cli.features.cross_crate == CrossCrateMode::Enabled;
+    let resolved_targets = resolve_repo_targets(&cli.repos, group_by_workspace)?;
+    if cli.cross_repo.is_none() && resolved_targets.len() <= 1 {
+        cfg.cross_repo = CrossRepoPolicy::IncludeSameRepo;
+    }
     let cache_key = CacheKey::with_blocks(cfg.min_fn_tokens, cfg.min_file_tokens, min_block_tokens);
     let ca_store_dir = ca_store::resolve_ca_store_dir(cli.ca_store.as_deref());
     let mut cache = ScanCache::open_with_ca_store(&cache_opts, cache_key, ca_store_dir.as_deref())?;
@@ -447,21 +451,33 @@ fn scan_with_cache(
     let mut sources = BTreeMap::new();
     let mut language_counts = LanguageCounts::new();
     let mut line_scanner = LineIntegrityScanner::new(&file_cfg.ratchet);
-    for (repo_name, repo_dir) in repos {
-        let files = walk_source_files(repo_dir, &walk_opts, &cli.languages)?;
-        for (file, _) in &files {
-            line_scanner.scan_source(&repo_name, &file.rel_path, &file.source);
+    for target in resolved_targets {
+        let mut files = Vec::new();
+        for (scan_dir, rel_prefix) in &target.scan_dirs {
+            for (mut file, lang) in walk_source_files(scan_dir, &walk_opts, &cli.languages)? {
+                if !rel_prefix.is_empty() {
+                    file.rel_path = format!("{rel_prefix}/{}", file.rel_path);
+                }
+                files.push((file, lang));
+            }
         }
-        cache.ingest_files(&mut analyzer, &repo_name, &files);
+        files.sort_by(|a, b| a.0.rel_path.cmp(&b.0.rel_path));
+        for (file, _) in &files {
+            line_scanner.scan_source(&target.repo_name, &file.rel_path, &file.source);
+        }
+        cache.ingest_files(&mut analyzer, &target.repo_name, &files);
         tally_language_counts(&mut language_counts, &files);
         if capture_sources {
             for (file, _) in files {
-                sources.insert((repo_name.clone(), file.rel_path), file.source);
+                sources.insert((target.repo_name.clone(), file.rel_path), file.source);
             }
         }
-        let canonical = canonical_or_self(repo_dir);
-        owned_repo_roots.insert(repo_name.clone(), canonical.to_string_lossy().into_owned());
-        repo_roots.insert(repo_name, repo_dir.clone());
+        let canonical = canonical_or_self(&target.repo_root);
+        owned_repo_roots.insert(
+            target.repo_name.clone(),
+            canonical.to_string_lossy().into_owned(),
+        );
+        repo_roots.insert(target.repo_name, target.repo_root);
     }
 
     let mut cargo_metadata_json = Vec::new();
@@ -959,6 +975,12 @@ fn build_extract_config(cli: &CliArgs, read_only_repos: BTreeSet<String>) -> Ext
         DepDelegationMode::Off => DepDelegationPolicy::Disabled,
         DepDelegationMode::Enabled => DepDelegationPolicy::Enabled,
     };
+    let byte_savings = match cli.features.byte_savings {
+        ByteSavingsMode::RequireShrinkage => {
+            vein_core::extract::ByteSavingsPolicy::RequireShrinkage
+        }
+        ByteSavingsMode::AllowAdditive => vein_core::extract::ByteSavingsPolicy::AllowAdditive,
+    };
     ExtractConfig {
         extract_to: cli.extract_to.clone(),
         auto_parameterize,
@@ -970,6 +992,7 @@ fn build_extract_config(cli: &CliArgs, read_only_repos: BTreeSet<String>) -> Ext
         read_only_repos,
         create_shared_crate,
         delegate_to_deps,
+        byte_savings,
     }
 }
 
@@ -5155,35 +5178,7 @@ fn run_find_algo_equiv(cli: &CliArgs) -> Result<(), String> {
             writeln!(out).map_err(|e| format!("failed to write output: {e}"))?;
         }
         OutputFormat::Human => {
-            writeln!(
-                out,
-                "algo-equiv: {} algorithmic equivalence(s) ({} non-syntactic AST rewrites)",
-                matches.len(),
-                non_syntactic
-            )
-            .map_err(|e| format!("failed to write output: {e}"))?;
-            for m in matches.iter().take(25) {
-                let tag = if m.syntactic_match {
-                    "syntactic"
-                } else {
-                    "egraph-rewrite"
-                };
-                writeln!(
-                    out,
-                    "  [{tag}] {}/{}:{} {} ≡ {}/{}:{} {} (proof_test={}, lean_proof={})",
-                    m.left_repo,
-                    m.left_path,
-                    m.left_line,
-                    m.left_symbol,
-                    m.right_repo,
-                    m.right_path,
-                    m.right_line,
-                    m.right_symbol,
-                    m.proof_test.is_some(),
-                    m.lean_proof.is_some()
-                )
-                .map_err(|e| format!("failed to write output: {e}"))?;
-            }
+            render::human_algo_equiv(&mut out, &matches, non_syntactic)?;
             if let Some(records) = &emitted_proofs {
                 writeln!(
                     out,
@@ -5268,6 +5263,44 @@ fn need_unit_graph(cli: &CliArgs) -> bool {
         || cli.emit_cairn.is_some()
 }
 
+/// Load all workspace `Cargo.toml` manifests plus unscanned sibling crate root files
+/// (`src/lib.rs`, `src/vein_shared.rs`) so `--cross-crate` can extract into a shared
+/// workspace dependency crate even when only a subset of member directories were passed.
+fn load_workspace_manifests_and_crate_roots(
+    repo_roots: &BTreeMap<String, PathBuf>,
+    excludes: &[String],
+    original_sources: &mut BTreeMap<SourceKey, String>,
+    manifests: &mut BTreeMap<SourceKey, String>,
+) -> Result<(), String> {
+    let walk_opts = WalkOptions {
+        include_tests: false,
+        excludes: excludes.to_vec(),
+    };
+    for (repo, root) in repo_roots {
+        for (rel_path, text) in walk_cargo_manifests(root, &walk_opts)? {
+            let prefix = rel_path.strip_suffix("Cargo.toml").unwrap_or("");
+            for candidate in ["src/lib.rs", "src/vein_shared.rs"] {
+                let target_rel = format!("{prefix}{candidate}");
+                let target_key = (repo.clone(), target_rel.clone());
+                if let std::collections::btree_map::Entry::Vacant(entry) =
+                    original_sources.entry(target_key)
+                {
+                    let disk_path = root.join(&target_rel);
+                    if disk_path.is_file()
+                        && let Ok(src) = fs::read_to_string(&disk_path)
+                    {
+                        entry.insert(src);
+                    }
+                }
+            }
+            let key = (repo.clone(), rel_path);
+            original_sources.insert(key.clone(), text.clone());
+            manifests.insert(key, text);
+        }
+    }
+    Ok(())
+}
+
 fn plan_pass_extractions(
     cli: &CliArgs,
     scan: &Scan,
@@ -5285,17 +5318,12 @@ fn plan_pass_extractions(
         || extract_cfg.create_shared_crate == CreateSharedCratePolicy::Enabled
         || extract_cfg.delegate_to_deps == DepDelegationPolicy::Enabled
     {
-        let walk_opts = WalkOptions {
-            include_tests: false,
-            excludes: scan.excludes.clone(),
-        };
-        for (repo, root) in &scan.repo_roots {
-            for (rel_path, text) in walk_cargo_manifests(root, &walk_opts)? {
-                let key = (repo.clone(), rel_path);
-                original_sources.insert(key.clone(), text.clone());
-                manifests.insert(key, text);
-            }
-        }
+        load_workspace_manifests_and_crate_roots(
+            &scan.repo_roots,
+            &scan.excludes,
+            &mut original_sources,
+            &mut manifests,
+        )?;
     }
     let mut plan = match cli.rust_extraction {
         RustExtraction::Planned => plan_extractions_with_unit_graph(
@@ -5327,11 +5355,27 @@ fn plan_pass_extractions(
         &mut original_sources,
         &mut plan,
     );
+    if cli.features.byte_savings == ByteSavingsMode::RequireShrinkage {
+        filter_net_additive_actions(&mut plan, &original_sources, &manifests);
+    }
     Ok(PlannedPass {
         plan,
         original_sources,
         non_rust_sources,
     })
+}
+
+/// Drop any planned action (including non-Rust Nickel/Lean actions) whose post-edit
+/// non-whitespace bytes are `>=` pre-edit non-whitespace bytes across affected files.
+fn filter_net_additive_actions(
+    plan: &mut ExtractionPlan,
+    original_sources: &BTreeMap<SourceKey, String>,
+    manifests: &BTreeMap<SourceKey, String>,
+) {
+    plan.actions.retain(|action| {
+        vein_core::extract::action_non_ws_byte_delta(action, original_sources, manifests)
+            .is_ok_and(|(pre, post)| post < pre)
+    });
 }
 
 fn build_writable_snapshot(
@@ -6113,17 +6157,12 @@ fn run(cli: &CliArgs) -> Result<(), String> {
         || extract_cfg.create_shared_crate == CreateSharedCratePolicy::Enabled
         || extract_cfg.delegate_to_deps == DepDelegationPolicy::Enabled
     {
-        let walk_opts = WalkOptions {
-            include_tests: false,
-            excludes: excludes.clone(),
-        };
-        for (repo, root) in &repo_roots {
-            for (rel_path, text) in walk_cargo_manifests(root, &walk_opts)? {
-                let key = (repo.clone(), rel_path);
-                original_sources.insert(key.clone(), text.clone());
-                manifests.insert(key, text);
-            }
-        }
+        load_workspace_manifests_and_crate_roots(
+            &repo_roots,
+            &excludes,
+            &mut original_sources,
+            &mut manifests,
+        )?;
     }
     let mut plan = match cli.rust_extraction {
         RustExtraction::Planned => plan_extractions_with_unit_graph(

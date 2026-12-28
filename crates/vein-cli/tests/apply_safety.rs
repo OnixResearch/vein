@@ -129,6 +129,7 @@ fn apply_refuses_to_clobber_existing_unscanned_extract_target() {
     let output = run_vein(&[
         "--json",
         "--extract",
+        "--allow-additive",
         "--extract-to",
         "src/vein_shared.rs",
         "--exclude",

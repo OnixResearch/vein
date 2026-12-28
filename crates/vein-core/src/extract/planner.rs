@@ -11,9 +11,7 @@ use super::anti_unify::{
     AntiUnification, anti_unify, anti_unify_with_closures, anti_unify_with_inferred, helper_name,
     idents_in, node_byte_span, node_pos_span, render_helper,
 };
-use super::block_extract::{
-    BlockLiteralParams, plan_same_file_block_extraction_with_params,
-};
+use super::block_extract::{BlockLiteralParams, plan_same_file_block_extraction_with_params};
 use super::cluster_plan::{GroupMode, GroupTarget, PlannedHelper};
 use super::cross_crate::{CrossCrateOutcome, PlannedSharedCrate};
 use super::cross_struct::{
@@ -22,24 +20,25 @@ use super::cross_struct::{
 };
 use super::diff::render_unified_diff;
 use super::edits::{
-    apply_file_edits, block_byte_span, fn_item_start_byte, line_indent_at_offset,
-    prune_unused_after_delegation,
+    action_non_ws_byte_delta, apply_file_edits, block_byte_span, fn_item_start_byte,
+    line_indent_at_offset, prune_unused_after_delegation,
 };
 use super::equivalence::{
     EquivalenceCheck, check_semantic_equivalence, check_strict_alpha_equivalence,
-    extract_simple_params, has_impl_trait_in_inputs, is_thin_delegation_wrapper,
-    thin_delegation_callee,
+    extract_simple_params, has_impl_trait_in_inputs, is_thin_delegation_block,
+    is_thin_delegation_wrapper, thin_delegation_callee,
 };
 use super::methods::{
     ImplMethod, MethodRejection, check_same_impl_pair, find_impl_method, find_module_fn,
-    method_call_target, method_view, module_items, plan_private_inline, qualify, unit_visibility,
-    walk_modules,
+    is_trivial_field_getter_block, method_call_target, method_view, module_items,
+    plan_private_inline, qualify, unit_visibility, walk_modules,
 };
 use super::resolve::{FileImportEnv, TargetModuleState};
 use super::{
-    BlockExtractionPolicy, CreateSharedCratePolicy, CrossCrateExtraction, DepDelegationPolicy,
-    ExtractConfig, ExtractionAction, ExtractionActionKind, ExtractionPlan, FileEdit, FileEditKind,
-    ManualExtractionPlan, ManualPlanReason, MethodExtraction, SemanticInferencePolicy, SourceKey,
+    BlockExtractionPolicy, ByteSavingsPolicy, CreateSharedCratePolicy, CrossCrateExtraction,
+    DepDelegationPolicy, ExtractConfig, ExtractionAction, ExtractionActionKind, ExtractionPlan,
+    FileEdit, FileEditKind, ManualExtractionPlan, ManualPlanReason, MethodExtraction,
+    SemanticInferencePolicy, SourceKey,
 };
 use crate::index::{AnalysisReport, CloneMatch, CodeUnitRef, ExactMatchKind, SourceRole};
 use crate::macro_ast::{FormatMacroArg, ParsedMacroBody, parse_known_macro};
@@ -360,6 +359,16 @@ impl<'a> Planner<'a> {
                 "refusing to emit auto-extraction touching a read-only dependency or repository"
                     .to_owned(),
             );
+        }
+        if self.config.byte_savings == ByteSavingsPolicy::RequireShrinkage {
+            let (pre_bytes, post_bytes) =
+                action_non_ws_byte_delta(&action, self.sources, self.manifests)?;
+            if post_bytes >= pre_bytes {
+                let delta = post_bytes as isize - pre_bytes as isize;
+                return Err(format!(
+                    "extraction is not net-subtractive ({pre_bytes} -> {post_bytes} non-whitespace bytes, delta {delta:+}); skipping additive plan"
+                ));
+            }
         }
         let spans: Vec<(SourceKey, (usize, usize), &str)> = action
             .edits
@@ -741,8 +750,10 @@ impl<'a> Planner<'a> {
         debug_assert_eq!(canon_view.has_receiver, dup_view.has_receiver);
 
         // Terminal-delegation / Lyapunov guard: skip re-delegating thin forwarding wrappers.
-        if is_thin_delegation_wrapper(&canon_view.func)
-            && is_thin_delegation_wrapper(&dup_view.func)
+        if (is_thin_delegation_wrapper(&canon_view.func)
+            && is_thin_delegation_wrapper(&dup_view.func))
+            || (is_thin_delegation_block(&canon.method.block)
+                && is_thin_delegation_block(&dup.method.block))
         {
             return;
         }
@@ -756,32 +767,39 @@ impl<'a> Planner<'a> {
         let canon_name = canon.method.sig.ident.to_string();
         let dup_name = dup.method.sig.ident.to_string();
         let canon_reaches_dup = !self.impl_delegation_is_acyclic(&impl_key, &dup_name, &canon_name);
-        let (eff_canon_ref, eff_canon, eff_dup_ref, eff_dup, eff_dup_sig, eff_canon_name, eff_dup_name) =
-            if canon_reaches_dup {
-                let dup_reaches_canon = self.impl_call_reaches(&impl_key, &dup_name, &canon_name);
-                if !dup_reaches_canon
-                    && self.impl_delegation_is_acyclic(&impl_key, &canon_name, &dup_name)
-                    && self.can_flip_same_file(&canonical_ref, &duplicate_ref)
-                {
-                    (
-                        &duplicate_ref,
-                        &dup,
-                        &canonical_ref,
-                        &canon,
-                        &canon_view.func.sig,
-                        dup_name,
-                        canon_name,
+        let (
+            eff_canon_ref,
+            eff_canon,
+            eff_dup_ref,
+            eff_dup,
+            eff_dup_sig,
+            eff_canon_name,
+            eff_dup_name,
+        ) = if canon_reaches_dup {
+            let dup_reaches_canon = self.impl_call_reaches(&impl_key, &dup_name, &canon_name);
+            if !dup_reaches_canon
+                && self.impl_delegation_is_acyclic(&impl_key, &canon_name, &dup_name)
+                && self.can_flip_same_file(&canonical_ref, &duplicate_ref)
+            {
+                (
+                    &duplicate_ref,
+                    &dup,
+                    &canonical_ref,
+                    &canon,
+                    &canon_view.func.sig,
+                    dup_name,
+                    canon_name,
+                )
+            } else {
+                let extra = if dup_reaches_canon {
+                    format!(
+                        " and `{}` already reaches `{}`",
+                        duplicate_ref.symbol, canonical_ref.symbol
                     )
                 } else {
-                    let extra = if dup_reaches_canon {
-                        format!(
-                            " and `{}` already reaches `{}`",
-                            duplicate_ref.symbol, canonical_ref.symbol
-                        )
-                    } else {
-                        " and delegation direction cannot be flipped safely".to_owned()
-                    };
-                    return self.not_auto(
+                    " and delegation direction cannot be flipped safely".to_owned()
+                };
+                return self.not_auto(
                         m,
                         format!(
                             "delegating method `{}` to `{}` would introduce a mutual-recursion / delegation cycle (`{}` already reaches `{}`{extra})",
@@ -792,18 +810,18 @@ impl<'a> Planner<'a> {
                         ),
                         scaffold,
                     );
-                }
-            } else {
-                (
-                    &canonical_ref,
-                    &canon,
-                    &duplicate_ref,
-                    &dup,
-                    &dup_view.func.sig,
-                    canon_name,
-                    dup_name,
-                )
-            };
+            }
+        } else {
+            (
+                &canonical_ref,
+                &canon,
+                &duplicate_ref,
+                &dup,
+                &dup_view.func.sig,
+                canon_name,
+                dup_name,
+            )
+        };
 
         let result = build_method_delegate_action(
             self.actions.len() + 1,
@@ -814,12 +832,9 @@ impl<'a> Planner<'a> {
         .and_then(|action| self.commit(action));
         match result {
             Ok(()) => {
-                self.delegated_to.insert(
-                    UnitIdentity::from_ref(eff_dup_ref),
-                    eff_canon_ref.clone(),
-                );
-                self.rewritten
-                    .insert(UnitIdentity::from_ref(eff_dup_ref));
+                self.delegated_to
+                    .insert(UnitIdentity::from_ref(eff_dup_ref), eff_canon_ref.clone());
+                self.rewritten.insert(UnitIdentity::from_ref(eff_dup_ref));
                 self.impl_call_graphs
                     .entry(impl_key)
                     .or_default()
@@ -1110,6 +1125,13 @@ impl<'a> Planner<'a> {
         if left.imp.trait_.is_some() || right.imp.trait_.is_some() || left.module != right.module {
             return None;
         }
+        if is_thin_delegation_block(&left.method.block)
+            || is_thin_delegation_block(&right.method.block)
+            || is_trivial_field_getter_block(&left.method.block)
+            || is_trivial_field_getter_block(&right.method.block)
+        {
+            return None;
+        }
         let (left_struct, right_struct) = (plain_self_ty(left.imp)?, plain_self_ty(right.imp)?);
         if left_struct == right_struct {
             return None;
@@ -1351,8 +1373,7 @@ impl<'a> Planner<'a> {
         let Some(target_segs) = module_path_from_crate_file(prefix, &extract_to) else {
             return false;
         };
-        if segs.len() == target_segs.len() + 2
-            && segs[1..1 + target_segs.len()] == target_segs[..]
+        if segs.len() == target_segs.len() + 2 && segs[1..1 + target_segs.len()] == target_segs[..]
         {
             return true;
         }
@@ -2440,11 +2461,7 @@ impl FnCallCollector<'_> {
         if path.leading_colon.is_some() || path.segments.is_empty() {
             return None;
         }
-        let segs: Vec<String> = path
-            .segments
-            .iter()
-            .map(|s| s.ident.to_string())
-            .collect();
+        let segs: Vec<String> = path.segments.iter().map(|s| s.ident.to_string()).collect();
         match segs.as_slice() {
             [single] => (!self.is_shadowed(single)).then(|| qualify(self.module, single)),
             [head, rest @ ..] if head == "self" && !rest.is_empty() => {
@@ -2973,11 +2990,7 @@ impl AddressTakenVisitor<'_> {
         if path.segments.is_empty() {
             return false;
         }
-        let segs: Vec<String> = path
-            .segments
-            .iter()
-            .map(|s| s.ident.to_string())
-            .collect();
+        let segs: Vec<String> = path.segments.iter().map(|s| s.ident.to_string()).collect();
         let Some(last) = segs.last() else {
             return false;
         };
@@ -3299,8 +3312,10 @@ fn fn_contains_indirect_call_with_statics(
 fn build_file_indirect_calls(file: &syn::File) -> BTreeSet<String> {
     let mut const_or_static_names = BTreeSet::new();
     let mut entries: Vec<(Vec<String>, &syn::ItemFn)> = Vec::new();
-    walk_modules(&file.items, &mut Vec::new(), &mut |item, module| {
-        match item {
+    walk_modules(
+        &file.items,
+        &mut Vec::new(),
+        &mut |item, module| match item {
             syn::Item::Fn(func) => entries.push((module.to_vec(), func)),
             syn::Item::Const(c) => {
                 const_or_static_names.insert(c.ident.to_string());
@@ -3309,8 +3324,8 @@ fn build_file_indirect_calls(file: &syn::File) -> BTreeSet<String> {
                 const_or_static_names.insert(s.ident.to_string());
             }
             _ => {}
-        }
-    });
+        },
+    );
     let mut out = BTreeSet::new();
     for (module, func) in entries {
         if fn_contains_indirect_call(func)
@@ -3606,17 +3621,23 @@ pub fn beta(n: u32) -> u32 {
     self::beta(n - 1).wrapping_add(z)
 }
 "#;
-        let (plan, sources) = analyze_and_plan_small(&[("src/lib.rs", src)], ExtractConfig::default());
+        let (plan, sources) =
+            analyze_and_plan_small(&[("src/lib.rs", src)], ExtractConfig::default());
         assert_eq!(plan.actions.len(), 1, "{:#?}", plan.manual_plans);
         assert_eq!(plan.actions[0].canonical.symbol, "beta");
         assert_eq!(plan.actions[0].duplicate.symbol, "alpha");
         let edits: Vec<&FileEdit> = plan.actions[0].edits.iter().collect();
         let rewritten = apply_file_edits(
-            sources.get(&("demo".to_owned(), "src/lib.rs".to_owned())).map(String::as_str),
+            sources
+                .get(&("demo".to_owned(), "src/lib.rs".to_owned()))
+                .map(String::as_str),
             &edits,
         )
         .unwrap();
-        assert!(rewritten.contains("pub fn alpha(x: u32) -> u32 {\n    self::beta(x)\n}"), "{rewritten}");
+        assert!(
+            rewritten.contains("pub fn alpha(x: u32) -> u32 {\n    self::beta(x)\n}"),
+            "{rewritten}"
+        );
         assert!(!rewritten.contains("self::alpha"), "{rewritten}");
     }
 
@@ -3701,7 +3722,9 @@ impl Runner {
         assert!(plan.actions[0].duplicate.symbol.ends_with("step_a"));
         let edits: Vec<&FileEdit> = plan.actions[0].edits.iter().collect();
         let rewritten = apply_file_edits(
-            sources.get(&("demo".to_owned(), "src/lib.rs".to_owned())).map(String::as_str),
+            sources
+                .get(&("demo".to_owned(), "src/lib.rs".to_owned()))
+                .map(String::as_str),
             &edits,
         )
         .unwrap();
@@ -3845,7 +3868,8 @@ pub fn make_beta_fp() -> fn(u32, fn(u32, fn(u32, u32) -> u32) -> u32) -> u32 {
     beta
 }
 "#;
-        let (plan, sources) = analyze_and_plan_small(&[("src/lib.rs", src)], ExtractConfig::default());
+        let (plan, sources) =
+            analyze_and_plan_small(&[("src/lib.rs", src)], ExtractConfig::default());
         assert_eq!(plan.actions.len(), 1, "{:#?}", plan.manual_plans);
         assert_eq!(plan.actions[0].canonical.symbol, "beta");
         assert_eq!(plan.actions[0].duplicate.symbol, "alpha");
@@ -3966,8 +3990,10 @@ pub fn table() -> [fn(u32) -> u32; 2] {
     [alpha, beta]
 }
 "#;
-        let (plan, _) =
-            analyze_and_plan_small(&[("src/lib.rs", direct_addr_taken)], ExtractConfig::default());
+        let (plan, _) = analyze_and_plan_small(
+            &[("src/lib.rs", direct_addr_taken)],
+            ExtractConfig::default(),
+        );
         assert_eq!(plan.actions.len(), 1, "{:#?}", plan.manual_plans);
         assert_eq!(plan.actions[0].canonical.symbol, "alpha");
         assert_eq!(plan.actions[0].duplicate.symbol, "beta");
@@ -3989,8 +4015,10 @@ pub fn beta(n: u32, cb: fn(u32) -> u32) -> u32 {
     cb(n - 1).wrapping_add(z)
 }
 "#;
-        let (plan, _) =
-            analyze_and_plan_small(&[("src/lib.rs", indirect_no_addr)], ExtractConfig::default());
+        let (plan, _) = analyze_and_plan_small(
+            &[("src/lib.rs", indirect_no_addr)],
+            ExtractConfig::default(),
+        );
         assert_eq!(plan.actions.len(), 1, "{:#?}", plan.manual_plans);
         assert_eq!(plan.actions[0].canonical.symbol, "alpha");
         assert_eq!(plan.actions[0].duplicate.symbol, "beta");

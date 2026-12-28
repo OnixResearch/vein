@@ -710,6 +710,52 @@ fn self_references(func: &syn::ItemFn) -> bool {
     idents.contains(&func.sig.ident.unraw().to_string())
 }
 
+/// Whether `expr` retains meaningful AST structure (operations, calls, control flow,
+/// constructors, field/index projections, closures, casts, macros) rather than reducing
+/// to a bare literal/identifier pass-through (e.g., `fn a_shared(param_0: T) -> T { param_0 }`).
+fn expr_retains_structure(expr: &syn::Expr) -> bool {
+    match expr {
+        syn::Expr::Lit(_) | syn::Expr::Path(_) => false,
+        syn::Expr::Paren(p) => expr_retains_structure(&p.expr),
+        syn::Expr::Group(g) => expr_retains_structure(&g.expr),
+        syn::Expr::Return(r) => r.expr.as_deref().is_some_and(expr_retains_structure),
+        syn::Expr::Block(b) => body_retains_structure(&b.block.stmts),
+        syn::Expr::Unary(u) if matches!(u.op, syn::UnOp::Neg(_) | syn::UnOp::Not(_)) => {
+            expr_retains_structure(&u.expr)
+        }
+        syn::Expr::Tuple(t) => t.elems.iter().any(expr_retains_structure),
+        _ => true,
+    }
+}
+
+/// Whether a block's statements retain real operations or control flow once differing
+/// literals are replaced by parameters.
+fn body_retains_structure(stmts: &[syn::Stmt]) -> bool {
+    for stmt in stmts {
+        match stmt {
+            syn::Stmt::Expr(expr, _) => {
+                if expr_retains_structure(expr) {
+                    return true;
+                }
+            }
+            syn::Stmt::Local(local) => {
+                if let Some(init) = &local.init {
+                    if expr_retains_structure(&init.expr) {
+                        return true;
+                    }
+                    if let Some((_, diverge)) = &init.diverge
+                        && expr_retains_structure(diverge)
+                    {
+                        return true;
+                    }
+                }
+            }
+            syn::Stmt::Item(_) | syn::Stmt::Macro(_) => return true,
+        }
+    }
+    false
+}
+
 /// Anti-unify the bodies of `left` (canonical, sliced from `left_src`) and `right`, which
 /// must already be strictly alpha-equivalent modulo literal tokens.
 pub(super) fn anti_unify(
@@ -879,6 +925,12 @@ pub(super) fn anti_unify_with_inferred(
                 .to_owned(),
         );
     }
+    if !body_retains_structure(&left.block.stmts) {
+        return Err(
+            "anti-unified body reduces to a trivial pass-through with no retained operations or control flow"
+                .to_owned(),
+        );
+    }
 
     let left_sites = HoleSites::of_block(&left.block);
     let right_sites = HoleSites::of_block(&right.block);
@@ -921,6 +973,12 @@ pub(super) fn anti_unify_expr_with_inferred(
     inferred_right: &BTreeMap<LiteralSpanKey, String>,
     extra_taken: &BTreeSet<String>,
 ) -> Result<AntiUnification, String> {
+    if !expr_retains_structure(left) {
+        return Err(
+            "anti-unified expression reduces to a trivial pass-through with no retained operations or control flow"
+                .to_owned(),
+        );
+    }
     let left_sites = HoleSites::of_expr(left);
     let right_sites = HoleSites::of_expr(right);
     let mut taken = extra_taken.clone();
@@ -2509,5 +2567,25 @@ mod tests {
         let used: BTreeSet<String> = ["f_shared".to_owned()].into();
         let planned: BTreeSet<String> = ["f_shared_1".to_owned()].into();
         assert_eq!(helper_name(&canon, &used, &planned), "f_shared_2");
+    }
+
+    #[test]
+    fn degenerate_identity_literal_passthroughs_are_rejected() {
+        let cases = [
+            "fn a() -> &'static str { \"x\" }\nfn b() -> &'static str { \"y\" }\n",
+            "fn a() -> &'static str { return \"x\"; }\nfn b() -> &'static str { return \"y\"; }\n",
+            "fn a() -> u64 { 1u64 }\nfn b() -> u64 { 2u64 }\n",
+            "fn a() -> bool { true }\nfn b() -> bool { false }\n",
+            "fn a() -> i32 { -1i32 }\nfn b() -> i32 { -2i32 }\n",
+            "fn a() -> &'static str { let s = \"x\"; s }\nfn b() -> &'static str { let t = \"y\"; t }\n",
+            "fn a() -> (&'static str, u8) { (\"x\", 1u8) }\nfn b() -> (&'static str, u8) { (\"y\", 2u8) }\n",
+        ];
+        for src in cases {
+            let err = unify(src, 4).unwrap_err();
+            assert!(
+                err.contains("trivial pass-through"),
+                "expected trivial pass-through rejection for `{src}`, got: {err}"
+            );
+        }
     }
 }

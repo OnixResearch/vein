@@ -31,14 +31,22 @@ use super::edits::{
 };
 use super::equivalence::{
     COPYABLE_FN_ATTRS, EquivalenceCheck, attr_name, check_strict_alpha_equivalence,
+    is_thin_delegation_block,
 };
-use super::methods::{method_view, module_items};
+use super::methods::{
+    block_body_token_count, is_trivial_field_getter_block, method_view, module_items,
+};
 use super::planner::build_delegation_call;
 use super::resolve::{FileImportEnv, PatternEnv, file_idents};
 use super::{FileEdit, FileEditKind};
 
 /// Most fields a shared method may touch before the extraction stops paying for itself.
 const MAX_SHARED_FIELDS: usize = 4;
+
+/// Minimum body leaf tokens (excluding the method signature) required before extracting a
+/// standalone cross-struct free field helper, preventing trivial 1-expression getters from
+/// producing wrapper bloat or recursive wrapper towers.
+const MIN_FIELD_HELPER_BODY_TOKENS: usize = 6;
 
 const PRIMITIVES: &[&str] = &[
     "bool", "char", "f32", "f64", "i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32",
@@ -920,6 +928,14 @@ fn method_pair<'f>(
         }
         EquivalenceCheck::NotEquivalent(why) => return Err(context(why)),
     }
+    if is_thin_delegation_block(&a.block) || is_thin_delegation_block(&b.block) {
+        return Err(context(
+            "method body is already a direct delegation call".to_owned(),
+        ));
+    }
+    if is_trivial_field_getter_block(&a.block) || is_trivial_field_getter_block(&b.block) {
+        return Err(context("method body is a trivial field getter".to_owned()));
+    }
     Ok(MethodPair {
         imp_a,
         a,
@@ -1372,6 +1388,13 @@ pub fn plan_cross_struct_field_helper(
         return Err(format!(
             "return type `{}` may borrow from `self`; a free helper with several reference parameters cannot elide that lifetime",
             ty.to_token_stream()
+        ));
+    }
+    let body_tokens = block_body_token_count(&pair.a.block);
+    if body_tokens < MIN_FIELD_HELPER_BODY_TOKENS {
+        return Err(format!(
+            "`{}::{method_a}` / `{}::{method_b}`: method body has only {body_tokens} tokens (minimum {MIN_FIELD_HELPER_BODY_TOKENS} required for a field helper)",
+            target.struct_a, target.struct_b
         ));
     }
 
@@ -2144,5 +2167,41 @@ impl WalkerB {
         assert!(
             plan_cross_struct_trait_extract(&target(&out_of_line, "A", "B"), &["f", "g"]).is_err()
         );
+    }
+
+    #[test]
+    fn trivial_getters_and_direct_delegation_wrappers_are_rejected() {
+        let s = "struct A { n: usize, p: Box<usize> }";
+        let t = "struct B { n: usize, p: Box<usize> }";
+        let helper_def = "fn f_shared(n: &usize) -> usize { *n }\n";
+        let cases = [
+            (
+                pair_src(s, t, "self.n", "(&self) -> usize"),
+                "trivial field getter",
+            ),
+            (
+                pair_src(s, t, "*self.p", "(&self) -> usize"),
+                "trivial field getter",
+            ),
+            (
+                pair_src(s, t, "&self.n", "(&self) -> &usize"),
+                "trivial field getter",
+            ),
+            (
+                format!(
+                    "{helper_def}{}",
+                    pair_src(s, t, "f_shared(&self.n)", "(&self) -> usize")
+                ),
+                "direct delegation call",
+            ),
+            (pair_src(s, t, "self.n + 1", "(&self) -> usize"), "minimum"),
+        ];
+        for (src, needle) in cases {
+            let err = helper_err(&src);
+            assert!(
+                err.contains(needle),
+                "expected `{needle}` in `{err}` for\n{src}"
+            );
+        }
     }
 }

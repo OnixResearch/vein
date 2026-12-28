@@ -605,6 +605,7 @@ fn create_shared_crate_scaffolds_pure_std_workspace_and_passes_cargo_check() {
         &target_dir,
         &[
             "--extract",
+            "--allow-additive",
             "--cross-crate",
             "--create-shared-crate",
             "--apply",
@@ -698,6 +699,7 @@ fn create_shared_crate_with_shared_local_path_dep_passes_cargo_check() {
         &target_dir,
         &[
             "--extract",
+            "--allow-additive",
             "--cross-crate",
             "--create-shared-crate",
             "--apply",

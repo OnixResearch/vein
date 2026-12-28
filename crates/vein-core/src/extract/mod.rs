@@ -107,7 +107,10 @@ pub use cross_struct::{
 };
 pub use diff::render_unified_diff;
 pub use diff_proof::synthesize_differential_test;
-pub use edits::{apply_file_edits, prune_unused_after_delegation};
+pub use edits::{
+    action_non_ws_byte_delta, apply_file_edits, count_non_ws_bytes, file_non_ws_bytes,
+    prune_unused_after_delegation,
+};
 pub(crate) use edits::{
     block_byte_span, first_nonempty_segment, first_sig_token_span, line_col_to_byte_offset,
     line_indent_at_offset, span_start_byte, strip_unused_mut_param_edits,
@@ -289,6 +292,17 @@ pub enum DepDelegationPolicy {
     Enabled,
 }
 
+/// Whether planned extractions must strictly reduce non-whitespace bytes across affected files.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ByteSavingsPolicy {
+    /// Reject any extraction whose post-edit non-whitespace bytes are `>=` pre-edit bytes.
+    RequireShrinkage,
+    /// Allow extractions that do not strictly reduce non-whitespace bytes.
+    #[default]
+    AllowAdditive,
+}
+
 /// Configuration for the layered extraction planner (no bare booleans).
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct ExtractConfig {
@@ -314,6 +328,8 @@ pub struct ExtractConfig {
     pub create_shared_crate: CreateSharedCratePolicy,
     #[serde(default)]
     pub delegate_to_deps: DepDelegationPolicy,
+    #[serde(default)]
+    pub byte_savings: ByteSavingsPolicy,
 }
 
 /// Kind of automatic extraction action.

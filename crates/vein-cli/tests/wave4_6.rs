@@ -94,7 +94,7 @@ fn assert_flag_enables_verified_extraction(
     let root = TempRoot::new("apply");
     let crate_dir = fixture_crate(&root, lib_rs);
     let crate_str = crate_dir.to_str().unwrap();
-    let base = ["--extract", "--min-tokens", min_tokens];
+    let base = ["--extract", "--allow-additive", "--min-tokens", min_tokens];
 
     let without = run_vein_json(&[&base[..], detect, &[crate_str]].concat());
     assert!(action_kinds(&without).is_empty(), "{without}");
