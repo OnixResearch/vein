@@ -648,10 +648,8 @@ pub(crate) fn evaluate_guard_in_memory(input: &GuardEvalInput<'_>) -> Result<Gua
                 || matches_explicit_pure_scope_path(&repo_qualified_path, input.pure_scope)
                 || matches_explicit_pure_scope_path(&raw_file_path, input.pure_scope);
             let dylint_shell_scopes = load_dylint_shell_scopes(&repo_root);
-            let is_declared_shell = !explicitly_forced_pure
-                && (is_shell_scope_path(&rel_path, &dylint_shell_scopes)
-                    || is_shell_scope_path(&repo_qualified_path, &dylint_shell_scopes)
-                    || is_shell_scope_path(&raw_file_path, &dylint_shell_scopes));
+            let is_declared_shell =
+                !explicitly_forced_pure && is_shell_scope_path(&rel_path, &dylint_shell_scopes);
             if !is_declared_shell
                 && (is_pure_scope_path(&rel_path, input.pure_scope)
                     || is_pure_scope_path(&repo_qualified_path, input.pure_scope)
@@ -1560,15 +1558,33 @@ fn check_guard_duplicates(ctx: &GuardDuplicateContext<'_>) -> (Vec<GuardFinding>
 fn load_dylint_shell_scopes(repo_root: &Path) -> Vec<String> {
     const MAX_DYLINT_BYTES: u64 = 256 * 1024;
     let dylint_path = repo_root.join("dylint.toml");
-    let Ok(meta) = std::fs::metadata(&dylint_path) else {
+    let Ok(meta) = std::fs::symlink_metadata(&dylint_path) else {
         return Vec::new();
     };
-    if !meta.is_file() || meta.len() > MAX_DYLINT_BYTES {
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_DYLINT_BYTES {
         return Vec::new();
     }
-    let Ok(text) = std::fs::read_to_string(&dylint_path) else {
+    let Ok(file) = crate::ca_store::open_options_no_follow()
+        .read(true)
+        .open(&dylint_path)
+    else {
         return Vec::new();
     };
+    let Ok(opened_meta) = file.metadata() else {
+        return Vec::new();
+    };
+    if !opened_meta.is_file() || opened_meta.len() > MAX_DYLINT_BYTES {
+        return Vec::new();
+    }
+    let mut text = String::new();
+    if file
+        .take(MAX_DYLINT_BYTES.saturating_add(1))
+        .read_to_string(&mut text)
+        .is_err()
+        || (text.len() as u64) > MAX_DYLINT_BYTES
+    {
+        return Vec::new();
+    }
     parse_dylint_shell_source_scopes(&text)
 }
 

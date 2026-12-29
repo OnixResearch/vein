@@ -1145,42 +1145,86 @@ fn format_external_tail(callee: &str, ext_witness: Option<&str>) -> String {
     }
 }
 
-/// Return `true` when `path` matches any explicit `shell_source_scopes` entry declared in
-/// `dylint.toml` (`[octet]`, `[slotcar]`, or `[tigerstyle]`).
-pub fn is_shell_scope_path(path: &str, shell_scopes: &[String]) -> bool {
-    let norm = normalize_rel_path(path);
-    for scope in shell_scopes {
-        let pat = normalize_rel_path(scope);
-        if pat.is_empty() {
-            continue;
+fn normalize_anchored_rel_path(raw: &str) -> Option<String> {
+    let replaced = raw.trim().replace('\\', "/");
+    let mut s = replaced.as_str();
+    loop {
+        let prev = s;
+        s = s.trim_start_matches('/');
+        while let Some(rest) = s.strip_prefix("./") {
+            s = rest;
         }
-        if matches_scope_pattern(&norm, &pat) {
+        if s == prev {
+            break;
+        }
+    }
+    s = s.trim_end_matches('/');
+    if s.is_empty() || s == "." {
+        return None;
+    }
+    if s.split('/')
+        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return None;
+    }
+    Some(s.to_owned())
+}
+
+fn clean_shell_scope_entry(scope: &str) -> Option<String> {
+    let clean = normalize_anchored_rel_path(scope)?;
+    if clean.contains('*') || clean.contains('?') {
+        return None;
+    }
+    Some(clean)
+}
+
+/// Return `true` when repo-relative `rel_path` strictly matches any anchored
+/// `shell_source_scopes` entry declared in `dylint.toml` (`[octet]`, `[slotcar]`, or
+/// `[tigerstyle]`).
+///
+/// Entries are strictly repo-root anchored exact file or directory prefixes (zero suffix
+/// matching, zero substring matching, zero globs, and zero `..` traversal segments).
+pub fn is_shell_scope_path(rel_path: &str, shell_scopes: &[String]) -> bool {
+    let Some(norm) = normalize_anchored_rel_path(rel_path) else {
+        return false;
+    };
+    for scope in shell_scopes {
+        let Some(clean) = clean_shell_scope_entry(scope) else {
+            continue;
+        };
+        if norm == clean
+            || norm
+                .strip_prefix(clean.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+        {
             return true;
         }
     }
     false
 }
 
-/// Pure parser for `shell_source_scopes` entries in `dylint.toml` text using Octet section
-/// precedence (`[octet]`, then `[slotcar]`, then `[tigerstyle]`).
+/// Pure parser for `shell_source_scopes` entries in `dylint.toml` text using single-winner
+/// Octet section precedence (`[octet]`, else `[slotcar]`, else `[tigerstyle]`).
 pub fn parse_dylint_shell_source_scopes(text: &str) -> Vec<String> {
     let Ok(doc) = text.parse::<toml::Table>() else {
         return Vec::new();
     };
-    for section in ["octet", "slotcar", "tigerstyle"] {
-        if let Some(table) = doc.get(section).and_then(toml::Value::as_table)
-            && let Some(items) = table.get("shell_source_scopes").and_then(toml::Value::as_array)
-        {
-            let scopes: Vec<String> = items
-                .iter()
-                .filter_map(|v| v.as_str().map(str::to_owned))
-                .collect();
-            if !scopes.is_empty() {
-                return scopes;
-            }
-        }
-    }
-    Vec::new()
+    let Some(table) = ["octet", "slotcar", "tigerstyle"]
+        .into_iter()
+        .find_map(|section| doc.get(section).and_then(toml::Value::as_table))
+    else {
+        return Vec::new();
+    };
+    let Some(items) = table
+        .get("shell_source_scopes")
+        .and_then(toml::Value::as_array)
+    else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_owned))
+        .collect()
 }
 
 /// Return `true` when `path` matches any caller-supplied `--pure-scope` prefix or glob pattern.
@@ -1538,11 +1582,117 @@ fn load_default(p: &str) -> String {
 
     #[test]
     fn dylint_shell_source_scopes_exempts_declared_adapters() {
-        let toml_text = "[octet]\nshell_source_scopes = [\n  \"crates/store-core/src/local_disk.rs\",\n  \"tools/net/src/main.rs\",\n]\n";
+        let toml_text = "[octet]\nshell_source_scopes = [\n  \"crates/store-core/src/local_disk.rs\",\n  \"tools/net/src/main.rs\",\n  \"./crates/store-core/src/adapters/\",\n]\n";
         let scopes = parse_dylint_shell_source_scopes(toml_text);
-        assert_eq!(scopes.len(), 2);
-        assert!(is_shell_scope_path("crates/store-core/src/local_disk.rs", &scopes));
-        assert!(!is_shell_scope_path("crates/store-core/src/merkle_world.rs", &scopes));
+        assert_eq!(scopes.len(), 3);
+        assert!(is_shell_scope_path(
+            "crates/store-core/src/local_disk.rs",
+            &scopes
+        ));
+        assert!(is_shell_scope_path(
+            "./crates/store-core/src/local_disk.rs",
+            &scopes
+        ));
+        assert!(!is_shell_scope_path(
+            "crates/store-core/src/merkle_world.rs",
+            &scopes
+        ));
         assert!(is_shell_scope_path("tools/net/src/main.rs", &scopes));
+        assert!(is_shell_scope_path(
+            "crates/store-core/src/adapters/disk.rs",
+            &scopes
+        ));
+        assert!(!is_shell_scope_path(
+            "crates/store-core/src/adapters2/disk.rs",
+            &scopes
+        ));
+        assert!(!is_shell_scope_path(
+            "other/crates/store-core/src/adapters/disk.rs",
+            &scopes
+        ));
+    }
+
+    #[test]
+    fn shell_scope_path_is_strictly_anchored_and_rejects_wildcards_dots_and_traversal() {
+        // Anchored check: `"src/main.rs"` MUST NOT match nested `"crates/noble-pcc-core/src/main.rs"`.
+        let anchored = vec!["src/main.rs".to_owned()];
+        assert!(is_shell_scope_path("src/main.rs", &anchored));
+        assert!(!is_shell_scope_path(
+            "crates/noble-pcc-core/src/main.rs",
+            &anchored
+        ));
+        assert!(!is_shell_scope_path("foo/src/main.rs", &anchored));
+
+        // Globs, root dot, empty, and traversal entries MUST all fail closed.
+        for bad in [
+            "**",
+            "*",
+            "crates/*/src",
+            "crates/foo?.rs",
+            ".",
+            "./",
+            "/",
+            "",
+            "   ",
+            "../foo",
+            "crates/../crates/noble-pcc-core/src/main.rs",
+            "..",
+        ] {
+            let bad_scopes = vec![bad.to_owned()];
+            assert!(
+                !is_shell_scope_path("crates/noble-pcc-core/src/main.rs", &bad_scopes),
+                "shell scope `{bad}` must be rejected fail-closed"
+            );
+            assert!(
+                !is_shell_scope_path("foo", &bad_scopes),
+                "shell scope `{bad}` must be rejected fail-closed"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_dylint_shell_source_scopes_enforces_single_winning_section() {
+        // `[octet]` present with omitted `shell_source_scopes` MUST NOT inherit `[slotcar]` or `[tigerstyle]`.
+        let omitted_octet = r#"
+[octet]
+max_lines = 400
+
+[slotcar]
+shell_source_scopes = ["crates/store-core/src/local_disk.rs"]
+
+[tigerstyle]
+shell_source_scopes = ["crates/store-core/src/legacy.rs"]
+"#;
+        assert!(parse_dylint_shell_source_scopes(omitted_octet).is_empty());
+
+        // `[octet]` present with explicit empty list MUST NOT fall through either.
+        let empty_octet = r#"
+[octet]
+shell_source_scopes = []
+
+[slotcar]
+shell_source_scopes = ["crates/store-core/src/local_disk.rs"]
+"#;
+        assert!(parse_dylint_shell_source_scopes(empty_octet).is_empty());
+
+        // `[slotcar]` winning section with omitted `shell_source_scopes` MUST NOT inherit `[tigerstyle]`.
+        let omitted_slotcar = r#"
+[slotcar]
+max_lines = 400
+
+[tigerstyle]
+shell_source_scopes = ["crates/store-core/src/legacy.rs"]
+"#;
+        assert!(parse_dylint_shell_source_scopes(omitted_slotcar).is_empty());
+
+        // When only `[slotcar]` is present, its scopes are returned.
+        let slotcar_only = r#"
+[slotcar]
+shell_source_scopes = ["crates/store-core/src/local_disk.rs"]
+"#;
+        assert_eq!(
+            parse_dylint_shell_source_scopes(slotcar_only),
+            vec!["crates/store-core/src/local_disk.rs".to_owned()]
+        );
     }
 }

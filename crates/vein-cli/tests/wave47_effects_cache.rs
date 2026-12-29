@@ -553,3 +553,109 @@ fn guard_and_mcp_surface_valence_proof_badges_and_effect_metadata() {
         "{sim_res:#}"
     );
 }
+
+#[test]
+fn guard_shell_source_scopes_anchored_and_rejects_symlinked_dylint_toml() {
+    let tmp = TempDir::new("shell-scopes-security");
+    let leaky_src = r#"pub fn read_disk(p: &str) -> Vec<u8> {
+    std::fs::read(p).unwrap_or_default()
+}
+"#;
+    // Place repo under a host ancestor named `host-shell-dir` so an unanchored or
+    // raw-path check would falsely exempt `crates/foo-core/src/lib.rs`.
+    let repo_root = tmp.path().join("host-shell-dir").join("my-repo");
+    fs::create_dir_all(repo_root.join("crates/foo-core/src")).expect("create core src");
+    fs::write(
+        repo_root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/foo-core\"]\n",
+    )
+    .expect("write workspace Cargo.toml");
+    fs::write(
+        repo_root.join("crates/foo-core/Cargo.toml"),
+        "[package]\nname = \"foo-core\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .expect("write member Cargo.toml");
+    let core_file = repo_root.join("crates/foo-core/src/lib.rs");
+    fs::write(&core_file, leaky_src).expect("write core lib.rs");
+
+    // 1. Ancestor dir name (`host-shell-dir`) and unanchored suffix (`src/lib.rs`) MUST NOT exempt.
+    fs::write(
+        repo_root.join("dylint.toml"),
+        "[octet]\nshell_source_scopes = [\"host-shell-dir\", \"src/lib.rs\", \"my-repo/crates/foo-core/src/lib.rs\"]\n",
+    )
+    .expect("write dylint.toml");
+    let out = run_vein(&[
+        "guard",
+        core_file.to_str().expect("utf8"),
+        "--repo",
+        repo_root.to_str().expect("utf8"),
+        "--fail-on-effect-leaks",
+        "--json",
+    ]);
+    assert!(
+        !out.status.success(),
+        "ancestor/suffix/repo-qualified shell_source_scopes must NOT exempt pure core:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).expect("parse json");
+    assert!(
+        report["effect_leak_count"].as_u64().unwrap_or(0) >= 1,
+        "{report:#}"
+    );
+
+    // 2. Exact anchored repo-relative path DOES exempt when dylint.toml is a regular file.
+    fs::write(
+        repo_root.join("dylint.toml"),
+        "[octet]\nshell_source_scopes = [\"crates/foo-core/src/lib.rs\"]\n",
+    )
+    .expect("write regular dylint.toml");
+    let exempt_out = run_vein(&[
+        "guard",
+        core_file.to_str().expect("utf8"),
+        "--repo",
+        repo_root.to_str().expect("utf8"),
+        "--fail-on-effect-leaks",
+        "--json",
+    ]);
+    assert!(
+        exempt_out.status.success(),
+        "anchored repo-relative shell_source_scopes must exempt declared adapter:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&exempt_out.stdout),
+        String::from_utf8_lossy(&exempt_out.stderr),
+    );
+
+    // 3. Symlinked dylint.toml MUST be rejected fail-closed (effect-leak still fires!).
+    #[cfg(unix)]
+    {
+        let external_dylint = tmp.path().join("external-dylint.toml");
+        fs::write(
+            &external_dylint,
+            "[octet]\nshell_source_scopes = [\"crates/foo-core/src/lib.rs\"]\n",
+        )
+        .expect("write external dylint.toml");
+        fs::remove_file(repo_root.join("dylint.toml")).expect("remove regular dylint.toml");
+        std::os::unix::fs::symlink(&external_dylint, repo_root.join("dylint.toml"))
+            .expect("symlink dylint.toml");
+        let symlink_out = run_vein(&[
+            "guard",
+            core_file.to_str().expect("utf8"),
+            "--repo",
+            repo_root.to_str().expect("utf8"),
+            "--fail-on-effect-leaks",
+            "--json",
+        ]);
+        assert!(
+            !symlink_out.status.success(),
+            "symlinked dylint.toml must be rejected fail-closed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&symlink_out.stdout),
+            String::from_utf8_lossy(&symlink_out.stderr),
+        );
+        let sym_report: serde_json::Value =
+            serde_json::from_slice(&symlink_out.stdout).expect("parse symlink json");
+        assert!(
+            sym_report["effect_leak_count"].as_u64().unwrap_or(0) >= 1,
+            "{sym_report:#}"
+        );
+    }
+}
