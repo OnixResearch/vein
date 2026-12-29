@@ -1145,13 +1145,47 @@ fn format_external_tail(callee: &str, ext_witness: Option<&str>) -> String {
     }
 }
 
-/// Return `true` when `path` falls inside an auto-detected `*-core/src/` (or `*_core/src/`)
-/// pure scope OR matches any caller-supplied `--pure-scope` prefix or glob pattern.
-pub fn is_pure_scope_path(path: &str, extra_scopes: &[String]) -> bool {
+/// Return `true` when `path` matches any explicit `shell_source_scopes` entry declared in
+/// `dylint.toml` (`[octet]`, `[slotcar]`, or `[tigerstyle]`).
+pub fn is_shell_scope_path(path: &str, shell_scopes: &[String]) -> bool {
     let norm = normalize_rel_path(path);
-    if is_auto_core_src_path(&norm) {
-        return true;
+    for scope in shell_scopes {
+        let pat = normalize_rel_path(scope);
+        if pat.is_empty() {
+            continue;
+        }
+        if matches_scope_pattern(&norm, &pat) {
+            return true;
+        }
     }
+    false
+}
+
+/// Pure parser for `shell_source_scopes` entries in `dylint.toml` text using Octet section
+/// precedence (`[octet]`, then `[slotcar]`, then `[tigerstyle]`).
+pub fn parse_dylint_shell_source_scopes(text: &str) -> Vec<String> {
+    let Ok(doc) = text.parse::<toml::Table>() else {
+        return Vec::new();
+    };
+    for section in ["octet", "slotcar", "tigerstyle"] {
+        if let Some(table) = doc.get(section).and_then(toml::Value::as_table)
+            && let Some(items) = table.get("shell_source_scopes").and_then(toml::Value::as_array)
+        {
+            let scopes: Vec<String> = items
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect();
+            if !scopes.is_empty() {
+                return scopes;
+            }
+        }
+    }
+    Vec::new()
+}
+
+/// Return `true` when `path` matches any caller-supplied `--pure-scope` prefix or glob pattern.
+pub fn matches_explicit_pure_scope_path(path: &str, extra_scopes: &[String]) -> bool {
+    let norm = normalize_rel_path(path);
     for scope in extra_scopes {
         let pat = normalize_rel_path(scope);
         if pat.is_empty() {
@@ -1162,6 +1196,16 @@ pub fn is_pure_scope_path(path: &str, extra_scopes: &[String]) -> bool {
         }
     }
     false
+}
+
+/// Return `true` when `path` falls inside an auto-detected `*-core/src/` (or `*_core/src/`)
+/// pure scope OR matches any caller-supplied `--pure-scope` prefix or glob pattern.
+pub fn is_pure_scope_path(path: &str, extra_scopes: &[String]) -> bool {
+    let norm = normalize_rel_path(path);
+    if is_auto_core_src_path(&norm) {
+        return true;
+    }
+    matches_explicit_pure_scope_path(path, extra_scopes)
 }
 
 fn is_auto_core_src_path(norm: &str) -> bool {
@@ -1490,5 +1534,15 @@ fn load_default(p: &str) -> String {
             "/repo/crates/kernel/src/eval.rs",
             &["crates/kernel/src/**".to_owned()]
         ));
+    }
+
+    #[test]
+    fn dylint_shell_source_scopes_exempts_declared_adapters() {
+        let toml_text = "[octet]\nshell_source_scopes = [\n  \"crates/store-core/src/local_disk.rs\",\n  \"tools/net/src/main.rs\",\n]\n";
+        let scopes = parse_dylint_shell_source_scopes(toml_text);
+        assert_eq!(scopes.len(), 2);
+        assert!(is_shell_scope_path("crates/store-core/src/local_disk.rs", &scopes));
+        assert!(!is_shell_scope_path("crates/store-core/src/merkle_world.rs", &scopes));
+        assert!(is_shell_scope_path("tools/net/src/main.rs", &scopes));
     }
 }

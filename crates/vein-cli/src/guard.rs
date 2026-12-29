@@ -27,6 +27,7 @@ use vein_core::algo_equiv::{group_indexed_algo_functions, index_algo_functions_i
 use vein_core::ca_store::CaArtifactKind;
 use vein_core::effect_index::{
     EffectMask, compute_transitive_effects, effect_names, extract_file_effects, is_pure_scope_path,
+    is_shell_scope_path, matches_explicit_pure_scope_path, parse_dylint_shell_source_scopes,
     suggest_onix_replacement,
 };
 use vein_core::extract::check_lean_proof_soundness_tokens;
@@ -639,12 +640,22 @@ pub(crate) fn evaluate_guard_in_memory(input: &GuardEvalInput<'_>) -> Result<Gua
             findings.extend(drift_findings);
             suppressed_count += drift_suppressed;
 
-            // 3. Fast direct + transitive effect-leak check for pure/core scopes (`*-core/src/` or `--pure-scope`).
+            // 3. Fast direct + transitive effect-leak check for pure/core scopes (`*-core/src/` or `--pure-scope`),
+            //    respecting hexagonal `shell_source_scopes` in `dylint.toml` unless explicitly forced via `--pure-scope`.
             let repo_qualified_path = format!("{repo_name}/{rel_path}");
             let raw_file_path = normalize_path_slashes(input.file);
-            if is_pure_scope_path(&rel_path, input.pure_scope)
-                || is_pure_scope_path(&repo_qualified_path, input.pure_scope)
-                || is_pure_scope_path(&raw_file_path, input.pure_scope)
+            let explicitly_forced_pure = matches_explicit_pure_scope_path(&rel_path, input.pure_scope)
+                || matches_explicit_pure_scope_path(&repo_qualified_path, input.pure_scope)
+                || matches_explicit_pure_scope_path(&raw_file_path, input.pure_scope);
+            let dylint_shell_scopes = load_dylint_shell_scopes(&repo_root);
+            let is_declared_shell = !explicitly_forced_pure
+                && (is_shell_scope_path(&rel_path, &dylint_shell_scopes)
+                    || is_shell_scope_path(&repo_qualified_path, &dylint_shell_scopes)
+                    || is_shell_scope_path(&raw_file_path, &dylint_shell_scopes));
+            if !is_declared_shell
+                && (is_pure_scope_path(&rel_path, input.pure_scope)
+                    || is_pure_scope_path(&repo_qualified_path, input.pure_scope)
+                    || is_pure_scope_path(&raw_file_path, input.pure_scope))
             {
                 let (effect_findings, effect_suppressed) = check_guard_effect_leaks(
                     &repo_name,
@@ -1544,6 +1555,21 @@ fn check_guard_duplicates(ctx: &GuardDuplicateContext<'_>) -> (Vec<GuardFinding>
     }
 
     (findings, suppressed)
+}
+
+fn load_dylint_shell_scopes(repo_root: &Path) -> Vec<String> {
+    const MAX_DYLINT_BYTES: u64 = 256 * 1024;
+    let dylint_path = repo_root.join("dylint.toml");
+    let Ok(meta) = std::fs::metadata(&dylint_path) else {
+        return Vec::new();
+    };
+    if !meta.is_file() || meta.len() > MAX_DYLINT_BYTES {
+        return Vec::new();
+    }
+    let Ok(text) = std::fs::read_to_string(&dylint_path) else {
+        return Vec::new();
+    };
+    parse_dylint_shell_source_scopes(&text)
 }
 
 fn check_guard_effect_leaks(

@@ -70,7 +70,8 @@ pub use crate::derive_convergence::{
 };
 pub use crate::effect_index::{
     EffectMask, FnEffectSummary, TransitiveEffectResult, compute_transitive_effects, effect_names,
-    extract_file_effects, extract_syn_file_effects, is_pure_scope_path, suggest_onix_replacement,
+    extract_file_effects, extract_syn_file_effects, is_pure_scope_path, is_shell_scope_path,
+    matches_explicit_pure_scope_path, parse_dylint_shell_source_scopes, suggest_onix_replacement,
 };
 pub use crate::fleet_index::{
     FLEET_INDEX_SCHEMA_VERSION, FleetCrateSummary, FleetExtractionMatch, FleetLeafEntry,
