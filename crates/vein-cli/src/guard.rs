@@ -61,6 +61,7 @@ use crate::ca_store::{
     resolve_ca_store_dir,
 };
 use crate::cache::DriftProbeCache;
+use crate::cas_proof_cache::{DiskCasProofCache, hash_current_executable, hash_file_blake3};
 use crate::walk::{WalkOptions, canonical_or_self, resolve_repo_name, walk_source_files};
 
 /// Schema version for `vein guard --json` reports.
@@ -730,6 +731,75 @@ fn absolutize_for_daemon(path: &Path) -> PathBuf {
     }
 }
 
+fn build_guard_cas_key_input(
+    args: &GuardArgs,
+) -> Result<
+    (
+        vein_core::ca_store::CaBlobDigest,
+        vein_core::ca_store::CaBlobDigest,
+        usize,
+    ),
+    String,
+> {
+    let mut sources = BTreeMap::new();
+    let target_hash = hash_file_blake3(&args.file)?;
+    let target_rel = args
+        .repo
+        .as_deref()
+        .and_then(|repo| args.file.strip_prefix(repo).ok())
+        .unwrap_or(&args.file)
+        .to_string_lossy()
+        .replace('\\', "/");
+    sources.insert(format!("target:{target_rel}"), target_hash);
+
+    if let Some(repo) = args.repo.as_deref() {
+        let languages = BTreeSet::from([SourceLanguage::Rust, SourceLanguage::Nickel]);
+        let walked = walk_source_files(
+            repo,
+            &WalkOptions {
+                include_tests: false,
+                excludes: Vec::new(),
+            },
+            &languages,
+        )?;
+        for (file, _) in walked {
+            let rel = file.rel_path.replace('\\', "/");
+            let full = repo.join(&file.rel_path);
+            if let Ok(digest) = hash_file_blake3(&full) {
+                sources.insert(rel, digest);
+            }
+        }
+    }
+
+    for (label, opt_path) in [
+        ("fleet_index", args.fleet_index.as_deref()),
+        ("mneme_decisions", args.mneme_decisions.as_deref()),
+        ("mneme_guards", args.mneme_guards.as_deref()),
+        ("valence_cache", args.valence_cache.as_deref()),
+    ] {
+        if let Some(path) = opt_path {
+            sources.insert(format!("aux:{label}"), hash_file_blake3(path)?);
+        }
+    }
+
+    let flags_summary = format!(
+        "no_mneme_guards={};verify_lean={};pure_scope={}",
+        args.no_mneme_guards,
+        args.verify_lean,
+        args.pure_scope.join(",")
+    );
+    sources.insert(
+        "flags:guard".to_owned(),
+        vein_core::ca_store::CaBlobDigest::from_bytes(flags_summary.as_bytes()),
+    );
+
+    let bin_hash = hash_current_executable()?;
+    let source_count = sources.len();
+    let input =
+        vein_core::cas_proof_cache::CasProofKeyInput::from_source_hashes(sources, bin_hash.clone());
+    Ok((input.compute_key(), bin_hash, source_count))
+}
+
 /// Execute `vein guard` with parsed [`GuardArgs`].
 pub fn run_guard(args: &GuardArgs) -> Result<(), String> {
     if args.stdin && args.fix {
@@ -805,6 +875,28 @@ pub fn run_guard(args: &GuardArgs) -> Result<(), String> {
         None
     };
 
+    let cas_cache = if !args.fix && !args.stdin {
+        DiskCasProofCache::from_env()
+    } else {
+        None
+    };
+    let cas_context = if report.is_none() {
+        cas_cache
+            .as_ref()
+            .and_then(|_| build_guard_cas_key_input(args).ok())
+    } else {
+        None
+    };
+    if report.is_none()
+        && let (Some(cache), Some((key, _bin_hash, _source_count))) = (&cas_cache, &cas_context)
+        && let vein_core::cas_proof_cache::CasLookupOutcome::Hit(record) = cache.lookup(key)
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&record.payload_json)
+        && let Ok(mut cached_report) = GuardReport::from_json(&val)
+    {
+        cached_report.file = args.file.display().to_string();
+        report = Some(cached_report);
+    }
+
     if report.is_none() {
         let ca_store = match resolve_ca_store_dir(args.ca_store.as_deref()) {
             Some(dir) => Some(CaDiskStore::open(dir)?),
@@ -832,7 +924,25 @@ pub fn run_guard(args: &GuardArgs) -> Result<(), String> {
             decisions: decisions.as_ref(),
             mneme_guards: mneme_guards.as_ref(),
         };
-        report = Some(evaluate_guard_in_memory(&eval_input)?);
+        let evaluated = evaluate_guard_in_memory(&eval_input)?;
+        if let (Some(cache), Some((key, bin_hash, source_count))) = (&cas_cache, &cas_context)
+            && let Ok(payload_json) = serde_json::to_string(&evaluated.to_json())
+        {
+            let verdict = if evaluated.findings.is_empty() {
+                vein_core::cas_proof_cache::CasProofVerdict::Passed
+            } else {
+                vein_core::cas_proof_cache::CasProofVerdict::Failed
+            };
+            let record = vein_core::cas_proof_cache::CasProofRecord::new(
+                key.clone(),
+                bin_hash.clone(),
+                *source_count,
+                verdict,
+                payload_json,
+            );
+            let _ = cache.store(&record);
+        }
+        report = Some(evaluated);
     }
 
     let Some(mut report) = report else {
@@ -1090,8 +1200,12 @@ pub(crate) fn default_mneme_guards_path() -> Option<PathBuf> {
 pub(crate) fn load_mneme_compiled_guards_strict(
     path: &Path,
 ) -> Result<CompiledMnemeGuardPack, String> {
-    let text = fs::read_to_string(path)
-        .map_err(|e| format!("failed to read Mneme compiled guards {}: {e}", path.display()))?;
+    let text = fs::read_to_string(path).map_err(|e| {
+        format!(
+            "failed to read Mneme compiled guards {}: {e}",
+            path.display()
+        )
+    })?;
     parse_mneme_compiled_guards_json(&text)
         .map_err(|e| format!("invalid Mneme compiled guards {}: {e}", path.display()))
 }

@@ -25,6 +25,7 @@
 
 mod ca_store;
 mod cache;
+mod cas_proof_cache;
 mod cli;
 mod daemon;
 mod deps;
