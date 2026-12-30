@@ -26,7 +26,12 @@ pub struct CaBlobDigest(String);
 impl CaBlobDigest {
     /// Compute the BLAKE3 digest of `bytes`.
     pub fn from_bytes(bytes: &[u8]) -> Self {
-        Self(blake3::hash(bytes).to_hex().to_string())
+        Self::from_hash(blake3::hash(bytes))
+    }
+
+    /// Construct a [`CaBlobDigest`] directly from a finalized [`blake3::Hash`].
+    pub fn from_hash(hash: blake3::Hash) -> Self {
+        Self(hash.to_hex().to_string())
     }
 
     /// Parse and validate a 64-character lowercase hexadecimal BLAKE3 digest.

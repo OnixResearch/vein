@@ -12,6 +12,7 @@ pub mod arch_seams;
 pub mod blocks;
 pub mod ca_store;
 pub mod cairn;
+pub mod cas_proof_cache;
 pub mod cluster;
 pub mod config;
 pub mod derive_convergence;
@@ -55,6 +56,10 @@ use crate::normalize::{FileExtraction, extract_syn_file};
 pub use crate::ca_store::{
     CA_STORE_MANIFEST_SCHEMA_V1, CaArtifactKind, CaBlobDigest, CaStoreRef, extraction_cache_key,
     verify_blob_bytes,
+};
+pub use crate::cas_proof_cache::{
+    CAS_PROOF_CACHE_SCHEMA_V1, CasLookupOutcome, CasProofKeyInput, CasProofRecord, CasProofVerdict,
+    cas_entry_rel_path, compute_proof_digest, parse_and_verify_record,
 };
 pub use crate::cluster::{SeamCategory, SeamCluster, StructuralTypeCluster, TypeMemberRef};
 pub use crate::derive_convergence::{
