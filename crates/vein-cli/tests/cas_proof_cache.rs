@@ -5,7 +5,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use vein_core::ca_store::CaBlobDigest;
 use vein_core::cas_proof_cache::{
-    CasLookupOutcome, CasProofKeyInput, CasProofRecord, parse_and_verify_record,
+    CAS_FORMAT_CA_BAO_16K_V1, CasLookupOutcome, CasProofKeyInput, CasProofRecord,
+    cas_entry_rel_path, compute_ca_bao_root_digest, parse_and_verify_record,
 };
 
 static NEXT_TEST_ID: AtomicU64 = AtomicU64::new(0);
@@ -81,6 +82,15 @@ fn vein_guard_cas_proof_cache_hit_miss_binary_change_and_tamper_fail_closed() {
     let stored_bytes = fs::read(&entry_path).expect("read CAS entry");
     let stored_record: CasProofRecord =
         serde_json::from_slice(&stored_bytes).expect("parse stored CasProofRecord");
+    assert_eq!(stored_record.cas_format, CAS_FORMAT_CA_BAO_16K_V1);
+    assert_eq!(
+        stored_record.payload_bao_root,
+        compute_ca_bao_root_digest(stored_record.payload_json.as_bytes())
+    );
+    assert_eq!(
+        entry_path,
+        cas_dir.join(cas_entry_rel_path(&stored_record.cache_key))
+    );
     assert_eq!(
         parse_and_verify_record(&stored_record.cache_key, &stored_bytes),
         CasLookupOutcome::Hit(stored_record.clone())
