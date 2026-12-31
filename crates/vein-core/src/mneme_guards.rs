@@ -191,7 +191,22 @@ pub fn evaluate_compiled_mneme_guards(
                 eval_weaker_drift_rule(rule, file_path, &mut views, &mut violations, &mut seen);
             }
             "kamacite_contract_tightening" => {
-                eval_kamacite_contract_rule(rule, file_path, &mut views, &mut violations, &mut seen);
+                eval_kamacite_contract_rule(
+                    rule,
+                    file_path,
+                    &mut views,
+                    &mut violations,
+                    &mut seen,
+                );
+            }
+            "deprecated_classical_crypto" => {
+                crate::pqc_guard::eval_deprecated_classical_crypto_rule(
+                    rule,
+                    file_path,
+                    source,
+                    &mut violations,
+                    &mut seen,
+                );
             }
             _ => {}
         }
@@ -590,8 +605,9 @@ fn scan_rust_non_code(bytes: &[u8], start: usize) -> Option<(RustTokenKind, usiz
             RustTokenKind::StringLiteral,
             scan_quoted_string_end(bytes, start),
         )),
-        b'\'' => scan_rust_char_literal_end(bytes, start)
-            .map(|end| (RustTokenKind::CharLiteral, end)),
+        b'\'' => {
+            scan_rust_char_literal_end(bytes, start).map(|end| (RustTokenKind::CharLiteral, end))
+        }
         b'r' if is_rust_ident_boundary(bytes, start) => {
             scan_rust_raw_string_end(bytes, start.saturating_add(1))
                 .map(|end| (RustTokenKind::StringLiteral, end))
@@ -759,7 +775,7 @@ fn push_blanked_preserving_newlines(slice: &[u8], out: &mut Vec<u8>) {
     }
 }
 
-fn sanitize_rust_source(source: &str, strip_cfg_test: bool) -> String {
+pub(crate) fn sanitize_rust_source(source: &str, strip_cfg_test: bool) -> String {
     let no_comments = strip_rust_comments(source);
     if strip_cfg_test {
         strip_rust_cfg_test_blocks(&no_comments)
@@ -784,7 +800,7 @@ fn strip_rust_comments(source: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|_| source.to_owned())
 }
 
-fn blank_rust_string_interiors(source: &str) -> String {
+pub(crate) fn blank_rust_string_interiors(source: &str) -> String {
     let bytes = source.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     for token in RustLexer::new(bytes) {
@@ -1028,7 +1044,7 @@ fn scan_nickel_multiline_string_end(bytes: &[u8], after_m: usize) -> Option<usiz
     Some(bytes.len())
 }
 
-fn sanitize_nickel_source(source: &str) -> String {
+pub(crate) fn sanitize_nickel_source(source: &str) -> String {
     let bytes = source.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     for token in NickelLexer::new(bytes) {
@@ -1400,7 +1416,11 @@ mod tests {
 }
 ";
         let hits = evaluate_compiled_mneme_guards(&pack, "crates/demo/src/lib.rs", src);
-        assert_eq!(hits.len(), 1, "expected only non-comment non-test hit: {hits:?}");
+        assert_eq!(
+            hits.len(),
+            1,
+            "expected only non-comment non-test hit: {hits:?}"
+        );
         assert_eq!(hits[0].line, 3);
         assert!(hits[0].is_error());
         assert_eq!(
@@ -1451,7 +1471,8 @@ mod tests {
         let good_rs = "pub fn is_blake3_hex(s: &str) -> bool { s.len() == 64 && s.bytes().all(|b| b.is_ascii_lowercase()) }\n";
         assert!(evaluate_compiled_mneme_guards(&pack, "src/id.rs", good_rs).is_empty());
 
-        let bad_ncl = "let Blake3Hex = fun label value => std.string.length value >= 8 in\nBlake3Hex\n";
+        let bad_ncl =
+            "let Blake3Hex = fun label value => std.string.length value >= 8 in\nBlake3Hex\n";
         let ncl_hits = evaluate_compiled_mneme_guards(&pack, "contracts/id.ncl", bad_ncl);
         assert_eq!(ncl_hits.len(), 1, "{ncl_hits:?}");
         assert!(ncl_hits[0].matched_pattern.contains("min_len >= 64"));
@@ -1459,7 +1480,10 @@ mod tests {
 
     #[test]
     fn matches_scope_glob_wildcards() {
-        assert!(matches_scope_glob("crates/a/b/src/lib.rs", "crates/**/src/*.rs"));
+        assert!(matches_scope_glob(
+            "crates/a/b/src/lib.rs",
+            "crates/**/src/*.rs"
+        ));
         assert!(matches_scope_glob("./src/lib.rs", "**/*.rs"));
         assert!(matches_scope_glob("src/lib.rs", "*.rs"));
         assert!(!matches_scope_glob("src/lib.ncl", "**/*.rs"));
@@ -1640,7 +1664,11 @@ pub fn warn_user() {
             "}\n",
         );
         let hits = evaluate_compiled_mneme_guards(&pack, "src/digest.rs", src);
-        assert_eq!(hits.len(), 1, "should find real fn on line 3 only: {hits:?}");
+        assert_eq!(
+            hits.len(),
+            1,
+            "should find real fn on line 3 only: {hits:?}"
+        );
         assert_eq!(hits[0].line, 3);
     }
 
