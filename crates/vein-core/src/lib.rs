@@ -59,8 +59,10 @@ pub use crate::ca_store::{
     verify_blob_bytes,
 };
 pub use crate::cas_proof_cache::{
-    CAS_PROOF_CACHE_SCHEMA_V1, CasLookupOutcome, CasProofKeyInput, CasProofRecord, CasProofVerdict,
-    cas_entry_rel_path, compute_proof_digest, parse_and_verify_record,
+    CA_BAO_CHUNK_GROUP_SIZE, CAS_FORMAT_CA_BAO_16K_V1, CAS_PROOF_CACHE_SCHEMA_V1, CasLookupOutcome,
+    CasProofDigestInput, CasProofKeyInput, CasProofRecord, CasProofVerdict,
+    EMPTY_CA_BAO_ROOT_BLAKE3, cas_entry_rel_path, compute_ca_bao_root_digest, compute_proof_digest,
+    parse_and_verify_record,
 };
 pub use crate::cluster::{SeamCategory, SeamCluster, StructuralTypeCluster, TypeMemberRef};
 pub use crate::derive_convergence::{

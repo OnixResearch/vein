@@ -82,6 +82,34 @@ fn hash_source_files(
     Ok(hashes)
 }
 
+/// Check `path` via `symlink_metadata` without following symlinks.
+///
+/// Returns `Ok(false)` if `path` does not exist, `Ok(true)` if it exists with the expected file
+/// type (`expect_dir == true` -> directory, `false` -> regular file), and `Err(...)` if it is a
+/// symlink, unexpected file type, or cannot be statted.
+fn verify_non_symlink_path(path: &Path, expect_dir: bool) -> Result<bool, String> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(err) => {
+            return Err(format!("failed to stat CAS path {}: {err}", path.display()));
+        }
+    };
+    if meta.file_type().is_symlink() {
+        return Err(format!("refusing symlinked CAS path {}", path.display()));
+    }
+    if expect_dir && !meta.is_dir() {
+        return Err(format!(
+            "refusing non-directory CAS path {}",
+            path.display()
+        ));
+    }
+    if !expect_dir && !meta.is_file() {
+        return Err(format!("refusing non-regular CAS entry {}", path.display()));
+    }
+    Ok(true)
+}
+
 /// Disk-backed BLAKE3 Content-Addressed Proof Cache.
 #[derive(Debug, Clone)]
 pub struct DiskCasProofCache {
@@ -104,29 +132,30 @@ impl DiskCasProofCache {
         self.root.join(cas_entry_rel_path(key))
     }
 
-    /// Look up `key` and verify its `proof_digest` fail-closed.
+    /// Look up `key` and verify its `payload_bao_root` and `proof_digest` fail-closed.
     ///
     /// - Missing file -> [`CasLookupOutcome::Miss`]
-    /// - Symlink, oversized file, I/O error, malformed JSON, schema/key mismatch, or 1-byte tamper
-    ///   -> [`CasLookupOutcome::Tampered`] (never a false HIT).
+    /// - Symlink (root, shard dir, or entry), oversized file, I/O error, malformed JSON,
+    ///   schema/format/key mismatch, or 1-byte tamper -> [`CasLookupOutcome::Tampered`]
+    ///   (never a false HIT).
     pub fn lookup(&self, key: &CaBlobDigest) -> CasLookupOutcome {
+        match verify_non_symlink_path(&self.root, true) {
+            Ok(false) => return CasLookupOutcome::Miss,
+            Ok(true) => {}
+            Err(reason) => return CasLookupOutcome::Tampered { reason },
+        }
         let path = self.entry_path(key);
-        let meta = match fs::symlink_metadata(&path) {
-            Ok(meta) => meta,
-            Err(err) if err.kind() == ErrorKind::NotFound => return CasLookupOutcome::Miss,
-            Err(err) => {
-                return CasLookupOutcome::Tampered {
-                    reason: format!("failed to stat CAS entry {}: {err}", path.display()),
-                };
+        if let Some(parent) = path.parent() {
+            match verify_non_symlink_path(parent, true) {
+                Ok(false) => return CasLookupOutcome::Miss,
+                Ok(true) => {}
+                Err(reason) => return CasLookupOutcome::Tampered { reason },
             }
-        };
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return CasLookupOutcome::Tampered {
-                reason: format!(
-                    "refusing non-regular or symlinked CAS entry {}",
-                    path.display()
-                ),
-            };
+        }
+        match verify_non_symlink_path(&path, false) {
+            Ok(false) => return CasLookupOutcome::Miss,
+            Ok(true) => {}
+            Err(reason) => return CasLookupOutcome::Tampered { reason },
         }
         let file = match File::open(&path) {
             Ok(file) => file,
@@ -165,6 +194,7 @@ impl DiskCasProofCache {
     /// Atomically persist a verified [`CasProofRecord`] into the cache directory.
     pub fn store(&self, record: &CasProofRecord) -> Result<PathBuf, String> {
         record.verify_integrity(&record.cache_key)?;
+        verify_non_symlink_path(&self.root, true)?;
         let final_path = self.entry_path(&record.cache_key);
         let parent = final_path.parent().ok_or_else(|| {
             format!(
@@ -172,12 +202,16 @@ impl DiskCasProofCache {
                 final_path.display()
             )
         })?;
+        verify_non_symlink_path(parent, true)?;
         fs::create_dir_all(parent).map_err(|err| {
             format!(
                 "failed to create CAS shard directory {}: {err}",
                 parent.display()
             )
         })?;
+        verify_non_symlink_path(&self.root, true)?;
+        verify_non_symlink_path(parent, true)?;
+        verify_non_symlink_path(&final_path, false)?;
 
         let serialized = serde_json::to_vec_pretty(record)
             .map_err(|err| format!("failed to serialize CAS proof record: {err}"))?;
@@ -306,5 +340,82 @@ mod tests {
 
         let _ = fs::remove_dir_all(&cas_dir);
         let _ = fs::remove_dir_all(&src_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn disk_cache_rejects_symlinks_at_root_shard_and_entry_fail_closed() {
+        use std::os::unix::fs::symlink;
+
+        let base = unique_temp_dir("symlink");
+        let outside = base.join("outside");
+        fs::create_dir_all(&outside).expect("create outside dir");
+        let outside_file = outside.join("victim.json");
+        fs::write(&outside_file, b"{}").expect("write outside file");
+
+        let bin = CaBlobDigest::from_bytes(b"vein-binary-symlink");
+        let key = CasProofKeyInput::from_raw_sources(
+            [("src/lib.rs", b"pub fn s() -> u8 { 1 }\n".as_slice())],
+            bin.clone(),
+        )
+        .compute_key();
+        let record = CasProofRecord::new(
+            key.clone(),
+            bin,
+            1,
+            vein_core::cas_proof_cache::CasProofVerdict::Passed,
+            r#"{"findings":[]}"#.to_owned(),
+        );
+
+        // 1. Symlinked CAS root -> rejected on store and lookup.
+        let root_link = base.join("cas-root-link");
+        symlink(&outside, &root_link).expect("symlink root");
+        let root_cache = DiskCasProofCache::new(root_link);
+        assert!(
+            root_cache
+                .store(&record)
+                .expect_err("symlink root store must fail")
+                .contains("symlinked")
+        );
+        assert!(matches!(
+            root_cache.lookup(&key),
+            CasLookupOutcome::Tampered { reason } if reason.contains("symlinked")
+        ));
+
+        // 2. Symlinked shard directory `<root>/<2-hex>` -> rejected on store and lookup.
+        let cas_shard = base.join("cas-shard");
+        fs::create_dir_all(&cas_shard).expect("create cas-shard");
+        let shard_prefix = &key.as_str()[..2];
+        symlink(&outside, cas_shard.join(shard_prefix)).expect("symlink shard");
+        let shard_cache = DiskCasProofCache::new(cas_shard);
+        assert!(
+            shard_cache
+                .store(&record)
+                .expect_err("symlink shard store must fail")
+                .contains("symlinked")
+        );
+        assert!(matches!(
+            shard_cache.lookup(&key),
+            CasLookupOutcome::Tampered { reason } if reason.contains("symlinked")
+        ));
+
+        // 3. Symlinked entry `<root>/<2-hex>/<64-hex>.json` -> rejected on store and lookup.
+        let cas_entry = base.join("cas-entry");
+        let entry_path = cas_entry.join(cas_entry_rel_path(&key));
+        fs::create_dir_all(entry_path.parent().expect("shard parent")).expect("create shard dir");
+        symlink(&outside_file, &entry_path).expect("symlink entry");
+        let entry_cache = DiskCasProofCache::new(cas_entry);
+        assert!(
+            entry_cache
+                .store(&record)
+                .expect_err("symlink entry store must fail")
+                .contains("symlinked")
+        );
+        assert!(matches!(
+            entry_cache.lookup(&key),
+            CasLookupOutcome::Tampered { reason } if reason.contains("symlinked")
+        ));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
