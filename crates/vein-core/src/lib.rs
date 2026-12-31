@@ -31,6 +31,7 @@ pub mod nickel_drift;
 pub mod nickel_rust_equiv;
 pub mod normalize;
 pub mod octet_api;
+pub mod pqc_guard;
 pub mod ratchet;
 pub mod sarif;
 pub mod schema_drift;
@@ -94,6 +95,12 @@ pub use crate::nickel_drift::{
     find_nickel_contract_drifts,
 };
 pub use crate::normalize::{TypeDecl, TypeDeclKind, UnitKind, Visibility};
+pub use crate::pqc_guard::{
+    DEPRECATED_CLASSICAL_CRYPTO_KIND, DEPRECATED_CLASSICAL_CRYPTO_RULE_ID,
+    DeprecatedCryptoCategory, PQC_INTEROP_QUARANTINE_MARKER,
+    builtin_deprecated_classical_crypto_rule, builtin_pqc_guard_pack,
+    evaluate_deprecated_classical_crypto, is_cargo_manifest_path, is_interop_quarantine_path,
+};
 pub use crate::sarif::render_rust_nickel_drift_sarif;
 pub use crate::store_promotions::{
     RECOMMENDED_ACTION_PROMOTE_STORE_NODE, STORE_PROMOTIONS_SCHEMA_V1, StorePromotionCandidate,

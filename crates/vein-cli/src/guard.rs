@@ -46,6 +46,9 @@ use vein_core::normalize::UnitKind;
 use vein_core::octet_api::{
     OctetSeamCheckConfig, OctetSeamDiagnostic, check_sources_against_fleet_index,
 };
+use vein_core::pqc_guard::{
+    DEPRECATED_CLASSICAL_CRYPTO_KIND, builtin_pqc_guard_pack, is_cargo_manifest_path,
+};
 use vein_core::semantic_drift::{
     DriftCandidate, DriftConfidenceInput, DriftRelation, DriftSite, RustDriftRepairPlan,
     SemanticDriftConfig, SemanticDriftFinding, classify_drift_probes, drift_probe_fingerprint,
@@ -543,6 +546,7 @@ pub(crate) struct GuardEvalInput<'a> {
     pub drift_probes: Option<&'a DriftProbeCache>,
     pub decisions: Option<&'a MnemeDecisionFilter>,
     pub mneme_guards: Option<&'a CompiledMnemeGuardPack>,
+    pub include_builtin_guards: bool,
 }
 
 /// Evaluate all `vein guard` checks (duplicate fleet primitives, weaker semantic drift,
@@ -560,7 +564,9 @@ pub(crate) fn evaluate_guard_in_memory(input: &GuardEvalInput<'_>) -> Result<Gua
         }
     }
 
-    let Some(lang) = guard_supported_language(input.file) else {
+    let lang = guard_supported_language(input.file);
+    let is_cargo = is_cargo_manifest_path(&file_display);
+    if lang.is_none() && !is_cargo {
         return Ok(GuardReport {
             schema_version: GUARD_SCHEMA_VERSION,
             mode: "guard",
@@ -575,7 +581,7 @@ pub(crate) fn evaluate_guard_in_memory(input: &GuardEvalInput<'_>) -> Result<Gua
             applied_fixes: None,
             applied_fix_details: None,
         });
-    };
+    }
 
     let source: Cow<'_, str> = match input.source {
         Some(src) => Cow::Borrowed(src),
@@ -607,87 +613,108 @@ pub(crate) fn evaluate_guard_in_memory(input: &GuardEvalInput<'_>) -> Result<Gua
     let mut findings = Vec::new();
     let mut suppressed_count = 0usize;
 
-    // 1. Fast duplicate-primitive check against FleetLeafIndex.
-    if let Some(index) = input.fleet_index {
-        let dup_ctx = GuardDuplicateContext {
-            lang,
-            repo_name: &repo_name,
-            rel_path: &rel_path,
-            source: &source,
-            index,
-            decisions: input.decisions,
-            valence_cache: input.valence_cache,
-        };
-        let (dup_findings, dup_suppressed) = check_guard_duplicates(&dup_ctx);
-        findings.extend(dup_findings);
-        suppressed_count += dup_suppressed;
-    }
-
-    // 2. Fast weaker semantic-drift check against enclosing repo, FleetLeafIndex, or Nickel baselines.
-    match lang {
-        SourceLanguage::Rust => {
-            let drift_ctx = GuardDriftContext {
-                repo_root: &repo_root,
+    if let Some(lang) = lang {
+        // 1. Fast duplicate-primitive check against FleetLeafIndex.
+        if let Some(index) = input.fleet_index {
+            let dup_ctx = GuardDuplicateContext {
+                lang,
                 repo_name: &repo_name,
                 rel_path: &rel_path,
                 source: &source,
-                verify_lean: input.verify_lean,
-                fleet_index: input.fleet_index,
-                drift_probes: input.drift_probes,
+                index,
                 decisions: input.decisions,
                 valence_cache: input.valence_cache,
             };
-            let (drift_findings, drift_suppressed) = check_guard_weaker_drift(&drift_ctx)?;
-            findings.extend(drift_findings);
-            suppressed_count += drift_suppressed;
+            let (dup_findings, dup_suppressed) = check_guard_duplicates(&dup_ctx);
+            findings.extend(dup_findings);
+            suppressed_count += dup_suppressed;
+        }
 
-            // 3. Fast direct + transitive effect-leak check for pure/core scopes (`*-core/src/` or `--pure-scope`),
-            //    respecting hexagonal `shell_source_scopes` in `dylint.toml` unless explicitly forced via `--pure-scope`.
-            let repo_qualified_path = format!("{repo_name}/{rel_path}");
-            let raw_file_path = normalize_path_slashes(input.file);
-            let explicitly_forced_pure = matches_explicit_pure_scope_path(&rel_path, input.pure_scope)
-                || matches_explicit_pure_scope_path(&repo_qualified_path, input.pure_scope)
-                || matches_explicit_pure_scope_path(&raw_file_path, input.pure_scope);
-            let dylint_shell_scopes = load_dylint_shell_scopes(&repo_root);
-            let is_declared_shell =
-                !explicitly_forced_pure && is_shell_scope_path(&rel_path, &dylint_shell_scopes);
-            if !is_declared_shell
-                && (is_pure_scope_path(&rel_path, input.pure_scope)
-                    || is_pure_scope_path(&repo_qualified_path, input.pure_scope)
-                    || is_pure_scope_path(&raw_file_path, input.pure_scope))
-            {
-                let (effect_findings, effect_suppressed) = check_guard_effect_leaks(
+        // 2. Fast weaker semantic-drift check against enclosing repo, FleetLeafIndex, or Nickel baselines.
+        match lang {
+            SourceLanguage::Rust => {
+                let drift_ctx = GuardDriftContext {
+                    repo_root: &repo_root,
+                    repo_name: &repo_name,
+                    rel_path: &rel_path,
+                    source: &source,
+                    verify_lean: input.verify_lean,
+                    fleet_index: input.fleet_index,
+                    drift_probes: input.drift_probes,
+                    decisions: input.decisions,
+                    valence_cache: input.valence_cache,
+                };
+                let (drift_findings, drift_suppressed) = check_guard_weaker_drift(&drift_ctx)?;
+                findings.extend(drift_findings);
+                suppressed_count += drift_suppressed;
+
+                // 3. Fast direct + transitive effect-leak check for pure/core scopes (`*-core/src/` or `--pure-scope`),
+                //    respecting hexagonal `shell_source_scopes` in `dylint.toml` unless explicitly forced via `--pure-scope`.
+                let repo_qualified_path = format!("{repo_name}/{rel_path}");
+                let raw_file_path = normalize_path_slashes(input.file);
+                let explicitly_forced_pure =
+                    matches_explicit_pure_scope_path(&rel_path, input.pure_scope)
+                        || matches_explicit_pure_scope_path(&repo_qualified_path, input.pure_scope)
+                        || matches_explicit_pure_scope_path(&raw_file_path, input.pure_scope);
+                let dylint_shell_scopes = load_dylint_shell_scopes(&repo_root);
+                let is_declared_shell =
+                    !explicitly_forced_pure && is_shell_scope_path(&rel_path, &dylint_shell_scopes);
+                if !is_declared_shell
+                    && (is_pure_scope_path(&rel_path, input.pure_scope)
+                        || is_pure_scope_path(&repo_qualified_path, input.pure_scope)
+                        || is_pure_scope_path(&raw_file_path, input.pure_scope))
+                {
+                    let (effect_findings, effect_suppressed) = check_guard_effect_leaks(
+                        &repo_name,
+                        &rel_path,
+                        &source,
+                        input.fleet_index,
+                        input.external_effects,
+                        input.decisions,
+                    );
+                    findings.extend(effect_findings);
+                    suppressed_count += effect_suppressed;
+                }
+            }
+            SourceLanguage::Nickel => {
+                let (ncl_findings, ncl_suppressed) = check_guard_nickel_weaker_drift(
+                    &repo_root,
                     &repo_name,
                     &rel_path,
                     &source,
-                    input.fleet_index,
-                    input.external_effects,
                     input.decisions,
-                );
-                findings.extend(effect_findings);
-                suppressed_count += effect_suppressed;
+                )?;
+                findings.extend(ncl_findings);
+                suppressed_count += ncl_suppressed;
             }
+            _ => {}
         }
-        SourceLanguage::Nickel => {
-            let (ncl_findings, ncl_suppressed) = check_guard_nickel_weaker_drift(
-                &repo_root,
-                &repo_name,
-                &rel_path,
-                &source,
-                input.decisions,
-            )?;
-            findings.extend(ncl_findings);
-            suppressed_count += ncl_suppressed;
-        }
-        _ => {}
     }
 
-    // 4. Fast (<5ms) compiled Mneme epistemic guards (`mneme-compiled-guards.v1`).
+    // 4. Fast (<5ms) compiled Mneme epistemic guards (`mneme-compiled-guards.v1`) and built-in
+    //    CNSA 2.0 / USG Article 4687735 `deprecated_classical_crypto` guard.
     if let Some(pack) = input.mneme_guards {
         let (mneme_findings, mneme_suppressed) =
             check_guard_mneme_compiled(&repo_name, &rel_path, &source, pack, input.decisions);
         findings.extend(mneme_findings);
         suppressed_count += mneme_suppressed;
+    }
+    let pack_defines_pqc_guard = input.mneme_guards.is_some_and(|pack| {
+        pack.rules
+            .iter()
+            .any(|rule| rule.kind == DEPRECATED_CLASSICAL_CRYPTO_KIND)
+    });
+    if input.include_builtin_guards && !pack_defines_pqc_guard {
+        let builtin_pack = builtin_pqc_guard_pack();
+        let (pqc_findings, pqc_suppressed) = check_guard_mneme_compiled(
+            &repo_name,
+            &rel_path,
+            &source,
+            &builtin_pack,
+            input.decisions,
+        );
+        findings.extend(pqc_findings);
+        suppressed_count += pqc_suppressed;
     }
 
     let duplicate_count = findings
@@ -923,6 +950,7 @@ pub fn run_guard(args: &GuardArgs) -> Result<(), String> {
             drift_probes: drift_probes.as_ref(),
             decisions: decisions.as_ref(),
             mneme_guards: mneme_guards.as_ref(),
+            include_builtin_guards: !args.no_mneme_guards,
         };
         let evaluated = evaluate_guard_in_memory(&eval_input)?;
         if let (Some(cache), Some((key, bin_hash, source_count))) = (&cas_cache, &cas_context)

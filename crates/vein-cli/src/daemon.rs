@@ -727,6 +727,7 @@ impl DaemonState {
             drift_probes: self.drift_probes.get(),
             decisions: self.mneme_decisions.get(),
             mneme_guards: self.mneme_guards.get(),
+            include_builtin_guards: true,
         };
 
         match evaluate_guard_in_memory(&eval_input) {

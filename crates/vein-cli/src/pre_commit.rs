@@ -338,12 +338,8 @@ pub(crate) fn merge_hook_content(existing: Option<&str>, block: &str) -> String 
 fn install_hook(repo_root: &Path, args: &PreCommitArgs) -> Result<(), String> {
     let hook_path = resolve_hook_path(repo_root)?;
     if let Some(parent) = hook_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| {
-            format!(
-                "failed to create hooks directory {}: {e}",
-                parent.display()
-            )
-        })?;
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create hooks directory {}: {e}", parent.display()))?;
     }
     let existing = if hook_path.exists() {
         Some(
@@ -790,6 +786,7 @@ impl<'a> PreCommitEvaluator<'a> {
             drift_probes: None,
             decisions: self.decisions.as_ref(),
             mneme_guards: self.mneme_guards.as_ref(),
+            include_builtin_guards: !self.args.no_mneme_guards,
         };
         Ok((evaluate_guard_in_memory(&eval_input)?, false))
     }
@@ -820,10 +817,9 @@ fn finding_remediation_action(finding: &GuardFinding) -> String {
         return repair.description.clone();
     }
     match finding.kind.as_str() {
-        "effect-leak" => finding
-            .onix_replacement_hint
-            .clone()
-            .unwrap_or_else(|| "extract impure I/O or ambient effect out of pure-core scope".to_owned()),
+        "effect-leak" => finding.onix_replacement_hint.clone().unwrap_or_else(|| {
+            "extract impure I/O or ambient effect out of pure-core scope".to_owned()
+        }),
         "duplicate-primitive" => finding
             .canonical_import
             .as_ref()
@@ -876,7 +872,10 @@ fn enrich_file_report_json(rel: &str, rep: &GuardReport) -> serde_json::Value {
     let mut v = rep.to_json();
     if let Some(obj) = v.as_object_mut() {
         obj.insert("rel_path".to_owned(), serde_json::json!(rel));
-        if let Some(arr) = obj.get_mut("findings").and_then(serde_json::Value::as_array_mut) {
+        if let Some(arr) = obj
+            .get_mut("findings")
+            .and_then(serde_json::Value::as_array_mut)
+        {
             for (finding_val, finding) in arr.iter_mut().zip(&rep.findings) {
                 if let Some(fobj) = finding_val.as_object_mut() {
                     let fix_command = finding_auto_fix_command(finding);
@@ -909,7 +908,10 @@ pub fn run_pre_commit(args: &PreCommitArgs) -> Result<(), String> {
     let staged_paths = list_staged_files(&repo_root)?;
     let supported_paths: Vec<String> = staged_paths
         .into_iter()
-        .filter(|rel| guard_supported_language(Path::new(rel)).is_some())
+        .filter(|rel| {
+            guard_supported_language(Path::new(rel)).is_some()
+                || vein_core::pqc_guard::is_cargo_manifest_path(rel)
+        })
         .collect();
 
     if supported_paths.is_empty() {
@@ -955,7 +957,8 @@ pub fn run_pre_commit(args: &PreCommitArgs) -> Result<(), String> {
             continue;
         };
         let abs_file = repo_root.join(rel_path);
-        let (mut report, mut file_used_daemon) = evaluator.eval_staged(&abs_file, &staged_source)?;
+        let (mut report, mut file_used_daemon) =
+            evaluator.eval_staged(&abs_file, &staged_source)?;
 
         if fix_enabled && !args.no_fail_on_weaker_drift {
             let repairable_drifts: Vec<GuardFinding> = report
@@ -973,11 +976,10 @@ pub fn run_pre_commit(args: &PreCommitArgs) -> Result<(), String> {
                     fix_refusals.push((rel_path.clone(), msg));
                 } else if let Some(lang) = guard_supported_language(&abs_file) {
                     let meta = fs::symlink_metadata(&abs_file).ok();
-                    let disk_matches_staged = meta
-                        .as_ref()
-                        .is_some_and(|m| m.file_type().is_file())
-                        && fs::read_to_string(&abs_file).ok().as_deref()
-                            == Some(staged_source.as_str());
+                    let disk_matches_staged =
+                        meta.as_ref().is_some_and(|m| m.file_type().is_file())
+                            && fs::read_to_string(&abs_file).ok().as_deref()
+                                == Some(staged_source.as_str());
                     if !disk_matches_staged {
                         let msg = format!(
                             "refusing to auto-fix `{rel_path}`: working-tree file is not a regular file matching staged contents"
@@ -1092,9 +1094,7 @@ pub fn run_pre_commit(args: &PreCommitArgs) -> Result<(), String> {
                 serde_json::Value::Array(remediation),
             );
         }
-        if fix_enabled
-            && let Some(obj) = payload.as_object_mut()
-        {
+        if fix_enabled && let Some(obj) = payload.as_object_mut() {
             obj.insert(
                 "applied_fixes".to_owned(),
                 serde_json::json!(total_applied_fixes),
@@ -1379,12 +1379,46 @@ mod tests {
         );
 
         for flag_args in [
-            vec!["vein pre-commit", "--daemon-socket", "/tmp/v.sock", "--no-fleet-index"],
-            vec!["vein pre-commit", "--daemon-socket", "/tmp/v.sock", "--fleet-index", "/tmp/f.json"],
-            vec!["vein pre-commit", "--daemon-socket", "/tmp/v.sock", "--mneme-decisions", "/tmp/m.json"],
-            vec!["vein pre-commit", "--daemon-socket", "/tmp/v.sock", "--mneme-guards", "/tmp/g.json"],
-            vec!["vein pre-commit", "--daemon-socket", "/tmp/v.sock", "--no-mneme-guards"],
-            vec!["vein pre-commit", "--daemon-socket", "/tmp/v.sock", "--valence-cache", "/tmp/vc.json"],
+            vec![
+                "vein pre-commit",
+                "--daemon-socket",
+                "/tmp/v.sock",
+                "--no-fleet-index",
+            ],
+            vec![
+                "vein pre-commit",
+                "--daemon-socket",
+                "/tmp/v.sock",
+                "--fleet-index",
+                "/tmp/f.json",
+            ],
+            vec![
+                "vein pre-commit",
+                "--daemon-socket",
+                "/tmp/v.sock",
+                "--mneme-decisions",
+                "/tmp/m.json",
+            ],
+            vec![
+                "vein pre-commit",
+                "--daemon-socket",
+                "/tmp/v.sock",
+                "--mneme-guards",
+                "/tmp/g.json",
+            ],
+            vec![
+                "vein pre-commit",
+                "--daemon-socket",
+                "/tmp/v.sock",
+                "--no-mneme-guards",
+            ],
+            vec![
+                "vein pre-commit",
+                "--daemon-socket",
+                "/tmp/v.sock",
+                "--valence-cache",
+                "/tmp/vc.json",
+            ],
         ] {
             let parsed = PreCommitArgs::parse_from(flag_args);
             let err = validate_daemon_flag_compatibility_with_env(&parsed, None)
@@ -1486,7 +1520,9 @@ mod tests {
             Some(missing_env_path.as_os_str()),
             Some(home.as_os_str()),
         )
-        .expect_err("nonexistent VEIN_MNEME_GUARDS must fail closed rather than falling through to ambient");
+        .expect_err(
+            "nonexistent VEIN_MNEME_GUARDS must fail closed rather than falling through to ambient",
+        );
         assert!(
             env_err.contains("VEIN_MNEME_GUARDS"),
             "expected VEIN_MNEME_GUARDS in error message, got: {env_err}"
@@ -1601,10 +1637,16 @@ mod tests {
         assert!(!resolve_fix_enabled_with_env(false, None));
         assert!(resolve_fix_enabled_with_env(true, None));
         assert!(resolve_fix_enabled_with_env(false, Some(OsStr::new("1"))));
-        assert!(resolve_fix_enabled_with_env(false, Some(OsStr::new("true"))));
+        assert!(resolve_fix_enabled_with_env(
+            false,
+            Some(OsStr::new("true"))
+        ));
         assert!(!resolve_fix_enabled_with_env(false, Some(OsStr::new("0"))));
         assert!(!resolve_fix_enabled_with_env(true, Some(OsStr::new("0"))));
-        assert!(!resolve_fix_enabled_with_env(true, Some(OsStr::new("false"))));
+        assert!(!resolve_fix_enabled_with_env(
+            true,
+            Some(OsStr::new("false"))
+        ));
         assert!(resolve_fix_enabled_with_env(true, Some(OsStr::new(""))));
     }
 
@@ -1639,13 +1681,17 @@ fi
             "vein pre-commit must run before exec branch:\n{first}"
         );
         let second = merge_hook_content(Some(&first), block);
-        assert_eq!(first, second, "second merge must be byte-for-byte idempotent");
+        assert_eq!(
+            first, second,
+            "second merge must be byte-for-byte idempotent"
+        );
     }
 
     #[test]
     fn merge_hook_content_inserts_before_trailing_exit_zero() {
         let existing = "#!/bin/sh\nset -eu\necho ok\n\nexit 0\n";
-        let block = "# BEGIN VEIN-PRE-COMMIT-HOOK\nvein pre-commit || exit $?\n# END VEIN-PRE-COMMIT-HOOK";
+        let block =
+            "# BEGIN VEIN-PRE-COMMIT-HOOK\nvein pre-commit || exit $?\n# END VEIN-PRE-COMMIT-HOOK";
         let merged = merge_hook_content(Some(existing), block);
         let hook_pos = merged.find(HOOK_BEGIN_MARKER).expect("marker inserted");
         let exit_pos = merged.find("exit 0").expect("exit 0 preserved");
