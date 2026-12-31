@@ -23,7 +23,7 @@
             version = "0.1.0";
             src = self;
             cargoLock.lockFile = ./Cargo.lock;
-            nativeCheckInputs = [ pkgs.nickel pkgs.lean4 ];
+            nativeCheckInputs = [ pkgs.git pkgs.nickel pkgs.lean4 ];
             meta = {
               description = "Cross-repo structural similarity and earned-abstraction seam finder (importable by octet)";
               license = with pkgs.lib.licenses; [ mit asl20 ];
