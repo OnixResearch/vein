@@ -1358,13 +1358,19 @@ fn nickel_domain_affinity(sym_a: &str, sym_b: &str) -> Option<Vec<String>> {
         return Some(shared);
     }
 
-    // Require either >= 2 shared domain stems (e.g. `stable` + `id`) or >= 1 specific
-    // non-overloaded domain stem (excluding bare `id`/`name`/`key` alone).
+    // Require either:
+    // - >= 2 shared domain stems (e.g. `stable` + `id`, `node` + `id`), or
+    // - 1 specific non-overloaded shared domain stem where one contract's stem set is a
+    //   subset of the other's (e.g. `Hostname` vs `TargetHostname`), NOT two sibling
+    //   contracts that share only a subsystem prefix/suffix while carrying disjoint
+    //   qualifying stems on both sides (e.g. `_is_valid_mount_fs_type` vs
+    //   `_is_valid_mount_options`, `PamModuleName` vs `PamOption`, `ChangeSlug` vs `RepoSlug`).
     const BROAD_SINGLE_STEMS: &[&str] = &["id", "name", "key", "tag", "label", "code", "hex"];
+    let one_is_subset = shared.len() == set_a.len() || shared.len() == set_b.len();
     let has_specific_shared = shared
         .iter()
         .any(|s| !BROAD_SINGLE_STEMS.contains(&s.as_str()));
-    if shared.len() >= 2 || has_specific_shared {
+    if shared.len() >= 2 || (has_specific_shared && one_is_subset) {
         shared.sort();
         return Some(shared);
     }
@@ -1903,6 +1909,39 @@ mod tests {
             report.findings
         );
         assert!(report.findings.is_empty());
+    }
+
+    #[test]
+    fn shared_subsystem_prefix_with_disjoint_qualifiers_does_not_false_pair() {
+        let sources = vec![(
+            "onixos".to_owned(),
+            "lib/host.ncl".to_owned(),
+            r#"let _is_valid_mount_fs_type = fun fs => std.is_string fs && std.string.is_match "^[a-z0-9_.-]+$" fs in
+let _is_valid_mount_options = fun opts => std.is_string opts && std.string.is_match "^[A-Za-z0-9_,=.:/+-]+$" opts in
+let PamModuleName = std.contract.from_predicate (fun v => std.is_string v && std.string.is_match "^pam_[a-z0-9_]+\\.so$" v) in
+let PamOption = std.contract.from_predicate (fun v => std.is_string v && std.string.is_match "^[A-Za-z0-9_./:=+,-]+$" v) in
+let ChangeSlug = std.contract.from_predicate (std.string.is_match "^[a-z0-9][a-z0-9-]{0,62}$") in
+let RepoSlug = std.contract.from_predicate (std.string.is_match "^[a-z0-9][a-z0-9._-]{0,62}$") in
+{ PamModuleName, PamOption, ChangeSlug, RepoSlug }
+"#
+            .to_owned(),
+        )];
+
+        let report = find_nickel_contract_drifts(&sources);
+        assert_eq!(report.contracts_extracted, 6);
+        assert_eq!(
+            report.pairs_compared, 0,
+            "sibling contracts sharing only one prefix/suffix with disjoint qualifiers must not pair: {:?}",
+            report.findings
+        );
+        assert!(report.findings.is_empty());
+
+        // Single specific stem still matches when one side's stems are a subset of the other's.
+        assert_eq!(
+            nickel_domain_affinity("Hostname", "TargetHostname"),
+            Some(vec!["hostname".to_owned()])
+        );
+        assert_eq!(nickel_domain_affinity("Id", "NodeId"), None);
     }
 
     #[test]
